@@ -170,7 +170,14 @@ describe("accounts", () => {
 		const evil = { origin: "https://evil.example" };
 		expect((await admin.call("POST", "/api/documents", undefined, evil)).status).toBe(403);
 		const id = await admin.create();
-		const upgrade = { ...evil, connection: "Upgrade", upgrade: "websocket" };
+		// A complete handshake: Cloudflare itself turns away anything less.
+		const upgrade = {
+			...evil,
+			connection: "Upgrade",
+			upgrade: "websocket",
+			"sec-websocket-version": "13",
+			"sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+		};
 		const path = `/api/documents/${id}/live`;
 		expect((await admin.call("GET", path, undefined, upgrade)).status).toBe(403);
 	});
