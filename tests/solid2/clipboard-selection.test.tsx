@@ -2,7 +2,13 @@ import { cleanup, fireEvent, render } from "@solidjs/testing-library";
 import { flush } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Sheet } from "../../packages/spreadsheets/src/Sheet";
-import type { CellValue, ColumnDef, SheetController } from "../../packages/spreadsheets/src/types";
+import type {
+	CellValue,
+	ColumnDef,
+	Selection,
+	SheetController,
+	SheetOperation,
+} from "../../packages/spreadsheets/src/types";
 
 // Pinned columns are drawn even though happy-dom has no layout.
 const columns: ColumnDef[] = ["a", "b", "c"].map((id) => ({
@@ -28,6 +34,8 @@ beforeEach(() => {
 	vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
 		new DOMRect(0, 0, 600, 400),
 	);
+	vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+	vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
 });
 afterEach(() => {
 	cleanup();
@@ -35,13 +43,18 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
-function mount(data: CellValue[][], label = "sheet") {
+function mount(
+	data: CellValue[][],
+	label = "sheet",
+	onOperation: (operation: SheetOperation) => void = () => {},
+) {
 	let controller: SheetController | undefined;
 	const view = render(() => (
 		<Sheet
 			ariaLabel={label}
 			data={data}
 			columns={columns}
+			onOperation={onOperation}
 			ref={(value) => {
 				controller = value;
 			}}
@@ -83,6 +96,9 @@ function mount(data: CellValue[][], label = "sheet") {
 		cell,
 	};
 }
+
+const ranges = (selection: Selection) =>
+	selection.ranges.map(({ start, end }) => [start.row, start.col, end.row, end.col]);
 
 describe("pasting text from a spreadsheet", () => {
 	it("leaves the cell below alone", () => {
@@ -182,5 +198,79 @@ describe("copying formulas", () => {
 		select(1, 0);
 		paste("=A1+1");
 		expect(read()[1]?.[0]).toBe("=A1+1");
+	});
+});
+
+describe("selecting several ranges", () => {
+	const data: CellValue[][] = [
+		[1, 2, 3],
+		[4, 5, 6],
+		[7, 8, 9],
+	];
+
+	it.each(["ctrlKey", "metaKey"])("adds the clicked cell with %s", (modifier) => {
+		const { cell, mouseDown, sheet } = mount(data);
+		mouseDown(0, 0);
+		mouseDown(2, 2, { [modifier]: true });
+		expect(ranges(sheet.getSelection())).toEqual([
+			[0, 0, 0, 0],
+			[2, 2, 2, 2],
+		]);
+		expect(sheet.getSelection().anchor).toEqual({ row: 2, col: 2 });
+		expect(cell(0, 0).getAttribute("aria-selected")).toBe("true");
+		expect(cell(2, 2).getAttribute("aria-selected")).toBe("true");
+		mouseDown(1, 1);
+		expect(ranges(sheet.getSelection())).toEqual([[1, 1, 1, 1]]);
+	});
+
+	it("extends only the newest range while dragging", async () => {
+		const { mouseDown, sheet } = mount(data);
+		mouseDown(0, 0);
+		fireEvent.mouseUp(document);
+		mouseDown(1, 0, { ctrlKey: true });
+		fireEvent.mouseMove(document, { clientX: 250, clientY: 32 + 28 * 2 + 5, buttons: 1 });
+		await new Promise((resolve) => requestAnimationFrame(resolve));
+		flush();
+		expect(ranges(sheet.getSelection())).toEqual([
+			[0, 0, 0, 0],
+			[1, 0, 2, 2],
+		]);
+	});
+
+	it("clears every selected range once and restores it in one undo", () => {
+		const { grid, mouseDown, read, sheet } = mount(data);
+		mouseDown(0, 0);
+		mouseDown(2, 2, { ctrlKey: true });
+		fireEvent.keyDown(grid, { key: "Delete" });
+		flush();
+		expect(read()).toEqual([
+			[null, 2, 3],
+			[4, 5, 6],
+			[7, 8, null],
+		]);
+		sheet.undo();
+		expect(read()).toEqual(data);
+	});
+
+	it("clears a cell in overlapping ranges only once", () => {
+		const cleared: number[] = [];
+		const { grid, select, mouseDown } = mount(data, "sheet", (operation) => {
+			if (operation.type === "batch-edit") cleared.push(operation.mutations.length);
+		});
+		select(0, 0, 1, 1);
+		mouseDown(1, 1, { ctrlKey: true });
+		fireEvent.keyDown(grid, { key: "Delete" });
+		expect(cleared).toEqual([4]);
+	});
+
+	it("cuts only the cells that reach the clipboard", () => {
+		const { mouseDown, press, read } = mount(data);
+		mouseDown(0, 0);
+		mouseDown(2, 2, { ctrlKey: true });
+		press("x");
+		const left = read().flat();
+		for (const value of data.flat()) {
+			expect(left.includes(value) || clipboard === String(value)).toBe(true);
+		}
 	});
 });

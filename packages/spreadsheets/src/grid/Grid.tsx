@@ -31,7 +31,9 @@ import { applyMutations } from "../core/commands";
 import { mapKeyToCommand, shouldPreventDefault } from "../core/keys";
 import { createActiveSearchScanSource, createMatchSet, findMatchesChunked } from "../core/search";
 import {
+	addRange,
 	emptySelection,
+	extendNewestRange,
 	extendSelection,
 	moveSelection,
 	normalizeRange,
@@ -1607,6 +1609,12 @@ export default function Grid(props: GridProps) {
 		return { row: visualRow(row), col: columnIdx(col) };
 	}
 
+	/** Select a range, or add it to the selection when Ctrl or Cmd is held. */
+	function selectBlock(range: CellRange, event: MouseEvent) {
+		const adds = event.ctrlKey || event.metaKey;
+		props.store.setSelection(addRange(adds ? props.store.selection() : emptySelection(), range));
+	}
+
 	function handleCellMouseDown(addr: VisualCellAddress, event: MouseEvent) {
 		setContextMenu(null);
 		if (props.onCellPointerDown?.(addr, event)) return;
@@ -1635,10 +1643,8 @@ export default function Grid(props: GridProps) {
 		if (event.shiftKey) {
 			const sel = props.store.selection();
 			props.store.setSelection(extendSelection(sel.anchor, addr));
-		} else if (event.ctrlKey || event.metaKey) {
-			props.store.setSelection(selectCell(addr));
 		} else {
-			props.store.setSelection(selectCell(addr));
+			selectBlock({ start: addr, end: addr }, event);
 			captureViewportRect();
 			setIsDraggingSelection(true);
 		}
@@ -1656,17 +1662,13 @@ export default function Grid(props: GridProps) {
 		}
 		if (isReferenceSelectionMode() || props.store.colCount() === 0) return;
 		if (props.store.editMode()) handleEditorCommit();
-		props.store.setSelection({
-			ranges: [
-				{
-					start: { row, col: columnIdx(0) },
-					end: { row, col: columnIdx(props.store.colCount() - 1) },
-				},
-			],
-			anchor: { row, col: columnIdx(0) },
-			focus: { row, col: columnIdx(props.store.colCount() - 1) },
-			editing: null,
-		});
+		selectBlock(
+			{
+				start: { row, col: columnIdx(0) },
+				end: { row, col: columnIdx(props.store.colCount() - 1) },
+			},
+			event,
+		);
 		focusGrid();
 	}
 
@@ -1676,17 +1678,13 @@ export default function Grid(props: GridProps) {
 		}
 		if (isReferenceSelectionMode() || props.store.rowCount() === 0) return;
 		if (props.store.editMode()) handleEditorCommit();
-		props.store.setSelection({
-			ranges: [
-				{
-					start: { row: visualRow(0), col },
-					end: { row: visualRow(props.store.rowCount() - 1), col },
-				},
-			],
-			anchor: { row: visualRow(0), col },
-			focus: { row: visualRow(props.store.rowCount() - 1), col },
-			editing: null,
-		});
+		selectBlock(
+			{
+				start: { row: visualRow(0), col },
+				end: { row: visualRow(props.store.rowCount() - 1), col },
+			},
+			event,
+		);
 		focusGrid();
 	}
 
@@ -1748,9 +1746,7 @@ export default function Grid(props: GridProps) {
 		const col = getColumnIndexFromOffset(Math.max(0, x));
 
 		const sel = props.store.selection();
-		props.store.setSelection(
-			extendSelection(sel.anchor, { row: visualRow(row), col: columnIdx(col) }),
-		);
+		props.store.setSelection(extendNewestRange(sel, { row: visualRow(row), col: columnIdx(col) }));
 	}
 
 	function scheduleMouseMove(event: MouseEvent) {
@@ -1798,17 +1794,19 @@ export default function Grid(props: GridProps) {
 		});
 	}
 
-	function buildDeleteMutationsFromSelection(
-		selection: Selection = props.store.selection(),
-	): CellMutation[] {
+	function buildDeleteMutations(ranges: readonly CellRange[]): CellMutation[] {
 		const mutations: CellMutation[] = [];
+		// Several ranges can overlap; one range cannot.
+		const cleared = ranges.length > 1 ? new Set<string>() : null;
 
-		for (const range of selection.ranges) {
+		for (const range of ranges) {
 			const normalized = normalizeRange(range);
 			for (let r = normalized.start.row; r <= normalized.end.row; r++) {
 				for (let c = normalized.start.col; c <= normalized.end.col; c++) {
 					const column = props.columns[toNumber(c)];
 					if (!column || column.editable === false) continue;
+					if (cleared?.has(`${r},${c}`)) continue;
+					cleared?.add(`${r},${c}`);
 
 					const mutation = buildCellMutation(
 						{ row: visualRow(toNumber(r)), col: columnIdx(toNumber(c)) },
@@ -2143,7 +2141,7 @@ export default function Grid(props: GridProps) {
 				shortcut: "Del",
 				disabled: isReadOnly,
 				action: () => {
-					const mutations = buildDeleteMutationsFromSelection();
+					const mutations = buildDeleteMutations(props.store.selection().ranges);
 					applyBatchMutations(mutations);
 				},
 			},
@@ -2393,7 +2391,7 @@ export default function Grid(props: GridProps) {
 
 			case "delete": {
 				if (props.readOnly) break;
-				const mutations = buildDeleteMutationsFromSelection();
+				const mutations = buildDeleteMutations(props.store.selection().ranges);
 				applyBatchMutations(mutations);
 				break;
 			}
@@ -2516,8 +2514,8 @@ export default function Grid(props: GridProps) {
 			cells: parseTSV(tsv),
 		});
 
-		const mutations = buildDeleteMutationsFromSelection(sel);
-		applyBatchMutations(mutations);
+		// Only the primary range is on the clipboard. Clearing more would lose data.
+		applyBatchMutations(buildDeleteMutations([range]));
 	}
 
 	function handlePaste(text: string) {
