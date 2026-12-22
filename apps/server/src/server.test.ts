@@ -211,10 +211,18 @@ describe("documents", () => {
 		const a = await open(admin, id);
 		expect(a.replica.view.content(1, 3, 2)).toBe("imported");
 		expect(a.replica.view.extent(1)).toEqual({ rows: 3, cols: 2 });
-		a.replica.edit([type(1, 1, "newer")]);
+		const filter = { area: { row: 1, col: 1, rows: 3, cols: 2 }, columns: [] };
+		const message = { id: "m", author: { name: "?" }, at: 0, text: "secret" };
+		a.replica.edit([
+			type(1, 1, "newer"),
+			{ t: "filter", sheet: 1, filter },
+			{ t: "comment", sheet: 1, thread: "t", cell: { row: 1, col: 1 }, message },
+		]);
 		await until(() => a.replica.revision === 1, "the edit");
 		const copy = await open(admin, (await admin.json("POST", `/api/documents/${id}/copy`)).id);
 		expect(copy.replica.view.content(1, 1, 1)).toBe("newer");
+		// Filters come along. Comments stay with the people who wrote them.
+		expect(copy.replica.view.extras(1)).toEqual({ filter, charts: [], threads: [] });
 		const damaged = await admin.call("POST", "/api/documents", new Uint8Array([1, 2, 3]));
 		expect(damaged.status).toBe(400);
 	});

@@ -25,7 +25,11 @@ const MIN_SIZE: Record<Axis, number> = { row: 10, col: 20 };
 
 type Hit = { part: "cells" | "row" | "col" | "corner"; cell: CellRef };
 
-export function Grid(props: { controller: Controller }) {
+export function Grid(props: {
+	controller: Controller;
+	/** Leave the keyboard where it is instead of taking it over. */
+	keepFocus?: boolean;
+}) {
 	const c = props.controller;
 	const { session } = c;
 	let scroller: HTMLDivElement | undefined;
@@ -52,7 +56,7 @@ export function Grid(props: { controller: Controller }) {
 			setView({ width: element.clientWidth, height: element.clientHeight }),
 		);
 		observer.observe(element);
-		c.focusGrid();
+		if (!props.keepFocus) c.focusGrid();
 		return () => observer.disconnect();
 	});
 

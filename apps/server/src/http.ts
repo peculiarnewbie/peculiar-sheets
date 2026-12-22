@@ -9,6 +9,12 @@ export function json(value: unknown, init: ResponseInit = {}): Response {
 	return Response.json(value ?? null, { ...init, headers });
 }
 
+export function binary(contents: BodyInit): Response {
+	return new Response(contents, {
+		headers: { "content-type": "application/octet-stream", "cache-control": "no-store" },
+	});
+}
+
 /** Browsers always send Origin on cross-site writes and WebSocket upgrades. */
 export function isSameOrigin(request: Request): boolean {
 	const origin = request.headers.get("origin");

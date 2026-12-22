@@ -141,6 +141,7 @@ export function createSession(id: string, user: User | null): Session {
 	function forget(): void {
 		replica?.dispose();
 		replica = undefined;
+		cursor = undefined; // The page starts over at A1, too.
 	}
 
 	async function connect(): Promise<void> {
@@ -183,7 +184,14 @@ export function createSession(id: string, user: User | null): Session {
 		socket = undefined;
 		replica?.disconnected();
 		setPeers([]);
-		if (code === CLOSE.reload) {
+		if (code === CLOSE.reload || code === CLOSE.restored) {
+			if (code === CLOSE.restored) {
+				setNotice(
+					replica?.hasUnsavedChanges
+						? "Someone went back to an earlier version. Your last changes could not be kept."
+						: "This spreadsheet went back to an earlier version.",
+				);
+			}
 			setStatus("loading");
 			forget();
 		}

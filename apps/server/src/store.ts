@@ -127,6 +127,14 @@ export class Store {
 		return toUser(this.#one(`SELECT ${USER} FROM users WHERE email = ?`, email));
 	}
 
+	names(ids: readonly string[]): Record<string, string> {
+		const rows = this.#all<{ id: string; name: string }>(
+			"SELECT id, name FROM users WHERE id IN (SELECT value FROM json_each(?))",
+			JSON.stringify(ids),
+		);
+		return Object.fromEntries(rows.map(({ id, name }) => [id, name]));
+	}
+
 	createSession(tokenHash: string, userId: string, expiresAt: number): void {
 		this.#all("DELETE FROM sessions WHERE expires_at < ?", Date.now());
 		this.#all("INSERT INTO sessions VALUES (?, ?, ?)", tokenHash, userId, expiresAt);

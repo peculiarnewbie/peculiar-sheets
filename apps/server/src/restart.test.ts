@@ -1,4 +1,5 @@
 import { expect, it } from "bun:test";
+import { decodeSnapshot, Workbook } from "@peculiarnewbie/sheet-core";
 import { admin, open, server, setup, type, until } from "./testing";
 
 // On its own because it waits half a minute for a checkpoint.
@@ -15,6 +16,16 @@ it("keeps everything across a restart, and moves commits into R2", async () => {
 	expect(b.replica.view.displayText(1, 2, 1)).toBe("kept!");
 	expect(b.loadedAt).toBe(0);
 
+	// Another document goes back to its beginning, and on from there.
+	const other = await admin.create();
+	const before = await open(admin, other);
+	before.replica.edit([type(1, 1, "replaced")]);
+	await until(() => before.replica.revision === 1, "the edit to replace");
+	await admin.json("POST", `/api/documents/${other}/versions/0/restore`);
+	const after = await open(admin, other);
+	after.replica.edit([type(2, 1, "after")]);
+	await until(() => after.replica.revision === 3, "an edit after going back");
+
 	// A checkpoint follows within 30 seconds. By then the Room has also been idle
 	// long enough to hibernate, so this edit wakes it up with the socket still open.
 	await Bun.sleep(33_000);
@@ -26,5 +37,21 @@ it("keeps everything across a restart, and moves commits into R2", async () => {
 		"kept",
 		"kept!",
 		"awake",
+	]);
+
+	// Checkpoints leave the snapshots alone that no commits lead to.
+	expect((await open(admin, other)).loadedAt).toBe(3);
+	const contents = await Promise.all(
+		[0, 1, 2, 3].map(async (revision) => {
+			const response = await admin.call("GET", `/api/documents/${other}/versions/${revision}`);
+			const book = Workbook.load(decodeSnapshot(await response.arrayBuffer()));
+			return [book.content(1, 1, 1), book.content(1, 2, 1)];
+		}),
+	);
+	expect(contents).toEqual([
+		["", ""],
+		["replaced", ""],
+		["", ""],
+		["", "after"],
 	]);
 }, 90_000);

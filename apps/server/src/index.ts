@@ -1,7 +1,9 @@
 import { exports } from "cloudflare:workers";
+import type { WorkbookSnapshot } from "@peculiarnewbie/sheet-core";
 import { Result } from "better-result";
 import { ApiError, badRequest, notFound, unauthorized } from "./errors";
-import { isSameOrigin, json, type Reply, respond, titleFrom } from "./http";
+import { listVersions, readVersion, restoreVersion } from "./history";
+import { binary, isSameOrigin, json, type Reply, respond, titleFrom } from "./http";
 
 export { Directory } from "./directory";
 export { Room } from "./room";
@@ -18,7 +20,7 @@ export default {
 		if ((request.method !== "GET" || isLive) && !isSameOrigin(request)) {
 			return Promise.resolve(json({ error: "Cross-site request refused." }, { status: 403 }));
 		}
-		const [, , resource, id, action] = new URL(request.url).pathname.split("/");
+		const [, , resource, id, action, item, verb] = new URL(request.url).pathname.split("/");
 		const { method } = request;
 		if (resource === "documents" && !id && method === "POST") {
 			return respond(() => createDocument(request));
@@ -31,6 +33,14 @@ export default {
 		}
 		if (resource === "documents" && id && action === "live" && method === "GET") {
 			return respond(() => connect(request, id));
+		}
+		if (resource === "documents" && id && action === "versions") {
+			if (!item && method === "GET") return respond(() => listVersions(request, id));
+			const revision = Number(item);
+			if (!verb && method === "GET") return respond(() => readVersion(request, env, id, revision));
+			if (verb === "restore" && method === "POST") {
+				return respond(() => restoreVersion(request, env, id, revision));
+			}
 		}
 		return exports.Directory.getByName("main").fetch(request);
 	},
@@ -49,9 +59,13 @@ async function createDocument(request: Request): Promise<Reply> {
 	return store(title, user.id, bytes.length > 0 ? bytes : undefined);
 }
 
-async function store(title: string, ownerId: string, bytes?: Uint8Array): Promise<Reply> {
+async function store(
+	title: string,
+	ownerId: string,
+	contents?: Uint8Array | WorkbookSnapshot,
+): Promise<Reply> {
 	const id = crypto.randomUUID();
-	if (!(await exports.Room.getByName(id).create(id, bytes))) {
+	if (!(await exports.Room.getByName(id).create(id, contents))) {
 		return Result.err(badRequest("This spreadsheet is damaged or too large to edit here."));
 	}
 	await exports.Directory.getByName("main").addDocument(id, title, ownerId);
@@ -77,11 +91,7 @@ async function readSnapshot(request: Request, env: Env, id: string): Promise<Rep
 	for (let attempt = 0; attempt < 3; attempt++) {
 		const stored = await env.SNAPSHOTS.get(await room.snapshotKey());
 		if (!stored) continue;
-		return Result.ok(
-			new Response(stored.body, {
-				headers: { "content-type": "application/octet-stream", "cache-control": "no-store" },
-			}),
-		);
+		return Result.ok(binary(stored.body));
 	}
 	throw new Error(`Document ${id} has no snapshot in R2`);
 }

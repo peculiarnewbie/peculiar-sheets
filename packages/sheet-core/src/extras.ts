@@ -157,6 +157,27 @@ export function repairExtras(before: SheetExtras, removal: RemoveOp): Op[] {
 
 // ── Comments ───────────────────────────────────────────────────────────────
 
+/**
+ * Comments when an earlier version of a document comes back: `now` holds those made
+ * so far, `then` where they were. People keep what they told each other since.
+ */
+export function keepThreads(then: Extras, now: Extras, sheets: readonly SheetId[]): Extras {
+	const result: Extras = {};
+	const orphans = Object.entries(now)
+		.filter(([sheet]) => !sheets.includes(Number(sheet)))
+		.flatMap(([, { threads }]) => threads.map(({ cell: _, ...thread }) => thread));
+	for (const [index, sheet] of sheets.entries()) {
+		const before = then[sheet] ?? NO_EXTRAS;
+		// A sheet that is gone by now took its comments along; they return with it.
+		const threads = (now[sheet]?.threads ?? before.threads).map((thread) => {
+			const cell = before.threads.find(({ id }) => id === thread.id)?.cell;
+			return cell ? { ...thread, cell } : thread;
+		});
+		result[sheet] = { ...before, threads: index === 0 ? [...threads, ...orphans] : threads };
+	}
+	return result;
+}
+
 /** Take over author and time as the server recorded them. */
 export function confirmMessages(extras: SheetExtras, ops: readonly Op[]): SheetExtras {
 	const confirmed = new Map<string, Message>();

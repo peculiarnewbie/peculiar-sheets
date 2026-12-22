@@ -12,6 +12,7 @@ import { type Controller, createController } from "./controller";
 import { FindPanel } from "./FindPanel";
 import { parseArea } from "./geometry";
 import { Grid } from "./Grid";
+import { HistoryView } from "./HistoryView";
 import { Icon } from "./Icon";
 import { ShareDialog } from "./ShareDialog";
 import { SortDialog } from "./SortDialog";
@@ -25,11 +26,20 @@ export function Editor(props: { id: string; me: Me }) {
 	createEffect(session.title, (title) => {
 		document.title = title || "Peculiar Sheets";
 	});
+	const [showsHistory, setShowsHistory] = createSignal(false);
 	const isOpen = () => session.status() === "online" || session.status() === "offline";
 	return (
 		<Switch>
+			<Match when={isOpen() && showsHistory()}>
+				<HistoryView id={props.id} session={session} close={() => setShowsHistory(false)} />
+			</Match>
 			<Match when={isOpen()}>
-				<Workspace id={props.id} me={props.me} session={session} />
+				<Workspace
+					id={props.id}
+					me={props.me}
+					session={session}
+					showHistory={() => setShowsHistory(true)}
+				/>
 			</Match>
 			<Match when={session.status() === "denied" && !props.me.user}>
 				<AuthPage me={props.me} invite={undefined} onSignedIn={async () => location.reload()} />
@@ -54,7 +64,7 @@ export function Editor(props: { id: string; me: Me }) {
 	);
 }
 
-function Workspace(props: { id: string; me: Me; session: Session }) {
+function Workspace(props: { id: string; me: Me; session: Session; showHistory: () => void }) {
 	const { session } = props;
 	const c = createController(session);
 	const [sharing, setSharing] = createSignal(false);
@@ -178,6 +188,20 @@ function Workspace(props: { id: string; me: Me; session: Session }) {
 				>
 					<Icon name="comment" />
 				</button>
+				<Show when={session.role() !== "viewer"}>
+					<button
+						class="tool"
+						type="button"
+						title="Version history"
+						aria-label="Version history"
+						onClick={() => {
+							c.commit();
+							props.showHistory();
+						}}
+					>
+						<Icon name="history" />
+					</button>
+				</Show>
 				<MenuButton
 					label="Download"
 					class="button"

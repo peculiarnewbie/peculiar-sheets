@@ -9,6 +9,8 @@ export const CLOSE = {
 	reconnect: 4000,
 	/** This copy cannot catch up; load the document again. */
 	reload: 4001,
+	/** Somebody went back to an earlier version, which replaces this copy. */
+	restored: 4002,
 	noAccess: 4403,
 } as const;
 

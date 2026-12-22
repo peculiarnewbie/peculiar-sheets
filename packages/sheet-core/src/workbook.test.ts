@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it } from "bun:test";
+import { keepThreads } from "./extras";
 import { type Chart, type Op, parseOps } from "./ops";
 import { decodeSnapshot, encodeSnapshot } from "./snapshot";
 import { sortedOrder } from "./sort";
@@ -221,6 +222,21 @@ it("keeps filters, charts and comments in snapshots", () => {
 	copy.apply([{ t: "duplicateSheet", sheet: S }]);
 	const second = copy.extras(copy.sheets()[1]?.id ?? 0);
 	expect(second).toEqual({ ...book.extras(S), threads: [] });
+});
+
+it("keeps comments when an earlier version comes back", () => {
+	const thread = (id: string, row?: number) => ({
+		id,
+		...(row ? { cell: { row, col: 1 } } : {}),
+		resolved: false,
+		messages: [],
+	});
+	const held = (...threads: ReturnType<typeof thread>[]) => ({ charts: [], threads });
+	const then = { 1: held(thread("moved", 1), thread("deleted", 2)), 3: held(thread("back", 5)) };
+	const now = { 1: held(thread("moved", 9), thread("new", 4)), 2: held(thread("orphan", 7)) };
+	const kept = keepThreads(then, now, [1, 3]);
+	expect(kept[1]?.threads).toEqual([thread("moved", 1), thread("new", 4), thread("orphan")]);
+	expect(kept[3]?.threads).toEqual([thread("back", 5)]);
 });
 
 describe("operations from the network", () => {

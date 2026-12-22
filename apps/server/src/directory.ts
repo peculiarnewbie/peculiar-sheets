@@ -37,6 +37,11 @@ export class Directory extends DurableObject<Env> {
 		return document && role ? { title: document.title, role } : undefined;
 	}
 
+	/** What the people with these ids are called. */
+	names(ids: readonly string[]): Record<string, string> {
+		return this.#store.names(ids);
+	}
+
 	addDocument(id: string, title: string, ownerId: string): void {
 		this.#store.createDocument(id, title, ownerId);
 	}

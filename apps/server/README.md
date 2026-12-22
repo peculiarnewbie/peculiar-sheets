@@ -5,10 +5,20 @@ A spreadsheet people edit together, running on Workers, Durable Objects and R2. 
 - **Worker** (`src/index.ts`): routes `/api`; everything else is the static web app from `apps/web`.
 - **Directory** (`src/directory.ts`): one Durable Object with accounts, sessions, sharing and the document list.
 - **Room** (`src/room.ts`): one Durable Object per spreadsheet. Orders edits and keeps every commit in SQLite.
-- **R2**: a snapshot per spreadsheet, so opening one does not replay its history.
+- **R2**: the latest snapshot of each spreadsheet, so opening one does not replay its history, and an
+  older one for every 500 or so edits, so that earlier versions are quick to put together.
 
 Formulas are calculated in the browser. The server applies edits without recalculating. `.xlsx` and
 `.csv` files are converted in the browser too.
+
+## Good to know
+
+- Sorting, filters, charts and comments are shared: everyone with the spreadsheet open sees the same.
+- `.xlsx` files carry cells and formatting, but not filters, charts or comments, in either direction.
+- Copying a spreadsheet copies its filters and charts. Comments stay behind.
+- Every edit is kept for good, and anyone who may edit can look at earlier versions and restore them.
+  To get rid of something that must not be found in the history, copy the spreadsheet and delete the
+  original from the trash.
 
 ## Run locally
 
@@ -25,7 +35,7 @@ The first account needs the setup code from `.dev.vars`. For hot reload, also ru
 ## Test
 
 ```sh
-pnpm --filter @peculiarnewbie/server test       # Worker on the local Workers runtime, ~45 s
+pnpm --filter @peculiarnewbie/server test       # Worker on the local Workers runtime, ~1 min
 pnpm --filter @peculiarnewbie/web test:e2e      # real Chromium; set CHROMIUM to its path if needed
 ```
 

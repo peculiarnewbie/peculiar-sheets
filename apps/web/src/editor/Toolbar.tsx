@@ -300,7 +300,7 @@ export function SheetTabs(props: { controller: Controller }) {
 				separated: true,
 				disabled: c.sheets().length === 1,
 				run: () => {
-					if (confirm(`Delete “${name}”? This can't be undone.`)) {
+					if (confirm(`Delete “${name}”? You can only get it back from the version history.`)) {
 						session.request([{ t: "removeSheet", sheet: id }]);
 					}
 				},

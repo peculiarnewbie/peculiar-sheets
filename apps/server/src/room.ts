@@ -8,18 +8,23 @@ import {
 	encodeSnapshot,
 	errorMessage,
 	HEARTBEAT,
+	keepThreads,
 	type Op,
 	type Peer,
 	parseOps,
 	type Role,
 	type ServerMessage,
+	type SheetId,
+	type StoredSnapshot,
 	type Submission,
 	Workbook,
+	type WorkbookSnapshot,
 } from "@peculiarnewbie/sheet-core";
 import { signComments } from "./comments";
 import { loadEngine } from "./engine";
 import { migrate } from "./migrate";
 import type { User } from "./store";
+import { type CommitInfo, groupVersions, type VersionPage } from "./versions";
 
 /** Kept with each socket by the runtime, so it survives hibernation. */
 interface Connection {
@@ -31,6 +36,9 @@ interface Connection {
 
 const CHECKPOINT_MS = 30_000;
 const RETRY_MS = 60_000;
+/** Commits between the snapshots that stay, so that no old version is far from one. */
+const KEEP_EVERY = 500;
+const VERSIONS_PER_PAGE = 50;
 /** SQLite rows are limited in size, so large edits are stored in pieces. */
 const PART_LENGTH = 500_000;
 /** Engine bytes; more could not be edited within a Durable Object's 128 MB. */
@@ -63,11 +71,20 @@ const MIGRATIONS = [
 		ops TEXT NOT NULL,
 		PRIMARY KEY (revision, part)
 	) STRICT, WITHOUT ROWID;`,
+	// `restored`: the revision that this snapshot brought back.
+	// `base_revision`: a copy older than this can't catch up through commits.
+	`CREATE TABLE snapshots (
+		revision INTEGER PRIMARY KEY,
+		restored INTEGER
+	) STRICT;
+	INSERT INTO snapshots SELECT snapshot_revision, NULL FROM document;
+	ALTER TABLE document ADD COLUMN base_revision INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 interface DocumentState {
 	id: string;
 	snapshotRevision: number;
+	baseRevision: number;
 }
 
 const snapshotKey = (id: string, revision: number) => `documents/${id}/${revision}`;
@@ -97,8 +114,9 @@ export class Room extends DurableObject<Env> {
 
 	#document(): DocumentState | undefined {
 		return this.ctx.storage.sql
-			.exec<{ id: string; snapshotRevision: number }>(
-				"SELECT id, snapshot_revision AS snapshotRevision FROM document",
+			.exec<{ id: string; snapshotRevision: number; baseRevision: number }>(
+				`SELECT id, snapshot_revision AS snapshotRevision, base_revision AS baseRevision
+				FROM document`,
 			)
 			.toArray()[0];
 	}
@@ -117,11 +135,12 @@ export class Room extends DurableObject<Env> {
 		return last?.revision ?? 0;
 	}
 
-	#commitsAfter(revision: number): Commit[] {
+	#commits(after: number, upTo = Number.MAX_SAFE_INTEGER): Commit[] {
 		const rows = this.ctx.storage.sql.exec<{ revision: number; id: string; ops: string }>(
 			`SELECT revision, id, ops FROM commits JOIN commit_parts USING (revision)
-			WHERE revision > ? ORDER BY revision, part`,
-			revision,
+			WHERE revision > ? AND revision <= ? ORDER BY revision, part`,
+			after,
+			upTo,
 		);
 		const texts: { revision: number; id: string; text: string }[] = [];
 		for (const row of rows) {
@@ -160,16 +179,33 @@ export class Room extends DurableObject<Env> {
 
 	async #load(): Promise<Authority> {
 		await loadEngine();
-		const { id, snapshotRevision } = this.#requireDocument();
-		const stored = await this.env.SNAPSHOTS.get(snapshotKey(id, snapshotRevision));
-		if (!stored) throw new Error(`Missing snapshot ${snapshotRevision} of ${id}`);
-		const snapshot = decodeSnapshot(await stored.arrayBuffer());
-		return new Authority(snapshot, snapshot.revision, (revision) => this.#commitsAfter(revision));
+		for (;;) {
+			const { id, snapshotRevision } = this.#requireDocument();
+			const stored = await this.env.SNAPSHOTS.get(snapshotKey(id, snapshotRevision));
+			const buffer = await stored?.arrayBuffer();
+			// Somebody may have restored an earlier version meanwhile.
+			if (this.#requireDocument().snapshotRevision !== snapshotRevision) continue;
+			if (!buffer) throw new Error(`Missing snapshot ${snapshotRevision} of ${id}`);
+			const snapshot = decodeSnapshot(buffer);
+			return new Authority(snapshot, snapshot.revision, (revision) =>
+				revision < this.#requireDocument().baseRevision ? undefined : this.#commits(revision),
+			);
+		}
+	}
+
+	/** One at a time, so that none of them has to expect the others. */
+	#withSnapshots<T>(work: () => Promise<T>): Promise<T> {
+		const run = this.#checkpointing.then(work);
+		this.#checkpointing = run.then(
+			() => {},
+			() => {},
+		);
+		return run;
 	}
 
 	/** Fold recent commits into a new snapshot. Safe to call at any time. */
 	#checkpoint(): Promise<void> {
-		const run = this.#checkpointing.then(async () => {
+		return this.#withSnapshots(async () => {
 			const document = this.#document();
 			if (!document || this.#revision() === document.snapshotRevision) return;
 			const authority = await this.#open();
@@ -181,12 +217,29 @@ export class Room extends DurableObject<Env> {
 				await this.env.SNAPSHOTS.delete(snapshotKey(document.id, revision));
 				return;
 			}
-			this.ctx.storage.sql.exec("UPDATE document SET snapshot_revision = ?", revision);
-			await this.env.SNAPSHOTS.delete(snapshotKey(document.id, document.snapshotRevision));
+			const isReplaced = this.#replaceSnapshot(document.snapshotRevision, revision);
+			if (isReplaced) {
+				await this.env.SNAPSHOTS.delete(snapshotKey(document.id, document.snapshotRevision));
+			}
 			await exports.Directory.getByName("main").touch(document.id);
 		});
-		this.#checkpointing = run.catch(() => {});
-		return run;
+	}
+
+	/** Continue from the new snapshot. True if the old one is of no more use. */
+	#replaceSnapshot(old: number, revision: number): boolean {
+		const { sql } = this.ctx.storage;
+		return this.ctx.storage.transactionSync(() => {
+			sql.exec("INSERT INTO snapshots VALUES (?, NULL)", revision);
+			sql.exec("UPDATE document SET snapshot_revision = ?", revision);
+			// The first snapshot and restored ones hold what no commit does.
+			const removed = sql.exec(
+				`DELETE FROM snapshots WHERE revision = ?1 AND restored IS NULL AND
+				(SELECT max(revision) FROM snapshots WHERE revision < ?1) > ?1 - ?2 RETURNING revision`,
+				old,
+				KEEP_EVERY,
+			);
+			return removed.toArray().length > 0;
+		});
 	}
 
 	async #scheduleAlarm(): Promise<void> {
@@ -222,24 +275,32 @@ export class Room extends DurableObject<Env> {
 
 	// ── For the Worker and the Directory ───────────────────────────────────
 
-	/** Start a document: empty, or from engine bytes made elsewhere. False if they are unusable. */
-	async create(id: string, bytes?: Uint8Array): Promise<boolean> {
+	/**
+	 * Start a document: empty, from engine bytes made elsewhere, or as a copy of
+	 * another Room's contents. False if the bytes are unusable.
+	 */
+	async create(id: string, source?: Uint8Array | WorkbookSnapshot): Promise<boolean> {
 		if (this.#document()) throw new Error("This document already has contents");
 		await loadEngine();
-		let contents: ReturnType<Workbook["snapshot"]>;
+		let contents: WorkbookSnapshot;
 		try {
+			const bytes = source instanceof Uint8Array ? source : source?.bytes;
 			if (bytes && bytes.length > MAX_DOCUMENT_BYTES) return false;
-			const workbook = bytes
-				? Workbook.adopt(bytes)
-				: Workbook.create("Workbook", { evaluate: false });
-			contents = workbook.snapshot();
-			workbook.dispose();
+			if (source && !(source instanceof Uint8Array)) contents = source;
+			else {
+				const workbook = source
+					? Workbook.adopt(source)
+					: Workbook.create("Workbook", { evaluate: false });
+				contents = workbook.snapshot();
+				workbook.dispose();
+			}
 		} catch (cause) {
 			console.warn("Refused unreadable contents:", errorMessage(cause));
 			return false;
 		}
 		await this.env.SNAPSHOTS.put(snapshotKey(id, 0), encodeSnapshot({ ...contents, revision: 0 }));
-		this.ctx.storage.sql.exec("INSERT INTO document VALUES (?, 0)", id);
+		this.ctx.storage.sql.exec("INSERT INTO document VALUES (?, 0, 0)", id);
+		this.ctx.storage.sql.exec("INSERT INTO snapshots VALUES (0, NULL)");
 		return true;
 	}
 
@@ -249,11 +310,84 @@ export class Room extends DurableObject<Env> {
 		return snapshotKey(id, snapshotRevision);
 	}
 
-	/** Current contents, including edits newer than the stored snapshot. */
-	async contents(): Promise<Uint8Array> {
-		const { bytes } = (await this.#open()).workbook.snapshot();
+	/** Current contents for a copy, including edits newer than the stored snapshot. */
+	async contents(): Promise<WorkbookSnapshot> {
+		const { extras = {}, ...rest } = (await this.#open()).workbook.snapshot();
 		await this.#scheduleAlarm(); // to unload it again
-		return bytes;
+		// Comments are between the people here, not for whoever gets the copy.
+		const kept = Object.entries(extras).map(([sheet, held]) => [sheet, { ...held, threads: [] }]);
+		return { ...rest, extras: Object.fromEntries(kept) };
+	}
+
+	// ── Version history ────────────────────────────────────────────────────
+
+	/** Older versions, newest first, each made of edits that follow closely on each other. */
+	versions(before = Number.MAX_SAFE_INTEGER): VersionPage {
+		const { sql } = this.ctx.storage;
+		const oldest = sql
+			.exec<{ revision: number | null }>("SELECT min(revision) AS revision FROM snapshots")
+			.one().revision;
+		const commits = sql.exec<CommitInfo & Record<string, SqlStorageValue>>(
+			`SELECT c.revision, c.user_id AS userId, c.created_at AS at, s.restored,
+				source.created_at AS restoredAt
+			FROM commits c
+			LEFT JOIN snapshots s ON s.revision = c.revision
+			LEFT JOIN commits source ON source.revision = s.restored
+			WHERE c.revision < ? AND c.revision > ? ORDER BY c.revision DESC`,
+			before,
+			oldest ?? 0,
+		);
+		// Reads no more commits than it needs.
+		const page = groupVersions(commits, VERSIONS_PER_PAGE);
+		if (page.next === undefined && oldest !== null && oldest < before) {
+			page.versions.push({ revision: oldest, people: [] });
+		}
+		return page;
+	}
+
+	/** What to make a version from: a stored snapshot, and the commits to add to it. */
+	version(revision: number): { key: string; commits: Commit[] } | undefined {
+		if (!Number.isInteger(revision) || revision > this.#revision()) return undefined;
+		const query = "SELECT max(revision) AS start FROM snapshots WHERE revision <= ?";
+		const { start } = this.ctx.storage.sql.exec<{ start: number | null }>(query, revision).one();
+		if (start === null) return undefined;
+		const { id } = this.#requireDocument();
+		return { key: snapshotKey(id, start), commits: this.#commits(start, revision) };
+	}
+
+	/**
+	 * Continue from an earlier version, which has these sheets. What came after it
+	 * stays in the history.
+	 */
+	async restore(
+		version: StoredSnapshot,
+		sheets: readonly SheetId[],
+		userId: string | undefined,
+	): Promise<void> {
+		await this.#withSnapshots(async () => {
+			const { id } = this.#requireDocument();
+			const authority = await this.#open();
+			// Nobody can edit in between: an edit of the old contents would end up in the new ones.
+			await this.ctx.blockConcurrencyWhile(async () => {
+				const { workbook } = authority;
+				const now = workbook.sheets().map(({ id: sheet }) => [sheet, workbook.extras(sheet)]);
+				const extras = keepThreads(version.extras ?? {}, Object.fromEntries(now), sheets);
+				const revision = this.#revision() + 1;
+				await this.env.SNAPSHOTS.put(
+					snapshotKey(id, revision),
+					encodeSnapshot({ ...version, extras, revision }),
+				);
+				const { sql } = this.ctx.storage;
+				this.ctx.storage.transactionSync(() => {
+					this.#append({ revision, id: crypto.randomUUID(), ops: [] }, userId);
+					sql.exec("INSERT INTO snapshots VALUES (?, ?)", revision, version.revision);
+					sql.exec("UPDATE document SET snapshot_revision = ?1, base_revision = ?1", revision);
+				});
+				await this.#unload();
+				for (const socket of this.ctx.getWebSockets()) socket.close(CLOSE.restored, "Restored");
+			});
+			await exports.Directory.getByName("main").touch(id);
+		});
 	}
 
 	async destroy(): Promise<void> {
@@ -263,8 +397,13 @@ export class Room extends DurableObject<Env> {
 		// Leaving no document row makes a checkpoint in progress clean up after itself.
 		await this.#checkpointing;
 		await this.#unload();
-		const { objects } = await this.env.SNAPSHOTS.list({ prefix: `documents/${document.id}/` });
-		if (objects.length > 0) await this.env.SNAPSHOTS.delete(objects.map(({ key }) => key));
+		for (let isDone = false; !isDone; ) {
+			const page = await this.env.SNAPSHOTS.list({ prefix: `documents/${document.id}/` });
+			if (page.objects.length > 0) {
+				await this.env.SNAPSHOTS.delete(page.objects.map(({ key }) => key));
+			}
+			isDone = !page.truncated;
+		}
 		await this.ctx.storage.deleteAll();
 		// Recreate the empty tables, in case this instance is asked anything else.
 		migrate(this.ctx.storage, MIGRATIONS);
@@ -374,6 +513,10 @@ export class Room extends DurableObject<Env> {
 			socket.close(CLOSE.reload, "Load the document again");
 			return;
 		}
+		if (since < this.#requireDocument().baseRevision) {
+			socket.close(CLOSE.restored, "Restored");
+			return;
+		}
 		// No awaits from here on, so no commit can slip in between catching up and joining.
 		const { peer } = connection;
 		const { title, role } = access;
@@ -384,7 +527,7 @@ export class Room extends DurableObject<Env> {
 			.filter((other) => other.role)
 			.map((other) => other.peer);
 		send(socket, { t: "welcome", self: peer.id, role, title, peers });
-		for (const commit of this.#commitsAfter(since)) send(socket, { t: "commit", commit });
+		for (const commit of this.#commits(since)) send(socket, { t: "commit", commit });
 		send(socket, { t: "ready" });
 		socket.serializeAttachment({ ...connection, role } satisfies Connection);
 		this.#broadcast({ t: "peer", peer }, socket);
