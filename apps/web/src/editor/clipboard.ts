@@ -6,9 +6,12 @@ import {
 	offsetFormula,
 	type PaintOp,
 	parseDelimited,
+	runsOf,
 	type SheetId,
 	type Workbook,
 } from "@peculiarnewbie/sheet-core";
+import { visibleParts, visibleRowsFrom } from "./filter";
+import { contains } from "./geometry";
 
 const MAX_COPY_CELLS = 500_000;
 
@@ -17,15 +20,19 @@ export interface CopiedCells {
 	text: string;
 	sheet: SheetId;
 	area: Area;
+	/** The rows of `area` that were copied: those a filter does not hide. */
+	rows: number[];
 	contents: string[][];
 	paint: PaintOp;
 	cut: boolean;
 }
 
-function mapArea<T>(area: Area, read: (row: number, col: number) => T): T[][] {
-	return Array.from({ length: area.rows }, (_, r) =>
-		Array.from({ length: area.cols }, (_, c) => read(area.row + r, area.col + c)),
-	);
+function readRows<T>(
+	rows: readonly number[],
+	{ col, cols }: Area,
+	read: (row: number, col: number) => T,
+): T[][] {
+	return rows.map((row) => Array.from({ length: cols }, (_, c) => read(row, col + c)));
 }
 
 /** Drop rows and columns past the last content, so copying a whole column stays cheap. */
@@ -38,21 +45,37 @@ export function usedPart(book: Workbook, sheet: SheetId, area: Area): Area {
 	};
 }
 
+/** Split a painted block so that hidden rows keep their looks. */
+export function paintRows(op: PaintOp, rows: readonly number[]): PaintOp[] {
+	return runsOf(rows).map(({ index, at, length }) => ({
+		...op,
+		row: at,
+		grid: op.grid.slice(index, index + length),
+	}));
+}
+
 export function copyCells(
 	book: Workbook,
 	sheet: SheetId,
 	selected: Area,
 	cut: boolean,
+	hidden: ReadonlySet<number>,
 ): CopiedCells | undefined {
 	const area = selected.rows * selected.cols > 5_000 ? usedPart(book, sheet, selected) : selected;
 	if (area.rows * area.cols > MAX_COPY_CELLS) return undefined;
-	const text = mapArea(area, (row, col) => book.displayText(sheet, row, col));
+	const rows = visibleParts(area, hidden).flatMap((part) =>
+		Array.from({ length: part.rows }, (_, index) => part.row + index),
+	);
+	if (rows.length === 0) return undefined;
+	const paint = book.capturePaint(sheet, area);
+	const text = readRows(rows, area, (row, col) => book.displayText(sheet, row, col));
 	return {
 		text: formatDelimited(text, "\t"),
 		sheet,
 		area,
-		contents: mapArea(area, (row, col) => book.content(sheet, row, col)),
-		paint: book.capturePaint(sheet, area),
+		rows,
+		contents: readRows(rows, area, (row, col) => book.content(sheet, row, col)),
+		paint: { ...paint, grid: rows.map((row) => paint.grid[row - area.row] ?? []) },
 		cut,
 	};
 }
@@ -62,12 +85,17 @@ export interface Paste {
 	area: Area;
 }
 
-/** Operations that paste `text` at the selection, using `copied` if it is the same text. */
+/**
+ * Operations that paste `text` at the selection, using `copied` if it is the same
+ * text. Rows that a filter hides are passed over, never overwritten unseen.
+ */
 export function pasteCells(
 	text: string,
 	copied: CopiedCells | undefined,
+	book: Workbook,
 	sheet: SheetId,
 	target: Area,
+	hidden: ReadonlySet<number>,
 ): Paste | undefined {
 	const own = copied && copied.text === text.replaceAll("\r\n", "\n") ? copied : undefined;
 	const source = own?.contents ?? parseDelimited(text, "\t");
@@ -75,43 +103,55 @@ export function pasteCells(
 	const width = Math.max(0, ...source.map((row) => row.length));
 	if (height === 0 || width === 0) return undefined;
 	// A selection that is a multiple of the source is filled with repeats of it.
-	const repeats = !own?.cut && target.rows % height === 0 && target.cols % width === 0;
-	const area = {
-		row: target.row,
-		col: target.col,
-		rows: repeats ? target.rows : height,
-		cols: repeats ? target.cols : width,
-	};
-	if (area.rows * area.cols > MAX_COPY_CELLS) return undefined;
-	const cells = mapArea(area, (row, col): CellInput => {
-		const r = (row - area.row) % height;
-		const c = (col - area.col) % width;
-		const value = source[r]?.[c] ?? "";
-		if (!own || own.cut) return [row, col, value];
-		return [row, col, offsetFormula(value, row - r - own.area.row, col - c - own.area.col)];
-	}).flat();
+	const selected = visibleParts(target, hidden).reduce((sum, part) => sum + part.rows, 0);
+	const repeats = !own?.cut && selected > 0 && selected % height === 0 && target.cols % width === 0;
+	const cols = repeats ? target.cols : width;
+	const count = repeats ? selected : height;
+	if (count * cols > MAX_COPY_CELLS) return undefined;
+	const rows = visibleRowsFrom(target.row, count, hidden);
+	const last = rows.at(-1) ?? target.row;
+	const area = { row: target.row, col: target.col, rows: last - target.row + 1, cols };
+	const cells = rows.flatMap((row, index) =>
+		Array.from({ length: cols }, (_, offset): CellInput => {
+			const r = index % height;
+			const c = offset % width;
+			const col = area.col + offset;
+			const value = source[r]?.[c] ?? "";
+			if (!own || own.cut) return [row, col, value];
+			const down = row - (own.rows[r] ?? row);
+			return [row, col, offsetFormula(value, down, col - c - own.area.col)];
+		}),
+	);
 	const ops: Op[] = [];
 	if (own?.cut) {
-		ops.push({
-			t: "input",
-			sheet: own.sheet,
-			cells: mapArea(own.area, (row, col): CellInput => [row, col, ""]).flat(),
-		});
+		const blank = readRows(own.rows, own.area, (row, col): CellInput => [row, col, ""]).flat();
+		ops.push({ t: "input", sheet: own.sheet, cells: blank });
 	}
 	if (own) {
 		const { palette, grid } = own.paint;
-		ops.push({
+		const looks = rows.map((_, index) =>
+			Array.from({ length: cols }, (_, offset) => grid[index % height]?.[offset % width] ?? 0),
+		);
+		const paint: PaintOp = {
 			t: "paint",
 			sheet,
 			row: area.row,
 			col: area.col,
 			palette,
-			grid: mapArea(
-				area,
-				(row, col) => grid[(row - area.row) % height]?.[(col - area.col) % width] ?? 0,
-			),
-		});
+			grid: looks,
+		};
+		ops.push(...paintRows(paint, rows));
 	}
 	ops.push({ t: "input", sheet, cells });
+	if (own?.cut && own.sheet === sheet) {
+		// Comments go where their cell went.
+		for (const { id, cell } of book.extras(sheet).threads) {
+			if (!cell || !contains(own.area, cell)) continue;
+			const row = rows[own.rows.indexOf(cell.row)];
+			if (row === undefined) continue;
+			const col = cell.col - own.area.col + area.col;
+			ops.push({ t: "moveComment", sheet, thread: id, cell: { row, col } });
+		}
+	}
 	return { ops, area };
 }

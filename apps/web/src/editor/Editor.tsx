@@ -7,9 +7,11 @@ import { MenuButton } from "../Menu";
 import { followLink } from "../navigation";
 import { CellInput } from "./CellInput";
 import { type Controller, createController } from "./controller";
+import { FindPanel } from "./FindPanel";
 import { Grid } from "./Grid";
 import { Icon } from "./Icon";
 import { ShareDialog } from "./ShareDialog";
+import { SortDialog } from "./SortDialog";
 import { createSession, type Session } from "./session";
 import { SheetTabs, Toolbar } from "./Toolbar";
 
@@ -53,6 +55,12 @@ function Workspace(props: { id: string; me: Me; session: Session }) {
 	const { session } = props;
 	const c = createController(session);
 	const [sharing, setSharing] = createSignal(false);
+	const [sorting, setSorting] = createSignal(false);
+	const [finding, setFinding] = createSignal<{ replace: boolean } | undefined>(undefined);
+	const openFind = (replace: boolean) => {
+		c.commit();
+		setFinding({ replace: replace || (finding()?.replace ?? false) });
+	};
 	const saveState = () =>
 		session.status() === "offline"
 			? session.saving()
@@ -82,7 +90,18 @@ function Workspace(props: { id: string; me: Me; session: Session }) {
 	}
 
 	return (
-		<div class="editor">
+		<div
+			class="editor"
+			onKeyDown={(event) => {
+				// The browser's own search only sees the cells that are on screen.
+				const key = event.key.toLowerCase();
+				if (!(event.ctrlKey || event.metaKey) || event.altKey || !(key === "f" || key === "h")) {
+					return;
+				}
+				event.preventDefault();
+				openFind(key === "h");
+			}}
+		>
 			<header class="editor-header">
 				<Show when={props.me.user}>
 					<a
@@ -123,6 +142,15 @@ function Workspace(props: { id: string; me: Me; session: Session }) {
 						)}
 					</For>
 				</div>
+				<button
+					class="tool"
+					type="button"
+					title="Find and replace (Ctrl+F)"
+					aria-label="Find and replace"
+					onClick={() => openFind(true)}
+				>
+					<Icon name="find" />
+				</button>
 				<MenuButton
 					label="Download"
 					class="button"
@@ -140,13 +168,27 @@ function Workspace(props: { id: string; me: Me; session: Session }) {
 				</Show>
 			</header>
 			<Show when={session.role() !== "viewer"}>
-				<Toolbar controller={c} />
+				<Toolbar controller={c} onCustomSort={() => setSorting(true)} />
 			</Show>
 			<div class="formula-bar">
 				<NameBox controller={c} />
 				<CellInput controller={c} place="bar" class="formula" label="Contents of the active cell" />
 			</div>
-			<Grid controller={c} />
+			<div class="workspace">
+				<Grid controller={c} />
+				<Show when={finding()}>
+					{(request) => (
+						<FindPanel
+							controller={c}
+							request={request()}
+							close={() => {
+								setFinding(undefined);
+								c.focusGrid();
+							}}
+						/>
+					)}
+				</Show>
+			</div>
 			<SheetTabs controller={c} />
 			<Show when={session.notice()}>
 				<div class="toast" role="alert">
@@ -158,6 +200,15 @@ function Workspace(props: { id: string; me: Me; session: Session }) {
 			</Show>
 			<Show when={sharing()}>
 				<ShareDialog id={props.id} close={() => setSharing(false)} />
+			</Show>
+			<Show when={sorting()}>
+				<SortDialog
+					controller={c}
+					close={() => {
+						setSorting(false);
+						c.focusGrid();
+					}}
+				/>
 			</Show>
 		</div>
 	);

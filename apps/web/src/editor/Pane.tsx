@@ -3,6 +3,7 @@ import { createMemo, For, Show } from "solid-js";
 import { type CellBox, cellBox } from "./boxes";
 import type { Controller } from "./controller";
 import { areaRect } from "./geometry";
+import { Icon } from "./Icon";
 
 export interface Range {
 	from: number;
@@ -36,6 +37,7 @@ interface PaneProps {
 	cols: Track;
 	fillTarget: Area | undefined;
 	onFillStart: (event: PointerEvent) => void;
+	onFilter: (col: number, button: HTMLElement) => void;
 }
 
 /** A rectangle of cells: the whole grid, or one part of it when rows or columns are frozen. */
@@ -63,6 +65,7 @@ export function Pane(props: PaneProps) {
 				let boxes = known.get(row);
 				if (!boxes) {
 					boxes = [];
+					if (context.rows.isHidden(row)) return boxes;
 					for (let col = Math.max(1, from - OVERFLOW_COLUMNS); col <= to; col++) {
 						const box = cellBox(context, row, col);
 						if (box) boxes.push(box);
@@ -98,6 +101,28 @@ export function Pane(props: PaneProps) {
 		const merge = c.merges().find((entry) => entry.row === row && entry.col === col);
 		return merge ?? { row, col, rows: 1, cols: 1 };
 	});
+	const found = createMemo(() => {
+		const { from, to } = rowRange();
+		return c
+			.found()
+			.filter(
+				({ sheet, row, col }) =>
+					sheet === c.sheet() &&
+					row >= from &&
+					row <= to &&
+					col >= colRange().from &&
+					col <= colRange().to,
+			);
+	});
+	/** Columns of the filter whose headings are in this pane. */
+	const headings = createMemo(() => {
+		const area = c.filter()?.area;
+		if (!area || area.row < rowRange().from || area.row > rowRange().to) return [];
+		return span({
+			from: Math.max(area.col, colRange().from),
+			to: Math.min(area.col + area.cols - 1, colRange().to),
+		});
+	});
 	const isRange = () => c.area().rows !== active().rows || c.area().cols !== active().cols;
 	const cursors = createMemo(() =>
 		session
@@ -116,7 +141,7 @@ export function Pane(props: PaneProps) {
 				class="layer"
 				style={`transform:translate(${-props.cols.shift}px,${-props.rows.shift}px)`}
 			>
-				<For each={span(rowRange())}>
+				<For each={span(rowRange()).filter((row) => !c.rows().isHidden(row))}>
 					{(row) => (
 						<div
 							class="line-row"
@@ -138,6 +163,31 @@ export function Pane(props: PaneProps) {
 							{box().text}
 						</div>
 					)}
+				</For>
+				<For each={found()}>
+					{(match) => <div class="found" style={at({ ...match, rows: 1, cols: 1 })} />}
+				</For>
+				<For each={headings()}>
+					{(col) => {
+						const isActive = () => c.filter()?.columns.some((column) => column.col === col);
+						return (
+							<button
+								type="button"
+								class={{ "filter-button": true, on: Boolean(isActive()) }}
+								style={`left:${c.cols().end(col) - 20}px;top:${c.rows().end(c.filter()?.area.row ?? 1) - 20}px`}
+								aria-label={`Filter column ${columnName(col)}`}
+								aria-haspopup="dialog"
+								disabled={session.role() === "viewer"}
+								onPointerDown={(event) => event.stopPropagation()}
+								onClick={(event) => {
+									event.stopPropagation();
+									props.onFilter(col, event.currentTarget);
+								}}
+							>
+								<Icon name={isActive() ? "filter" : "down"} />
+							</button>
+						);
+					}}
 				</For>
 				<Show when={isRange()}>
 					<div class="selected" style={at(c.area())} />

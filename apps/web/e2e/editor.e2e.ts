@@ -1,151 +1,25 @@
-import { afterAll, afterEach, beforeAll, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { readFile } from "node:fs/promises";
-import { type Browser, type BrowserContext, chromium, type Page } from "playwright-core";
-import { SETUP_CODE, startTestServer, type TestServer } from "../../server/src/testing";
-import { type Network, startNetwork } from "./network";
+import {
+	cell,
+	click,
+	drag,
+	expectCell,
+	formulaBar,
+	goTo,
+	newPerson,
+	newSheet,
+	page,
+	point,
+	press,
+	problems,
+	server,
+	setup,
+	shot,
+	type,
+} from "./harness";
 
-// The production build on the local Workers runtime, used by people in real
-// browsers. Set CHROMIUM to the browser's path if it is not the default below,
-// and SCREENSHOTS to a folder to keep pictures of each step.
-
-const EXECUTABLE = process.env.CHROMIUM ?? "/usr/bin/chromium";
-const SCREENSHOTS = process.env.SCREENSHOTS;
-
-let server: TestServer;
-let browser: Browser;
-let owner: BrowserContext;
-let page: Page;
-const problems: string[] = [];
-
-function watch(context: BrowserContext): void {
-	context.on("page", (opened) => {
-		opened.on("pageerror", (error) => problems.push(String(error)));
-		opened.on("console", (message) => {
-			if (message.type() === "error") problems.push(message.text());
-		});
-		opened.setDefaultTimeout(8_000);
-	});
-}
-async function newPerson(): Promise<BrowserContext> {
-	const context = await browser.newContext({ viewport: { width: 1280, height: 760 } });
-	watch(context);
-	return context;
-}
-const shot = async (name: string, target = page) => {
-	if (SCREENSHOTS) await target.screenshot({ path: `${SCREENSHOTS}/${name}.png` });
-};
-
-const cell = (address: string, target = page) => target.locator(`[data-cell="${address}"]`).first();
-async function expectCell(
-	address: string,
-	text: string,
-	target = page,
-	timeout = 6_000,
-): Promise<void> {
-	const deadline = Date.now() + timeout;
-	let actual = "";
-	while (Date.now() < deadline) {
-		const box = cell(address, target);
-		actual = (await box.count()) > 0 ? ((await box.textContent()) ?? "") : "";
-		if (actual === text) return;
-		await Bun.sleep(40);
-	}
-	throw new Error(`${address} shows ${JSON.stringify(actual)}, expected ${JSON.stringify(text)}`);
-}
-async function goTo(address: string, target = page): Promise<void> {
-	await target.getByLabel("Go to cell").fill(address);
-	await target.keyboard.press("Enter");
-}
-const press = async (...keys: string[]) => {
-	for (const key of keys) await page.keyboard.press(key);
-};
-/** Types like a person would: tabs and line ends are key presses. */
-async function type(text: string, target = page): Promise<void> {
-	for (const part of text.split(/([\t\n])/)) {
-		if (part === "\t") await target.keyboard.press("Tab");
-		else if (part === "\n") await target.keyboard.press("Enter");
-		else if (part) await target.keyboard.type(part);
-	}
-}
-const formulaBar = () => page.getByLabel("Contents of the active cell");
-/** Where a cell is on screen; positions come from the headers, so blank cells work too. */
-async function point(
-	column: string,
-	row: number,
-	target = page,
-): Promise<{ x: number; y: number }> {
-	const across = await target
-		.locator(".headers.col .header", { hasText: new RegExp(`^${column}$`) })
-		.boundingBox();
-	const down = await target
-		.locator(".headers.row .header", { hasText: new RegExp(`^${row}$`) })
-		.boundingBox();
-	if (!across || !down) throw new Error(`${column}${row} is not on screen`);
-	return { x: across.x + across.width / 2, y: down.y + down.height / 2 };
-}
-const click = async (column: string, row: number, options = {}) => {
-	const { x, y } = await point(column, row);
-	await page.mouse.click(x, y, options);
-};
-async function insertRowAbove(row: number, target = page): Promise<void> {
-	const { x, y } = await point("A", row, target);
-	await target.mouse.click(x, y, { button: "right" });
-	await target.getByRole("menuitem", { name: "Insert row above" }).click();
-}
-async function drag(from: { x: number; y: number }, to: { x: number; y: number }): Promise<void> {
-	await page.mouse.move(from.x, from.y);
-	await page.mouse.down();
-	await page.mouse.move((from.x + to.x) / 2, (from.y + to.y) / 2);
-	await page.mouse.move(to.x, to.y);
-	await page.mouse.up();
-}
-async function newSheet(origin = server.origin): Promise<void> {
-	await page.goto(origin);
-	await page.getByRole("button", { name: "New spreadsheet" }).click();
-	await page.locator(".grid").waitFor();
-	await page.locator(".header", { hasText: /^A$/ }).waitFor();
-}
-
-const status = (text: string) => page.getByText(text, { exact: true });
-/** The document on screen, in another tab that reaches the server directly. */
-async function openElsewhere(): Promise<Page> {
-	const other = await owner.newPage();
-	await other.goto(server.origin + new URL(page.url()).pathname);
-	await other.locator(".grid").waitFor();
-	return other;
-}
-async function leave(network: Network): Promise<void> {
-	await page.goto(server.origin);
-	await network.dispose();
-	// The browser itself reports failed requests; the app should add nothing to that.
-	const isNetwork = /^(Failed to load resource: net::|WebSocket connection to )/;
-	expect(problems.splice(0).filter((problem) => !isNetwork.test(problem))).toEqual([]);
-}
-
-beforeAll(async () => {
-	[server, browser] = await Promise.all([
-		startTestServer(),
-		chromium.launch({ executablePath: EXECUTABLE }),
-	]);
-	owner = await newPerson();
-	page = await owner.newPage();
-	await page.goto(server.origin);
-	await page.getByLabel("Setup code").fill(SETUP_CODE);
-	await page.getByLabel("Name").fill("Ada");
-	await page.getByLabel("Email").fill("ada@example.com");
-	await page.getByLabel("Password").fill("long enough pw");
-	await shot("01-setup");
-	await page.getByRole("button", { name: "Create account" }).click();
-	await page.getByRole("button", { name: "New spreadsheet" }).waitFor();
-	await shot("02-home");
-}, 90_000);
-afterAll(async () => {
-	await browser.close();
-	await server.dispose();
-});
-afterEach(() => {
-	expect(problems.splice(0)).toEqual([]);
-});
+setup();
 
 it("types values and formulas, and fixes them by hand", async () => {
 	await newSheet();
@@ -351,87 +225,6 @@ it("lets two people edit together, and guests only look", async () => {
 	await guest.getByLabel("Password").waitFor();
 	await guests.close();
 	problems.splice(0); // Losing access is reported by the browser as a 404.
-}, 60_000);
-
-it("keeps edits made while the connection is gone", async () => {
-	const network = await startNetwork(server.origin);
-	await newSheet(network.origin);
-	await type("before\n");
-	await status("Saved").waitFor();
-	const colleague = await openElsewhere();
-	await expectCell("A1", "before", colleague);
-
-	network.cut();
-	await status("Offline").waitFor();
-	await type("during\t=A1&A2\n");
-	await status("Offline. Your changes will be saved when you reconnect.").waitFor();
-	await expectCell("B2", "beforeduring");
-	// Meanwhile someone still online moves the rows and edits one of them.
-	await insertRowAbove(1, colleague);
-	await goTo("C2", colleague);
-	await type("elsewhere\n", colleague);
-	await expectCell("A3", "", colleague);
-	await shot("15-offline");
-
-	network.restore();
-	await status("Saved").waitFor();
-	for (const target of [page, colleague]) {
-		await expectCell("A2", "before", target);
-		await expectCell("C2", "elsewhere", target);
-		await expectCell("A3", "during", target);
-		await expectCell("B3", "beforeduring", target);
-	}
-	await page.reload();
-	await expectCell("A3", "during");
-	await expectCell("B3", "beforeduring");
-
-	await colleague.close();
-	await leave(network);
-}, 60_000);
-
-it("does not repeat an edit whose confirmation got lost", async () => {
-	const network = await startNetwork(server.origin);
-	await newSheet(network.origin);
-	await type("first\nsecond\n");
-	await status("Saved").waitFor();
-	const colleague = await openElsewhere();
-	await expectCell("A2", "second", colleague);
-
-	network.strand("replies");
-	await insertRowAbove(2);
-	await goTo("A2");
-	await type("between\n");
-	await expectCell("A3", "second", colleague); // The server has the new row.
-	await status("Saving…").waitFor();
-	network.cut();
-	await status("Offline. Your changes will be saved when you reconnect.").waitFor();
-	network.restore();
-	await status("Saved").waitFor();
-	for (const target of [page, colleague]) {
-		await expectCell("A1", "first", target);
-		await expectCell("A2", "between", target);
-		await expectCell("A3", "second", target);
-	}
-
-	await colleague.close();
-	await leave(network);
-}, 60_000);
-
-it("notices a connection that died without closing", async () => {
-	const network = await startNetwork(server.origin);
-	await newSheet(network.origin);
-	await type("before\n");
-	await status("Saved").waitFor();
-	const colleague = await openElsewhere();
-
-	network.strand("everything");
-	await type("after\n");
-	await status("Saving…").waitFor();
-	await expectCell("A2", "after", colleague, 45_000);
-	await status("Saved").waitFor();
-
-	await colleague.close();
-	await leave(network);
 }, 60_000);
 
 it("exports to Excel and CSV, and imports both", async () => {

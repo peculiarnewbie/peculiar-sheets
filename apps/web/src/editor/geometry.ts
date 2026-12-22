@@ -24,6 +24,9 @@ export class AxisLayout {
 	end(position: number): number {
 		return this.start(position + 1);
 	}
+	isHidden(position: number): boolean {
+		return position <= this.count && this.end(position) === this.start(position);
+	}
 	/** The position whose cell covers this pixel, clamped to the sheet. */
 	at(pixel: number): number {
 		let low = 1;

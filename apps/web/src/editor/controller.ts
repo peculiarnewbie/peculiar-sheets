@@ -8,15 +8,21 @@ import {
 	cellName,
 	columnName,
 	fillLine,
+	namesBefore,
 	type Op,
+	overlaps,
+	rebase,
 	type SheetId,
 	type SheetInfo,
 	type StylePath,
-	transform,
+	sheetPrefix,
+	sortedOrder,
 } from "@peculiarnewbie/sheet-core";
 import { type Accessor, createEffect, createMemo, createSignal } from "solid-js";
 import { createState } from "../state";
-import { type CopiedCells, copyCells, pasteCells, usedPart } from "./clipboard";
+import { type CopiedCells, copyCells, paintRows, pasteCells, usedPart } from "./clipboard";
+import { columnTexts, filteredArea, hasHeader, hiddenRows, tableAt, visibleParts } from "./filter";
+import type { Match } from "./find";
 import { expectsReference, functionPrefix, suggestFunctions } from "./functions";
 import { AxisLayout, areaBetween, contains, includeMerges, type Selection } from "./geometry";
 import type { Session } from "./session";
@@ -24,6 +30,7 @@ import type { Session } from "./session";
 const MIN_ROWS = 1_000;
 const MIN_COLS = 26;
 const FIT_ROWS = 5_000;
+const MAX_SORT_CELLS = 500_000;
 /** Matches the cell font in styles.css. */
 const CELL_FONT = "Inter, system-ui, sans-serif";
 
@@ -63,6 +70,8 @@ export function createController(session: Session) {
 	const [editing, setEditing] = createState<Editing | undefined>(undefined);
 	const [copied, setCopied] = createState<CopiedCells | undefined>(undefined);
 	const [grown, setGrown] = createState({ rows: 0, cols: 0 });
+	/** Cells to highlight as search results. */
+	const [found, setFound] = createState<readonly Match[]>([]);
 	/** Bumped when the active cell should be scrolled into view. */
 	const [reveal, setReveal] = createSignal(0);
 	/** Where a run of Tab presses began; Enter returns to this column. */
@@ -85,6 +94,27 @@ export function createController(session: Session) {
 	/** For event handlers, which must not see a sheet that was just removed. */
 	const sheetNow = () => currentSheet(session.book().sheets());
 
+	/**
+	 * Rows that the filter hides, worked out once per change to the document. Actions
+	 * leave these rows alone: nobody should lose data they could not see.
+	 */
+	let filtered = { version: -1, sheet: 0, rows: new Set<number>() as ReadonlySet<number> };
+	const hiddenNow = (): ReadonlySet<number> => {
+		const version = session.version();
+		const id = currentSheet(session.book().sheets());
+		if (filtered.version !== version || filtered.sheet !== id) {
+			filtered = { version, sheet: id, rows: hiddenRows(session.book(), id) };
+		}
+		return filtered.rows;
+	};
+	const filter = createMemo(() => {
+		session.version();
+		const id = currentSheet(session.book().sheets());
+		const area = filteredArea(session.book(), id);
+		const columns = session.book().extras(id).filter?.columns ?? [];
+		return area && { area, columns, hidden: hiddenNow() };
+	});
+
 	function createLayout(axis: Axis): Accessor<AxisLayout> {
 		return createMemo(() => {
 			session.version();
@@ -95,7 +125,10 @@ export function createController(session: Session) {
 				axis === "row"
 					? Math.max(MIN_ROWS, extent.rows + 100, grown().rows)
 					: Math.max(MIN_COLS, extent.cols + 5, grown().cols);
-			return new AxisLayout(Math.min(count, axisLimit(axis)), (at) => book.size(id, axis, at));
+			const hidden = axis === "row" ? hiddenNow() : new Set();
+			return new AxisLayout(Math.min(count, axisLimit(axis)), (at) =>
+				hidden.has(at) ? 0 : book.size(id, axis, at),
+			);
 		});
 	}
 	const rows = createLayout("row");
@@ -116,6 +149,8 @@ export function createController(session: Session) {
 			areaBetween(selection().anchor, selection().focus),
 			session.book().merges(sheetNow()),
 		);
+	const visibleAreas = createMemo(() => visibleParts(area(), filter()?.hidden ?? new Set()));
+	const visibleNow = () => visibleParts(areaNow(), hiddenNow());
 	const activeContent = createMemo(() => {
 		session.version();
 		const { row, col } = selection().anchor;
@@ -211,6 +246,9 @@ export function createController(session: Session) {
 					row: dRow > 0 && merge ? merge.row + merge.rows - 1 + dRow : from.row + dRow,
 					col: dCol > 0 && merge ? merge.col + merge.cols - 1 + dCol : from.col + dCol,
 				};
+		// Pass over rows the filter hides.
+		const hidden = hiddenNow();
+		while (dRow !== 0 && hidden.has(next.row)) next.row += Math.sign(dRow);
 		if (options.extend) select(anchor, next);
 		else {
 			const target = session
@@ -333,10 +371,7 @@ export function createController(session: Session) {
 		const last = cellName({ row: target.row + target.rows - 1, col: target.col + target.cols - 1 });
 		const here = sheetNow();
 		const name = session.book().sheetName(here) ?? "";
-		const prefix =
-			here === current.sheet
-				? ""
-				: `${/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? name : `'${name.replaceAll("'", "''")}'`}!`;
+		const prefix = here === current.sheet ? "" : sheetPrefix(name);
 		const reference = prefix + (first === last ? first : `${first}:${last}`);
 		const caret = start + reference.length;
 		setEditing({
@@ -387,12 +422,8 @@ export function createController(session: Session) {
 	// Someone else's inserted or removed rows must not leave us typing into, or
 	// having selected, a different cell than before.
 	session.onRemoteEdit((ops) => {
-		const names = session.book().sheetName;
-		const follow = (op: Op): Op | undefined =>
-			ops.reduce<Op | undefined>(
-				(current, against) => current && transform(current, against, names)[0],
-				op,
-			);
+		const names = namesBefore(session.book().sheetName, ops);
+		const follow = (op: Op): Op | undefined => rebase([op], ops, names)[0][0];
 		const active = editing();
 		if (active) {
 			const { row, col } = active.cell;
@@ -421,28 +452,33 @@ export function createController(session: Session) {
 
 	function clear(): void {
 		const id = sheetNow();
-		const target = usedPart(session.book(), id, areaNow());
-		const cells: CellInput[] = [];
-		for (let row = target.row; row < target.row + target.rows; row++) {
-			for (let col = target.col; col < target.col + target.cols; col++) {
-				if (!isBlank({ row, col })) cells.push([row, col, ""]);
+		const cells = visibleNow().flatMap((part): CellInput[] => {
+			const { row, col, rows: height, cols: width } = usedPart(session.book(), id, part);
+			const found: CellInput[] = [];
+			for (let r = row; r < row + height; r++) {
+				for (let c = col; c < col + width; c++) {
+					if (!isBlank({ row: r, col: c })) found.push([r, c, ""]);
+				}
 			}
-		}
+			return found;
+		});
 		if (cells.length > 0) session.edit([{ t: "input", sheet: id, cells }]);
 	}
 
 	function setStyle(path: StylePath, value: string): void {
-		session.edit([{ t: "style", sheet: sheetNow(), area: areaNow(), path, value }]);
+		const id = sheetNow();
+		session.edit(visibleNow().map((part) => ({ t: "style", sheet: id, area: part, path, value })));
 	}
 
 	function setBorder(kind: BorderKind): void {
+		const id = sheetNow();
 		const color = "#000000";
-		session.edit([{ t: "border", sheet: sheetNow(), area: areaNow(), kind, color }]);
+		session.edit(visibleNow().map((part) => ({ t: "border", sheet: id, area: part, kind, color })));
 	}
 
 	function copy(cut: boolean): string | undefined {
 		if (cut && session.role() === "viewer") return undefined;
-		const cells = copyCells(session.book(), sheetNow(), areaNow(), cut);
+		const cells = copyCells(session.book(), sheetNow(), areaNow(), cut, hiddenNow());
 		if (!cells) session.setNotice("That selection is too large to copy.");
 		setCopied(cells);
 		return cells?.text;
@@ -450,7 +486,7 @@ export function createController(session: Session) {
 
 	function paste(text: string): void {
 		const id = sheetNow();
-		const result = pasteCells(text, copied(), id, areaNow());
+		const result = pasteCells(text, copied(), session.book(), id, areaNow(), hiddenNow());
 		if (!result) return;
 		if (!session.edit(result.ops)) return;
 		if (copied()?.cut) setCopied(undefined);
@@ -493,9 +529,14 @@ export function createController(session: Session) {
 				return row?.[wrap(target.col + c - source.col, source.cols)] ?? 0;
 			}),
 		);
+		const hidden = hiddenNow();
+		const shown = visibleParts(target, hidden).flatMap((part) =>
+			Array.from({ length: part.rows }, (_, index) => part.row + index),
+		);
+		const looks = shown.map((row) => grid[row - target.row] ?? []);
 		const done = session.edit([
-			{ ...paint, row: target.row, col: target.col, grid },
-			{ t: "input", sheet: id, cells },
+			...paintRows({ ...paint, row: target.row, col: target.col, grid: looks }, shown),
+			{ t: "input", sheet: id, cells: cells.filter(([row]) => !hidden.has(row)) },
 		]);
 		if (done) {
 			const { row, col, rows: height, cols: across } = target;
@@ -518,7 +559,14 @@ export function createController(session: Session) {
 	}
 	function remove(axis: Axis): void {
 		const { at, count } = span(axis);
-		if (session.edit([{ t: "remove", sheet: sheetNow(), axis, at, count }])) {
+		const id = sheetNow();
+		// Last part first, so that the others' positions still hold when they run.
+		const parts = axis === "row" ? visibleNow().reverse() : [];
+		const ops: Op[] =
+			axis === "row"
+				? parts.map((part) => ({ t: "remove", sheet: id, axis, at: part.row, count: part.rows }))
+				: [{ t: "remove", sheet: id, axis, at, count }];
+		if (session.edit(ops)) {
 			select(
 				axis === "row" ? { ...selection().anchor, row: at } : { ...selection().anchor, col: at },
 			);
@@ -551,6 +599,99 @@ export function createController(session: Session) {
 	function freeze(axis: Axis, count: number): void {
 		session.edit([{ t: "freeze", sheet: sheetNow(), axis, count }]);
 	}
+
+	// ── Sorting and filtering ──────────────────────────────────────────────
+
+	/** The table that sorting or filtering is about, and whether it starts with headings. */
+	function table(): { area: Area; header: boolean } {
+		const book = session.book();
+		const id = sheetNow();
+		const top = frozenNow().rows;
+		const selected = areaNow();
+		if (selected.rows >= rows().count) {
+			// Whole columns: everything on the sheet stays together, below frozen rows.
+			const { rows: height, cols: width } = book.extent(id);
+			const row = top < height ? top + 1 : 1;
+			const all = { row, col: 1, rows: Math.max(1, height - row + 1), cols: Math.max(1, width) };
+			return { area: all, header: row === 1 && hasHeader(book, id, all) };
+		}
+		const found = tableAt(book, id, selected, selection().anchor);
+		const isBelow = found.row <= top && found.row + found.rows - 1 > top && selected.rows === 1;
+		const area = isBelow
+			? { ...found, row: top + 1, rows: found.row + found.rows - top - 1 }
+			: found;
+		return { area, header: !isBelow && hasHeader(book, id, area) };
+	}
+	const frozenNow = () => session.book().frozen(sheetNow());
+
+	/** `keys` hold the sheet's columns, the most important first. */
+	function sort(
+		target: { area: Area; header: boolean },
+		keys: readonly { col: number; descending: boolean }[],
+	): void {
+		const book = session.book();
+		const id = sheetNow();
+		const skip = target.header ? 1 : 0;
+		const body = { ...target.area, row: target.area.row + skip, rows: target.area.rows - skip };
+		if (body.rows < 2) {
+			session.setNotice("There is nothing to sort here.");
+			return;
+		}
+		if (body.rows * body.cols > MAX_SORT_CELLS) {
+			session.setNotice("That is too much to sort at once.");
+			return;
+		}
+		if (book.merges(id).some((merge) => overlaps(merge, body))) {
+			session.setNotice("Cells here are merged, so rows can't be moved. Unmerge them first.");
+			return;
+		}
+		const order = sortedOrder(
+			keys.map(({ col, descending }) => ({
+				values: book.values(id, { ...body, col, cols: 1 }).flat(),
+				descending,
+			})),
+		);
+		if (order.every((source, index) => source === index)) return;
+		session.edit([{ t: "sort", sheet: id, area: body, order }]);
+	}
+	/** Sort the table around the selection by the active cell's column. */
+	function quickSort(descending: boolean): void {
+		const target = table();
+		const { col } = selection().anchor;
+		const { col: first, cols: width } = target.area;
+		if (col < first || col >= first + width) session.setNotice("There is nothing to sort here.");
+		else sort(target, [{ col, descending }]);
+	}
+
+	function toggleFilter(): void {
+		const id = sheetNow();
+		const book = session.book();
+		if (book.extras(id).filter) {
+			session.edit([{ t: "filter", sheet: id, filter: null }]);
+			return;
+		}
+		const target = tableAt(book, id, areaNow(), selection().anchor);
+		if (target.rows < 2) {
+			session.setNotice("Select the cells to filter, or a cell inside a table.");
+			return;
+		}
+		session.edit([{ t: "filter", sheet: id, filter: { area: target, columns: [] } }]);
+	}
+	/** Choose which texts in a filtered column to hide. */
+	function filterColumn(col: number, hidden: string[]): void {
+		const id = sheetNow();
+		const current = session.book().extras(id).filter;
+		if (!current) return;
+		const others = current.columns.filter((column) => column.col !== col);
+		const columns = hidden.length > 0 ? [...others, { col, hidden }] : others;
+		session.edit([{ t: "filter", sheet: id, filter: { area: current.area, columns } }]);
+	}
+	/** Sort all rows of the filter, also those it hides. */
+	function sortFiltered(col: number, descending: boolean): void {
+		const area = filteredArea(session.book(), sheetNow());
+		if (area) sort({ area, header: true }, [{ col, descending }]);
+	}
+
 	const selectionIsMerged = createMemo(() =>
 		merges().some((merge) => contains(area(), { row: merge.row, col: merge.col })),
 	);
@@ -592,6 +733,19 @@ export function createController(session: Session) {
 		grow,
 		selection,
 		area,
+		visibleAreas,
+		filter,
+		hiddenNow,
+		sheetNow,
+		found,
+		setFound,
+		table,
+		sort,
+		quickSort,
+		toggleFilter,
+		filterColumn,
+		sortFiltered,
+		columnTexts: (col: number) => columnTexts(session.book(), sheetNow(), col),
 		addressLabel,
 		activeContent,
 		activeStyle,

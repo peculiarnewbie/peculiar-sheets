@@ -16,6 +16,7 @@ import {
 } from "@peculiarnewbie/sheet-core";
 import { type Accessor, createSignal, onCleanup } from "solid-js";
 import { call } from "../api";
+import { createState } from "../state";
 
 const CURSOR_INTERVAL = 100;
 const HEARTBEAT_INTERVAL = 10_000;
@@ -58,7 +59,7 @@ export function createSession(id: string): Session {
 	const [peers, setPeers] = createSignal<Peer[]>([]);
 	const [saving, setSaving] = createSignal(false);
 	const [notice, setNotice] = createSignal("");
-	const [version, setVersion] = createSignal(0);
+	const [version, setVersion] = createState<number>(0);
 	let replica: Replica | undefined;
 	let socket: WebSocket | undefined;
 	let disposed = false;
@@ -81,7 +82,7 @@ export function createSession(id: string): Session {
 	function changed(ops: readonly Op[], origin: "local" | "remote"): void {
 		if (origin === "remote") for (const listener of remoteListeners) listener(ops);
 		setSaving(replica?.hasUnsavedChanges ?? false);
-		setVersion((value) => value + 1);
+		setVersion(version() + 1);
 	}
 
 	function receive(message: ServerMessage): void {

@@ -29,6 +29,12 @@ export function gridMenu(c: Controller, part: "cells" | "row" | "col" | "corner"
 		);
 	}
 	items.push({ label: "Clear contents", separated: true, run: () => c.clear() });
+	if (part !== "row" && !wholeRows) {
+		items.push(
+			{ label: "Sort A → Z", run: () => c.quickSort(false) },
+			{ label: "Sort Z → A", run: () => c.quickSort(true) },
+		);
+	}
 	if (part !== "col" && !wholeCols) {
 		items.push({
 			label: `Freeze up to row ${row + rows - 1}`,
@@ -42,6 +48,17 @@ export function gridMenu(c: Controller, part: "cells" | "row" | "col" | "corner"
 		});
 	}
 	return items.map((item) => ({ ...item, disabled: readOnly }));
+}
+
+export function sortMenu(c: Controller, customSort: () => void): MenuItem[] {
+	const column = c.columnName(c.selection().anchor.col);
+	const isOn = c.filter() !== undefined;
+	return [
+		{ label: `Sort A → Z by column ${column}`, run: () => c.quickSort(false) },
+		{ label: `Sort Z → A by column ${column}`, run: () => c.quickSort(true) },
+		{ label: "Sort by several columns…", run: customSort },
+		{ label: "Filter", checked: isOn, separated: true, run: c.toggleFilter },
+	];
 }
 
 export function freezeMenu(c: Controller): MenuItem[] {

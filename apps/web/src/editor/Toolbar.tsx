@@ -4,8 +4,9 @@ import { createMemo, For, Show } from "solid-js";
 import { MenuButton } from "../Menu";
 import type { Controller } from "./controller";
 import { Icon } from "./Icon";
-import { freezeMenu } from "./menus";
+import { freezeMenu, sortMenu } from "./menus";
 import { changeDecimals, NUMBER_FORMATS } from "./numberFormats";
+import { createSummary, formatNumber } from "./summary";
 
 const FONT_SIZES = [8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 24, 30, 36, 48];
 const COLORS = [
@@ -25,7 +26,7 @@ const BORDERS: readonly { label: string; kind: BorderKind }[] = [
 	{ label: "No borders", kind: "None" },
 ];
 
-export function Toolbar(props: { controller: Controller }) {
+export function Toolbar(props: { controller: Controller; onCustomSort: () => void }) {
 	const c = props.controller;
 	const { session } = c;
 	const style = c.activeStyle;
@@ -195,6 +196,13 @@ export function Toolbar(props: { controller: Controller }) {
 			>
 				<Icon name="freeze" />
 			</MenuButton>
+			<MenuButton
+				label="Sort and filter"
+				class={c.filter() ? "tool pressed" : "tool"}
+				items={sortMenu(c, props.onCustomSort).map((item) => ({ ...item, run: act(item.run) }))}
+			>
+				<Icon name="filter" />
+			</MenuButton>
 		</div>
 	);
 }
@@ -250,6 +258,7 @@ export function SheetTabs(props: { controller: Controller }) {
 	const c = props.controller;
 	const { session } = c;
 	const readOnly = () => session.role() === "viewer";
+	const summary = createSummary(c);
 	const rename = () => {
 		const id = c.sheet();
 		const current = session.book().sheetName(id) ?? "";
@@ -334,6 +343,19 @@ export function SheetTabs(props: { controller: Controller }) {
 				>
 					⋯
 				</MenuButton>
+			</Show>
+			<Show when={summary()}>
+				{(selected) => (
+					<div class="summary" role="status" aria-label="Selected cells">
+						<Show when={selected().numbers > 0}>
+							<span>Sum {formatNumber(selected().sum)}</span>
+							<span>Average {formatNumber(selected().average)}</span>
+							<span class="extra">Min {formatNumber(selected().min)}</span>
+							<span class="extra">Max {formatNumber(selected().max)}</span>
+						</Show>
+						<span>Count {formatNumber(selected().count)}</span>
+					</div>
+				)}
 			</Show>
 		</div>
 	);

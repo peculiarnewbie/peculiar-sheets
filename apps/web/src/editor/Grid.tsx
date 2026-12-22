@@ -3,6 +3,7 @@ import { createEffect, createMemo, createSignal, For, onSettled, Show } from "so
 import { MenuList } from "../Menu";
 import { CellInput } from "./CellInput";
 import type { Controller } from "./controller";
+import { FilterMenu } from "./FilterMenu";
 import { areaRect, contains } from "./geometry";
 import { gridMenu } from "./menus";
 import { memoTrack, Pane, type Track } from "./Pane";
@@ -25,6 +26,9 @@ export function Grid(props: { controller: Controller }) {
 	const [resizing, setResizing] = createSignal<{ axis: Axis; at: number; px: number } | undefined>(
 		undefined,
 	);
+	const [filtering, setFiltering] = createSignal<
+		{ col: number; left: number; top: number } | undefined
+	>(undefined);
 	const [menu, setMenu] = createSignal<{ x: number; y: number; part: Hit["part"] } | undefined>(
 		undefined,
 	);
@@ -347,6 +351,11 @@ export function Grid(props: { controller: Controller }) {
 											cols={cols()}
 											fillTarget={fillTarget()}
 											onFillStart={onFillStart}
+											onFilter={(col, button) => {
+												c.commit();
+												const { left, bottom } = button.getBoundingClientRect();
+												setFiltering({ col, left, top: bottom + 2 });
+											}}
 										/>
 									</Show>
 								)}
@@ -408,6 +417,20 @@ export function Grid(props: { controller: Controller }) {
 					</div>
 				)}
 			</Show>
+			<Show when={filtering()}>
+				{(open) => (
+					<FilterMenu
+						controller={c}
+						col={open().col}
+						left={open().left}
+						top={open().top}
+						close={() => {
+							setFiltering(undefined);
+							c.focusGrid();
+						}}
+					/>
+				)}
+			</Show>
 			<div class="visually-hidden" aria-live="polite">
 				{c.editing() ? "" : `${c.addressLabel()} ${c.activeContent()}`}
 			</div>
@@ -429,8 +452,15 @@ function Header(props: HeaderProps) {
 	const from = createMemo(() => props.track.range.from);
 	const to = createMemo(() => props.track.range.to);
 	const positions = createMemo(() =>
-		Array.from({ length: Math.max(0, to() - from() + 1) }, (_, index) => from() + index),
+		Array.from({ length: Math.max(0, to() - from() + 1) }, (_, index) => from() + index).filter(
+			(at) => !layout().isHidden(at),
+		),
 	);
+	const isFiltered = (at: number) => {
+		const filter = isRow() ? c.filter() : undefined;
+		if (!filter || filter.columns.length === 0) return false;
+		return at > filter.area.row && at < filter.area.row + filter.area.rows;
+	};
 	const selected = (at: number) => {
 		const { row, col, rows, cols } = c.area();
 		return isRow() ? at >= row && at < row + rows : at >= col && at < col + cols;
@@ -454,7 +484,10 @@ function Header(props: HeaderProps) {
 			>
 				<For each={positions()}>
 					{(at) => (
-						<div class={{ header: true, selected: selected(at) }} style={place(at)}>
+						<div
+							class={{ header: true, selected: selected(at), filtered: isFiltered(at) }}
+							style={place(at)}
+						>
 							{isRow() ? at : columnName(at)}
 							<div
 								class="resizer"
