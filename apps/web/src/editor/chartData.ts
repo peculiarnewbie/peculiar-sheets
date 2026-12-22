@@ -10,7 +10,8 @@ const COLORS = "#257de0 #f47230 #00b894 #f2a600 #ee7fac #008a17 #6a4ce2 #ec4647"
 const MAX_DOT_SERIES = 3;
 const MAX_POINTS = 5_000;
 const MAX_COLS = 50;
-const MAX_CELLS = 40_000;
+/** Reading this many formulas takes about a third of a second. */
+const MAX_CELLS = 20_000;
 
 export interface Series {
 	name: string;
