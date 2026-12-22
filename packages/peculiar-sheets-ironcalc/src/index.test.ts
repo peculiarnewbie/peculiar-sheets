@@ -95,4 +95,63 @@ describe("IronCalc FormulaEngine conformance", () => {
 		]);
 		expect(engine.getCellValue({ sheet, row: 0, col: 1 })).toBe(30);
 	});
+
+	test("shrinks ranges that lose their first or last row", () => {
+		const sheet = engine.findSheetId("Sheet1")!;
+		const other = engine.createSheet("Shrink Other").id;
+		const reset = () => {
+			engine.replaceSheet(sheet, [
+				[1, "=SUM(A1:A3)"],
+				[2, "=A3*2"],
+				[3, null],
+				[4, "=SUM(A3:A4)"],
+				[5, "=SUM(A3:A3)"],
+			]);
+			engine.replaceSheet(other, [["=SUM(Sheet1!A1:A3)"], ["=SUM(A1:A3)"]]);
+		};
+
+		reset();
+		engine.deleteRows(sheet, 2, 1);
+		expect(engine.serializeSheet(sheet).map((row) => row[1])).toEqual([
+			"=SUM(A1:A2)",
+			"=#REF!*2",
+			"=SUM(A3:A3)",
+			"=SUM(#REF!)",
+		]);
+		expect(engine.getCellValue({ sheet, row: 3, col: 1 })).toBe("#REF!");
+		expect(engine.getCellValue({ sheet, row: 0, col: 1 })).toBe(3);
+		expect(engine.serializeSheet(other)).toEqual([["=SUM(Sheet1!A1:A2)"], ["=SUM(A1:A3)"]]);
+
+		reset();
+		engine.deleteRows(sheet, 0, 1);
+		expect(engine.serializeSheet(sheet).map((row) => row[1])).toEqual([
+			"=A2*2",
+			null,
+			"=SUM(A2:A3)",
+			"=SUM(A2:A2)",
+		]);
+		expect(engine.serializeSheet(other)[0]).toEqual(["=SUM(Sheet1!A1:A2)"]);
+	});
+
+	test("shrinks only what loses an end, whatever surrounds it", () => {
+		const sheet = engine.findSheetId("Sheet1")!;
+		const formulas = [
+			'="🎉 A1:A3"&SUM($A$1:a$3)&LOG10(A5)',
+			"=SUM(1:3)+SUM(A:A)+A4",
+			"=SUM(A1:B3,A3:A3)",
+		];
+		engine.replaceSheet(sheet, [
+			[1, null, formulas[0]!],
+			[2, null, formulas[1]!],
+			[3, null, null],
+			[4, null, null],
+			[5, null, formulas[2]!],
+		]);
+		engine.deleteRows(sheet, 2, 2);
+		expect(engine.serializeSheet(sheet).map((row) => row[2])).toEqual([
+			'="🎉 A1:A3"&SUM($A$1:A$2)&LOG10(A3)',
+			"=SUM(1:2)+SUM(A:A)+#REF!",
+			"=SUM(A1:B2,#REF!)",
+		]);
+	});
 });
