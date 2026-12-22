@@ -1,5 +1,5 @@
 import { getTokens } from "@ironcalc/wasm";
-import { type Axis, axisLimit, MAX_COLS, MAX_ROWS } from "./ops";
+import { type Area, type Axis, axisLimit, MAX_COLS, MAX_ROWS } from "./ops";
 
 // Formula text rewriting driven by the engine's own tokenizer. Function names
 // such as LOG10, string literals and quoted sheet names are therefore never
@@ -73,6 +73,9 @@ interface FoundReference {
 	corners: Corner[];
 	/** Everything before the first corner: spaces, and the sheet's name as written. */
 	prefix: string;
+	/** Where it is written, in characters after the equals sign. */
+	start: number;
+	end: number;
 }
 
 /** The sheet's name as formulas write it, with quotes where they are needed. */
@@ -81,16 +84,8 @@ export function sheetPrefix(name: string): string {
 	return plain ? `${name}!` : `'${name.replaceAll("'", "''")}'!`;
 }
 
-/** Replace each reference; the callback returns new corners or text, or undefined to keep it. */
-function rewriteReferences(
-	formula: string,
-	rewrite: (reference: FoundReference) => Corner[] | string | undefined,
-): string {
-	if (!formula.startsWith("=")) return formula;
-	// Token offsets count Unicode scalar values, not UTF-16 units.
-	const chars = Array.from(formula.slice(1));
-	let output = "=";
-	let copied = 0;
+/** Offsets count Unicode scalar values, not UTF-16 units, as the tokenizer does. */
+function* findReferences(chars: readonly string[]): Generator<FoundReference> {
 	for (const { token, start, end } of getTokens(chars.join(""))) {
 		if (typeof token !== "object" || !("Reference" in token || "Range" in token)) continue;
 		const raw = chars.slice(start, end).join("");
@@ -103,13 +98,60 @@ function rewriteReferences(
 			.map((part) => parseCorner(part.trim()));
 		if (!corners.every((corner) => corner !== undefined)) continue;
 		const named = "Range" in token ? token.Range.sheet : token.Reference.sheet;
-		const next = rewrite({ sheet: named ?? undefined, corners, prefix });
+		yield { sheet: named ?? undefined, corners, prefix, start, end };
+	}
+}
+
+/** Replace each reference; the callback returns new corners or text, or undefined to keep it. */
+function rewriteReferences(
+	formula: string,
+	rewrite: (reference: FoundReference) => Corner[] | string | undefined,
+): string {
+	if (!formula.startsWith("=")) return formula;
+	const chars = Array.from(formula.slice(1));
+	let output = "=";
+	let copied = 0;
+	for (const reference of findReferences(chars)) {
+		const next = rewrite(reference);
 		if (next === undefined) continue;
-		output += chars.slice(copied, start).join("");
-		output += typeof next === "string" ? next : prefix + next.map(printCorner).join(":");
-		copied = end;
+		output += chars.slice(copied, reference.start).join("");
+		output += typeof next === "string" ? next : reference.prefix + next.map(printCorner).join(":");
+		copied = reference.end;
 	}
 	return output + chars.slice(copied).join("");
+}
+
+export interface FormulaReference {
+	/** The part of the formula's text it takes up, without spaces around it. */
+	start: number;
+	end: number;
+	/** Sheet name when written explicitly. */
+	sheet?: string;
+	area: Area;
+}
+
+/** The cells a formula refers to, in the order written. The formula may be unfinished. */
+export function formulaReferences(formula: string): FormulaReference[] {
+	if (!formula.startsWith("=")) return [];
+	const chars = Array.from(formula.slice(1));
+	const offsets = [1];
+	for (const char of chars) offsets.push((offsets.at(-1) ?? 0) + char.length);
+	return [...findReferences(chars)].flatMap(({ sheet, corners, prefix, start, end }) => {
+		const [from, to = from] = corners;
+		if (!from || !to || !corners.every(inSheet)) return [];
+		const [top, bottom] = [from.row ?? 1, to.row ?? MAX_ROWS].sort((a, b) => a - b);
+		const [left, right] = [from.col ?? 1, to.col ?? MAX_COLS].sort((a, b) => a - b);
+		if (!top || !bottom || !left || !right) return [];
+		const spaces = prefix.length - prefix.trimStart().length;
+		return [
+			{
+				start: (offsets[start] ?? 0) + spaces,
+				end: offsets[end] ?? formula.length,
+				...(sheet === undefined ? {} : { sheet }),
+				area: { row: top, col: left, rows: bottom - top + 1, cols: right - left + 1 },
+			},
+		];
+	});
 }
 
 /** Relative references move with the formula, as in copy/paste and fill. */

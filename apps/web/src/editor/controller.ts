@@ -37,6 +37,7 @@ import {
 	type Rect,
 	type Selection,
 } from "./geometry";
+import { type ColoredReference, colorReferences } from "./references";
 import type { Session } from "./session";
 
 const MIN_ROWS = 1_000;
@@ -371,6 +372,12 @@ export function createController(session: Session) {
 		const current = editing();
 		if (current) setEditing({ ...current, mode: current.mode === "edit" ? "enter" : "edit" });
 	}
+
+	/** What the formula being typed refers to. */
+	const references = createMemo<ColoredReference[]>(() => {
+		const current = editing();
+		return current ? colorReferences(current.text, current.sheet, sheets()) : [];
+	});
 
 	const suggestions = createMemo<string[]>(() => {
 		const current = editing();
@@ -965,6 +972,7 @@ export function createController(session: Session) {
 		startEditing,
 		setText,
 		toggleMode,
+		references,
 		suggestions,
 		acceptSuggestion,
 		commit,

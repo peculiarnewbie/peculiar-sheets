@@ -1,6 +1,14 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { fillLine } from "./fill";
-import { cellName, columnName, columnNumber, offsetFormula, shiftFormula } from "./refs";
+import { MAX_COLS, MAX_ROWS } from "./ops";
+import {
+	cellName,
+	columnName,
+	columnNumber,
+	formulaReferences,
+	offsetFormula,
+	shiftFormula,
+} from "./refs";
 import { initTestEngine } from "./testing";
 import { formatDelimited, parseDelimited } from "./tsv";
 
@@ -41,6 +49,40 @@ describe("reference rewriting", () => {
 	it("names columns", () => {
 		for (const col of [1, 26, 27, 702, 703, 16384]) expect(columnNumber(columnName(col))).toBe(col);
 		expect(cellName({ row: 3, col: 28 })).toBe("AB3");
+	});
+});
+
+describe("finding references", () => {
+	const found = (text: string) =>
+		formulaReferences(text).map(({ start, end, sheet, area }) => [
+			text.slice(start, end),
+			...(sheet === undefined ? [] : [sheet]),
+			[area.row, area.col, area.rows, area.cols],
+		]);
+
+	it("tells where each one is written and which cells it means", () => {
+		expect(found("=C7+B10")).toEqual([
+			["C7", [7, 3, 1, 1]],
+			["B10", [10, 2, 1, 1]],
+		]);
+		expect(found("=SUM( $b$4:A2 )*'My sheet'!c3")).toEqual([
+			["$b$4:A2", [2, 1, 3, 2]],
+			["'My sheet'!c3", "My sheet", [3, 3, 1, 1]],
+		]);
+		expect(found("=SUM(B:C,3:5)")).toEqual([
+			["B:C", [1, 2, MAX_ROWS, 2]],
+			["3:5", [3, 1, 3, MAX_COLS]],
+		]);
+	});
+	it("works while the formula is still being typed", () => {
+		expect(found("=SUM(A1:A3")).toEqual([["A1:A3", [1, 1, 3, 1]]]);
+		expect(found("=SUM(A1:")).toEqual([["A1", [1, 1, 1, 1]]]);
+		expect(found('=A1&"and B2')).toEqual([["A1", [1, 1, 1, 1]]]);
+	});
+	it("ignores text, functions and things that only look like cells", () => {
+		expect(found("C7+B10")).toEqual([]);
+		expect(found('="A1"&LOG10(2)+XFE1')).toEqual([]);
+		expect(found('="🎉"&A1')).toEqual([["A1", [1, 1, 1, 1]]]);
 	});
 });
 

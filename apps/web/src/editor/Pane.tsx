@@ -1,4 +1,10 @@
-import { type Area, type Chart, columnName, type Peer } from "@peculiarnewbie/sheet-core";
+import {
+	type Area,
+	type CellRef,
+	type Chart,
+	columnName,
+	type Peer,
+} from "@peculiarnewbie/sheet-core";
 import { createMemo, For, Show } from "solid-js";
 import { type CellBox, cellBox } from "./boxes";
 import type { ChartData } from "./chartData";
@@ -103,10 +109,32 @@ export function Pane(props: PaneProps) {
 		const { left, top, width, height } = areaRect(area, c.rows(), c.cols());
 		return `left:${left}px;top:${top}px;width:${width}px;height:${height}px`;
 	};
-	const active = createMemo((): Area => {
-		const { row, col } = c.selection().anchor;
-		const merge = c.merges().find((entry) => entry.row === row && entry.col === col);
-		return merge ?? { row, col, rows: 1, cols: 1 };
+	/** One cell, or all of a merged one. */
+	const whole = ({ row, col }: CellRef): Area =>
+		c.merges().find((entry) => entry.row === row && entry.col === col) ?? {
+			row,
+			col,
+			rows: 1,
+			cols: 1,
+		};
+	const active = createMemo(() => whole(c.selection().anchor));
+	/** Not outlined while typing, where it would look like part of the formula. */
+	const copied = createMemo(() => {
+		const cells = c.copied();
+		return cells?.sheet === c.sheet() && !c.editing() ? cells : undefined;
+	});
+	const references = createMemo(() => {
+		const start = c.editing()?.pointing?.start;
+		const pointed = c.references().find((reference) => reference.start === start)?.place;
+		const places = new Set(c.references().map((reference) => reference.place));
+		return [...places].flatMap((place) => {
+			if (place.sheet !== c.sheet()) return [];
+			const area = place.area.rows * place.area.cols === 1 ? whole(place.area) : place.area;
+			const { width, height } = areaRect(area, c.rows(), c.cols());
+			// Hidden rows, and cells past the end of what the grid shows.
+			if (width === 0 || height === 0) return [];
+			return [{ area, color: place.color, isPointed: place === pointed }];
+		});
 	});
 	const found = createMemo(() => {
 		const { from, to } = rowRange();
@@ -234,9 +262,7 @@ export function Pane(props: PaneProps) {
 				<For each={cursors()} keyed={(entry) => entry.peer.id}>
 					{(entry) => <PeerCursor peer={entry().peer} style={at(entry().area)} />}
 				</For>
-				<Show when={c.copied()?.sheet === c.sheet() ? c.copied() : undefined}>
-					{(copied) => <div class="copied" style={at(copied().area)} />}
-				</Show>
+				<Show when={copied()}>{(cells) => <div class="copied" style={at(cells().area)} />}</Show>
 				<Show when={!c.editing()}>
 					<div class="active" style={at(active())} />
 					<Show when={session.role() !== "viewer"}>
@@ -250,9 +276,14 @@ export function Pane(props: PaneProps) {
 				<Show when={props.fillTarget}>
 					{(target) => <div class="copied" style={at(target())} />}
 				</Show>
-				<Show when={c.editing()?.pointing}>
-					{(pointing) => <div class="pointing" style={at(pointing().area)} />}
-				</Show>
+				<For each={references()}>
+					{({ area, color, isPointed }) => (
+						<div
+							class={{ reference: true, pointed: isPointed }}
+							style={`${at(area)};--reference:${color}`}
+						/>
+					)}
+				</For>
 				<For each={charts()} keyed={({ chart }) => chart.id}>
 					{(entry) => (
 						<ChartFrame

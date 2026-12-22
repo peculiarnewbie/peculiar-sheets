@@ -75,6 +75,70 @@ it("builds formulas by pointing and with suggestions", async () => {
 	await expectCell("C4", "8");
 }, 60_000);
 
+it("shows which cells a formula uses, in the same colours as its text", async () => {
+	await newSheet();
+	await type("1\t2\n3\t4\n");
+	// Copied cells are outlined too, which must not look like part of the formula.
+	await goTo("B1");
+	await press("Control+c");
+	await page.locator(".copied").waitFor();
+	await goTo("D4");
+	await type("=A1+SUM(A2:B2)+$A$1+");
+	await click("B", 2);
+	expect(await page.locator(".copied").count()).toBe(0);
+	expect(await formulaBar().inputValue()).toBe("=A1+SUM(A2:B2)+$A$1+B2");
+
+	const colored = (place: string) =>
+		page
+			.locator(`${place} .written span[style]`)
+			.evaluateAll((parts) =>
+				parts.map((part) => [part.textContent, getComputedStyle(part).color]),
+			);
+	const text = await colored(".cell-editor");
+	expect(await colored(".formula")).toEqual(text);
+	expect(text.map(([written]) => written)).toEqual(["A1", "A2:B2", "$A$1", "B2"]);
+	expect(text[2]?.[1]).toBe(text[0]?.[1]);
+
+	const outlines = await page.locator(".reference").evaluateAll((boxes) =>
+		boxes.map((box) => {
+			const { left, top, width, height } = box.getBoundingClientRect();
+			const { borderTopColor, borderTopStyle } = getComputedStyle(box);
+			return { x: left + width / 2, y: top + height / 2, width, borderTopColor, borderTopStyle };
+		}),
+	);
+	expect(outlines.map((box) => box.borderTopColor)).toEqual(
+		[text[0], text[1], text[3]].map((part) => part?.[1] ?? ""),
+	);
+	// Only the one still being pointed at is dashed.
+	expect(outlines.map((box) => box.borderTopStyle)).toEqual(["solid", "solid", "dashed"]);
+	const [a1, b2] = [await point("A", 1), await point("B", 2)];
+	expect(outlines[0]?.x).toBeCloseTo(a1.x, 0);
+	expect(outlines[0]?.y).toBeCloseTo(a1.y, 0);
+	expect(outlines[2]?.x).toBeCloseTo(b2.x, 0);
+	expect((outlines[1]?.width ?? 0) / (outlines[0]?.width ?? 1)).toBeCloseTo(2, 1);
+	await shot("05b-references");
+	await press("Enter");
+	await expectCell("D4", "13");
+	expect(await page.locator(".reference").count()).toBe(0);
+	// Editing it again brings the colours back.
+	await goTo("D4");
+	await press("F2");
+	expect(await colored(".cell-editor")).toEqual(text);
+	await press("Escape");
+
+	// A formula longer than the bar scrolls together with its colours.
+	await formulaBar().click();
+	for (let row = 1; row < 25; row++) await type(`+SUM(A${row}:B${row + 2})`);
+	const heights = await page.locator(".formula").evaluate((box) => ({
+		isScrolled: box.scrollTop > 0,
+		layers: [...box.children].map((layer) => [layer.clientHeight, layer.scrollTop]),
+	}));
+	expect(heights.isScrolled).toBe(true);
+	expect(heights.layers[0]).toEqual([expect.any(Number), 0]);
+	expect(heights.layers[1]).toEqual(heights.layers[0] ?? []);
+	await press("Escape");
+}, 60_000);
+
 it("copies, cuts, pastes and fills", async () => {
 	await newSheet();
 	await type("1\t=A1*2\n2\n3\n");
@@ -173,7 +237,11 @@ it("works with several sheets", async () => {
 	await type("=");
 	await page.getByRole("tab", { name: "Sheet1" }).click();
 	await click("A", 1);
-	await type("+1\n");
+	await page.locator(".reference").waitFor();
+	await type("+1");
+	await page.getByRole("tab", { name: "Sheet1", selected: true }).waitFor();
+	expect(await page.locator(".reference").count()).toBe(1);
+	await press("Enter");
 	await page.getByRole("tab", { name: "Sheet2", selected: true }).waitFor();
 	await expectCell("A1", "42");
 	page.once("dialog", (dialog) => dialog.accept("Summary"));

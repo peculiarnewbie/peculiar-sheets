@@ -1,6 +1,7 @@
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { Controller } from "./controller";
 import { editingKey, gridKey } from "./keys";
+import { colorText } from "./references";
 
 interface CellInputProps {
 	controller: Controller;
@@ -20,11 +21,11 @@ export function CellInput(props: CellInputProps) {
 	const [index, setIndex] = createSignal(0);
 	const [chosen, setChosen] = createSignal(false);
 
+	const text = createMemo(() => c.editing()?.text ?? (inCell ? "" : c.activeContent()));
+	const parts = createMemo(() => colorText(text(), c.references()));
+
 	createEffect(
-		() => {
-			const editing = c.editing();
-			return { editing, text: editing?.text ?? (inCell ? "" : c.activeContent()) };
-		},
+		() => ({ editing: c.editing(), text: text() }),
 		({ editing, text }) => {
 			if (!input) return;
 			const caret = editing?.caret ?? text.length;
@@ -44,55 +45,61 @@ export function CellInput(props: CellInputProps) {
 
 	return (
 		<>
-			<textarea
-				ref={(element) => {
-					input = element;
-					if (inCell) c.setFocusTarget(element);
-				}}
-				class={props.class}
-				style={props.style}
-				rows="1"
-				spellcheck={false}
-				autocomplete="off"
-				autocapitalize="off"
-				aria-label={props.label}
-				readonly={!inCell && c.session.role() === "viewer"}
-				onFocus={() => {
-					if (!inCell && !c.editing() && c.session.role() !== "viewer") c.startEditing();
-				}}
-				onInput={(event) => {
-					const { value, selectionStart } = event.currentTarget;
-					if (c.editing()) c.setText(value, selectionStart);
-					else {
-						c.startEditing({ text: value, mode: "enter" });
-						if (!c.editing()) event.currentTarget.value = "";
-					}
-				}}
-				onKeyDown={(event) => {
-					if (event.isComposing) return;
-					if (c.editing()) {
-						editingKey(c, event, {
-							index: index(),
-							chosen: chosen(),
-							move: (step) => {
-								const count = c.suggestions().length;
-								setIndex((current) => (current + step + count) % count);
-								setChosen(true);
-							},
-						});
-					} else if (inCell) gridKey(c, event, props.pageRows ?? 20);
-				}}
-				onKeyUp={caretMoved}
-				onClick={caretMoved}
-				onCopy={(event) => copy(event, false)}
-				onCut={(event) => copy(event, true)}
-				onPaste={(event) => {
-					if (c.editing() || !inCell) return;
-					event.preventDefault();
-					const text = event.clipboardData?.getData("text/plain");
-					if (text) c.paste(text);
-				}}
-			/>
+			<div class={`text-box ${props.class ?? ""}`} style={props.style}>
+				{/* A text field has one colour, so the text people see is drawn behind it. */}
+				<div class="written" aria-hidden="true">
+					<For each={parts()}>
+						{(part) => <span style={part.color && `color:${part.color}`}>{part.text}</span>}
+					</For>
+				</div>
+				<textarea
+					ref={(element) => {
+						input = element;
+						if (inCell) c.setFocusTarget(element);
+					}}
+					rows="1"
+					spellcheck={false}
+					autocomplete="off"
+					autocapitalize="off"
+					aria-label={props.label}
+					readonly={!inCell && c.session.role() === "viewer"}
+					onFocus={() => {
+						if (!inCell && !c.editing() && c.session.role() !== "viewer") c.startEditing();
+					}}
+					onInput={(event) => {
+						const { value, selectionStart } = event.currentTarget;
+						if (c.editing()) c.setText(value, selectionStart);
+						else {
+							c.startEditing({ text: value, mode: "enter" });
+							if (!c.editing()) event.currentTarget.value = "";
+						}
+					}}
+					onKeyDown={(event) => {
+						if (event.isComposing) return;
+						if (c.editing()) {
+							editingKey(c, event, {
+								index: index(),
+								chosen: chosen(),
+								move: (step) => {
+									const count = c.suggestions().length;
+									setIndex((current) => (current + step + count) % count);
+									setChosen(true);
+								},
+							});
+						} else if (inCell) gridKey(c, event, props.pageRows ?? 20);
+					}}
+					onKeyUp={caretMoved}
+					onClick={caretMoved}
+					onCopy={(event) => copy(event, false)}
+					onCut={(event) => copy(event, true)}
+					onPaste={(event) => {
+						if (c.editing() || !inCell) return;
+						event.preventDefault();
+						const text = event.clipboardData?.getData("text/plain");
+						if (text) c.paste(text);
+					}}
+				/>
+			</div>
 			<Show when={inCell && c.suggestions().length > 0}>
 				<div class="suggestions" style={props.style} aria-hidden="true">
 					<For each={c.suggestions()}>
