@@ -26,7 +26,7 @@ import {
 	visualRow,
 } from "../core/brands";
 import type { CellRowValues } from "../core/cellRows";
-import { parseTSV } from "../core/clipboard";
+import { formatTSV, parseTSV } from "../core/clipboard";
 import { applyMutations } from "../core/commands";
 import { mapKeyToCommand, shouldPreventDefault } from "../core/keys";
 import { createActiveSearchScanSource, createMatchSet, findMatchesChunked } from "../core/search";
@@ -1765,24 +1765,19 @@ export default function Grid(props: GridProps) {
 		});
 	}
 
-	function stringifyClipboardValue(value: CellValue): string {
-		if (value === null || value === undefined) return "";
-		return String(value);
-	}
-
 	function serializeSelectionRange(range: CellRange): string {
 		const normalized = normalizeRange(range);
-		const lines: string[] = [];
+		const rows: CellValue[][] = [];
 
 		for (let row = normalized.start.row; row <= normalized.end.row; row++) {
-			const rowValues: string[] = [];
+			const values: CellValue[] = [];
 			for (let col = normalized.start.col; col <= normalized.end.col; col++) {
-				rowValues.push(stringifyClipboardValue(getRawCellValue(row, col)));
+				values.push(getRawCellValue(row, col));
 			}
-			lines.push(rowValues.join("\t"));
+			rows.push(values);
 		}
 
-		return lines.join("\n");
+		return formatTSV(rows);
 	}
 
 	function buildDeleteMutationsFromSelection(

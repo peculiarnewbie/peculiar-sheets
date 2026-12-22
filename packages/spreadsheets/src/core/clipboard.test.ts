@@ -67,6 +67,46 @@ describe("clipboard", () => {
 		});
 	});
 
+	describe("spreadsheet clipboard text", () => {
+		it("does not turn the trailing line break into an extra row", () => {
+			expect(parseTSV("1\t2\r\n")).toEqual([[1, 2]]);
+			expect(parseTSV("1\n2\n")).toEqual([[1], [2]]);
+		});
+
+		it("keeps an empty last row that was really copied", () => {
+			expect(parseTSV("1\r\n\r\n")).toEqual([[1], [null]]);
+		});
+
+		it("keeps quoted cells with line breaks, tabs and quotes whole", () => {
+			expect(parseTSV('"two\r\nlines"\tb\r\n"a\tb"\t"say ""hi"""\r\n')).toEqual([
+				["two\r\nlines", "b"],
+				["a\tb", 'say "hi"'],
+			]);
+		});
+
+		it("reads quotes literally when they do not wrap the whole cell", () => {
+			expect(parseTSV('5" pipe\t"a" or "b"\n"open\tnext')).toEqual([
+				['5" pipe', '"a" or "b"'],
+				['"open', "next"],
+			]);
+		});
+
+		it("does not turn white space into zero", () => {
+			expect(parseTSV("a\t \tb")).toEqual([["a", " ", "b"]]);
+		});
+
+		it("round-trips cells with tabs, quotes and line breaks", () => {
+			const cells: CellValue[][] = [
+				['say "hi"', "two\nlines"],
+				["a\tb", '"quoted"'],
+			];
+			const range = { start: { row: 0, col: 0 }, end: { row: 1, col: 1 } };
+			const text = serializeToTSV(cells, range);
+			expect(text.startsWith('say "hi"\t')).toBe(true);
+			expect(parseTSV(text)).toEqual(cells);
+		});
+	});
+
 	describe("buildPasteMutations", () => {
 		const columns: ColumnDef[] = [
 			{ id: "a", header: "A" },

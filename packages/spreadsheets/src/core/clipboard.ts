@@ -6,25 +6,52 @@ import { normalizeRange } from "./selection";
 
 export function serializeToTSV(cells: CellValue[][], range: CellRange): string {
 	const nr = normalizeRange(range);
-	const lines: string[] = [];
+	const rows: Array<Array<CellValue | undefined>> = [];
 
 	for (let row = nr.start.row; row <= nr.end.row; row++) {
-		const rowCells: string[] = [];
+		const rowCells: Array<CellValue | undefined> = [];
 		for (let col = nr.start.col; col <= nr.end.col; col++) {
-			const value = cells[row]?.[col];
-			rowCells.push(stringifyCellValue(value));
+			rowCells.push(cells[row]?.[col]);
 		}
-		lines.push(rowCells.join("\t"));
+		rows.push(rowCells);
 	}
 
-	return lines.join("\n");
+	return formatTSV(rows);
 }
+
+/** Clipboard text for a block of cells, quoted the way spreadsheets do. */
+export function formatTSV(rows: ReadonlyArray<ReadonlyArray<CellValue | undefined>>): string {
+	return rows
+		.map((row) => row.map((value) => quoteTSVCell(stringifyCellValue(value))).join("\t"))
+		.join("\n");
+}
+
+/** Quote only what would otherwise be read back as several cells or as quoted. */
+function quoteTSVCell(text: string): string {
+	return /^"|[\t\r\n]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+}
+
+/**
+ * One cell and what ends it. A quoted cell may hold tabs and line breaks. Quotes
+ * that do not wrap the whole cell are ordinary text.
+ */
+const TSV_CELL = /(?:"([^"]*(?:""[^"]*)*)"(?=[\t\r\n]|$)|([^\t\r\n]*))(\t|\r\n|\r|\n|$)/y;
 
 export function parseTSV(text: string): CellValue[][] {
 	if (!text.trim()) return [];
 
-	// Windows clipboards deliver CRLF line endings.
-	return text.split(/\r?\n/).map((line) => line.split("\t").map((cell) => parseCellValue(cell)));
+	const rows: CellValue[][] = [];
+	let row: CellValue[] = [];
+	TSV_CELL.lastIndex = 0;
+	while (true) {
+		const [, quoted, plain = "", end] = TSV_CELL.exec(text) ?? [];
+		row.push(parseCellValue(quoted === undefined ? plain : quoted.replaceAll('""', '"')));
+		if (end === "\t") continue;
+		rows.push(row);
+		row = [];
+		// A final line break ends the last row; it does not start an empty one.
+		if (!end || TSV_CELL.lastIndex >= text.length) return rows;
+	}
 }
 
 // ── Paste Logic ──────────────────────────────────────────────────────────────
@@ -75,6 +102,7 @@ function parseCellValue(text: string): CellValue {
 	if (text === "") return null;
 
 	const trimmed = text.trim();
+	if (trimmed === "") return text;
 	if (trimmed.startsWith("=")) {
 		let rest = trimmed.slice(1);
 		while (rest.startsWith("=")) {
