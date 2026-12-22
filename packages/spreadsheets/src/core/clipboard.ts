@@ -1,5 +1,11 @@
 import type { CellMutation, CellRange, CellValue, ColumnDef, PhysicalCellAddress } from "../types";
-import { columnIdx, physicalRow, toNumber } from "./brands";
+import {
+	type ColumnIndex,
+	columnIdx,
+	type PhysicalRowIndex,
+	physicalRow,
+	toNumber,
+} from "./brands";
 import { normalizeRange } from "./selection";
 
 // ── TSV Serialization ────────────────────────────────────────────────────────
@@ -52,6 +58,36 @@ export function parseTSV(text: string): CellValue[][] {
 		// A final line break ends the last row; it does not start an empty one.
 		if (!end || TSV_CELL.lastIndex >= text.length) return rows;
 	}
+}
+
+// ── Copy Source ──────────────────────────────────────────────────────────────
+
+/** Where copied cells came from, so formulas can move with them when pasted. */
+export interface CopySource {
+	/** Model row of each copied row. */
+	rows: readonly PhysicalRowIndex[];
+	firstCol: ColumnIndex;
+}
+
+/**
+ * The clipboard carries only text. Every sheet on the page shares this record,
+ * so formulas also move correctly from one sheet to another.
+ */
+let lastCopy: { text: string; source: CopySource } | null = null;
+
+/** Systems may change line endings while the text is on the clipboard. */
+function normalizeLineEndings(text: string): string {
+	return text.replaceAll("\r\n", "\n");
+}
+
+/** Pass a null source for a cut: moved formulas keep their references. */
+export function rememberCopy(text: string, source: CopySource | null): void {
+	lastCopy = source && { text: normalizeLineEndings(text), source };
+}
+
+/** The source of this text, or null when it was not copied from a sheet here. */
+export function findCopySource(text: string): CopySource | null {
+	return lastCopy?.text === normalizeLineEndings(text) ? lastCopy.source : null;
 }
 
 // ── Paste Logic ──────────────────────────────────────────────────────────────

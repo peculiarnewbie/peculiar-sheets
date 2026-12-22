@@ -26,7 +26,7 @@ import {
 	visualRow,
 } from "../core/brands";
 import type { CellRowValues } from "../core/cellRows";
-import { formatTSV, parseTSV } from "../core/clipboard";
+import { findCopySource, formatTSV, parseTSV, rememberCopy } from "../core/clipboard";
 import { applyMutations } from "../core/commands";
 import { mapKeyToCommand, shouldPreventDefault } from "../core/keys";
 import { createActiveSearchScanSource, createMatchSet, findMatchesChunked } from "../core/search";
@@ -1780,6 +1780,24 @@ export default function Grid(props: GridProps) {
 		return formatTSV(rows);
 	}
 
+	/** Clipboard cells as they read at `target`, with copied formulas moved along. */
+	function readPastedCells(text: string, target: VisualCellAddress): CellValue[][] {
+		const parsed = parseTSV(text);
+		const source = findCopySource(text);
+		if (!source) return parsed;
+		const colDelta = toNumber(target.col) - toNumber(source.firstCol);
+		return parsed.map((values, index) => {
+			const sourceRow = source.rows[index];
+			if (sourceRow === undefined) return values;
+			const targetRow = getPhysicalRowForVisualRow(visualRow(toNumber(target.row) + index));
+			return values.map((value) =>
+				typeof value === "string" && isFormulaValue(value)
+					? shiftFormulaByDelta(value, toNumber(targetRow) - toNumber(sourceRow), colDelta)
+					: value,
+			);
+		});
+	}
+
 	function buildDeleteMutationsFromSelection(
 		selection: Selection = props.store.selection(),
 	): CellMutation[] {
@@ -2461,6 +2479,13 @@ export default function Grid(props: GridProps) {
 		if (!range) return;
 
 		const tsv = serializeSelectionRange(range);
+		const { start, end } = normalizeRange(range);
+		rememberCopy(tsv, {
+			rows: Array.from({ length: end.row - start.row + 1 }, (_, offset) =>
+				getPhysicalRowForVisualRow(visualRow(toNumber(start.row) + offset)),
+			),
+			firstCol: start.col,
+		});
 		void writeClipboard(tsv);
 		setClipboardRange({ ...range });
 
@@ -2480,6 +2505,7 @@ export default function Grid(props: GridProps) {
 		if (!range) return;
 
 		const tsv = serializeSelectionRange(range);
+		rememberCopy(tsv, null);
 		void writeClipboard(tsv);
 		setClipboardRange({ ...range });
 
@@ -2496,11 +2522,11 @@ export default function Grid(props: GridProps) {
 
 	function handlePaste(text: string) {
 		if (props.readOnly) return;
-		const parsed = parseTSV(text);
-		if (parsed.length === 0) return;
-
 		const sel = props.store.selection();
 		const target = sel.anchor;
+		const parsed = readPastedCells(text, target);
+		if (parsed.length === 0) return;
+
 		const mutations = buildPasteMutationsForSelection(parsed, target);
 
 		applyBatchMutations(mutations);
