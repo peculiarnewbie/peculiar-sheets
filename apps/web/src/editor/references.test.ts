@@ -2,7 +2,7 @@ import { beforeAll, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { initEngine } from "@peculiarnewbie/sheet-core";
-import { colorReferences, colorText } from "./references";
+import { colorReferences, colorText, referenceAt } from "./references";
 
 beforeAll(() =>
 	initEngine(readFileSync(fileURLToPath(import.meta.resolve("@ironcalc/wasm/wasm_bg.wasm")))),
@@ -24,12 +24,21 @@ it("gives every place its own colour, however it is written", () => {
 	expect(colors("=Missing!A1")).toEqual([]);
 });
 
+it("knows which reference the caret is at", () => {
+	const references = colorReferences("=C7+B10", 1, SHEETS);
+	const at = [0, 1, 3, 4, 7].map((caret) => referenceAt(references, caret));
+	const [first, second] = references;
+	expect(at).toEqual([undefined, first, first, second, second]);
+});
+
 it("splits the text into coloured parts without changing it", () => {
 	const text = "=C7+SUM(B10, 2)";
 	const references = colorReferences(text, 1, SHEETS);
 	const parts = colorText(text, references);
 	expect(parts.map((part) => part.text).join("")).toBe(text);
 	expect(parts.filter((part) => part.color).map((part) => part.text)).toEqual(["C7", "B10"]);
+	const marked = colorText(text, references, referenceAt(references, 11));
+	expect(marked.filter((part) => part.isCurrent).map((part) => part.text)).toEqual(["B10"]);
 	expect(colorText("plain", [])).toEqual([{ text: "plain" }]);
 	expect(colorText("", [])).toEqual([]);
 });

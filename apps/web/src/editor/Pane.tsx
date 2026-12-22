@@ -7,8 +7,8 @@ import {
 } from "@peculiarnewbie/sheet-core";
 import { createMemo, For, Show } from "solid-js";
 import { type CellBox, cellBox } from "./boxes";
-import type { ChartData } from "./chartData";
 import { ChartFrame, type Handle } from "./Charts";
+import type { ChartData } from "./chartData";
 import type { Controller } from "./controller";
 import { areaRect, type Rect } from "./geometry";
 import { Icon } from "./Icon";
@@ -124,8 +124,7 @@ export function Pane(props: PaneProps) {
 		return cells?.sheet === c.sheet() && !c.editing() ? cells : undefined;
 	});
 	const references = createMemo(() => {
-		const start = c.editing()?.pointing?.start;
-		const pointed = c.references().find((reference) => reference.start === start)?.place;
+		const current = c.currentReference()?.place;
 		const places = new Set(c.references().map((reference) => reference.place));
 		return [...places].flatMap((place) => {
 			if (place.sheet !== c.sheet()) return [];
@@ -133,7 +132,7 @@ export function Pane(props: PaneProps) {
 			const { width, height } = areaRect(area, c.rows(), c.cols());
 			// Hidden rows, and cells past the end of what the grid shows.
 			if (width === 0 || height === 0) return [];
-			return [{ area, color: place.color, isPointed: place === pointed }];
+			return [{ area, color: place.color, isCurrent: place === current }];
 		});
 	});
 	const found = createMemo(() => {
@@ -277,9 +276,9 @@ export function Pane(props: PaneProps) {
 					{(target) => <div class="copied" style={at(target())} />}
 				</Show>
 				<For each={references()}>
-					{({ area, color, isPointed }) => (
+					{({ area, color, isCurrent }) => (
 						<div
-							class={{ reference: true, pointed: isPointed }}
+							class={{ reference: true, current: isCurrent }}
 							style={`${at(area)};--reference:${color}`}
 						/>
 					)}

@@ -18,9 +18,9 @@ import {
 	type SheetId,
 	type SheetInfo,
 	type StylePath,
-	type Thread,
 	sheetPrefix,
 	sortedOrder,
+	type Thread,
 } from "@peculiarnewbie/sheet-core";
 import { type Accessor, createEffect, createMemo, createSignal } from "solid-js";
 import { createState } from "../state";
@@ -37,7 +37,7 @@ import {
 	type Rect,
 	type Selection,
 } from "./geometry";
-import { type ColoredReference, colorReferences } from "./references";
+import { type ColoredReference, colorReferences, referenceAt } from "./references";
 import type { Session } from "./session";
 
 const MIN_ROWS = 1_000;
@@ -377,6 +377,11 @@ export function createController(session: Session) {
 	const references = createMemo<ColoredReference[]>(() => {
 		const current = editing();
 		return current ? colorReferences(current.text, current.sheet, sheets()) : [];
+	});
+	/** The one the caret is at, which includes one just pointed at. */
+	const currentReference = createMemo(() => {
+		const current = editing();
+		return current && referenceAt(references(), current.caret);
 	});
 
 	const suggestions = createMemo<string[]>(() => {
@@ -973,6 +978,7 @@ export function createController(session: Session) {
 		setText,
 		toggleMode,
 		references,
+		currentReference,
 		suggestions,
 		acceptSuggestion,
 		commit,

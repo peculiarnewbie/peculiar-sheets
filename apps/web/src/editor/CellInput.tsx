@@ -22,7 +22,7 @@ export function CellInput(props: CellInputProps) {
 	const [chosen, setChosen] = createSignal(false);
 
 	const text = createMemo(() => c.editing()?.text ?? (inCell ? "" : c.activeContent()));
-	const parts = createMemo(() => colorText(text(), c.references()));
+	const parts = createMemo(() => colorText(text(), c.references(), c.currentReference()));
 
 	createEffect(
 		() => ({ editing: c.editing(), text: text() }),
@@ -49,7 +49,14 @@ export function CellInput(props: CellInputProps) {
 				{/* A text field has one colour, so the text people see is drawn behind it. */}
 				<div class="written" aria-hidden="true">
 					<For each={parts()}>
-						{(part) => <span style={part.color && `color:${part.color}`}>{part.text}</span>}
+						{(part) => (
+							<span
+								class={{ current: Boolean(part.isCurrent) }}
+								style={part.color && `color:${part.color}`}
+							>
+								{part.text}
+							</span>
+						)}
 					</For>
 				</div>
 				<textarea

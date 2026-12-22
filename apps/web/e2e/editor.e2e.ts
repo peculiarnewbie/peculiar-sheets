@@ -102,15 +102,20 @@ it("shows which cells a formula uses, in the same colours as its text", async ()
 	const outlines = await page.locator(".reference").evaluateAll((boxes) =>
 		boxes.map((box) => {
 			const { left, top, width, height } = box.getBoundingClientRect();
-			const { borderTopColor, borderTopStyle } = getComputedStyle(box);
-			return { x: left + width / 2, y: top + height / 2, width, borderTopColor, borderTopStyle };
+			const { borderTopColor, borderTopStyle, backgroundColor } = getComputedStyle(box);
+			const isFilled = backgroundColor !== "rgba(0, 0, 0, 0)";
+			const [x, y] = [left + width / 2, top + height / 2];
+			return { x, y, width, borderTopColor, borderTopStyle, isFilled };
 		}),
 	);
 	expect(outlines.map((box) => box.borderTopColor)).toEqual(
 		[text[0], text[1], text[3]].map((part) => part?.[1] ?? ""),
 	);
-	// Only the one still being pointed at is dashed.
-	expect(outlines.map((box) => box.borderTopStyle)).toEqual(["solid", "solid", "dashed"]);
+	expect(outlines.map((box) => box.borderTopStyle)).toEqual(["dashed", "dashed", "dashed"]);
+	// Only the one at the caret is filled, and underlined in the text.
+	expect(outlines.map((box) => box.isFilled)).toEqual([false, false, true]);
+	const current = page.locator(".cell-editor .written .current");
+	expect(await current.allTextContents()).toEqual(["B2"]);
 	const [a1, b2] = [await point("A", 1), await point("B", 2)];
 	expect(outlines[0]?.x).toBeCloseTo(a1.x, 0);
 	expect(outlines[0]?.y).toBeCloseTo(a1.y, 0);
@@ -124,6 +129,11 @@ it("shows which cells a formula uses, in the same colours as its text", async ()
 	await goTo("D4");
 	await press("F2");
 	expect(await colored(".cell-editor")).toEqual(text);
+	// Moving the caret into another reference marks that one.
+	await press("Home", "ArrowRight", "ArrowRight");
+	await page.locator(".cell-editor .written .current", { hasText: "A1" }).waitFor();
+	expect(await page.locator(".reference.current").count()).toBe(1);
+	await shot("05c-caret");
 	await press("Escape");
 
 	// A formula longer than the bar scrolls together with its colours.

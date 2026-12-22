@@ -26,6 +26,8 @@ export interface ColoredReference {
 export interface TextPart {
 	text: string;
 	color?: string;
+	/** The reference the caret is at. */
+	isCurrent?: boolean;
 }
 
 /** `home` is the sheet the formula is on, which references without a sheet's name mean. */
@@ -49,12 +51,28 @@ export function colorReferences(
 	});
 }
 
-export function colorText(text: string, references: readonly ColoredReference[]): TextPart[] {
+export function referenceAt(
+	references: readonly ColoredReference[],
+	caret: number,
+): ColoredReference | undefined {
+	return references.find(({ start, end }) => start <= caret && caret <= end);
+}
+
+export function colorText(
+	text: string,
+	references: readonly ColoredReference[],
+	current?: ColoredReference,
+): TextPart[] {
 	const parts: TextPart[] = [];
 	let done = 0;
-	for (const { start, end, place } of references) {
+	for (const reference of references) {
+		const { start, end, place } = reference;
 		parts.push({ text: text.slice(done, start) });
-		parts.push({ text: text.slice(start, end), color: place.color });
+		parts.push({
+			text: text.slice(start, end),
+			color: place.color,
+			isCurrent: reference === current,
+		});
 		done = end;
 	}
 	parts.push({ text: text.slice(done) });
