@@ -31,13 +31,29 @@ pnpm --filter @peculiarnewbie/web test:e2e      # real Chromium; set CHROMIUM to
 
 ## Deploy
 
-Not tried on a real Cloudflare account yet. The intended steps, from `apps/server`:
+You need a Cloudflare account on the Workers Paid plan ($5 a month, see below). From `apps/server`:
 
 ```sh
-npx wrangler login
-npx wrangler r2 bucket create peculiar-sheets
-npx wrangler secret put SETUP_CODE              # choose something long; the first account needs it
-pnpm run deploy
+pnpm exec cf auth login
+echo "SETUP_CODE=choose something long" > .prod.vars
+pnpm run deploy --secrets-file .prod.vars
 ```
 
-Set `SIGNUPS` to `"open"` in `wrangler.jsonc` to let anyone create an account.
+This creates the Worker, its Durable Objects and the R2 bucket, and prints the address. Open it and
+create the first account with your setup code; that account can invite others. Do this right away,
+and choose a code nobody can guess: it is all that protects a server without accounts. For later
+versions, `pnpm run deploy` is enough.
+
+`cloudflare.config.ts` describes the deployment. Set `SIGNUPS` to `"open"` there to let anyone
+create an account. With several Cloudflare accounts, set `CLOUDFLARE_ACCOUNT_ID` or use a
+[profile](https://developers.cloudflare.com/cf/) to choose one.
+
+### Which plan
+
+It runs on Workers Paid. A Room goes to sleep about 10 seconds after the last edit or cursor
+movement, even while people keep the spreadsheet open, and is not billed for that time.
+
+The Free plan is untested. It allows 10 ms of CPU time per request, and Cloudflare's documentation
+does not say clearly whether that applies to Durable Objects. Signing in needs about 160 ms (hashing
+passwords is slow on purpose), creating a spreadsheet about 40 ms, and the first edit after a Room
+wakes up as much as 20 ms.

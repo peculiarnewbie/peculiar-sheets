@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { Result, type Result as ResultType } from "better-result";
 import { ApiError, badRequest, unauthorized } from "./errors";
-import { hashPassword, verifyPassword } from "./password";
+import { hashPassword, unusableHash, verifyPassword } from "./password";
 import type { Store, User } from "./store";
 
 const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -59,7 +59,7 @@ export class Auth {
 	// Password hashing is slow on purpose, so one address must not be able to keep us busy.
 	readonly #perAddress = new RateLimit(30, 60_000);
 	/** Compared against when an address is unknown, so timing reveals nothing. */
-	#decoy: Promise<string> | undefined;
+	readonly #decoy = unusableHash();
 
 	constructor(
 		readonly store: Store,
@@ -161,11 +161,10 @@ export class Auth {
 		const email = input.email.trim().toLowerCase();
 		const limited = this.#limited(request, email);
 		if (limited) return Result.err(limited);
-		this.#decoy ??= hashPassword(createToken());
 		const account = this.store.credentials(email);
 		const matches = await verifyPassword(
 			input.password.slice(0, 500),
-			account?.password ?? (await this.#decoy),
+			account?.password ?? this.#decoy,
 		);
 		if (!account || !matches) {
 			return Result.err(new ApiError({ status: 401, message: "Wrong email or password." }));

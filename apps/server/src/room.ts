@@ -1,4 +1,4 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, exports } from "cloudflare:workers";
 import {
 	Authority,
 	CLOSE,
@@ -182,7 +182,7 @@ export class Room extends DurableObject<Env> {
 			}
 			this.ctx.storage.sql.exec("UPDATE document SET snapshot_revision = ?", revision);
 			await this.env.SNAPSHOTS.delete(snapshotKey(document.id, document.snapshotRevision));
-			await this.env.DIRECTORY.getByName("main").touch(document.id);
+			await exports.Directory.getByName("main").touch(document.id);
 		});
 		this.#checkpointing = run.catch(() => {});
 		return run;
@@ -273,7 +273,7 @@ export class Room extends DurableObject<Env> {
 	async accessChanged(): Promise<void> {
 		const id = this.#document()?.id;
 		if (!id) return;
-		const directory = this.env.DIRECTORY.getByName("main");
+		const directory = exports.Directory.getByName("main");
 		await Promise.all(
 			this.ctx.getWebSockets().map(async (socket) => {
 				const { userId, role } = this.#connection(socket);
@@ -363,7 +363,7 @@ export class Room extends DurableObject<Env> {
 
 	async #hello(socket: WebSocket, connection: Connection, since: unknown): Promise<void> {
 		const id = this.#document()?.id;
-		const access = id && (await this.env.DIRECTORY.getByName("main").access(id, connection.userId));
+		const access = id && (await exports.Directory.getByName("main").access(id, connection.userId));
 		if (!access) {
 			socket.close(CLOSE.noAccess, "No access");
 			return;

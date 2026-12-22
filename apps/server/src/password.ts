@@ -4,6 +4,9 @@ import { randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 const COST = { N: 2 ** 14, r: 8, p: 5 };
 const LENGTH = 32;
 
+const encode = (salt: Buffer, key: Buffer) =>
+	["scrypt", COST.N, COST.r, COST.p, salt.toString("base64"), key.toString("base64")].join("$");
+
 function derive(password: string, salt: Buffer, cost: typeof COST): Promise<Buffer> {
 	return new Promise((resolve, reject) => {
 		scrypt(password.normalize("NFKC"), salt, LENGTH, cost, (error, key) =>
@@ -14,10 +17,11 @@ function derive(password: string, salt: Buffer, cost: typeof COST): Promise<Buff
 
 export async function hashPassword(password: string): Promise<string> {
 	const salt = randomBytes(16);
-	const key = await derive(password, salt, COST);
-	const { N, r, p } = COST;
-	return ["scrypt", N, r, p, salt.toString("base64"), key.toString("base64")].join("$");
+	return encode(salt, await derive(password, salt, COST));
 }
+
+/** No password matches this, and finding that out takes as long as for a real one. */
+export const unusableHash = (): string => encode(randomBytes(16), randomBytes(LENGTH));
 
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
 	const [, N, r, p, salt, key] = stored.split("$");

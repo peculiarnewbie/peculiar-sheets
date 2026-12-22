@@ -1,4 +1,4 @@
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, exports } from "cloudflare:workers";
 import type { Role } from "@peculiarnewbie/sheet-core";
 import { Result, type Result as ResultType } from "better-result";
 import { Auth } from "./auth";
@@ -156,7 +156,7 @@ export class Directory extends DurableObject<Env> {
 		const linkAccess = LINK_ACCESS.find((value) => value === input.linkAccess);
 		if ("linkAccess" in input && !linkAccess) return Result.err(badRequest("Unknown link access."));
 
-		const room = this.env.ROOMS.getByName(document.id);
+		const room = exports.Room.getByName(document.id);
 		if (linkAccess) this.#store.setLinkAccess(document.id, linkAccess);
 		if ("trashed" in input) this.#store.setTrashed(document.id, input.trashed === true);
 		if (ownerOnly) await room.accessChanged();
@@ -176,7 +176,7 @@ export class Directory extends DurableObject<Env> {
 			return Result.err(badRequest("Move the document to the trash first."));
 		}
 		// Contents first: if that fails, the document stays in the trash to try again.
-		await this.env.ROOMS.getByName(document.id).destroy();
+		await exports.Room.getByName(document.id).destroy();
 		this.#store.deleteDocument(document.id);
 		return Result.ok({ ok: true });
 	}
@@ -200,7 +200,7 @@ export class Directory extends DurableObject<Env> {
 			return Result.err(badRequest("The owner always has full access."));
 		}
 		this.#store.setMember(document.id, member.id, role);
-		await this.env.ROOMS.getByName(document.id).accessChanged();
+		await exports.Room.getByName(document.id).accessChanged();
 		return Result.ok({ ok: true });
 	}
 }

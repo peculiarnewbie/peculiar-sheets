@@ -31,7 +31,7 @@ export async function startTestServer(): Promise<TestServer> {
 	let running: Bun.Subprocess | undefined;
 	async function stop(): Promise<void> {
 		if (!running) return;
-		// Windows has no signals, and killing Wrangler alone would leave its Worker running.
+		// Windows has no signals, and killing cf alone would leave its Worker running.
 		if (process.platform === "win32") {
 			await Bun.spawn(["taskkill", "/pid", String(running.pid), "/T", "/F"], { stdout: "ignore" })
 				.exited;
@@ -46,8 +46,8 @@ export async function startTestServer(): Promise<TestServer> {
 			server.origin = `http://localhost:${port}`;
 			running = Bun.spawn(
 				[
-					join(root, "node_modules/.bin/wrangler"),
-					...["dev", "--port", String(port), "--inspector-port", String(await freePort())],
+					join(root, "node_modules/.bin/cf"),
+					...["dev", "--", "--port", String(port), "--inspector-port", String(await freePort())],
 					...["--persist-to", dataDir, "--env-file", ".dev.vars.example", "--log-level", "error"],
 				],
 				{
@@ -55,7 +55,7 @@ export async function startTestServer(): Promise<TestServer> {
 					stdin: "ignore",
 					stdout: showLog ? "inherit" : "ignore",
 					stderr: showLog ? "inherit" : "ignore",
-					env: { ...process.env, WRANGLER_SEND_METRICS: "false" },
+					env: { ...process.env, CLOUDFLARE_SEND_METRICS: "false", WRANGLER_SEND_METRICS: "false" },
 				},
 			);
 			const deadline = Date.now() + 60_000;
