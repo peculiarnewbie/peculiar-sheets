@@ -1,6 +1,7 @@
 import type { CellStyle } from "@ironcalc/wasm";
 import { Result, type Result as ResultType } from "better-result";
 import { InvalidOpError } from "./errors";
+import type { CellRef } from "./refs";
 
 // Every document change, local or remote, is one of these operations. Rows and
 // columns are 1-based, as in A1 notation. `sheet` is the engine's stable sheet
@@ -11,7 +12,9 @@ export const MAX_COLS = 16_384;
 const MAX_TEXT = 50_000;
 const MAX_CELLS = 500_000;
 const MAX_STYLED_CELLS = 5_000_000;
-const MAX_OPS = 2_000;
+const MAX_OPS = 20_000;
+const MAX_ID = 64;
+const MAX_MESSAGE = 5_000;
 
 export type SheetId = number;
 export type Axis = "row" | "col";
@@ -115,11 +118,88 @@ export interface MergeOp {
 	sheet: SheetId;
 	area: Area;
 }
+/** Rearranges the rows of a block. Row heights and other columns stay as they are. */
+export interface SortOp {
+	t: "sort";
+	sheet: SheetId;
+	area: Area;
+	/** For each row of the block, from 0, which of its old rows ends up there. */
+	order: number[];
+}
+
+/** One filter per sheet, shared by everyone. Its first row holds the headings. */
+export interface Filter {
+	area: Area;
+	columns: FilterColumn[];
+}
+/** Hides the rows whose cell in this column shows one of these texts. */
+export interface FilterColumn {
+	col: number;
+	hidden: string[];
+}
+export interface FilterOp {
+	t: "filter";
+	sheet: SheetId;
+	filter: Filter | null;
+}
+
+export const CHART_KINDS = ["column", "bar", "line", "area", "pie", "scatter"] as const;
+export type ChartKind = (typeof CHART_KINDS)[number];
+export interface Chart {
+	id: string;
+	kind: ChartKind;
+	title: string;
+	/** Series on top of each other instead of side by side. */
+	stacked: boolean;
+	/** The cells it shows, one series per column. Absent once they were deleted. */
+	area?: Area;
+	/** The first row names the series. */
+	header: boolean;
+	/** The first column names the points. */
+	labels: boolean;
+	/** The cell under its top left corner, and how far into the cell, in pixels. */
+	cell: CellRef;
+	dx: number;
+	dy: number;
+	width: number;
+	height: number;
+}
+export type ChartOp =
+	| { t: "chart"; sheet: SheetId; chart: Chart }
+	| { t: "removeChart"; sheet: SheetId; id: string };
+
+export interface Message {
+	id: string;
+	/** Filled in by the server. People without an account have no id. */
+	author: { id?: string; name: string };
+	at: number;
+	text: string;
+}
+export interface Thread {
+	id: string;
+	/** Absent once its row or column was deleted. */
+	cell?: CellRef;
+	resolved: boolean;
+	messages: Message[];
+}
+export type CommentOp =
+	| { t: "comment"; sheet: SheetId; thread: string; cell?: CellRef; message: Message }
+	| { t: "reply"; sheet: SheetId; thread: string; message: Message }
+	| { t: "resolve"; sheet: SheetId; thread: string; resolved: boolean }
+	| { t: "moveComment"; sheet: SheetId; thread: string; cell: CellRef }
+	| { t: "removeComment"; sheet: SheetId; thread: string };
+
+/** Changes to what a sheet holds besides cells. */
+export type ExtraOp = FilterOp | ChartOp | CommentOp;
+/**
+ * Formulas name the sheets they refer to. `was` is the name before the change,
+ * filled in as it is applied, so that formulas written meanwhile can follow.
+ */
 export type SheetOp =
 	| { t: "addSheet" }
-	| { t: "removeSheet"; sheet: SheetId }
+	| { t: "removeSheet"; sheet: SheetId; was?: string }
 	| { t: "duplicateSheet"; sheet: SheetId }
-	| { t: "renameSheet"; sheet: SheetId; name: string }
+	| { t: "renameSheet"; sheet: SheetId; name: string; was?: string }
 	| { t: "moveSheet"; sheet: SheetId; to: number };
 
 export type StructuralOp = InsertOp | RemoveOp;
@@ -132,6 +212,8 @@ export type Op =
 	| SizeOp
 	| FreezeOp
 	| MergeOp
+	| SortOp
+	| ExtraOp
 	| SheetOp;
 
 export function isStructural(op: Op): op is StructuralOp {
@@ -146,6 +228,22 @@ export function isSheetOp(op: Op): op is SheetOp {
 		op.t === "renameSheet" ||
 		op.t === "moveSheet"
 	);
+}
+
+export function isExtraOp(op: Op): op is ExtraOp {
+	switch (op.t) {
+		case "filter":
+		case "chart":
+		case "removeChart":
+		case "comment":
+		case "reply":
+		case "resolve":
+		case "moveComment":
+		case "removeComment":
+			return true;
+		default:
+			return false;
+	}
 }
 
 export function axisLimit(axis: Axis): number {
@@ -200,6 +298,64 @@ function area(value: unknown): Area {
 function color(value: unknown): string {
 	const result = text(value, 7, "color");
 	if (result !== "" && !/^#[0-9a-f]{6}$/i.test(result)) fail("color must be #rrggbb");
+	return result;
+}
+
+const flag = (value: unknown) =>
+	typeof value === "boolean" ? value : fail("expected true or false");
+function identifier(value: unknown): string {
+	return text(value, MAX_ID, "id") || fail("id must not be empty");
+}
+function cellRef(value: unknown): CellRef {
+	const raw = fields(value);
+	return { row: row(raw.row), col: col(raw.col) };
+}
+function filter(value: unknown): Filter {
+	const raw = fields(value);
+	return {
+		area: area(raw.area),
+		columns: list(raw.columns, MAX_COLS, "columns").map((entry) => {
+			const column = fields(entry);
+			const hidden = list(column.hidden, MAX_CELLS, "hidden values");
+			return { col: col(column.col), hidden: hidden.map((item) => text(item, MAX_TEXT, "value")) };
+		}),
+	};
+}
+function chart(value: unknown): Chart {
+	const raw = fields(value);
+	return {
+		id: identifier(raw.id),
+		kind: oneOf(raw.kind, CHART_KINDS, "chart"),
+		title: text(raw.title, 200, "title"),
+		stacked: flag(raw.stacked),
+		...(raw.area === undefined ? {} : { area: area(raw.area) }),
+		header: flag(raw.header),
+		labels: flag(raw.labels),
+		cell: cellRef(raw.cell),
+		dx: int(raw.dx, 0, 10_000, "offset"),
+		dy: int(raw.dy, 0, 10_000, "offset"),
+		width: int(raw.width, 100, 4_000, "width"),
+		height: int(raw.height, 80, 4_000, "height"),
+	};
+}
+function message(value: unknown): Message {
+	const raw = fields(value);
+	const author = fields(raw.author);
+	return {
+		id: identifier(raw.id),
+		author: {
+			...(author.id === undefined ? {} : { id: identifier(author.id) }),
+			name: text(author.name, 200, "name"),
+		},
+		at: int(raw.at, 0, Number.MAX_SAFE_INTEGER, "time"),
+		text: text(raw.text, MAX_MESSAGE, "comment") || fail("comment must not be empty"),
+	};
+}
+function order(value: unknown, length: number): number[] {
+	const result = list(value, length, "order").map((entry) => int(entry, 0, length - 1, "row"));
+	if (result.length !== length || new Set(result).size !== length) {
+		fail("order must name every row once");
+	}
 	return result;
 }
 
@@ -274,6 +430,37 @@ function parseOp(value: unknown): Op {
 		case "merge":
 		case "unmerge":
 			return { t: raw.t, sheet, area: area(raw.area) };
+		case "sort": {
+			const target = area(raw.area);
+			if (target.rows * target.cols > MAX_CELLS) fail("area is too large to sort");
+			return { t: "sort", sheet, area: target, order: order(raw.order, target.rows) };
+		}
+		case "filter":
+			return { t: "filter", sheet, filter: raw.filter === null ? null : filter(raw.filter) };
+		case "chart":
+			return { t: "chart", sheet, chart: chart(raw.chart) };
+		case "removeChart":
+			return { t: "removeChart", sheet, id: identifier(raw.id) };
+		case "comment":
+			return {
+				t: "comment",
+				sheet,
+				thread: identifier(raw.thread),
+				...(raw.cell === undefined ? {} : { cell: cellRef(raw.cell) }),
+				message: message(raw.message),
+			};
+		case "reply":
+			return { t: "reply", sheet, thread: identifier(raw.thread), message: message(raw.message) };
+		case "resolve": {
+			const thread = identifier(raw.thread);
+			return { t: "resolve", sheet, thread, resolved: flag(raw.resolved) };
+		}
+		case "moveComment": {
+			const thread = identifier(raw.thread);
+			return { t: "moveComment", sheet, thread, cell: cellRef(raw.cell) };
+		}
+		case "removeComment":
+			return { t: "removeComment", sheet, thread: identifier(raw.thread) };
 		case "removeSheet":
 		case "duplicateSheet":
 			return { t: raw.t, sheet };

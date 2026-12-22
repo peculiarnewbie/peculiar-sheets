@@ -71,12 +71,20 @@ interface FoundReference {
 	/** Sheet name when written explicitly. */
 	sheet: string | undefined;
 	corners: Corner[];
+	/** Everything before the first corner: spaces, and the sheet's name as written. */
+	prefix: string;
 }
 
-/** Replace each reference; the callback returns new corners, "#REF!", or undefined to keep it. */
+/** The sheet's name as formulas write it, with quotes where they are needed. */
+export function sheetPrefix(name: string): string {
+	const plain = /^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !/^[A-Za-z]{1,3}\d+$|^[rc]\d*/i.test(name);
+	return plain ? `${name}!` : `'${name.replaceAll("'", "''")}'!`;
+}
+
+/** Replace each reference; the callback returns new corners or text, or undefined to keep it. */
 function rewriteReferences(
 	formula: string,
-	rewrite: (reference: FoundReference) => Corner[] | "#REF!" | undefined,
+	rewrite: (reference: FoundReference) => Corner[] | string | undefined,
 ): string {
 	if (!formula.startsWith("=")) return formula;
 	// Token offsets count Unicode scalar values, not UTF-16 units.
@@ -95,10 +103,10 @@ function rewriteReferences(
 			.map((part) => parseCorner(part.trim()));
 		if (!corners.every((corner) => corner !== undefined)) continue;
 		const named = "Range" in token ? token.Range.sheet : token.Reference.sheet;
-		const next = rewrite({ sheet: named ?? undefined, corners });
+		const next = rewrite({ sheet: named ?? undefined, corners, prefix });
 		if (next === undefined) continue;
 		output += chars.slice(copied, start).join("");
-		output += next === "#REF!" ? next : prefix + next.map(printCorner).join(":");
+		output += typeof next === "string" ? next : prefix + next.map(printCorner).join(":");
 		copied = end;
 	}
 	return output + chars.slice(copied).join("");
@@ -114,6 +122,15 @@ export function offsetFormula(formula: string, rows: number, cols: number): stri
 			...(corner.col === undefined || corner.colLocked ? {} : { col: corner.col + cols }),
 		}));
 		return next.every(inSheet) ? next : "#REF!";
+	});
+}
+
+/** References to the sheet `from` name it `to` instead. */
+export function renameInFormula(formula: string, from: string, to: string): string {
+	return rewriteReferences(formula, ({ sheet, corners, prefix }) => {
+		if (sheet?.toLowerCase() !== from.toLowerCase()) return undefined;
+		const leading = /^\s*/.exec(prefix)?.[0] ?? "";
+		return leading + sheetPrefix(to) + corners.map(printCorner).join(":");
 	});
 }
 

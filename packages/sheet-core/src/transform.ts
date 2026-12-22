@@ -1,14 +1,15 @@
+import { shiftChart, shiftFilter } from "./extras";
 import {
 	type Area,
-	type Axis,
-	axisLimit,
 	isStructural,
 	type Op,
 	type PaintOp,
 	type SheetId,
 	type StructuralOp,
 } from "./ops";
-import { shiftFormula } from "./refs";
+import { renameInFormula, shiftFormula } from "./refs";
+import { overlaps, shiftArea, shiftCell, shiftSpan } from "./shift";
+import { shiftSort, transformOverSort } from "./sort";
 
 // Rebasing of concurrent edits. The server applies operations in one order, so
 // only positions need adjusting: if someone inserted a row above my edit before
@@ -16,32 +17,28 @@ import { shiftFormula } from "./refs";
 
 export type SheetNames = (sheet: SheetId) => string | undefined;
 
-interface Span {
-	from: number;
-	to: number;
+export function namesAfter(names: SheetNames, op: Op): SheetNames {
+	if (op.t !== "renameSheet") return names;
+	return (sheet) => (sheet === op.sheet ? op.name : names(sheet));
 }
 
-function shiftSpan(span: Span, change: StructuralOp): Span | undefined {
-	const { at, count } = change;
-	if (change.t === "insert") {
-		const limit = axisLimit(change.axis);
-		const from = span.from >= at ? span.from + count : span.from;
-		const to = span.to >= at ? span.to + count : span.to;
-		return from > limit ? undefined : { from, to: Math.min(to, limit) };
-	}
-	const last = at + count - 1;
-	const from = span.from > last ? span.from - count : Math.min(span.from, at);
-	const to = span.to > last ? span.to - count : Math.min(span.to, at - 1);
-	return from > to ? undefined : { from, to };
+/** What the sheets were called before `ops`, given what they are called after them. */
+export function namesBefore(names: SheetNames, ops: readonly Op[]): SheetNames {
+	return ops.reduceRight<SheetNames>((after, op) => {
+		if ((op.t !== "renameSheet" && op.t !== "removeSheet") || op.was === undefined) return after;
+		const { was } = op;
+		return (sheet) => (sheet === op.sheet ? was : after(sheet));
+	}, names);
 }
 
-function shiftArea(area: Area, change: StructuralOp): Area | undefined {
-	if (change.axis === "row") {
-		const span = shiftSpan({ from: area.row, to: area.row + area.rows - 1 }, change);
-		return span && { ...area, row: span.from, rows: span.to - span.from + 1 };
-	}
-	const span = shiftSpan({ from: area.col, to: area.col + area.cols - 1 }, change);
-	return span && { ...area, col: span.from, cols: span.to - span.from + 1 };
+/** Note down the names that renamed and removed sheets have before these operations. */
+export function recordNames(ops: readonly Op[], names: SheetNames): Op[] {
+	let current = names;
+	return ops.map((op) => {
+		const was = op.t === "renameSheet" || op.t === "removeSheet" ? current(op.sheet) : undefined;
+		current = namesAfter(current, op);
+		return was === undefined ? op : { ...op, was };
+	});
 }
 
 /** Split a painted block into runs that stay contiguous after the change. */
@@ -93,11 +90,27 @@ function shiftStructural(op: StructuralOp, change: StructuralOp): Op[] {
 	return span ? [{ ...op, at: span.from, count: span.to - span.from + 1 }] : [];
 }
 
-/** Restate `op`, written without knowledge of `against`, so it can run after it. */
+function renameSheetIn(op: Op, change: Op & { t: "renameSheet" }): Op {
+	const { was, name } = change;
+	if (op.t === "renameSheet" && op.sheet === change.sheet) return { ...op, was: name };
+	if (op.t === "removeSheet" && op.sheet === change.sheet) return { ...op, was: name };
+	if (op.t !== "input" || was === undefined) return op;
+	return {
+		...op,
+		cells: op.cells.map(([row, col, text]) => [row, col, renameInFormula(text, was, name)]),
+	};
+}
+
+/**
+ * Restate `op`, written without knowledge of `against`, so it can run after it.
+ * `names` are the names sheets had when both were written.
+ */
 export function transform(op: Op, against: Op, names: SheetNames): Op[] {
 	if (against.t === "removeSheet") {
 		return op.t !== "addSheet" && op.sheet === against.sheet ? [] : [op];
 	}
+	if (against.t === "renameSheet") return [renameSheetIn(op, against)];
+	if (against.t === "sort") return transformOverSort(op, against);
 	if (!isStructural(against)) return [op];
 
 	let current = op;
@@ -143,18 +156,39 @@ export function transform(op: Op, against: Op, names: SheetNames): Op[] {
 		case "insert":
 		case "remove":
 			return current.axis === against.axis ? shiftStructural(current, against) : [current];
+		case "sort":
+			return shiftSort(current, against);
+		case "filter": {
+			if (!current.filter) return [current];
+			const filter = shiftFilter(current.filter, against);
+			return filter ? [{ ...current, filter }] : [];
+		}
+		case "chart":
+			return [{ ...current, chart: shiftChart(current.chart, against) }];
+		case "comment": {
+			// Without its cell the comment still counts; it is listed as detached.
+			const { cell: old, ...rest } = current;
+			const cell = old && shiftCell(old, against);
+			return [cell ? { ...rest, cell } : rest];
+		}
+		case "moveComment": {
+			const cell = shiftCell(current.cell, against);
+			return cell ? [{ ...current, cell }] : [];
+		}
 		default:
 			return [current];
 	}
 }
 
 function movesOthers(op: Op): boolean {
-	return isStructural(op) || op.t === "removeSheet";
+	return isStructural(op) || op.t === "removeSheet" || op.t === "renameSheet" || op.t === "sort";
 }
 
 /**
  * Rebase two concurrent sequences over each other. Returns `left` restated to
- * run after `right`, and `right` restated to run after `left`.
+ * run after `right`, and `right` restated to run after `left`. `names` are the
+ * names sheets had before both. Server and browsers do this at different times,
+ * so taking the present names instead would let their copies drift apart.
  */
 export function rebase(
 	left: readonly Op[],
@@ -164,30 +198,36 @@ export function rebase(
 	if (!left.some(movesOthers) && !right.some(movesOthers)) return [[...left], [...right]];
 	let currentLeft = [...left];
 	const nextRight: Op[] = [];
+	let namesHere = names;
 	for (const rightOp of right) {
 		let pendingRight: Op[] = [rightOp];
 		const nextLeft: Op[] = [];
+		let namesThere = namesHere;
 		for (const leftOp of currentLeft) {
 			let pieces: Op[] = [leftOp];
 			const afterRight: Op[] = [];
+			let known = namesThere;
 			for (const other of pendingRight) {
 				if (!movesOthers(other) && !pieces.some(movesOthers)) {
 					afterRight.push(other);
 				} else if (pieces.length <= 1) {
 					const [piece] = pieces;
-					afterRight.push(...(piece ? transform(other, piece, names) : [other]));
-					pieces = piece ? transform(piece, other, names) : [];
+					afterRight.push(...(piece ? transform(other, piece, known) : [other]));
+					pieces = piece ? transform(piece, other, known) : [];
 				} else {
-					const [rebasedPieces, rebasedOther] = rebase(pieces, [other], names);
+					const [rebasedPieces, rebasedOther] = rebase(pieces, [other], known);
 					pieces = rebasedPieces;
 					afterRight.push(...rebasedOther);
 				}
+				known = namesAfter(known, other);
 			}
 			nextLeft.push(...pieces);
 			pendingRight = afterRight;
+			namesThere = namesAfter(namesThere, leftOp);
 		}
 		currentLeft = nextLeft;
 		nextRight.push(...pendingRight);
+		namesHere = namesAfter(namesHere, rightOp);
 	}
 	return [currentLeft, nextRight];
 }
@@ -222,15 +262,6 @@ function footprint(op: Op): { sheet: SheetId; area: Area } | undefined {
 	}
 }
 
-export function overlaps(a: Area, b: Area): boolean {
-	return (
-		a.row < b.row + b.rows &&
-		b.row < a.row + a.rows &&
-		a.col < b.col + b.cols &&
-		b.col < a.col + a.cols
-	);
-}
-
 /** True when applying the two sequences in either order gives the same document. */
 export function commutes(left: readonly Op[], right: readonly Op[]): boolean {
 	return left.every((a) => {
@@ -247,5 +278,3 @@ export function commutes(left: readonly Op[], right: readonly Op[]): boolean {
 		);
 	});
 }
-
-export type { Axis };

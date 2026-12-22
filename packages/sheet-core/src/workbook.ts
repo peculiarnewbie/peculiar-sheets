@@ -7,17 +7,32 @@ import {
 	type WorksheetProperties,
 } from "@ironcalc/wasm";
 import {
+	applyExtra,
+	confirmMessages,
+	type Extras,
+	invertExtra,
+	NO_EXTRAS,
+	repairExtras,
+	type SheetExtras,
+	shiftExtras,
+} from "./extras";
+import {
 	type Area,
 	type Axis,
 	type CellInput,
+	type ExtraOp,
+	isExtraOp,
 	MAX_COLS,
 	MAX_ROWS,
 	type Op,
 	type PaintOp,
 	type RemoveOp,
 	type SheetId,
+	type SortOp,
 } from "./ops";
-import { shiftFormula } from "./refs";
+import { offsetFormula, shiftFormula } from "./refs";
+import { overlaps } from "./shift";
+import { cellAfterSort, destinations } from "./sort";
 
 /** Largest row and column that has ever held content, per sheet. */
 export type Extents = Record<SheetId, { rows: number; cols: number }>;
@@ -25,6 +40,7 @@ export type Extents = Record<SheetId, { rows: number; cols: number }>;
 export interface WorkbookSnapshot {
 	bytes: Uint8Array;
 	extents: Extents;
+	extras?: Extras;
 }
 
 export interface SheetInfo {
@@ -38,7 +54,19 @@ export interface CellView {
 	style: ExtendedCellStyle;
 }
 
+/** What a cell holds, as opposed to how it looks: for adding up, sorting and charts. */
+export type CellValue =
+	| { kind: "empty" }
+	/** Dates and times are days since 30 December 1899, as in other spreadsheets. */
+	| { kind: "number" | "date"; number: number }
+	| { kind: "text" | "boolean" | "error"; text: string };
+
 const LANGUAGE = "en";
+/** Shows a number with every digit the engine will give out. */
+const EXACT_FORMAT = "0.0000000000000000E+000";
+/** A format with a day, month, year, hour or second outside of quotes and brackets. */
+const isDateFormat = (format: string) =>
+	/[dmyhs]/i.test(format.replace(/"[^"]*"|\[[^\]]*\]|\\.|general/gi, ""));
 const BORDERS: Record<string, BorderType> = {
 	All: BorderType.All,
 	Inner: BorderType.Inner,
@@ -70,10 +98,16 @@ export class Workbook {
 	readonly #model: Model;
 	readonly #evaluates: boolean;
 	readonly #extents: Map<SheetId, { rows: number; cols: number }>;
+	readonly #extras: Map<SheetId, SheetExtras>;
 	#sheets: WorksheetProperties[] | undefined;
 
-	private constructor(model: Model, extents: Extents, evaluates: boolean) {
+	private constructor(
+		model: Model,
+		{ extents, extras = {} }: Omit<WorkbookSnapshot, "bytes">,
+		evaluates: boolean,
+	) {
 		this.#model = model;
+		this.#extras = new Map(Object.entries(extras).map(([id, held]) => [Number(id), held]));
 		this.#evaluates = evaluates;
 		this.#extents = new Map(Object.entries(extents).map(([id, size]) => [Number(id), { ...size }]));
 		// Evaluation runs once per batch in `apply`, not once per cell.
@@ -82,12 +116,13 @@ export class Workbook {
 	}
 
 	static create(name: string, options: { evaluate?: boolean } = {}): Workbook {
-		return new Workbook(new Model(name, "en", "UTC", LANGUAGE), {}, options.evaluate ?? true);
+		const model = new Model(name, "en", "UTC", LANGUAGE);
+		return new Workbook(model, { extents: {} }, options.evaluate ?? true);
 	}
 
 	static load(snapshot: WorkbookSnapshot, options: { evaluate?: boolean } = {}): Workbook {
 		const model = Model.fromBytes(snapshot.bytes, LANGUAGE);
-		return new Workbook(model, snapshot.extents, options.evaluate ?? true);
+		return new Workbook(model, snapshot, options.evaluate ?? true);
 	}
 
 	/** Load engine bytes of unknown origin, such as an imported file. */
@@ -108,7 +143,11 @@ export class Workbook {
 	}
 
 	snapshot(): WorkbookSnapshot {
-		return { bytes: this.#model.toBytes(), extents: Object.fromEntries(this.#extents) };
+		return {
+			bytes: this.#model.toBytes(),
+			extents: Object.fromEntries(this.#extents),
+			extras: Object.fromEntries(this.#extras),
+		};
 	}
 
 	dispose(): void {
@@ -139,6 +178,11 @@ export class Workbook {
 		return this.#extents.get(sheet) ?? { rows: 0, cols: 0 };
 	}
 
+	/** The sheet's filter, charts and comments. */
+	extras(sheet: SheetId): SheetExtras {
+		return this.#extras.get(sheet) ?? NO_EXTRAS;
+	}
+
 	content(sheet: SheetId, row: number, col: number): string {
 		return this.#model.getCellContent(this.#index(sheet), row, col);
 	}
@@ -165,6 +209,60 @@ export class Workbook {
 								: "text",
 			style: this.#model.getCellStyle(index, row, col),
 		};
+	}
+
+	/** The values in a block, row by row. */
+	values(sheet: SheetId, area: Area): CellValue[][] {
+		const model = this.#model;
+		const index = this.#index(sheet);
+		const grid: CellValue[][] = Array.from({ length: area.rows }, () => []);
+		for (let c = 0; c < area.cols; c++) {
+			const col = area.col + c;
+			/** Rows whose number is not in their contents, grouped into runs. */
+			const calculated: { from: number; to: number }[] = [];
+			for (let r = 0; r < area.rows; r++) {
+				const row = area.row + r;
+				const type = model.getCellType(index, row, col);
+				const content = model.getCellContent(index, row, col);
+				let value: CellValue = { kind: "empty" };
+				if (type !== 1) {
+					const text = model.getFormattedCellValue(index, row, col);
+					value = { kind: type === 4 ? "boolean" : type === 16 ? "error" : "text", text };
+				} else if (content !== "") {
+					const number = Number(content);
+					// A date is typed as text, so its contents read as one, too.
+					const isDate = Number.isNaN(number)
+						? !content.startsWith("=") || this.#showsDate(index, row, col)
+						: false;
+					value = { kind: isDate ? "date" : "number", number };
+					if (Number.isNaN(number)) {
+						const run = calculated.at(-1);
+						if (run?.to === row - 1) run.to = row;
+						else calculated.push({ from: row, to: row });
+					}
+				}
+				grid[r]?.push(value);
+			}
+			for (const { from, to } of calculated) {
+				// The engine only hands out calculated numbers as text, rounded for display.
+				// So show them in full for a moment, and take that back.
+				const run = { row: from, col, rows: to - from + 1, cols: 1 };
+				model.updateRangeStyle(engineArea(index, run), "num_fmt", EXACT_FORMAT);
+				for (let row = from; row <= to; row++) {
+					const value = grid[row - area.row]?.[c];
+					if (value && "number" in value) {
+						value.number = Number(model.getFormattedCellValue(index, row, col));
+					}
+				}
+				model.undo();
+			}
+			if (calculated.length > 0) model.flushSendQueue();
+		}
+		return grid;
+	}
+
+	#showsDate(index: number, row: number, col: number): boolean {
+		return isDateFormat(this.#model.getCellStyle(index, row, col).style.num_fmt);
 	}
 
 	style(sheet: SheetId, row: number, col: number): CellStyle {
@@ -225,7 +323,14 @@ export class Workbook {
 		try {
 			for (const op of ops) this.#applyOne(op);
 		} finally {
-			this.#evaluate();
+			if (!ops.every(isExtraOp)) this.#evaluate();
+		}
+	}
+
+	/** Take over what the server filled in for operations that were already applied here. */
+	confirm(ops: readonly Op[]): void {
+		for (const [sheet, extras] of this.#extras) {
+			this.#extras.set(sheet, confirmMessages(extras, ops));
 		}
 	}
 
@@ -235,7 +340,7 @@ export class Workbook {
 		try {
 			for (const op of ops) inverse.push(this.#applyOneInvertible(op));
 		} finally {
-			this.#evaluate();
+			if (!ops.every(isExtraOp)) this.#evaluate();
 		}
 		return inverse.reverse().flat();
 	}
@@ -254,6 +359,10 @@ export class Workbook {
 			return;
 		}
 		const index = this.#index(op.sheet);
+		if (isExtraOp(op)) {
+			this.#extras.set(op.sheet, applyExtra(this.extras(op.sheet), op));
+			return;
+		}
 		switch (op.t) {
 			case "input": {
 				const extent = { ...this.extent(op.sheet) };
@@ -300,6 +409,7 @@ export class Workbook {
 				extent.rows = Math.min(extent.rows, MAX_ROWS);
 				extent.cols = Math.min(extent.cols, MAX_COLS);
 				this.#extents.set(op.sheet, extent);
+				this.#extras.set(op.sheet, shiftExtras(this.extras(op.sheet), op));
 				return;
 			}
 			case "remove":
@@ -331,16 +441,23 @@ export class Workbook {
 			case "unmerge":
 				model.unmergeCells(engineArea(index, op.area));
 				return;
+			case "sort":
+				this.#sort(op, index);
+				return;
 			case "removeSheet":
 				model.deleteSheet(index);
 				this.#extents.delete(op.sheet);
+				this.#extras.delete(op.sheet);
 				break;
 			case "duplicateSheet": {
 				const before = new Set(this.sheets().map((entry) => entry.id));
 				model.duplicateSheet(index);
 				this.#sheets = undefined;
 				for (const { id } of this.sheets()) {
-					if (!before.has(id)) this.#extents.set(id, { ...this.extent(op.sheet) });
+					if (before.has(id)) continue;
+					this.#extents.set(id, { ...this.extent(op.sheet) });
+					// Comments belong to the original.
+					this.#extras.set(id, { ...this.extras(op.sheet), threads: [] });
 				}
 				break;
 			}
@@ -391,6 +508,67 @@ export class Workbook {
 		const key = op.axis === "row" ? "rows" : "cols";
 		extent[key] -= Math.max(0, Math.min(last, extent[key]) - op.at + 1);
 		this.#extents.set(op.sheet, extent);
+		this.#extras.set(op.sheet, shiftExtras(this.extras(op.sheet), op));
+	}
+
+	/** Rows with merged cells cannot trade places; the editor says so before it gets here. */
+	#canSort({ sheet, area }: SortOp): boolean {
+		return !this.merges(sheet).some((merge) => overlaps(merge, area));
+	}
+
+	#sort(op: SortOp, index: number): void {
+		if (!this.#canSort(op)) return;
+		const { sheet, area, order } = op;
+		const { row, col, cols } = area;
+		const styles = this.capturePaint(sheet, area);
+		const contents = order.map((_, r) =>
+			Array.from({ length: cols }, (_, c) => this.#model.getCellContent(index, row + r, col + c)),
+		);
+		const extent = { ...this.extent(sheet) };
+		order.forEach((source, target) => {
+			if (source === target) return;
+			contents[source]?.forEach((text, c) => {
+				if (text === "" && contents[target]?.[c] === "") return;
+				const moved = offsetFormula(text, target - source, 0);
+				this.#model.setUserInput(index, row + target, col + c, moved);
+				if (moved !== "") extent.rows = Math.max(extent.rows, row + target);
+			});
+		});
+		this.#extents.set(sheet, extent);
+		// Typing can change formats, so these come last.
+		const plain = JSON.stringify(styles.grid[0]);
+		if (styles.palette.length > 1 && styles.grid.some((cells) => JSON.stringify(cells) !== plain)) {
+			this.#applyOne({ ...styles, grid: order.map((source) => styles.grid[source] ?? []) });
+		} else this.#applyOne(styles);
+		const places = destinations(order);
+		const extras = this.extras(sheet);
+		this.#extras.set(sheet, {
+			...extras,
+			threads: extras.threads.map((thread) =>
+				thread.cell ? { ...thread, cell: cellAfterSort(op, places, thread.cell) } : thread,
+			),
+		});
+	}
+
+	#sortInvertible(op: SortOp): Op[] {
+		if (!this.#canSort(op)) return [];
+		const { sheet, area, order } = op;
+		// A reference pushed off the sheet does not come back with its row.
+		const repairs: CellInput[] = [];
+		order.forEach((source, target) => {
+			for (let col = area.col; source !== target && col < area.col + area.cols; col++) {
+				const text = this.content(sheet, area.row + source, col);
+				if (!text.startsWith("=")) continue;
+				const moved = offsetFormula(text, target - source, 0);
+				if (offsetFormula(moved, source - target, 0) === text) continue;
+				repairs.push([area.row + source, col, text]);
+			}
+		});
+		this.#applyOne(op);
+		return [
+			{ ...op, order: destinations(order) },
+			...(repairs.length > 0 ? [{ t: "input" as const, sheet, cells: repairs }] : []),
+		];
 	}
 
 	/** Current styles of a block, as an operation that restores them. */
@@ -440,8 +618,17 @@ export class Workbook {
 		return runs.map((run) => ({ t: "size", sheet, axis, ...run }));
 	}
 
+	#invertExtra(op: ExtraOp): Op[] {
+		const before = this.extras(op.sheet);
+		this.#applyOne(op);
+		return invertExtra(before, op);
+	}
+
 	#applyOneInvertible(op: Op): Op[] {
+		if (isExtraOp(op)) return this.#invertExtra(op);
 		switch (op.t) {
+			case "sort":
+				return this.#sortInvertible(op);
 			case "input": {
 				const index = this.#index(op.sheet);
 				const before = op.cells.map(([row, col]) => ({
@@ -551,6 +738,7 @@ export class Workbook {
 			return start <= last && start + length - 1 >= at;
 		});
 
+		const repairs = repairExtras(this.extras(sheet), op);
 		const sheetName = this.sheetName(sheet) ?? "";
 		const formulas = this.#formulas();
 		// Re-inserting shifts references back, but cannot revive ones that pointed
@@ -581,6 +769,7 @@ export class Workbook {
 					cells: cells.map(({ row, col, text }): CellInput => [row, col, text]),
 				}),
 			),
+			...repairs,
 		];
 	}
 }

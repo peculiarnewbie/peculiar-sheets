@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { Authority, type Commit, type Submission } from "./authority";
 import { Replica } from "./client";
-import type { Op } from "./ops";
+import { type Op, parseOps } from "./ops";
 import { describeWorkbook, initTestEngine } from "./testing";
 import { Workbook } from "./workbook";
 
@@ -39,7 +39,11 @@ class Network {
 		// Submissions cross a JSON boundary in production.
 		const sent: Submission = JSON.parse(JSON.stringify(submission));
 		if (this.log.some((commit) => commit.id === sent.id)) return;
-		const result = this.authority.submit(sent, (commit) => this.log.push(commit));
+		const ops = parseOps(sent.ops).unwrap();
+		for (const op of ops) {
+			if (op.t === "comment" || op.t === "reply") op.message.author = { id: `user ${index}`, name };
+		}
+		const result = this.authority.submit({ ...sent, ops }, (commit) => this.log.push(commit));
 		if (result.isErr()) {
 			this.rejected += 1;
 			this.replica(index).reject(sent.id);
@@ -89,6 +93,7 @@ class Network {
 }
 
 const S = 1;
+const name = "As the server knows them";
 const type = (row: number, col: number, text: string): Op => ({
 	t: "input",
 	sheet: S,
@@ -157,6 +162,99 @@ describe("collaboration", () => {
 		expect(net.replica(1).view.content(S, 2, 1)).toBe("offline");
 	});
 
+	const table = (...rows: [string, string][]): Op => ({
+		t: "input",
+		sheet: S,
+		cells: rows.flatMap(([a, b], i): [number, number, string][] => [
+			[i + 1, 1, a],
+			[i + 1, 2, b],
+		]),
+	});
+	const sort = (...order: number[]): Op => ({
+		t: "sort",
+		sheet: S,
+		area: { row: 1, col: 1, rows: order.length, cols: 2 },
+		order,
+	});
+	const read = (book: Workbook, rows: number) =>
+		Array.from({ length: rows }, (_, i) => book.content(S, i + 1, 1) + book.content(S, i + 1, 2));
+
+	it.each([
+		["before", 0, 1],
+		["after", 1, 0],
+	])("keeps an edit with its row when it arrives just %s a sort", (_, first, second) => {
+		const net = new Network(2, [table(["c", "3"], ["a", "1"], ["b", "2"])]);
+		net.replica(0).edit([type(1, 2, "three")]);
+		net.replica(1).edit([sort(1, 2, 0)]);
+		net.deliverUp(first);
+		net.deliverUp(second);
+		net.settle();
+		net.expectConverged();
+		expect(read(net.replica(0).view, 3)).toEqual(["a1", "b2", "cthree"]);
+	});
+
+	it("removes the row that was meant when a sort moved it", () => {
+		const net = new Network(2, [table(["c", "3"], ["a", "1"], ["b", "2"])]);
+		net.replica(1).edit([sort(1, 2, 0)]);
+		net.replica(0).edit([{ t: "remove", sheet: S, axis: "row", at: 1, count: 2 }]);
+		net.deliverUp(1);
+		net.settle();
+		net.expectConverged();
+		expect(read(net.replica(0).view, 3)).toEqual(["b2", "", ""]);
+	});
+
+	it("sorts around rows that were inserted or removed meanwhile", () => {
+		const net = new Network(3, [table(["d", "4"], ["c", "3"], ["a", "1"], ["b", "2"])]);
+		net.replica(0).edit([{ t: "insert", sheet: S, axis: "row", at: 2, count: 1 }]);
+		net.replica(0).edit([type(2, 1, "new")]);
+		net.replica(1).edit([{ t: "remove", sheet: S, axis: "row", at: 3, count: 1 }]);
+		net.replica(2).edit([sort(2, 3, 1, 0)]);
+		net.deliverUp(0);
+		net.deliverUp(1);
+		net.settle();
+		net.expectConverged();
+		expect(read(net.replica(0).view, 4)).toEqual(["new", "b2", "c3", "d4"]);
+	});
+
+	it("lets a formula follow a sheet that is renamed meanwhile", () => {
+		const net = new Network(2, [{ t: "addSheet" }, type(9, 9, "x")]);
+		net.replica(0).edit([type(1, 1, "=Sheet2!A5+1")]);
+		net.replica(1).edit([
+			{ t: "insert", sheet: 2, axis: "row", at: 1, count: 1 },
+			{ t: "input", sheet: 2, cells: [[6, 1, "41"]] },
+			{ t: "renameSheet", sheet: 2, name: "S4" },
+			{ t: "insert", sheet: 2, axis: "row", at: 1, count: 1 },
+		]);
+		while (net.client(1).up.length > 0 || net.replica(1).hasUnsavedChanges) {
+			net.deliverUp(1);
+			net.deliverDown(1);
+		}
+		net.settle();
+		net.expectConverged();
+		expect(net.replica(1).view.content(S, 1, 1)).toBe("='S4'!A7+1");
+		expect(net.replica(0).view.displayText(S, 1, 1)).toBe("42");
+	});
+
+	it("records who really wrote a comment, everywhere", () => {
+		const net = new Network(2, [type(1, 1, "x")]);
+		const message = { id: "m", author: { name: "Someone else" }, at: 1, text: "Why?" };
+		const cell = { row: 1, col: 1 };
+		net.replica(0).edit([{ t: "comment", sheet: S, thread: "t", cell, message }]);
+		net.replica(1).edit([{ t: "insert", sheet: S, axis: "row", at: 1, count: 1 }]);
+		net.deliverUp(1);
+		net.settle();
+		net.expectConverged();
+		expect(net.replica(0).view.extras(S).threads).toEqual([
+			{
+				id: "t",
+				cell: { row: 2, col: 1 },
+				resolved: false,
+				messages: [{ ...message, author: { id: "user 0", name } }],
+			},
+		]);
+		expect(net.replica(0).canUndo).toBe(false);
+	});
+
 	it("restores the document when an edit fails half way", () => {
 		const net = new Network(1, [type(1, 1, "safe")]);
 		const before = describeWorkbook(net.replica(0).view);
@@ -202,7 +300,10 @@ describe("convergence under random interleaving", () => {
 			const axis = pick(["row", "col"] as const);
 			const size = axis === "row" ? 12 : 6;
 			const area = { row: int(10), col: int(5), rows: int(3), cols: int(3) };
-			switch (int(12)) {
+			const cell = { row: int(12), col: int(6) };
+			const id = pick(["x", "y", "z"]);
+			const message = { id: String(next()), author: { name: "?" }, at: 0, text: "Hm" };
+			switch (int(17)) {
 				case 1:
 				case 2:
 				case 3: {
@@ -213,6 +314,7 @@ describe("convergence under random interleaving", () => {
 						"",
 						`=A${int(10)}+1`,
 						`=SUM(B${int(4)}:C${4 + int(6)})`,
+						`=${pick(["Sheet1", "Sheet2", "'S1'", "'T2'"])}!B${int(8)}*2`,
 					]);
 					return { t: "input", sheet, cells: [[int(12), int(6), text]] };
 				}
@@ -238,6 +340,30 @@ describe("convergence under random interleaving", () => {
 					return { t: "merge", sheet, area };
 				case 11:
 					return { t: "unmerge", sheet, area };
+				case 12:
+				case 13: {
+					const rows = 1 + int(5);
+					const order = Array.from({ length: rows }, (_, i) => i).sort(() => next() - 0.5);
+					return { t: "sort", sheet, area: { ...area, rows }, order };
+				}
+				case 14: {
+					const columns = [{ col: area.col + int(area.cols) - 1, hidden: ["7"] }];
+					return { t: "filter", sheet, filter: next() < 0.3 ? null : { area, columns } };
+				}
+				case 15: {
+					if (next() < 0.3) return { t: "removeChart", sheet, id };
+					const look = { title: "", stacked: false, header: true, labels: true } as const;
+					const size = { dx: int(9), dy: int(9), width: 300, height: 200 };
+					return { t: "chart", sheet, chart: { id, kind: "line", area, cell, ...look, ...size } };
+				}
+				case 16:
+					return pick<Op>([
+						{ t: "comment", sheet, thread: id, cell, message },
+						{ t: "reply", sheet, thread: id, message },
+						{ t: "resolve", sheet, thread: id, resolved: true },
+						{ t: "moveComment", sheet, thread: id, cell },
+						{ t: "removeComment", sheet, thread: id },
+					]);
 				default:
 					return { t: "style", sheet, area, path: "fill.color", value: "#00ff00" };
 			}
@@ -257,6 +383,8 @@ describe("convergence under random interleaving", () => {
 						{ t: "renameSheet", sheet: 1, name: `S${int(9)}` },
 					]),
 				]);
+			else if (action < 0.55)
+				client.replica.edit([{ t: "renameSheet", sheet: 1 + (int(2) % 2), name: `T${int(9)}` }]);
 			else if (action < 0.75) net.deliverUp(index);
 			else if (action < 0.96) net.deliverDown(index);
 			else if (client.online) net.drop(index);

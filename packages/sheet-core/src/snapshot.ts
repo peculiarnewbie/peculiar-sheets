@@ -7,12 +7,8 @@ export interface StoredSnapshot extends WorkbookSnapshot {
 // Layout: header length (u32, little endian), JSON header, engine bytes.
 
 /** The form snapshots take in storage and on their way to the browser. */
-export function encodeSnapshot({
-	bytes,
-	extents,
-	revision,
-}: StoredSnapshot): Uint8Array<ArrayBuffer> {
-	const header = new TextEncoder().encode(JSON.stringify({ revision, extents }));
+export function encodeSnapshot({ bytes, ...held }: StoredSnapshot): Uint8Array<ArrayBuffer> {
+	const header = new TextEncoder().encode(JSON.stringify(held));
 	const result = new Uint8Array(4 + header.length + bytes.length);
 	new DataView(result.buffer).setUint32(0, header.length, true);
 	result.set(header, 4);

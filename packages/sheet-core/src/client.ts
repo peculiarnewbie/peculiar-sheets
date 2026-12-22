@@ -2,7 +2,14 @@ import { Result, type Result as ResultType } from "better-result";
 import type { Commit, Submission } from "./authority";
 import { EngineRejectedError, errorMessage } from "./errors";
 import type { Op } from "./ops";
-import { commutes, rebase } from "./transform";
+import {
+	commutes,
+	namesAfter,
+	namesBefore,
+	rebase,
+	recordNames,
+	type SheetNames,
+} from "./transform";
 import { Workbook, type WorkbookSnapshot } from "./workbook";
 
 const MAX_UNDO = 200;
@@ -104,8 +111,9 @@ export class Replica {
 		});
 	}
 
-	#applyLocal(ops: readonly Op[]): ResultType<Op[], EngineRejectedError> {
-		if (ops.length === 0) return Result.ok([]);
+	#applyLocal(written: readonly Op[]): ResultType<Op[], EngineRejectedError> {
+		if (written.length === 0) return Result.ok([]);
+		const ops = recordNames(written, this.#view.sheetName);
 		const applied = Result.try({
 			try: () => this.#view.applyInvertible(ops),
 			catch: (cause) => new EngineRejectedError({ message: errorMessage(cause), cause }),
@@ -139,19 +147,21 @@ export class Replica {
 
 		if (commit.id === this.#inflight?.id) {
 			this.#inflight = undefined;
+			this.#view.confirm(commit.ops);
 			this.#flush();
 			this.#options.changed([], "local");
 			return;
 		}
 
 		const names = this.#view.sheetName;
-		const pending = [...(this.#inflight?.ops ?? []), ...this.#buffer];
-		const [inflight, overInflight] = rebase(this.#inflight?.ops ?? [], commit.ops, names);
-		const [buffer, incoming] = rebase(this.#buffer, overInflight, names);
+		const sent = this.#inflight?.ops ?? [];
+		const pending = [...sent, ...this.#buffer];
+		const [inflight, overInflight] = rebase(sent, commit.ops, namesBefore(names, pending));
+		const [buffer, incoming] = rebase(this.#buffer, overInflight, namesBefore(names, this.#buffer));
 		if (this.#inflight) this.#inflight = { ...this.#inflight, ops: inflight };
 		this.#buffer = buffer;
-		this.#undo = this.#rebaseStack(this.#undo, incoming);
-		this.#redo = this.#rebaseStack(this.#redo, incoming);
+		this.#undo = this.#rebaseStack(this.#undo, incoming, names);
+		this.#redo = this.#rebaseStack(this.#redo, incoming, names);
 
 		if (pending.length === 0 || commutes(pending, commit.ops)) {
 			this.#view.apply(commit.ops);
@@ -159,14 +169,16 @@ export class Replica {
 		} else this.#rebuild(incoming);
 	}
 
-	#rebaseStack(stack: Op[][], incoming: readonly Op[]): Op[][] {
+	#rebaseStack(stack: Op[][], incoming: readonly Op[], names: SheetNames): Op[][] {
 		// The top entry runs on the current document; each one below runs after it.
 		let over = [...incoming];
+		let current = names;
 		return stack
 			.toReversed()
 			.map((entry) => {
-				const [rebased, next] = rebase(entry, over, this.#view.sheetName);
+				const [rebased, next] = rebase(entry, over, current);
 				over = next;
+				current = entry.reduce(namesAfter, current);
 				return rebased;
 			})
 			.toReversed();

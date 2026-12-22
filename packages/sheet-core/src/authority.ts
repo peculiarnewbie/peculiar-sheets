@@ -1,7 +1,7 @@
 import { Result, type Result as ResultType } from "better-result";
 import { EngineRejectedError, errorMessage, UnknownRevisionError } from "./errors";
 import type { Op } from "./ops";
-import { rebase } from "./transform";
+import { namesBefore, rebase, recordNames } from "./transform";
 import { Workbook, type WorkbookSnapshot } from "./workbook";
 
 export interface Submission {
@@ -77,11 +77,10 @@ export class Authority {
 				}),
 			);
 		}
-		const [ops] = rebase(
-			submission.ops,
-			since.flatMap((commit) => commit.ops),
-			this.#workbook.sheetName,
-		);
+		const missed = since.flatMap((commit) => commit.ops);
+		const { sheetName } = this.#workbook;
+		const [rebased] = rebase(submission.ops, missed, namesBefore(sheetName, missed));
+		const ops = recordNames(rebased, sheetName);
 		const commit: Commit = { revision: this.#revision + 1, id: submission.id, ops };
 		return Result.try({
 			try: () => {

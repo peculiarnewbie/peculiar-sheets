@@ -26,6 +26,19 @@ export function describeWorkbook(book: Workbook): string[] {
 			facts.push(`${name} col ${col}: ${Math.round(book.size(id, "col", col))}`);
 		}
 		facts.push(`${name} ${JSON.stringify([id, book.frozen(id), book.merges(id)])}`);
+		const { filter, charts, threads } = book.extras(id);
+		for (const extra of [filter, ...charts, ...threads]) {
+			if (extra) facts.push(`${name} ${describe(extra)}`);
+		}
 	}
 	return facts;
+}
+
+/** JSON that does not depend on the order in which fields were set. */
+function describe(value: object): string {
+	return JSON.stringify(value, (_, held: unknown) =>
+		typeof held === "object" && held !== null && !Array.isArray(held)
+			? Object.fromEntries(Object.entries(held).sort(([a], [b]) => a.localeCompare(b)))
+			: held,
+	);
 }
