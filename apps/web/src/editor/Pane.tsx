@@ -123,6 +123,21 @@ export function Pane(props: PaneProps) {
 			to: Math.min(area.col + area.cols - 1, colRange().to),
 		});
 	});
+	const comments = createMemo(() => {
+		const { from, to } = rowRange();
+		const cells = c.threads().flatMap(({ cell, resolved }) => {
+			const isShown =
+				cell &&
+				!resolved &&
+				cell.row >= from &&
+				cell.row <= to &&
+				cell.col >= colRange().from &&
+				cell.col <= colRange().to &&
+				!c.rows().isHidden(cell.row);
+			return isShown ? [cell] : [];
+		});
+		return cells;
+	});
 	const isRange = () => c.area().rows !== active().rows || c.area().cols !== active().cols;
 	const cursors = createMemo(() =>
 		session
@@ -166,6 +181,14 @@ export function Pane(props: PaneProps) {
 				</For>
 				<For each={found()}>
 					{(match) => <div class="found" style={at({ ...match, rows: 1, cols: 1 })} />}
+				</For>
+				<For each={comments()}>
+					{(cell) => (
+						<div
+							class="comment-mark"
+							style={`left:${c.cols().end(cell.col) - 9}px;top:${c.rows().start(cell.row)}px`}
+						/>
+					)}
 				</For>
 				<For each={headings()}>
 					{(col) => {

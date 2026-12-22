@@ -18,6 +18,8 @@ const PATHS = {
 	find: "M7 12A5 5 0 1 0 7 2a5 5 0 0 0 0 10M10.7 10.7 14 14",
 	chart: "M2 14h12M4 14V8M8 14V3M12 14V6",
 	comment: "M2 3h12v8H8l-3 3v-3H2zM5 6h6M5 8.5h4",
+	addComment: "M2 3h12v8H8l-3 3v-3H2zM8 4.8v4.4M5.8 7h4.4",
+	trash: "M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.7 9h6.6l.7-9M6.7 7v4M9.3 7v4",
 	history: "M2.5 8A5.5 5.5 0 1 0 4 4.2M2 2v3h3M8 5v3.5l2.3 1.3",
 	home: "m2 7 6-5 6 5v7h-4v-4H6v4H2z",
 	share:

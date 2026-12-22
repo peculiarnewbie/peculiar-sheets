@@ -69,7 +69,8 @@ export function gridKey(c: Controller, event: KeyboardEvent, pageRows: number): 
 		extend ? c.select(anchor, { row, col }) : c.select({ row, col });
 	const from = extend ? focus : anchor;
 	const run = (): boolean => {
-		if (arrow) c.move(arrow[0], arrow[1], { extend, jump });
+		if ((event.ctrlKey || event.metaKey) && event.altKey && event.code === "KeyM") c.startComment();
+		else if (arrow) c.move(arrow[0], arrow[1], { extend, jump });
 		else if (jump) return command(c, event);
 		else if (event.key === "Tab") c.advance(0, extend ? -1 : 1);
 		else if (event.key === "Enter" || event.key === "F2") c.startEditing();

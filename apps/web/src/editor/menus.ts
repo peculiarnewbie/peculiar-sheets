@@ -29,6 +29,7 @@ export function gridMenu(c: Controller, part: "cells" | "row" | "col" | "corner"
 		);
 	}
 	items.push({ label: "Clear contents", separated: true, run: () => c.clear() });
+	if (part === "cells") items.push({ label: "Comment", run: c.startComment });
 	if (part !== "row" && !wholeRows) {
 		items.push(
 			{ label: "Sort A → Z", run: () => c.quickSort(false) },

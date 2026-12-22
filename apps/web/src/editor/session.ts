@@ -6,6 +6,7 @@ import {
 	decodeSnapshot,
 	HEARTBEAT,
 	initEngine,
+	type Message,
 	type Op,
 	type Peer,
 	Replica,
@@ -15,7 +16,7 @@ import {
 	type Workbook,
 } from "@peculiarnewbie/sheet-core";
 import { type Accessor, createSignal, onCleanup } from "solid-js";
-import { call } from "../api";
+import { call, type User } from "../api";
 import { createState } from "../state";
 
 const CURSOR_INTERVAL = 100;
@@ -24,6 +25,8 @@ const HEARTBEAT_INTERVAL = 10_000;
 export type Status = "loading" | "online" | "offline" | "denied" | "failed";
 
 export interface Session {
+	/** Who comments from here are by. */
+	author: Message["author"];
 	status: Accessor<Status>;
 	title: Accessor<string>;
 	role: Accessor<Role>;
@@ -52,7 +55,7 @@ export interface Session {
 }
 
 /** Connects to a document and keeps it in sync until the owning component is disposed. */
-export function createSession(id: string): Session {
+export function createSession(id: string, user: User | null): Session {
 	const [status, setStatus] = createSignal<Status>("loading");
 	const [title, setTitle] = createSignal("");
 	const [role, setRole] = createSignal<Role>("viewer");
@@ -268,6 +271,7 @@ export function createSession(id: string): Session {
 	}
 
 	return {
+		author: user ? { id: user.id, name: user.name } : { name: "Guest" },
 		status,
 		title,
 		role,

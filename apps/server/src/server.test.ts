@@ -1,120 +1,10 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import {
-	CLOSE,
-	decodeSnapshot,
-	type Op,
-	Replica,
-	type ServerMessage,
-	Workbook,
-} from "@peculiarnewbie/sheet-core";
-import { initTestEngine } from "../../../packages/sheet-core/src/testing";
-import { SETUP_CODE, startTestServer, type TestServer } from "./testing";
+import { describe, expect, it } from "bun:test";
+import { CLOSE, Workbook } from "@peculiarnewbie/sheet-core";
+import { admin, open, Person, SETUP_CODE, setup, type, until } from "./testing";
 
 // Talks to the Worker over HTTP and WebSockets like a browser would.
 
-let server: TestServer;
-
-class Person {
-	cookie = "";
-	constructor(readonly name = "guest") {}
-	get email(): string {
-		return `${this.name}@example.com`;
-	}
-	async call(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
-		const response = await fetch(server.origin + path, {
-			method,
-			headers: { cookie: this.cookie, ...headers },
-			...(body === undefined
-				? {}
-				: { body: body instanceof Uint8Array ? new Uint8Array(body) : JSON.stringify(body) }),
-		});
-		const cookie = response.headers.get("set-cookie");
-		if (cookie) this.cookie = cookie.split(";")[0] ?? "";
-		return response;
-	}
-	async json(method: string, path: string, body?: unknown): Promise<any> {
-		const response = await this.call(method, path, body);
-		if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
-		return response.json();
-	}
-	async create(title = "Untitled", contents?: Uint8Array): Promise<string> {
-		return (await this.json("POST", `/api/documents?title=${title}`, contents)).id;
-	}
-	static async join(name: string): Promise<Person> {
-		const person = new Person(name);
-		const { token } = await admin.json("POST", "/api/invites");
-		await person.json("POST", "/api/signup", { ...person.signUp, invite: token });
-		return person;
-	}
-	get signUp() {
-		return { email: this.email, name: this.name, password: "long enough pw" };
-	}
-}
-const admin = new Person("admin");
-
-beforeAll(async () => {
-	[server] = await Promise.all([startTestServer(), initTestEngine()]);
-}, 90_000);
-afterAll(() => server.dispose());
-
-const until = async (condition: () => boolean, label: string) => {
-	const deadline = Date.now() + 10_000;
-	while (!condition()) {
-		if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
-		await Bun.sleep(5);
-	}
-};
-
-async function open(person: Person, id: string, hello?: number) {
-	const response = await person.call("GET", `/api/documents/${id}/snapshot`);
-	if (!response.ok) throw new Error(`Snapshot: ${response.status}`);
-	const snapshot = decodeSnapshot(await response.arrayBuffer());
-	const socket = new WebSocket(`${server.origin.replace("http", "ws")}/api/documents/${id}/live`, {
-		headers: { cookie: person.cookie },
-	} as unknown as string[]);
-	const replica = new Replica(snapshot, snapshot.revision, {
-		send: (submission) => socket.send(JSON.stringify({ t: "submit", ...submission })),
-		changed: () => {},
-	});
-	const state = {
-		replica,
-		socket,
-		loadedAt: snapshot.revision,
-		role: "",
-		ready: false,
-		rejected: [] as string[],
-		peers: new Map<string, string>(),
-		closed: 0,
-	};
-	socket.onopen = () =>
-		socket.send(JSON.stringify({ t: "hello", since: hello ?? snapshot.revision }));
-	socket.onclose = (event) => {
-		state.closed = event.code || 1;
-	};
-	socket.onmessage = (event) => {
-		const message: ServerMessage = JSON.parse(String(event.data));
-		if (message.t === "welcome") {
-			state.role = message.role;
-			for (const peer of message.peers) state.peers.set(peer.id, peer.name);
-		} else if (message.t === "ready") {
-			replica.reconnected();
-			state.ready = true;
-		} else if (message.t === "commit") replica.receive(message.commit);
-		else if (message.t === "rejected") {
-			state.rejected.push(message.message);
-			replica.reject(message.id);
-		} else if (message.t === "peer") state.peers.set(message.peer.id, message.peer.name);
-		else if (message.t === "left") state.peers.delete(message.id);
-	};
-	await until(() => state.ready || state.closed > 0, "the document to open");
-	return state;
-}
-
-const type = (row: number, col: number, text: string): Op => ({
-	t: "input",
-	sheet: 1,
-	cells: [[row, col, text]],
-});
+setup();
 
 describe("accounts", () => {
 	it("gives the first account only to whoever knows the setup code", async () => {
@@ -272,6 +162,43 @@ describe("documents", () => {
 		expect(b.replica.view.content(1, 1, 1)).toBe("fine");
 	});
 
+	it("signs comments, and lets only their author or the owner delete them", async () => {
+		const ada = await Person.join("ada-comments");
+		const bob = await Person.join("bob-comments");
+		const id = await ada.create();
+		await ada.json("PATCH", `/api/documents/${id}`, { linkAccess: "editor" });
+		const [a, b, guest] = await Promise.all([ada, bob, new Person()].map((who) => open(who, id)));
+		if (!a || !b || !guest) throw new Error("Not connected");
+		const write = (from: typeof a, thread: string): void => {
+			const message = { id: thread, author: { id: "x", name: "Forged" }, at: 1, text: "Hello" };
+			from.replica.edit([{ t: "comment", sheet: 1, thread, cell: { row: 1, col: 1 }, message }]);
+		};
+		write(a, "from ada");
+		write(b, "from bob");
+		write(guest, "from guest");
+		const threads = () => a.replica.view.extras(1).threads;
+		await until(() => threads().length === 3, "the comments");
+		const authors = Object.fromEntries(
+			threads().map((thread) => [thread.id, thread.messages[0]?.author.name]),
+		);
+		expect(authors).toEqual({
+			"from ada": "ada-comments",
+			"from bob": "bob-comments",
+			"from guest": "Guest",
+		});
+		await until(() => !b.replica.hasUnsavedChanges, "Bob's comment");
+		expect(b.replica.view.extras(1).threads).toContainEqual(
+			threads().find((thread) => thread.id === "from bob") as never,
+		);
+
+		b.replica.edit([{ t: "removeComment", sheet: 1, thread: "from ada" }]);
+		guest.replica.edit([{ t: "removeComment", sheet: 1, thread: "from guest" }]);
+		await until(() => b.rejected.length + guest.rejected.length === 2, "the refusals");
+		b.replica.edit([{ t: "removeComment", sheet: 1, thread: "from bob" }]);
+		a.replica.edit([{ t: "removeComment", sheet: 1, thread: "from guest" }]);
+		await until(() => b.replica.view.extras(1).threads.length === 1, "the deletions");
+	});
+
 	it("asks a copy from the future to load again", async () => {
 		const state = await open(admin, await admin.create(), 7);
 		expect(state.closed).toBe(CLOSE.reload);
@@ -306,28 +233,4 @@ describe("documents", () => {
 		const b = await open(admin, id);
 		expect(b.replica.view.content(1, 200, 1)).toBe(`${text}199`);
 	});
-
-	it("keeps everything across a restart, and moves commits into R2", async () => {
-		const id = await admin.create();
-		const a = await open(admin, id);
-		a.replica.edit([type(1, 1, "kept"), type(2, 1, '=A1&"!"')]);
-		await until(() => a.replica.revision === 1, "the edit");
-		await server.restart();
-		const b = await open(admin, id);
-		expect(b.replica.view.displayText(1, 2, 1)).toBe("kept!");
-		expect(b.loadedAt).toBe(0);
-
-		// A checkpoint follows within 30 seconds. By then the Room has also been idle
-		// long enough to hibernate, so this edit wakes it up with the socket still open.
-		await Bun.sleep(33_000);
-		b.replica.edit([type(3, 1, "awake")]);
-		await until(() => b.replica.revision === 2, "an edit after hibernation");
-		const c = await open(admin, id);
-		expect(c.loadedAt).toBe(1);
-		expect([1, 2, 3].map((row) => c.replica.view.displayText(1, row, 1))).toEqual([
-			"kept",
-			"kept!",
-			"awake",
-		]);
-	}, 90_000);
 });

@@ -7,7 +7,9 @@ import {
 	type CellRef,
 	cellName,
 	columnName,
+	createId,
 	fillLine,
+	type Message,
 	namesBefore,
 	type Op,
 	overlaps,
@@ -15,6 +17,7 @@ import {
 	type SheetId,
 	type SheetInfo,
 	type StylePath,
+	type Thread,
 	sheetPrefix,
 	sortedOrder,
 } from "@peculiarnewbie/sheet-core";
@@ -70,6 +73,10 @@ export function createController(session: Session) {
 	const [editing, setEditing] = createState<Editing | undefined>(undefined);
 	const [copied, setCopied] = createState<CopiedCells | undefined>(undefined);
 	const [grown, setGrown] = createState({ rows: 0, cols: 0 });
+	/** The cell a new comment is being written for. */
+	const [composing, setComposing] = createState<{ sheet: SheetId; cell: CellRef } | undefined>(
+		undefined,
+	);
 	/** Cells to highlight as search results. */
 	const [found, setFound] = createState<readonly Match[]>([]);
 	/** Bumped when the active cell should be scrolled into view. */
@@ -442,6 +449,8 @@ export function createController(session: Session) {
 			const moved = follow({ t: "unmerge", sheet: id, area: { ...cell, rows: 1, cols: 1 } });
 			return moved?.t === "unmerge" ? { row: moved.area.row, col: moved.area.col } : cell;
 		};
+		const target = composing();
+		if (target?.sheet === id) setComposing({ sheet: id, cell: place(target.cell) });
 		const { anchor, focus } = selection();
 		const next = { anchor: place(anchor), focus: place(focus) };
 		if (JSON.stringify(next) !== JSON.stringify({ anchor, focus })) setSelection(next);
@@ -692,6 +701,51 @@ export function createController(session: Session) {
 		if (area) sort({ area, header: true }, [{ col, descending }]);
 	}
 
+	// ── Comments ───────────────────────────────────────────────────────────
+
+	const threads = createMemo(() => {
+		session.version();
+		return session.book().extras(currentSheet(session.book().sheets())).threads;
+	});
+	const openThreadsAt = ({ row, col }: CellRef) =>
+		threads().filter(({ cell, resolved }) => !resolved && cell?.row === row && cell.col === col);
+	const signed = (text: string): Message => ({
+		id: createId(),
+		author: session.author,
+		at: Date.now(),
+		text,
+	});
+	function startComment(): void {
+		if (session.role() === "viewer") {
+			session.setNotice("You can view this spreadsheet but not comment on it.");
+			return;
+		}
+		commit();
+		const { anchor } = selection();
+		select(anchor);
+		setComposing({ sheet: sheetNow(), cell: anchor });
+	}
+	function comment(text: string): void {
+		const target = composing();
+		if (!target || text.trim() === "") return;
+		const { sheet: id, cell } = target;
+		const message = signed(text.trim());
+		if (session.edit([{ t: "comment", sheet: id, thread: createId(), cell, message }])) {
+			setComposing(undefined);
+		}
+	}
+	const reply = (id: SheetId, thread: string, text: string): boolean =>
+		text.trim() !== "" &&
+		session.edit([{ t: "reply", sheet: id, thread, message: signed(text.trim()) }]);
+	const resolve = (id: SheetId, thread: string, resolved: boolean): boolean =>
+		session.edit([{ t: "resolve", sheet: id, thread, resolved }]);
+	const removeThread = (id: SheetId, thread: string): boolean =>
+		session.edit([{ t: "removeComment", sheet: id, thread }]);
+	/** The server decides; this only keeps a button away that would not work. */
+	const mayRemove = ({ messages }: Thread): boolean =>
+		session.role() === "owner" ||
+		(session.author.id !== undefined && messages[0]?.author.id === session.author.id);
+
 	const selectionIsMerged = createMemo(() =>
 		merges().some((merge) => contains(area(), { row: merge.row, col: merge.col })),
 	);
@@ -745,6 +799,16 @@ export function createController(session: Session) {
 		toggleFilter,
 		filterColumn,
 		sortFiltered,
+		threads,
+		openThreadsAt,
+		composing,
+		startComment,
+		stopComment: () => setComposing(undefined),
+		comment,
+		reply,
+		resolve,
+		removeThread,
+		mayRemove,
 		columnTexts: (col: number) => columnTexts(session.book(), sheetNow(), col),
 		addressLabel,
 		activeContent,

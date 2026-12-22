@@ -6,6 +6,7 @@ import { convert, download } from "../files/convert";
 import { MenuButton } from "../Menu";
 import { followLink } from "../navigation";
 import { CellInput } from "./CellInput";
+import { CommentsPanel } from "./Comments";
 import { type Controller, createController } from "./controller";
 import { FindPanel } from "./FindPanel";
 import { Grid } from "./Grid";
@@ -18,7 +19,7 @@ import { SheetTabs, Toolbar } from "./Toolbar";
 const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 export function Editor(props: { id: string; me: Me }) {
-	const session = createSession(props.id);
+	const session = createSession(props.id, props.me.user);
 	createEffect(session.title, (title) => {
 		document.title = title || "Peculiar Sheets";
 	});
@@ -57,6 +58,9 @@ function Workspace(props: { id: string; me: Me; session: Session }) {
 	const [sharing, setSharing] = createSignal(false);
 	const [sorting, setSorting] = createSignal(false);
 	const [finding, setFinding] = createSignal<{ replace: boolean } | undefined>(undefined);
+	const [panel, setPanel] = createSignal<"comments" | undefined>(undefined);
+	const togglePanel = (name: "comments") =>
+		setPanel((current) => (current === name ? undefined : name));
 	const openFind = (replace: boolean) => {
 		c.commit();
 		setFinding({ replace: replace || (finding()?.replace ?? false) });
@@ -151,6 +155,16 @@ function Workspace(props: { id: string; me: Me; session: Session }) {
 				>
 					<Icon name="find" />
 				</button>
+				<button
+					class={{ tool: true, pressed: panel() === "comments" }}
+					type="button"
+					title="All comments"
+					aria-label="All comments"
+					aria-pressed={panel() === "comments" ? "true" : "false"}
+					onClick={() => togglePanel("comments")}
+				>
+					<Icon name="comment" />
+				</button>
 				<MenuButton
 					label="Download"
 					class="button"
@@ -187,6 +201,9 @@ function Workspace(props: { id: string; me: Me; session: Session }) {
 							}}
 						/>
 					)}
+				</Show>
+				<Show when={panel() === "comments"}>
+					<CommentsPanel controller={c} close={() => setPanel(undefined)} />
 				</Show>
 			</div>
 			<SheetTabs controller={c} />

@@ -2,6 +2,7 @@ import { type Area, type Axis, type CellRef, columnName } from "@peculiarnewbie/
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { MenuList } from "../Menu";
 import { CellInput } from "./CellInput";
+import { CommentCard } from "./Comments";
 import type { Controller } from "./controller";
 import { FilterMenu } from "./FilterMenu";
 import { areaRect, contains } from "./geometry";
@@ -11,6 +12,7 @@ import { memoTrack, Pane, type Track } from "./Pane";
 const HEADER_WIDTH = 48;
 const HEADER_HEIGHT = 24;
 const OVERSCAN = 4;
+const CARD_WIDTH = 290;
 const MIN_SIZE: Record<Axis, number> = { row: 10, col: 20 };
 
 type Hit = { part: "cells" | "row" | "col" | "corner"; cell: CellRef };
@@ -325,6 +327,26 @@ export function Grid(props: { controller: Controller }) {
 		return `left:${left - 1}px;top:${top - 1}px;min-width:${rect.width + 1}px;min-height:${rect.height + 1}px;max-width:${Math.max(rect.width + 1, view().width - left)}px;font-size:${size}px`;
 	});
 
+	// ── Comments ───────────────────────────────────────────────────────────
+
+	/** The comments to show next to their cell: those being written, or on the active cell. */
+	const commented = createMemo(() => {
+		const composing = c.composing();
+		if (composing?.sheet === c.sheet()) return composing.cell;
+		const { anchor, focus } = c.selection();
+		const isSingle = anchor.row === focus.row && anchor.col === focus.col;
+		return isSingle && !c.editing() && c.openThreadsAt(anchor).length > 0 ? anchor : undefined;
+	});
+	const cardStyle = (cell: CellRef) => {
+		const rect = areaRect({ ...cell, rows: 1, cols: 1 }, c.rows(), c.cols());
+		const left = rect.left + HEADER_WIDTH - (cell.col <= c.frozen().cols ? 0 : scroll().left);
+		const top = rect.top + HEADER_HEIGHT - (cell.row <= c.frozen().rows ? 0 : scroll().top);
+		const right = left + rect.width + 6;
+		const x = right + CARD_WIDTH < view().width ? right : left - CARD_WIDTH - 6;
+		const y = Math.min(top, view().height - 180);
+		return `left:${Math.max(4, x)}px;top:${Math.max(4, y)}px;width:${CARD_WIDTH}px;max-height:${view().height - Math.max(4, y) - 8}px`;
+	};
+
 	return (
 		<div class="grid" role="region" aria-label="Spreadsheet" ref={scroller} onScroll={onScroll}>
 			<div
@@ -398,6 +420,9 @@ export function Grid(props: { controller: Controller }) {
 						style={editorStyle()}
 						pageRows={Math.max(1, Math.floor(view().height / 21) - 2)}
 					/>
+					<Show when={commented()}>
+						{(cell) => <CommentCard controller={c} cell={cell()} style={cardStyle(cell())} />}
+					</Show>
 				</div>
 			</div>
 			<Show when={menu()}>

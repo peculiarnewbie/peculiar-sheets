@@ -17,7 +17,7 @@ const MAX_UNDO = 200;
 const MAX_LAG = 500;
 
 /** `crypto.randomUUID` is missing on plain-HTTP origins, a normal way to self-host. */
-function createId(): string {
+export function createId(): string {
 	const bytes = crypto.getRandomValues(new Uint8Array(16));
 	return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }

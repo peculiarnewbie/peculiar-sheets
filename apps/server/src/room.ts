@@ -16,6 +16,7 @@ import {
 	type Submission,
 	Workbook,
 } from "@peculiarnewbie/sheet-core";
+import { signComments } from "./comments";
 import { loadEngine } from "./engine";
 import { migrate } from "./migrate";
 import type { User } from "./store";
@@ -391,7 +392,7 @@ export class Room extends DurableObject<Env> {
 
 	async #submit(
 		socket: WebSocket,
-		{ role, userId }: Connection,
+		{ role, userId, peer }: Connection,
 		message: Record<keyof Submission, unknown>,
 	): Promise<void> {
 		const { id, base } = message;
@@ -406,9 +407,12 @@ export class Room extends DurableObject<Env> {
 		const authority = await this.#open();
 		// A resend after a dropped connection; the sender already caught up on it.
 		if (this.#hasCommit(id)) return;
-		const result = parseOps(message.ops).andThen((ops) =>
-			authority.submit({ id, base, ops }, (commit) => this.#append(commit, userId)),
-		);
+		const author = { ...(userId ? { id: userId } : {}), name: peer.name };
+		const result = parseOps(message.ops)
+			.andThen((ops) => signComments(ops, author, role === "owner", authority.workbook))
+			.andThen((ops) =>
+				authority.submit({ id, base, ops }, (commit) => this.#append(commit, userId)),
+			);
 		if (result.isErr()) {
 			console.warn(`Refused an edit: ${result.error.message}`);
 			send(socket, { t: "rejected", id, message: result.error.message });

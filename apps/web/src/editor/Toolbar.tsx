@@ -203,6 +203,15 @@ export function Toolbar(props: { controller: Controller; onCustomSort: () => voi
 			>
 				<Icon name="filter" />
 			</MenuButton>
+			<button
+				type="button"
+				class="tool"
+				title="Comment (Ctrl+Alt+M)"
+				aria-label="Comment"
+				onClick={() => c.startComment()}
+			>
+				<Icon name="addComment" />
+			</button>
 		</div>
 	);
 }
