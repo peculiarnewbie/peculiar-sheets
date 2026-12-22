@@ -2,10 +2,6 @@ import type { CellRange, CellValue, VisualCellAddress } from "../types";
 import { toNumber } from "../core/brands";
 import { normalizeRange } from "../core/selection";
 
-const A1_REFERENCE_PATTERN = /(?<![A-Za-z0-9_!])(\$?[A-Z]{1,3}\$?\d+)(?::(\$?[A-Z]{1,3}\$?\d+))?/g;
-const A1_ROW_OP_REFERENCE_PATTERN =
-	/(?<![A-Za-z0-9_!])(\$?[A-Z]{1,3}\$?\d+)(?::(\$?[A-Z]{1,3}\$?\d+))?/gi;
-
 export function columnIndexToLetters(col: number): string {
 	let index = col;
 	let letters = "";
@@ -48,18 +44,20 @@ export function isFormulaValue(value: CellValue): boolean {
 	return typeof value === "string" && isFormulaText(value);
 }
 
+/**
+ * Move a formula's relative references, as filling and copying do. A reference
+ * that would leave the sheet becomes `#REF!`.
+ */
 export function shiftFormulaByDelta(formula: string, rowDelta: number, colDelta: number): string {
-	if (!isFormulaText(formula)) return formula;
-
-	return formula.replace(A1_REFERENCE_PATTERN, (match, startRef: string, endRef?: string) => {
-		const shiftedStart = shiftA1Reference(startRef, rowDelta, colDelta);
-		if (!shiftedStart) return match;
-		if (!endRef) return shiftedStart;
-
-		const shiftedEnd = shiftA1Reference(endRef, rowDelta, colDelta);
-		if (!shiftedEnd) return match;
-
-		return `${shiftedStart}:${shiftedEnd}`;
+	if (rowDelta === 0 && colDelta === 0) return formula;
+	return rewriteReferences(formula, ({ corners }) => {
+		const shifted = corners.map((corner) => ({
+			...corner,
+			row: corner.row === null || corner.rowAbsolute ? corner.row : corner.row + rowDelta,
+			col: corner.col === null || corner.colAbsolute ? corner.col : corner.col + colDelta,
+		}));
+		const inSheet = shifted.every(({ row, col }) => (row ?? 0) >= 0 && (col ?? 0) >= 0);
+		return inSheet ? shifted : null;
 	});
 }
 
@@ -86,172 +84,163 @@ export function canInsertReferenceAtCaret(
 	return "=+-*/^(,:&<>".includes(previous);
 }
 
-interface ParsedA1Reference {
+/** One side of a reference. `A:A` has no row and `5:5` has no column. */
+interface ReferenceCorner {
+	col: number | null;
+	row: number | null;
 	colAbsolute: boolean;
-	colIndex: number;
 	rowAbsolute: boolean;
-	rowIndex: number;
 }
 
-interface StructuralRowRefResult {
-	status: "valid" | "deleted";
-	value: string;
+interface FormulaReference {
+	/** Sheet name as written, without quotes, or null when there is none. */
+	sheet: string | null;
+	/** One corner for a cell, two for a range. */
+	corners: ReferenceCorner[];
 }
 
-function shiftA1Reference(reference: string, rowDelta: number, colDelta: number): string | null {
-	const parsed = parseA1Reference(reference);
-	if (!parsed) return null;
+const CELL = String.raw`\$?[A-Z]{1,3}\$?[0-9]+`;
+const COLUMN = String.raw`\$?[A-Z]{1,3}`;
+const ROW = String.raw`\$?[0-9]+`;
+/** Rejects the start of a longer name and function names such as LOG10(. */
+const REFERENCE_END = String.raw`(?![\p{L}\p{N}_.]|\s*\()`;
+const SHEET_PREFIX = String.raw`(?:'(?:[^']|'')*'|(?:\[[^\]]*\])?[\p{L}\p{N}_][\p{L}\p{N}_.]*)!`;
 
-	const nextCol = parsed.colAbsolute ? parsed.colIndex : parsed.colIndex + colDelta;
-	const nextRow = parsed.rowAbsolute ? parsed.rowIndex : parsed.rowIndex + rowDelta;
+/**
+ * Reads a formula left to right. Text, errors, brackets, names and numbers are
+ * consumed whole, so nothing inside them is taken for a reference.
+ */
+const FORMULA_TOKEN = new RegExp(
+	[
+		String.raw`"(?:[^"]|"")*"`,
+		String.raw`#[A-Z][A-Z0-9/]*[!?]?`,
+		`(${SHEET_PREFIX})?((?:${CELL}(?::(?:${CELL}|${COLUMN}|${ROW})${REFERENCE_END})?|${COLUMN}:${COLUMN}|${ROW}:${ROW})${REFERENCE_END})`,
+		String.raw`\[(?:[^\[\]]|\[[^\]]*\])*\]`,
+		String.raw`[\p{L}_\\][\p{L}\p{N}_.\\?]*`,
+		String.raw`[0-9]+(?:\.[0-9]*)?(?:E[+-]?[0-9]+)?`,
+	].join("|"),
+	"giu",
+);
 
-	if (nextCol < 0 || nextRow < 0) return null;
+function parseCorner(text: string): ReferenceCorner {
+	const match = /^(\$?)([A-Z]*)(\$?)([0-9]*)$/i.exec(text);
+	if (!match) throw new Error(`Not a cell reference: ${text}`);
+	const [, first = "", letters = "", second = "", digits = ""] = match;
+	return {
+		col: letters ? lettersToColumnIndex(letters) : null,
+		row: digits ? Number(digits) - 1 : null,
+		colAbsolute: letters !== "" && first === "$",
+		rowAbsolute: (letters ? second : first) === "$",
+	};
+}
 
-	const colPrefix = parsed.colAbsolute ? "$" : "";
-	const rowPrefix = parsed.rowAbsolute ? "$" : "";
+function printCorner({ col, row, colAbsolute, rowAbsolute }: ReferenceCorner): string {
+	const colText = col === null ? "" : `${colAbsolute ? "$" : ""}${columnIndexToLetters(col)}`;
+	const rowText = row === null ? "" : `${rowAbsolute ? "$" : ""}${row + 1}`;
+	return colText + rowText;
+}
 
-	return `${colPrefix}${columnIndexToLetters(nextCol)}${rowPrefix}${nextRow + 1}`;
+function unquoteSheetName(prefix: string): string {
+	const name = prefix.slice(0, -1);
+	return name.startsWith("'") ? name.slice(1, -1).replaceAll("''", "'") : name;
 }
 
 /**
- * Shift a single A1 reference only when its 0-indexed row >= thresholdRow.
- * Returns the shifted string, or null if the reference couldn't be parsed.
+ * Rewrite each reference of a formula in normalized A1 form. The callback
+ * returns the new corners, null for `#REF!`, or undefined to leave it as written.
  */
-function serializeA1Reference(parsed: ParsedA1Reference): string {
-	const colPrefix = parsed.colAbsolute ? "$" : "";
-	const rowPrefix = parsed.rowAbsolute ? "$" : "";
-	return `${colPrefix}${columnIndexToLetters(parsed.colIndex)}${rowPrefix}${parsed.rowIndex + 1}`;
-}
-
-function shiftA1ReferenceForRowInsert(
-	reference: string,
-	insertAtRow: number,
-	count: number,
-): string | null {
-	const parsed = parseA1Reference(reference);
-	if (!parsed) return null;
-
-	const nextRow = parsed.rowIndex >= insertAtRow ? parsed.rowIndex + count : parsed.rowIndex;
-
-	return serializeA1Reference({
-		...parsed,
-		rowIndex: nextRow,
+function rewriteReferences(
+	formula: string,
+	rewrite: (reference: FormulaReference) => ReferenceCorner[] | null | undefined,
+): string {
+	if (!isFormulaText(formula)) return formula;
+	return formula.replace(FORMULA_TOKEN, (token: string, prefix = "", reference?: string) => {
+		if (reference === undefined) return token;
+		const corners = reference.split(":").map(parseCorner);
+		// There is no row 0; `A0` is a name.
+		if (corners.some((corner) => corner.row === -1)) return token;
+		const next = rewrite({ sheet: prefix ? unquoteSheetName(prefix) : null, corners });
+		if (next === undefined) return token;
+		return next === null ? "#REF!" : prefix + next.map(printCorner).join(":");
 	});
 }
 
-function shiftA1ReferenceForRowDelete(
-	reference: string,
-	deleteAtRow: number,
-	count: number,
-): StructuralRowRefResult | null {
-	const parsed = parseA1Reference(reference);
-	if (!parsed) return null;
-
-	if (parsed.rowIndex < deleteAtRow) {
-		return { status: "valid", value: serializeA1Reference(parsed) };
-	}
-
-	if (parsed.rowIndex >= deleteAtRow + count) {
-		return {
-			status: "valid",
-			value: serializeA1Reference({
-				...parsed,
-				rowIndex: parsed.rowIndex - count,
-			}),
-		};
-	}
-
-	return { status: "deleted", value: "#REF!" };
+/** Names that decide which references of a formula a row operation touches. */
+export interface RowOperationScope {
+	/** Sheet whose rows change. References that name it are rewritten. */
+	changedSheet?: string;
+	/** Sheet holding the formula. Omit when it is the changed sheet. */
+	formulaSheet?: string;
 }
 
-function rewriteRangeAfterRowDelete(
-	startResult: StructuralRowRefResult,
-	endResult: StructuralRowRefResult,
+function touchesChangedSheet(sheet: string | null, scope: RowOperationScope): boolean {
+	const changed = scope.changedSheet?.toLowerCase();
+	const target = (sheet ?? scope.formulaSheet)?.toLowerCase();
+	return target === undefined || target === changed;
+}
+
+/** Rewrite the rows a reference spans. `spans` gets them in ascending order. */
+function rewriteRows(
+	formula: string,
+	scope: RowOperationScope,
+	spans: (first: number, last: number) => [number, number] | null,
 ): string {
-	if (startResult.status === "deleted" && endResult.status === "deleted") {
-		return "#REF!";
-	}
-	if (startResult.status === "deleted") {
-		return `#REF!:${endResult.value}`;
-	}
-	if (endResult.status === "deleted") {
-		return `${startResult.value}:#REF!`;
-	}
-	return `${startResult.value}:${endResult.value}`;
+	return rewriteReferences(formula, ({ sheet, corners }) => {
+		if (!touchesChangedSheet(sheet, scope)) return undefined;
+		const [start, end = start] = corners;
+		if (!start || !end || start.row === null) return corners;
+		// `A2:A` runs to the bottom of the sheet, whatever happens to its end.
+		const endRow = end.row ?? Number.POSITIVE_INFINITY;
+		const next = spans(Math.min(start.row, endRow), Math.max(start.row, endRow));
+		if (!next) return null;
+		const [startRow, nextEndRow] = start.row <= endRow ? next : [next[1], next[0]];
+		return corners.map((corner, index) =>
+			corner.row === null ? corner : { ...corner, row: index === 0 ? startRow : nextEndRow },
+		);
+	});
 }
 
 /**
  * Rewrite A1 references in a formula after rows are inserted.
  * References whose 0-indexed row >= insertAtRow are shifted by +count.
- * Same-sheet refs are matched case-insensitively and rewritten in normalized A1 form.
+ * Matching is case-insensitive and rewritten references are in normalized A1 form.
  */
 export function shiftFormulaReferencesForRowInsert(
 	formula: string,
 	insertAtRow: number,
 	count: number,
+	scope: RowOperationScope = {},
 ): string {
-	if (!isFormulaText(formula) || count <= 0) return formula;
-
-	return formula.replace(
-		A1_ROW_OP_REFERENCE_PATTERN,
-		(match, startRef: string, endRef?: string) => {
-			const shiftedStart = shiftA1ReferenceForRowInsert(startRef, insertAtRow, count);
-			if (!shiftedStart) return match;
-			if (!endRef) return shiftedStart;
-
-			const shiftedEnd = shiftA1ReferenceForRowInsert(endRef, insertAtRow, count);
-			if (!shiftedEnd) return match;
-
-			return `${shiftedStart}:${shiftedEnd}`;
-		},
-	);
+	if (count <= 0) return formula;
+	const shift = (row: number) => (row >= insertAtRow ? row + count : row);
+	return rewriteRows(formula, scope, (first, last) => [shift(first), shift(last)]);
 }
 
 /**
  * Rewrite A1 references in a formula after rows are deleted.
- * References inside the deleted range become explicit #REF! tokens.
- * Same-sheet refs are matched case-insensitively and rewritten in normalized A1 form.
+ * A range that loses an end shrinks to the rows that are left. A reference with
+ * no rows left becomes an explicit #REF! token.
  */
 export function shiftFormulaReferencesForRowDelete(
 	formula: string,
 	deleteAtRow: number,
 	count: number,
+	scope: RowOperationScope = {},
 ): string {
-	if (!isFormulaText(formula) || count <= 0) return formula;
-
-	return formula.replace(
-		A1_ROW_OP_REFERENCE_PATTERN,
-		(match, startRef: string, endRef?: string) => {
-			const shiftedStart = shiftA1ReferenceForRowDelete(startRef, deleteAtRow, count);
-			if (!shiftedStart) return match;
-			if (!endRef) return shiftedStart.value;
-
-			const shiftedEnd = shiftA1ReferenceForRowDelete(endRef, deleteAtRow, count);
-			if (!shiftedEnd) return match;
-
-			return rewriteRangeAfterRowDelete(shiftedStart, shiftedEnd);
-		},
-	);
+	if (count <= 0) return formula;
+	const deleteEnd = deleteAtRow + count;
+	return rewriteRows(formula, scope, (first, last) => {
+		if (first >= deleteAtRow && last < deleteEnd) return null;
+		return [
+			first >= deleteEnd ? first - count : Math.min(first, deleteAtRow),
+			last >= deleteEnd ? last - count : Math.min(last, deleteAtRow - 1),
+		];
+	});
 }
 
 export function parseA1Address(ref: string): { row: number; col: number } | null {
-	const parsed = parseA1Reference(ref);
-	if (!parsed) return null;
-	return { row: parsed.rowIndex, col: parsed.colIndex };
-}
-
-function parseA1Reference(reference: string): ParsedA1Reference | null {
-	const match = reference.match(/^(\$?)([A-Z]{1,3})(\$?)(\d+)$/i);
-	if (!match) return null;
-
-	const [, colLock, letters, rowLock, rowText] = match;
-	const rowNumber = Number(rowText);
-	if (!Number.isInteger(rowNumber) || rowNumber < 1) return null;
-
-	return {
-		colAbsolute: colLock === "$",
-		colIndex: lettersToColumnIndex(letters!),
-		rowAbsolute: rowLock === "$",
-		rowIndex: rowNumber - 1,
-	};
+	const match = /^\$?([A-Z]{1,3})\$?([0-9]+)$/i.exec(ref);
+	const row = Number(match?.[2]);
+	if (!match?.[1] || !(row >= 1)) return null;
+	return { row: row - 1, col: lettersToColumnIndex(match[1]) };
 }

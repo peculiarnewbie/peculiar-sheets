@@ -9,7 +9,9 @@ This document defines the supported behavior for the first shipped autofill pass
 - Single-cell literal seeds copy
 - Multi-row literal seeds tile by source-row order
 - Two-or-more numeric seed values in one column infer a constant-delta linear series
-- Formula seeds shift supported A1 references relative to the tiled source formula cell
+- Formula seeds shift A1 references relative to the tiled source formula cell, including whole rows
+  and columns (`5:5`, `A:A`) and references to other sheets (`Other!A1`, `'Q1'!C3`)
+- Function names (`LOG10`), text (`"see A5"`) and defined names are never treated as references
 - Absolute row and column references remain fixed
 - Non-editable target cells are skipped
 - One completed fill commits as one batch edit and one undo/redo entry
@@ -24,7 +26,7 @@ This document defines the supported behavior for the first shipped autofill pass
 - Custom text lists such as weekdays or months
 - Broad Excel heuristic matching beyond the documented cases
 - Double-click fill handle
-- Sheet-qualified references, R1C1, named ranges, and structured references
+- R1C1, named ranges, and structured references
 
 Unsupported or invalid drags produce no preview commit, no mutations, and no history entry.
 
@@ -86,6 +88,8 @@ Examples:
 - `=A1+B1` filled down two rows becomes `=A3+B3`
 - `=$A1` filled down one row becomes `=$A2`
 - `=A$1` filled down one row stays `=A$1`
+- `=SUM(Other!A1:B10)` filled down one row becomes `=SUM(Other!A2:B11)`
+- `=A1` filled up from row 1 becomes `=#REF!`
 
 ## Non-Editable Targets
 

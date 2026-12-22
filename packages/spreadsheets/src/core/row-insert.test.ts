@@ -236,7 +236,7 @@ describe("deleteRows rewrites formula references", () => {
 
 		store.deleteRows(3, 1);
 
-		expect(store.cells[3]?.[3]).toBe("=SUM(D1:#REF!)");
+		expect(store.cells[3]?.[3]).toBe("=SUM(D1:D3)");
 	});
 
 	it("shifts by the correct count when deleting multiple rows", () => {
@@ -616,5 +616,23 @@ describe("row operation history with formulas", () => {
 		expect(store.cells[0]?.[1]).toBe("=A1+A2");
 		expect(store.cells[1]?.[1]).toBe("=A2+A3");
 		expect(store.cells[2]?.[1]).toBe("=A3+A4");
+	});
+});
+
+describe("references by sheet name", () => {
+	it("follow the sheet's own rows and leave other sheets alone", () => {
+		const store = createSheetStore(
+			[
+				[1, "=main!A2+Other!A2"],
+				[2, "=SUM('Main'!A1:A2)"],
+			],
+			makeColumns(2),
+			undefined,
+			{ formulaSheetName: "Main" },
+		);
+		store.insertRows(0, 1);
+		expect(store.cells[1]?.[1]).toBe("=main!A3+Other!A2");
+		store.deleteRows(2, 1);
+		expect(store.cells[1]?.[1]).toBe("=#REF!+Other!A2");
 	});
 });

@@ -1,6 +1,7 @@
 import { createEffect, untrack } from "solid-js";
 import {
 	isFormulaValue,
+	type RowOperationScope,
 	shiftFormulaReferencesForRowDelete,
 	shiftFormulaReferencesForRowInsert,
 } from "../formula/references";
@@ -184,13 +185,21 @@ export interface SheetStore {
 	canRedo(): boolean;
 }
 
+export interface SheetStoreOptions {
+	/** Name formulas use for this sheet, so `Name!A1` follows its own rows. */
+	formulaSheetName?: string;
+}
+
 // ── Factory ──────────────────────────────────────────────────────────────────
 
 export function createSheetStore(
 	initialData: CellValue[][],
 	columns: ColumnDef[],
 	hostRowIds?: readonly RowId[],
+	options: SheetStoreOptions = {},
 ): SheetStore {
+	const rowOperationScope: RowOperationScope =
+		options.formulaSheetName === undefined ? {} : { changedSheet: options.formulaSheetName };
 	const rowCount = initialData.length;
 	const colCount = columns.length;
 
@@ -328,7 +337,12 @@ export function createSheetStore(
 							for (let c = 0; c < row.length; c++) {
 								const v = row[c];
 								if (typeof v === "string" && isFormulaValue(v)) {
-									row[c] = shiftFormulaReferencesForRowInsert(v, insertAt, count);
+									row[c] = shiftFormulaReferencesForRowInsert(
+										v,
+										insertAt,
+										count,
+										rowOperationScope,
+									);
 								}
 							}
 						}
@@ -380,7 +394,12 @@ export function createSheetStore(
 							for (let c = 0; c < row.length; c++) {
 								const v = row[c];
 								if (typeof v === "string" && isFormulaValue(v)) {
-									row[c] = shiftFormulaReferencesForRowDelete(v, deleteAt, actualCount);
+									row[c] = shiftFormulaReferencesForRowDelete(
+										v,
+										deleteAt,
+										actualCount,
+										rowOperationScope,
+									);
 								}
 							}
 						}

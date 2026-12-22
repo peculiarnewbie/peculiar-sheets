@@ -54,6 +54,8 @@ export interface FormulaBridge {
 	setRowOrder(newRowOrder: number[]): FormulaBridgeOperationResult<FormulaBridgeRowOrderNoopReason>;
 	/** Get the display value for a cell (evaluated formula result or raw value). */
 	getDisplayValue(row: PhysicalRowIndex, col: ColumnIndex, rawValue: CellValue): CellValue;
+	/** Name formulas use to refer to this sheet. */
+	sheetName(): string;
 	/** Check if a cell value is a formula. */
 	isFormula(value: CellValue): boolean;
 	/** Cleanup listeners. */
@@ -630,6 +632,30 @@ export function createFormulaBridge(
 			}
 
 			return isApplied(result.value) ? result.value.value : rawValue;
+		},
+
+		sheetName(): string {
+			if (config.sheetName !== undefined || config.sheetId === undefined) return sheetName;
+			const sheetId = toNumber(config.sheetId);
+			const found = Result.try({
+				try: () => engine.findSheetName(sheetId),
+				catch: (cause) =>
+					new FormulaSheetResolutionError({
+						operation: "getSheetName",
+						formulaName: sheetName,
+						message: getErrorMessage(cause),
+						cause,
+					}),
+			});
+			if (Result.isError(found)) {
+				withTraceContext({
+					module: "formula-bridge",
+					operation: "sheetName",
+					phase: "resolution",
+				}).err(errorTraceContext(found.error));
+				return sheetName;
+			}
+			return found.value ?? sheetName;
 		},
 
 		isFormula(value: CellValue): boolean {

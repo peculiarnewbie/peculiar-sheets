@@ -60,7 +60,14 @@ export function Sheet(props: SheetProps) {
 
 	// ── Create Store ───────────────────────────────────────────────────────
 
-	const store = untrack(() => createSheetStore(props.data, props.columns, props.rowIds));
+	const store = untrack(() =>
+		createSheetStore(
+			props.data,
+			props.columns,
+			props.rowIds,
+			formulaBridge ? { formulaSheetName: formulaBridge.sheetName() } : {},
+		),
+	);
 	const workbookDataGetter = () => store.copyCells();
 
 	// ── Data Reconciliation ────────────────────────────────────────────────
