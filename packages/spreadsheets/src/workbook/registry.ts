@@ -1,7 +1,6 @@
 import type { CellValue, SheetController } from "../types";
-import type {
-	WorkbookSheetDefinition,
-} from "./types";
+import type { HistoryDirection, HistoryPlace, RowMove } from "../core/history";
+import type { WorkbookSheetDefinition } from "./types";
 import type { FormulaSheetId } from "../core/brands";
 import type { FormulaEngine } from "./formula-engine";
 import {
@@ -10,15 +9,17 @@ import {
 	WorkbookStructuralOperationError,
 	type WorkbookCoordinatorError,
 } from "../internal/errors";
-import {
-	Result,
-	getErrorMessage,
-	type ResultLike,
-} from "../internal/result";
+import { Result, getErrorMessage, type ResultLike } from "../internal/result";
 import { errorTraceContext, withTraceContext } from "../internal/trace";
 import { formulaSheetId } from "../core/brands";
 
 // ── Types ───────────────────────────────────────────────────────────────────
+
+/** What the workbook needs from the undo history that a mounted sheet keeps. */
+export interface SheetHistory {
+	dropRedoBefore(undoneAt: number): void;
+	moveHistoryAcross(direction: HistoryDirection, change: HistoryPlace, move: RowMove): void;
+}
 
 export interface WorkbookSheetRuntime {
 	sheetKey: string;
@@ -29,12 +30,18 @@ export interface WorkbookSheetRuntime {
 	lastKnownCells: CellValue[][];
 	/** False until engine content is known to match lastKnownCells. */
 	engineContentConfirmed: boolean;
+	/** What `getCells` gave when subscribers last got a change, which they may not have applied yet. */
+	cellsAtLastChange: CellValue[][] | null;
+	history: SheetHistory | null;
 }
 
 export type RuntimeResult = ResultLike<WorkbookSheetRuntime, WorkbookCoordinatorError>;
 
 export interface SheetRegistry {
-	bindSheet(definition: WorkbookSheetDefinition, coordinator: unknown): { coordinator: unknown; sheetKey: string; formulaName: string };
+	bindSheet(
+		definition: WorkbookSheetDefinition,
+		coordinator: unknown,
+	): { coordinator: unknown; sheetKey: string; formulaName: string };
 	getController(sheetKey: string): SheetController | null;
 	tryGetSheetRuntime(sheetKey: string): RuntimeResult;
 	getSheetRuntime(sheetKey: string): WorkbookSheetRuntime;
@@ -43,6 +50,8 @@ export interface SheetRegistry {
 	detachController(sheetKey: string, controller: SheetController): void;
 	attachDataGetter(sheetKey: string, getCells: () => CellValue[][]): void;
 	detachDataGetter(sheetKey: string, getCells: () => CellValue[][]): void;
+	attachHistory(sheetKey: string, history: SheetHistory): void;
+	detachHistory(sheetKey: string, history: SheetHistory): void;
 	/** Mark that HyperFormula may no longer match lastKnownCells (e.g. after formula-bridge writes). */
 	markEngineContentUnconfirmed(sheetKey: string): void;
 }
@@ -55,14 +64,14 @@ function cloneCells(cells: CellValue[][]): CellValue[][] {
 
 // ── Factory ─────────────────────────────────────────────────────────────────
 
-export function createSheetRegistry(
-	engine: FormulaEngine,
-): SheetRegistry {
+export function createSheetRegistry(engine: FormulaEngine): SheetRegistry {
 	const sheets = new Map<string, WorkbookSheetRuntime>();
 	const sheetKeysByFormulaName = new Map<string, string>();
 
 	// Ensure a sheet exists in the formula engine (getById or create).
-	function tryEnsureSheetId(formulaName: string): ResultLike<FormulaSheetId, WorkbookCoordinatorError> {
+	function tryEnsureSheetId(
+		formulaName: string,
+	): ResultLike<FormulaSheetId, WorkbookCoordinatorError> {
 		const trace = withTraceContext({
 			module: "workbook-coordinator",
 			operation: "ensureSheetId",
@@ -73,12 +82,13 @@ export function createSheetRegistry(
 
 		const existingIdResult = Result.try({
 			try: () => engine.findSheetId(formulaName),
-			catch: (cause) => new WorkbookStructuralOperationError({
-				operation: "getSheetId",
-				formulaName,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new WorkbookStructuralOperationError({
+					operation: "getSheetId",
+					formulaName,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 		if (Result.isError(existingIdResult)) {
 			trace.err(errorTraceContext(existingIdResult.error));
@@ -91,12 +101,13 @@ export function createSheetRegistry(
 
 		const addedNameResult = Result.try({
 			try: () => engine.createSheet(formulaName),
-			catch: (cause) => new WorkbookStructuralOperationError({
-				operation: "addSheet",
-				formulaName,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new WorkbookStructuralOperationError({
+					operation: "addSheet",
+					formulaName,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 		if (Result.isError(addedNameResult)) {
 			trace.err(errorTraceContext(addedNameResult.error));
@@ -105,12 +116,13 @@ export function createSheetRegistry(
 
 		const addedIdResult = Result.try({
 			try: () => addedNameResult.value.id,
-			catch: (cause) => new WorkbookStructuralOperationError({
-				operation: "getAddedSheetId",
-				formulaName,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new WorkbookStructuralOperationError({
+					operation: "getAddedSheetId",
+					formulaName,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 		if (Result.isError(addedIdResult)) {
 			trace.err(errorTraceContext(addedIdResult.error));
@@ -178,6 +190,8 @@ export function createSheetRegistry(
 				getCells: null,
 				lastKnownCells: [],
 				engineContentConfirmed: false,
+				cellsAtLastChange: null,
+				history: null,
 			});
 			sheetKeysByFormulaName.set(definition.formulaName, definition.sheetKey);
 			trace.ok({ sheetId: sheetIdResult.value });
@@ -204,10 +218,12 @@ export function createSheetRegistry(
 		tryGetSheetRuntime(sheetKey) {
 			const runtime = sheets.get(sheetKey);
 			if (!runtime) {
-				return Result.err(new WorkbookSheetNotRegisteredError({
-					sheetKey,
-					message: `Workbook sheet "${sheetKey}" is not registered.`,
-				}));
+				return Result.err(
+					new WorkbookSheetNotRegisteredError({
+						sheetKey,
+						message: `Workbook sheet "${sheetKey}" is not registered.`,
+					}),
+				);
 			}
 			return Result.ok(runtime);
 		},
@@ -231,6 +247,7 @@ export function createSheetRegistry(
 			const runtime = this.getSheetRuntime(sheetKey);
 			runtime.getCells = getCells;
 			runtime.lastKnownCells = cloneCells(getCells());
+			runtime.cellsAtLastChange = null;
 			// Host data is cached, but the engine may still be empty/stale until sync.
 			runtime.engineContentConfirmed = false;
 		},
@@ -240,8 +257,18 @@ export function createSheetRegistry(
 			if (runtime.getCells === getCells) {
 				runtime.lastKnownCells = cloneCells(getCells());
 				runtime.getCells = null;
+				runtime.cellsAtLastChange = null;
 				runtime.engineContentConfirmed = false;
 			}
+		},
+
+		attachHistory(sheetKey, history) {
+			this.getSheetRuntime(sheetKey).history = history;
+		},
+
+		detachHistory(sheetKey, history) {
+			const runtime = this.getSheetRuntime(sheetKey);
+			if (runtime.history === history) runtime.history = null;
 		},
 
 		markEngineContentUnconfirmed(sheetKey) {

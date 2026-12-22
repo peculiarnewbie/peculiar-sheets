@@ -41,6 +41,14 @@ export function addRange(current: Selection, newRange: CellRange): Selection {
 	};
 }
 
+/** Stretch the newest range from the anchor to `focus`, as dragging does. */
+export function extendNewestRange(current: Selection, focus: VisualCellAddress): Selection {
+	return {
+		...extendSelection(current.anchor, focus),
+		ranges: [...current.ranges.slice(0, -1), normalizeRange({ start: current.anchor, end: focus })],
+	};
+}
+
 export function selectAll(rowCount: number, colCount: number): Selection {
 	if (rowCount === 0 || colCount === 0) return emptySelection();
 	const range: CellRange = {
@@ -80,7 +88,11 @@ export function moveSelection(
 	return selectCell(next);
 }
 
-function moveAddress(addr: VisualCellAddress, direction: Direction, bounds: Bounds): VisualCellAddress {
+function moveAddress(
+	addr: VisualCellAddress,
+	direction: Direction,
+	bounds: Bounds,
+): VisualCellAddress {
 	switch (direction) {
 		case "up":
 			return { row: visualRow(Math.max(0, addr.row - 1)), col: addr.col };

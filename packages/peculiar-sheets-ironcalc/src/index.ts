@@ -6,6 +6,7 @@ import type {
 	FormulaEngineConfig,
 	FormulaEngineRange,
 } from "peculiar-sheets";
+import { type RemovedRows, repairRanges } from "./ranges";
 
 export { Model } from "@ironcalc/wasm";
 
@@ -152,6 +153,28 @@ export function adaptIronCalcModel(
 		dimensions.set(sheetId, normalizeDimensions({ rows, columns }));
 	}
 
+	/** Formulas with a range that loses an end, and the cell each ends up in. */
+	function findDamagedRanges(sheetId: number, removed: RemovedRows) {
+		const found: Array<{ sheet: number; row: number; column: number; text: string }> = [];
+		const lastRemoved = removed.first + removed.count - 1;
+		for (const [sheet, { columns }] of dimensions) {
+			const name = engine.findSheetName(sheet);
+			if (name === undefined) continue;
+			for (let column = 1; column <= columns; column += 1) {
+				for (const row of model.getRowsWithData(sheet, column)) {
+					const moves = sheet === sheetId && row >= removed.first;
+					if (moves && row <= lastRemoved) continue;
+					const content = model.getCellContent(sheet, row, column);
+					if (!content.startsWith("=") || !content.includes(":")) continue;
+					const text = repairRanges(content, name, removed);
+					if (text === undefined) continue;
+					found.push({ sheet, row: moves ? row - removed.count : row, column, text });
+				}
+			}
+		}
+		return found;
+	}
+
 	const engine: IronCalcFormulaEngine = {
 		engine: "ironcalc",
 		model,
@@ -254,7 +277,16 @@ export function adaptIronCalcModel(
 				throw new Error("Invalid IronCalc row deletion.");
 			}
 			const size = getDimensions(sheetId);
-			model.deleteRows(sheetId, atIndex + 1, count);
+			const removed = {
+				sheetName: engine.findSheetName(sheetId) ?? "",
+				first: atIndex + 1,
+				count,
+			};
+			const damaged = findDamagedRanges(sheetId, removed);
+			model.deleteRows(sheetId, removed.first, count);
+			for (const { sheet, row, column, text } of damaged) {
+				model.setUserInput(sheet, row, column, text);
+			}
 			setDimensions(sheetId, Math.max(0, size.rows - count), size.columns);
 			changed();
 		},
@@ -274,14 +306,14 @@ export function adaptIronCalcModel(
 			if (!engine.canReorderRows(sheetId, indexOrder)) {
 				throw new Error("Invalid IronCalc row order.");
 			}
-			const current = indexOrder.map((_, index) => index);
+			// `remaining` holds the target of each row, in the order the model has them now.
+			const remaining = [...indexOrder];
 			for (let target = 0; target < indexOrder.length; target += 1) {
-				const desired = indexOrder[target];
-				const source = current.indexOf(desired ?? -1);
+				const source = remaining.indexOf(target);
 				if (source === target) continue;
 				model.moveRows(sheetId, source + 1, 1, target - source);
-				const [moved] = current.splice(source, 1);
-				if (moved !== undefined) current.splice(target, 0, moved);
+				remaining.splice(source, 1);
+				remaining.splice(target, 0, target);
 			}
 			changed();
 		},

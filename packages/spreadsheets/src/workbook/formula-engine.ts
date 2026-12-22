@@ -34,6 +34,7 @@ export interface FormulaEngine {
 	canInsertRows(sheetId: number, atIndex: number, count: number): boolean;
 	deleteRows(sheetId: number, atIndex: number, count: number): void;
 	canDeleteRows(sheetId: number, atIndex: number, count: number): boolean;
+	/** `indexOrder[row]` is the new position of the row that is now at `row`. */
 	reorderRows(sheetId: number, indexOrder: number[]): void;
 	canReorderRows(sheetId: number, indexOrder: number[]): boolean;
 

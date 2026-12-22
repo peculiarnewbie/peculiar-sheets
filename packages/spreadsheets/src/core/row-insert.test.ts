@@ -26,9 +26,9 @@ describe("insertRows rewrites formula references", () => {
 		const columns = makeColumns(2);
 		const store = createSheetStore(
 			[
-				[1, "=A1+A2"],   // row 0
-				[2, "=A2+A3"],   // row 1
-				[3, null],       // row 2
+				[1, "=A1+A2"], // row 0
+				[2, "=A2+A3"], // row 1
+				[3, null], // row 2
 			],
 			columns,
 		);
@@ -48,10 +48,10 @@ describe("insertRows rewrites formula references", () => {
 		const columns = makeColumns(2);
 		const store = createSheetStore(
 			[
-				[10, "=A1*2"],     // row 0: ref to A1 (above insert)
-				[20, "=A1+A2"],    // row 1: A1 above, A2 at insert point
-				[30, "=A2+A3"],    // row 2: both at/below
-				[40, null],        // row 3
+				[10, "=A1*2"], // row 0: ref to A1 (above insert)
+				[20, "=A1+A2"], // row 1: A1 above, A2 at insert point
+				[30, "=A2+A3"], // row 2: both at/below
+				[40, null], // row 3
 			],
 			columns,
 		);
@@ -77,7 +77,7 @@ describe("insertRows rewrites formula references", () => {
 		const store = createSheetStore(
 			[
 				[10, null],
-				[20, "=$A$1+A2"],   // $A$1 = absolute, A2 = relative
+				[20, "=$A$1+A2"], // $A$1 = absolute, A2 = relative
 				[30, null],
 			],
 			columns,
@@ -96,7 +96,7 @@ describe("insertRows rewrites formula references", () => {
 				[10, null],
 				[20, null],
 				[30, null],
-				[null, "=SUM(A1:A3)"],  // row 3: range covering rows 0-2
+				[null, "=SUM(A1:A3)"], // row 3: range covering rows 0-2
 			],
 			columns,
 		);
@@ -171,9 +171,9 @@ describe("deleteRows rewrites formula references", () => {
 		const columns = makeColumns(2);
 		const store = createSheetStore(
 			[
-				[10, null],        // row 0 — will be deleted
-				[20, "=A2+A3"],    // row 1
-				[30, null],        // row 2
+				[10, null], // row 0 — will be deleted
+				[20, "=A2+A3"], // row 1
+				[30, null], // row 2
 			],
 			columns,
 		);
@@ -189,9 +189,9 @@ describe("deleteRows rewrites formula references", () => {
 		const columns = makeColumns(2);
 		const store = createSheetStore(
 			[
-				[10, "=A1*2"],     // row 0
-				[20, null],        // row 1 — will be deleted
-				[30, "=A3*2"],     // row 2
+				[10, "=A1*2"], // row 0
+				[20, null], // row 1 — will be deleted
+				[30, "=A3*2"], // row 2
 			],
 			columns,
 		);
@@ -236,7 +236,7 @@ describe("deleteRows rewrites formula references", () => {
 
 		store.deleteRows(3, 1);
 
-		expect(store.cells[3]?.[3]).toBe("=SUM(D1:#REF!)");
+		expect(store.cells[3]?.[3]).toBe("=SUM(D1:D3)");
 	});
 
 	it("shifts by the correct count when deleting multiple rows", () => {
@@ -616,5 +616,23 @@ describe("row operation history with formulas", () => {
 		expect(store.cells[0]?.[1]).toBe("=A1+A2");
 		expect(store.cells[1]?.[1]).toBe("=A2+A3");
 		expect(store.cells[2]?.[1]).toBe("=A3+A4");
+	});
+});
+
+describe("references by sheet name", () => {
+	it("follow the sheet's own rows and leave other sheets alone", () => {
+		const store = createSheetStore(
+			[
+				[1, "=main!A2+Other!A2"],
+				[2, "=SUM('Main'!A1:A2)"],
+			],
+			makeColumns(2),
+			undefined,
+			{ formulaSheetName: "Main" },
+		);
+		store.insertRows(0, 1);
+		expect(store.cells[1]?.[1]).toBe("=main!A3+Other!A2");
+		store.deleteRows(2, 1);
+		expect(store.cells[1]?.[1]).toBe("=#REF!+Other!A2");
 	});
 });

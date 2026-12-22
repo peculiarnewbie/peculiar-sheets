@@ -60,7 +60,12 @@ export function Sheet(props: SheetProps) {
 
 	// ── Create Store ───────────────────────────────────────────────────────
 
-	const store = untrack(() => createSheetStore(props.data, props.columns, props.rowIds));
+	const store = untrack(() =>
+		createSheetStore(props.data, props.columns, props.rowIds, {
+			...(formulaBridge ? { formulaSheetName: formulaBridge.sheetName() } : {}),
+			...(props.workbook ? { historyClock: requireWorkbookInternals().historyClock } : {}),
+		}),
+	);
 	const workbookDataGetter = () => store.copyCells();
 
 	// ── Data Reconciliation ────────────────────────────────────────────────
@@ -73,11 +78,19 @@ export function Sheet(props: SheetProps) {
 		() => {
 			syncFormulaBridge();
 		},
+		(data) =>
+			untrack(
+				() =>
+					props.workbook !== undefined &&
+					requireWorkbookInternals().isLastChange(props.workbook.sheetKey, data),
+			),
 	);
 
 	onSettled(() => {
 		if (props.workbook) {
-			requireWorkbookInternals().attachDataGetter(props.workbook.sheetKey, workbookDataGetter);
+			const internals = requireWorkbookInternals();
+			internals.attachDataGetter(props.workbook.sheetKey, workbookDataGetter);
+			internals.attachHistory(props.workbook.sheetKey, store);
 		}
 		syncFormulaBridge();
 	});
@@ -89,6 +102,7 @@ export function Sheet(props: SheetProps) {
 				internals.detachController(props.workbook.sheetKey, attachedController);
 			}
 			internals.detachDataGetter(props.workbook.sheetKey, workbookDataGetter);
+			internals.detachHistory(props.workbook.sheetKey, store);
 		}
 		formulaBridge?.dispose();
 	});

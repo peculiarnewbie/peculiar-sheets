@@ -57,7 +57,7 @@ describe("formula + row delete (E2E)", () => {
 	it("recomputes display values after deleting a row containing a formula", async () => {
 		await withSheetCtrl((ctrl) => ctrl.deleteRows(3, 1));
 
-		expect(await getCellValue(sh, 3, 3)).toBe("=SUM(D1:#REF!)");
+		expect(await getCellValue(sh, 3, 3)).toBe("=SUM(D1:D3)");
 
 		const refDisplay = await withSheetCtrlMaybe(
 			(ctrl) => ctrl?.getDisplayCellValue(4, 3),
@@ -98,7 +98,7 @@ describe("formula + row delete (E2E)", () => {
 	it("updates references correctly when deleting the last row still used by the SUM", async () => {
 		await withSheetCtrl((ctrl) => ctrl.deleteRows(3, 1));
 
-		expect(await getCellValue(sh, 3, 3)).toBe("=SUM(D1:#REF!)");
+		expect(await getCellValue(sh, 3, 3)).toBe("=SUM(D1:D3)");
 		expect(await getCellValue(sh, 5, 3)).toBe("=B3+#REF!");
 	});
 

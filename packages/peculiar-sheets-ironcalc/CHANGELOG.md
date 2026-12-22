@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Sort rows into the requested order. `reorderRows` read the order backwards, so
+  any sort that was more than a set of swaps put rows in the wrong place.
+- Shrink a range that loses its first or last row instead of leaving
+  `=SUM(A1:#REF!)`.
+
 ## 0.17.0 - 2026-11-05
 
 - Admit core `0.17.x`, compiled for Solid `2.0.0-rc.20`, alongside existing

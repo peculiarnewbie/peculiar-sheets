@@ -19,7 +19,13 @@ import {
 	type OperationOutcome,
 	type ResultLike,
 } from "../internal/result";
-import { type ColumnIndex, type FormulaSheetId, type PhysicalRowIndex, formulaSheetId, toNumber } from "../core/brands";
+import {
+	type ColumnIndex,
+	type FormulaSheetId,
+	type PhysicalRowIndex,
+	formulaSheetId,
+	toNumber,
+} from "../core/brands";
 import { errorTraceContext, withTraceContext } from "../internal/trace";
 import { adaptHyperFormula, type FormulaEngineAddress } from "../workbook/formula-engine";
 import { isFormulaValue } from "./references";
@@ -48,6 +54,8 @@ export interface FormulaBridge {
 	setRowOrder(newRowOrder: number[]): FormulaBridgeOperationResult<FormulaBridgeRowOrderNoopReason>;
 	/** Get the display value for a cell (evaluated formula result or raw value). */
 	getDisplayValue(row: PhysicalRowIndex, col: ColumnIndex, rawValue: CellValue): CellValue;
+	/** Name formulas use to refer to this sheet. */
+	sheetName(): string;
 	/** Check if a cell value is a formula. */
 	isFormula(value: CellValue): boolean;
 	/** Cleanup listeners. */
@@ -122,12 +130,13 @@ export function createFormulaBridge(
 
 		const existingIdResult = Result.try({
 			try: () => engine.findSheetId(sheetName),
-			catch: (cause) => new FormulaSheetResolutionError({
-				operation: "getSheetId",
-				formulaName: sheetName,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new FormulaSheetResolutionError({
+					operation: "getSheetId",
+					formulaName: sheetName,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 		if (Result.isError(existingIdResult)) {
 			trace.err(errorTraceContext(existingIdResult.error));
@@ -142,12 +151,13 @@ export function createFormulaBridge(
 
 		const addedNameResult = Result.try({
 			try: () => engine.createSheet(sheetName),
-			catch: (cause) => new FormulaSheetResolutionError({
-				operation: "addSheet",
-				formulaName: sheetName,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new FormulaSheetResolutionError({
+					operation: "addSheet",
+					formulaName: sheetName,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 		if (Result.isError(addedNameResult)) {
 			trace.err(errorTraceContext(addedNameResult.error));
@@ -156,12 +166,13 @@ export function createFormulaBridge(
 
 		const addedIdResult = Result.try({
 			try: () => addedNameResult.value.id,
-			catch: (cause) => new FormulaSheetResolutionError({
-				operation: "getAddedSheetId",
-				formulaName: sheetName,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new FormulaSheetResolutionError({
+					operation: "getAddedSheetId",
+					formulaName: sheetName,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 		if (Result.isError(addedIdResult)) {
 			trace.err(errorTraceContext(addedIdResult.error));
@@ -191,12 +202,13 @@ export function createFormulaBridge(
 			try: () => {
 				unsubscribe = engine.subscribe(handleValuesUpdated);
 			},
-			catch: (cause) => new FormulaEngineSubscriptionError({
-				operation: "subscribe",
-				formulaName: sheetName,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new FormulaEngineSubscriptionError({
+					operation: "subscribe",
+					formulaName: sheetName,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 
 		if (Result.isError(result)) {
@@ -222,12 +234,13 @@ export function createFormulaBridge(
 				unsubscribe?.();
 				unsubscribe = null;
 			},
-			catch: (cause) => new FormulaEngineSubscriptionError({
-				operation: "unsubscribe",
-				formulaName: sheetName,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new FormulaEngineSubscriptionError({
+					operation: "unsubscribe",
+					formulaName: sheetName,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 
 		if (Result.isError(result)) {
@@ -288,13 +301,14 @@ export function createFormulaBridge(
 					cells.map((row) => row.map((value) => normalizeEngineValue(value))),
 				);
 			},
-			catch: (cause) => new FormulaEngineSyncError({
-				operation: "syncAll",
-				formulaName: sheetName,
-				sheetId,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new FormulaEngineSyncError({
+					operation: "syncAll",
+					formulaName: sheetName,
+					sheetId,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 
 		if (Result.isError(result)) {
@@ -308,7 +322,11 @@ export function createFormulaBridge(
 		return Result.ok(applied(sheetId));
 	}
 
-	function trySetCell(row: PhysicalRowIndex, col: ColumnIndex, value: CellValue): FormulaBridgeOperationResult {
+	function trySetCell(
+		row: PhysicalRowIndex,
+		col: ColumnIndex,
+		value: CellValue,
+	): FormulaBridgeOperationResult {
 		const trace = withTraceContext({
 			module: "formula-bridge",
 			operation: "setCell",
@@ -335,15 +353,16 @@ export function createFormulaBridge(
 					normalizeEngineValue(value),
 				);
 			},
-			catch: (cause) => new FormulaCellUpdateError({
-				operation: "setCell",
-				formulaName: sheetName,
-				sheetId: fSheetId,
-				row,
-				col,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new FormulaCellUpdateError({
+					operation: "setCell",
+					formulaName: sheetName,
+					sheetId: fSheetId,
+					row,
+					col,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 
 		if (Result.isError(result)) {
@@ -405,10 +424,7 @@ export function createFormulaBridge(
 				const row = toNumber(mutation.address.row);
 				const col = toNumber(mutation.address.col);
 				const key = cellKey(row, col);
-				engine.setCell(
-					{ sheet, row, col },
-					normalizeEngineValue(mutation.newValue),
-				);
+				engine.setCell({ sheet, row, col }, normalizeEngineValue(mutation.newValue));
 				if (!writtenKeySet.has(key)) {
 					writtenKeySet.add(key);
 					writtenKeys.push(key);
@@ -431,10 +447,7 @@ export function createFormulaBridge(
 					continue;
 				}
 				try {
-					engine.setCell(
-						{ sheet, row, col },
-						normalizeEngineValue(previous),
-					);
+					engine.setCell({ sheet, row, col }, normalizeEngineValue(previous));
 				} catch {
 					restoredAll = false;
 				}
@@ -491,14 +504,15 @@ export function createFormulaBridge(
 		const fSheetId = formulaSheetId(sheetIdResult.value.value);
 		const canSetRowOrderResult = Result.try({
 			try: () => engine.canReorderRows(toNumber(fSheetId), newRowOrder),
-			catch: (cause) => new FormulaRowOrderError({
-				operation: "setRowOrder",
-				formulaName: sheetName,
-				sheetId: fSheetId,
-				indexOrder: [...newRowOrder],
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new FormulaRowOrderError({
+					operation: "setRowOrder",
+					formulaName: sheetName,
+					sheetId: fSheetId,
+					indexOrder: [...newRowOrder],
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 		if (Result.isError(canSetRowOrderResult)) {
 			trace.err(errorTraceContext(canSetRowOrderResult.error));
@@ -513,14 +527,15 @@ export function createFormulaBridge(
 			try: () => {
 				engine.reorderRows(toNumber(fSheetId), newRowOrder);
 			},
-			catch: (cause) => new FormulaRowOrderError({
-				operation: "setRowOrder",
-				formulaName: sheetName,
-				sheetId: fSheetId,
-				indexOrder: [...newRowOrder],
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new FormulaRowOrderError({
+					operation: "setRowOrder",
+					formulaName: sheetName,
+					sheetId: fSheetId,
+					indexOrder: [...newRowOrder],
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 		if (Result.isError(rowOrderResult)) {
 			trace.err(errorTraceContext(rowOrderResult.error));
@@ -548,16 +563,27 @@ export function createFormulaBridge(
 
 		const fSheetId = formulaSheetId(sheetIdResult.value.value);
 		return Result.try({
-			try: () => applied(coerceDisplayValue(engine.getCellValue({ sheet: toNumber(fSheetId), row: toNumber(row), col: toNumber(col) }), rawValue)),
-			catch: (cause) => new FormulaDisplayValueError({
-				operation: "getDisplayValue",
-				formulaName: sheetName,
-				sheetId: fSheetId,
-				row,
-				col,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			try: () =>
+				applied(
+					coerceDisplayValue(
+						engine.getCellValue({
+							sheet: toNumber(fSheetId),
+							row: toNumber(row),
+							col: toNumber(col),
+						}),
+						rawValue,
+					),
+				),
+			catch: (cause) =>
+				new FormulaDisplayValueError({
+					operation: "getDisplayValue",
+					formulaName: sheetName,
+					sheetId: fSheetId,
+					row,
+					col,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 	}
 
@@ -606,6 +632,30 @@ export function createFormulaBridge(
 			}
 
 			return isApplied(result.value) ? result.value.value : rawValue;
+		},
+
+		sheetName(): string {
+			if (config.sheetName !== undefined || config.sheetId === undefined) return sheetName;
+			const sheetId = toNumber(config.sheetId);
+			const found = Result.try({
+				try: () => engine.findSheetName(sheetId),
+				catch: (cause) =>
+					new FormulaSheetResolutionError({
+						operation: "getSheetName",
+						formulaName: sheetName,
+						message: getErrorMessage(cause),
+						cause,
+					}),
+			});
+			if (Result.isError(found)) {
+				withTraceContext({
+					module: "formula-bridge",
+					operation: "sheetName",
+					phase: "resolution",
+				}).err(errorTraceContext(found.error));
+				return sheetName;
+			}
+			return found.value ?? sheetName;
 		},
 
 		isFormula(value: CellValue): boolean {

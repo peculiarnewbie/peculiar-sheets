@@ -26,12 +26,14 @@ import {
 	visualRow,
 } from "../core/brands";
 import type { CellRowValues } from "../core/cellRows";
-import { parseTSV } from "../core/clipboard";
+import { findCopySource, formatTSV, parseTSV, rememberCopy } from "../core/clipboard";
 import { applyMutations } from "../core/commands";
 import { mapKeyToCommand, shouldPreventDefault } from "../core/keys";
 import { createActiveSearchScanSource, createMatchSet, findMatchesChunked } from "../core/search";
 import {
+	addRange,
 	emptySelection,
+	extendNewestRange,
 	extendSelection,
 	moveSelection,
 	normalizeRange,
@@ -1207,6 +1209,20 @@ export default function Grid(props: GridProps) {
 		});
 	}
 
+	/** Undo or redo the newest change, whether this sheet or the workbook recorded it. */
+	function applyHistoryCommand(direction: "undo" | "redo"): void {
+		const coordinator = workbookCoordinator();
+		if (coordinator) {
+			const own = props.store.nextHistoryPlace(direction) ?? 0;
+			const shared = getWorkbookCoordinatorInternals(coordinator).nextHistoryPlace(direction) ?? 0;
+			if (shared > own) {
+				coordinator[direction]();
+				return;
+			}
+		}
+		applyLocalHistoryCommand(direction);
+	}
+
 	function buildCellMutation(
 		viewAddress: VisualCellAddress,
 		newValue: CellValue,
@@ -1607,6 +1623,12 @@ export default function Grid(props: GridProps) {
 		return { row: visualRow(row), col: columnIdx(col) };
 	}
 
+	/** Select a range, or add it to the selection when Ctrl or Cmd is held. */
+	function selectBlock(range: CellRange, event: MouseEvent) {
+		const adds = event.ctrlKey || event.metaKey;
+		props.store.setSelection(addRange(adds ? props.store.selection() : emptySelection(), range));
+	}
+
 	function handleCellMouseDown(addr: VisualCellAddress, event: MouseEvent) {
 		setContextMenu(null);
 		if (props.onCellPointerDown?.(addr, event)) return;
@@ -1635,10 +1657,8 @@ export default function Grid(props: GridProps) {
 		if (event.shiftKey) {
 			const sel = props.store.selection();
 			props.store.setSelection(extendSelection(sel.anchor, addr));
-		} else if (event.ctrlKey || event.metaKey) {
-			props.store.setSelection(selectCell(addr));
 		} else {
-			props.store.setSelection(selectCell(addr));
+			selectBlock({ start: addr, end: addr }, event);
 			captureViewportRect();
 			setIsDraggingSelection(true);
 		}
@@ -1656,17 +1676,13 @@ export default function Grid(props: GridProps) {
 		}
 		if (isReferenceSelectionMode() || props.store.colCount() === 0) return;
 		if (props.store.editMode()) handleEditorCommit();
-		props.store.setSelection({
-			ranges: [
-				{
-					start: { row, col: columnIdx(0) },
-					end: { row, col: columnIdx(props.store.colCount() - 1) },
-				},
-			],
-			anchor: { row, col: columnIdx(0) },
-			focus: { row, col: columnIdx(props.store.colCount() - 1) },
-			editing: null,
-		});
+		selectBlock(
+			{
+				start: { row, col: columnIdx(0) },
+				end: { row, col: columnIdx(props.store.colCount() - 1) },
+			},
+			event,
+		);
 		focusGrid();
 	}
 
@@ -1676,17 +1692,13 @@ export default function Grid(props: GridProps) {
 		}
 		if (isReferenceSelectionMode() || props.store.rowCount() === 0) return;
 		if (props.store.editMode()) handleEditorCommit();
-		props.store.setSelection({
-			ranges: [
-				{
-					start: { row: visualRow(0), col },
-					end: { row: visualRow(props.store.rowCount() - 1), col },
-				},
-			],
-			anchor: { row: visualRow(0), col },
-			focus: { row: visualRow(props.store.rowCount() - 1), col },
-			editing: null,
-		});
+		selectBlock(
+			{
+				start: { row: visualRow(0), col },
+				end: { row: visualRow(props.store.rowCount() - 1), col },
+			},
+			event,
+		);
 		focusGrid();
 	}
 
@@ -1748,9 +1760,7 @@ export default function Grid(props: GridProps) {
 		const col = getColumnIndexFromOffset(Math.max(0, x));
 
 		const sel = props.store.selection();
-		props.store.setSelection(
-			extendSelection(sel.anchor, { row: visualRow(row), col: columnIdx(col) }),
-		);
+		props.store.setSelection(extendNewestRange(sel, { row: visualRow(row), col: columnIdx(col) }));
 	}
 
 	function scheduleMouseMove(event: MouseEvent) {
@@ -1765,37 +1775,52 @@ export default function Grid(props: GridProps) {
 		});
 	}
 
-	function stringifyClipboardValue(value: CellValue): string {
-		if (value === null || value === undefined) return "";
-		return String(value);
-	}
-
 	function serializeSelectionRange(range: CellRange): string {
 		const normalized = normalizeRange(range);
-		const lines: string[] = [];
+		const rows: CellValue[][] = [];
 
 		for (let row = normalized.start.row; row <= normalized.end.row; row++) {
-			const rowValues: string[] = [];
+			const values: CellValue[] = [];
 			for (let col = normalized.start.col; col <= normalized.end.col; col++) {
-				rowValues.push(stringifyClipboardValue(getRawCellValue(row, col)));
+				values.push(getRawCellValue(row, col));
 			}
-			lines.push(rowValues.join("\t"));
+			rows.push(values);
 		}
 
-		return lines.join("\n");
+		return formatTSV(rows);
 	}
 
-	function buildDeleteMutationsFromSelection(
-		selection: Selection = props.store.selection(),
-	): CellMutation[] {
-		const mutations: CellMutation[] = [];
+	/** Clipboard cells as they read at `target`, with copied formulas moved along. */
+	function readPastedCells(text: string, target: VisualCellAddress): CellValue[][] {
+		const parsed = parseTSV(text);
+		const source = findCopySource(text);
+		if (!source) return parsed;
+		const colDelta = toNumber(target.col) - toNumber(source.firstCol);
+		return parsed.map((values, index) => {
+			const sourceRow = source.rows[index];
+			if (sourceRow === undefined) return values;
+			const targetRow = getPhysicalRowForVisualRow(visualRow(toNumber(target.row) + index));
+			return values.map((value) =>
+				typeof value === "string" && isFormulaValue(value)
+					? shiftFormulaByDelta(value, toNumber(targetRow) - toNumber(sourceRow), colDelta)
+					: value,
+			);
+		});
+	}
 
-		for (const range of selection.ranges) {
+	function buildDeleteMutations(ranges: readonly CellRange[]): CellMutation[] {
+		const mutations: CellMutation[] = [];
+		// Several ranges can overlap; one range cannot.
+		const cleared = ranges.length > 1 ? new Set<string>() : null;
+
+		for (const range of ranges) {
 			const normalized = normalizeRange(range);
 			for (let r = normalized.start.row; r <= normalized.end.row; r++) {
 				for (let c = normalized.start.col; c <= normalized.end.col; c++) {
 					const column = props.columns[toNumber(c)];
 					if (!column || column.editable === false) continue;
+					if (cleared?.has(`${r},${c}`)) continue;
+					cleared?.add(`${r},${c}`);
 
 					const mutation = buildCellMutation(
 						{ row: visualRow(toNumber(r)), col: columnIdx(toNumber(c)) },
@@ -2130,7 +2155,7 @@ export default function Grid(props: GridProps) {
 				shortcut: "Del",
 				disabled: isReadOnly,
 				action: () => {
-					const mutations = buildDeleteMutationsFromSelection();
+					const mutations = buildDeleteMutations(props.store.selection().ranges);
 					applyBatchMutations(mutations);
 				},
 			},
@@ -2380,7 +2405,7 @@ export default function Grid(props: GridProps) {
 
 			case "delete": {
 				if (props.readOnly) break;
-				const mutations = buildDeleteMutationsFromSelection();
+				const mutations = buildDeleteMutations(props.store.selection().ranges);
 				applyBatchMutations(mutations);
 				break;
 			}
@@ -2398,20 +2423,12 @@ export default function Grid(props: GridProps) {
 				break;
 
 			case "undo": {
-				if (props.workbook && workbookCoordinator()?.canUndo()) {
-					workbookCoordinator()?.undo();
-					break;
-				}
-				applyLocalHistoryCommand("undo");
+				applyHistoryCommand("undo");
 				break;
 			}
 
 			case "redo": {
-				if (props.workbook && workbookCoordinator()?.canRedo()) {
-					workbookCoordinator()?.redo();
-					break;
-				}
-				applyLocalHistoryCommand("redo");
+				applyHistoryCommand("redo");
 				break;
 			}
 
@@ -2466,6 +2483,13 @@ export default function Grid(props: GridProps) {
 		if (!range) return;
 
 		const tsv = serializeSelectionRange(range);
+		const { start, end } = normalizeRange(range);
+		rememberCopy(tsv, {
+			rows: Array.from({ length: end.row - start.row + 1 }, (_, offset) =>
+				getPhysicalRowForVisualRow(visualRow(toNumber(start.row) + offset)),
+			),
+			firstCol: start.col,
+		});
 		void writeClipboard(tsv);
 		setClipboardRange({ ...range });
 
@@ -2485,6 +2509,7 @@ export default function Grid(props: GridProps) {
 		if (!range) return;
 
 		const tsv = serializeSelectionRange(range);
+		rememberCopy(tsv, null);
 		void writeClipboard(tsv);
 		setClipboardRange({ ...range });
 
@@ -2495,17 +2520,17 @@ export default function Grid(props: GridProps) {
 			cells: parseTSV(tsv),
 		});
 
-		const mutations = buildDeleteMutationsFromSelection(sel);
-		applyBatchMutations(mutations);
+		// Only the primary range is on the clipboard. Clearing more would lose data.
+		applyBatchMutations(buildDeleteMutations([range]));
 	}
 
 	function handlePaste(text: string) {
 		if (props.readOnly) return;
-		const parsed = parseTSV(text);
-		if (parsed.length === 0) return;
-
 		const sel = props.store.selection();
 		const target = sel.anchor;
+		const parsed = readPastedCells(text, target);
+		if (parsed.length === 0) return;
+
 		const mutations = buildPasteMutationsForSelection(parsed, target);
 
 		applyBatchMutations(mutations);
@@ -2785,20 +2810,8 @@ export default function Grid(props: GridProps) {
 					} else applyBatchMutations(buildExternalBatchMutations(writes));
 				},
 				getColumnMeta: (columnId) => props.columns.find((column) => column.id === columnId)?.meta,
-				undo: () => {
-					if (props.workbook && workbookCoordinator()?.canUndo()) {
-						workbookCoordinator()?.undo();
-						return;
-					}
-					applyLocalHistoryCommand("undo");
-				},
-				redo: () => {
-					if (props.workbook && workbookCoordinator()?.canRedo()) {
-						workbookCoordinator()?.redo();
-						return;
-					}
-					applyLocalHistoryCommand("redo");
-				},
+				undo: () => applyHistoryCommand("undo"),
+				redo: () => applyHistoryCommand("redo"),
 				insertRows: (atIndex, count) => handleInsertRows(atIndex, count),
 				deleteRows: (atIndex, count) => handleDeleteRows(atIndex, count),
 				canUndo: () =>
