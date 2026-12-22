@@ -36,8 +36,9 @@ interface Connection {
 
 const CHECKPOINT_MS = 30_000;
 const RETRY_MS = 60_000;
-/** Commits between the snapshots that stay, so that no old version is far from one. */
+/** Commits, and their length, between the snapshots that stay: no old version is far from one. */
 const KEEP_EVERY = 500;
+const KEEP_LENGTH = 4_000_000;
 const VERSIONS_PER_PAGE = 50;
 /** SQLite rows are limited in size, so large edits are stored in pieces. */
 const PART_LENGTH = 500_000;
@@ -229,17 +230,34 @@ export class Room extends DurableObject<Env> {
 	#replaceSnapshot(old: number, revision: number): boolean {
 		const { sql } = this.ctx.storage;
 		return this.ctx.storage.transactionSync(() => {
+			const isMilestone = this.#isMilestone(old);
+			if (!isMilestone) sql.exec("DELETE FROM snapshots WHERE revision = ?", old);
 			sql.exec("INSERT INTO snapshots VALUES (?, NULL)", revision);
 			sql.exec("UPDATE document SET snapshot_revision = ?", revision);
-			// The first snapshot and restored ones hold what no commit does.
-			const removed = sql.exec(
-				`DELETE FROM snapshots WHERE revision = ?1 AND restored IS NULL AND
-				(SELECT max(revision) FROM snapshots WHERE revision < ?1) > ?1 - ?2 RETURNING revision`,
-				old,
-				KEEP_EVERY,
-			);
-			return removed.toArray().length > 0;
+			return !isMilestone;
 		});
+	}
+
+	/** Whether this snapshot stays, to put later versions together from. */
+	#isMilestone(revision: number): boolean {
+		const { sql } = this.ctx.storage;
+		const snapshot = sql
+			.exec<{ restored: number | null; last: number | null }>(
+				`SELECT restored, (SELECT max(revision) FROM snapshots WHERE revision < ?1) AS last
+				FROM snapshots WHERE revision = ?1`,
+				revision,
+			)
+			.one();
+		// The first snapshot and restored ones hold what no commit does.
+		if (snapshot.restored !== null || snapshot.last === null) return true;
+		const { size } = sql
+			.exec<{ size: number }>(
+				"SELECT total(length(ops)) AS size FROM commit_parts WHERE revision > ? AND revision <= ?",
+				snapshot.last,
+				revision,
+			)
+			.one();
+		return revision - snapshot.last >= KEEP_EVERY || size >= KEEP_LENGTH;
 	}
 
 	async #scheduleAlarm(): Promise<void> {
