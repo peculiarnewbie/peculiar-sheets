@@ -29,11 +29,19 @@ export interface TestServer {
 export async function startTestServer(): Promise<TestServer> {
 	const dataDir = await mkdtemp(join(tmpdir(), "sheets-test-"));
 	let running: Bun.Subprocess | undefined;
+	async function stop(): Promise<void> {
+		if (!running) return;
+		// Windows has no signals, and killing Wrangler alone would leave its Worker running.
+		if (process.platform === "win32") {
+			await Bun.spawn(["taskkill", "/pid", String(running.pid), "/T", "/F"], { stdout: "ignore" })
+				.exited;
+		} else running.kill("SIGTERM");
+		await running.exited;
+	}
 	const server: TestServer = {
 		origin: "",
 		async restart() {
-			running?.kill("SIGTERM");
-			await running?.exited;
+			await stop();
 			const port = await freePort();
 			server.origin = `http://localhost:${port}`;
 			running = Bun.spawn(
@@ -59,9 +67,8 @@ export async function startTestServer(): Promise<TestServer> {
 			}
 		},
 		async dispose() {
-			running?.kill("SIGTERM");
-			await running?.exited;
-			await rm(dataDir, { recursive: true, force: true });
+			await stop();
+			await rm(dataDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 		},
 	};
 	await server.restart();
