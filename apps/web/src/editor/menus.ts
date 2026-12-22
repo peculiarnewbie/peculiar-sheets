@@ -1,0 +1,66 @@
+import type { MenuItem } from "../Menu";
+import type { Controller } from "./controller";
+
+const count = (amount: number, noun: string) => (amount === 1 ? noun : `${amount} ${noun}s`);
+
+/** What can be done with the selected cells, rows or columns. */
+export function gridMenu(c: Controller, part: "cells" | "row" | "col" | "corner"): MenuItem[] {
+	const readOnly = c.session.role() === "viewer";
+	const { row, col, rows, cols } = c.area();
+	const wholeRows = cols === c.cols().count;
+	const wholeCols = rows === c.rows().count;
+	const items: MenuItem[] = [];
+	if (part !== "col" && !wholeCols) {
+		items.push(
+			{ label: `Insert ${count(rows, "row")} above`, run: () => c.insert("row", "before") },
+			{ label: `Insert ${count(rows, "row")} below`, run: () => c.insert("row", "after") },
+			{ label: `Delete ${count(rows, "row")}`, run: () => c.remove("row") },
+		);
+	}
+	if (part !== "row" && !wholeRows) {
+		items.push(
+			{
+				label: `Insert ${count(cols, "column")} left`,
+				separated: items.length > 0,
+				run: () => c.insert("col", "before"),
+			},
+			{ label: `Insert ${count(cols, "column")} right`, run: () => c.insert("col", "after") },
+			{ label: `Delete ${count(cols, "column")}`, run: () => c.remove("col") },
+		);
+	}
+	items.push({ label: "Clear contents", separated: true, run: () => c.clear() });
+	if (part !== "col" && !wholeCols) {
+		items.push({
+			label: `Freeze up to row ${row + rows - 1}`,
+			run: () => c.freeze("row", row + rows - 1),
+		});
+	}
+	if (part !== "row" && !wholeRows) {
+		items.push({
+			label: `Freeze up to column ${c.columnName(col + cols - 1)}`,
+			run: () => c.freeze("col", col + cols - 1),
+		});
+	}
+	return items.map((item) => ({ ...item, disabled: readOnly }));
+}
+
+export function freezeMenu(c: Controller): MenuItem[] {
+	const { row, col, rows, cols } = c.area();
+	const frozen = c.frozen();
+	return [
+		{ label: "No frozen rows", checked: frozen.rows === 0, run: () => c.freeze("row", 0) },
+		{ label: "1 row", checked: frozen.rows === 1, run: () => c.freeze("row", 1) },
+		{ label: `Up to row ${row + rows - 1}`, run: () => c.freeze("row", row + rows - 1) },
+		{
+			label: "No frozen columns",
+			separated: true,
+			checked: frozen.cols === 0,
+			run: () => c.freeze("col", 0),
+		},
+		{ label: "1 column", checked: frozen.cols === 1, run: () => c.freeze("col", 1) },
+		{
+			label: `Up to column ${c.columnName(col + cols - 1)}`,
+			run: () => c.freeze("col", col + cols - 1),
+		},
+	];
+}

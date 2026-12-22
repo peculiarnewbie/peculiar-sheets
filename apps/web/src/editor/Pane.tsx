@@ -1,0 +1,180 @@
+import { type Area, columnName, type Peer } from "@peculiarnewbie/sheet-core";
+import { createMemo, For, Show } from "solid-js";
+import { type CellBox, cellBox } from "./boxes";
+import type { Controller } from "./controller";
+import { areaRect } from "./geometry";
+
+export interface Range {
+	from: number;
+	to: number;
+}
+/** One axis of a pane: which positions it shows, where, and how far it is scrolled. */
+export interface Track {
+	range: Range;
+	offset: number;
+	length: number;
+	shift: number;
+}
+
+const OVERFLOW_COLUMNS = 4;
+const span = ({ from, to }: Range) =>
+	Array.from({ length: Math.max(0, to - from + 1) }, (_, index) => from + index);
+
+const sameTrack = (a: Track, b: Track) =>
+	a.offset === b.offset &&
+	a.length === b.length &&
+	a.shift === b.shift &&
+	a.range.from === b.range.from &&
+	a.range.to === b.range.to;
+const sameRange = (a: Range, b: Range) => a.from === b.from && a.to === b.to;
+
+export const memoTrack = (compute: () => Track) => createMemo(compute, { equals: sameTrack });
+
+interface PaneProps {
+	controller: Controller;
+	rows: Track;
+	cols: Track;
+	fillTarget: Area | undefined;
+	onFillStart: (event: PointerEvent) => void;
+}
+
+/** A rectangle of cells: the whole grid, or one part of it when rows or columns are frozen. */
+export function Pane(props: PaneProps) {
+	const c = props.controller;
+	const { session } = c;
+	const rowRange = createMemo(() => props.rows.range, { equals: sameRange });
+	const colRange = createMemo(() => props.cols.range, { equals: sameRange });
+
+	// While scrolling, only rows that come into view are read from the engine.
+	const rowCache = createMemo(() => {
+		session.version();
+		const context = {
+			book: session.book(),
+			sheet: c.sheet(),
+			rows: c.rows(),
+			cols: c.cols(),
+			merges: c.merges(),
+		};
+		const { from, to } = colRange();
+		const known = new Map<number, CellBox[]>();
+		return {
+			context,
+			row(row: number): CellBox[] {
+				let boxes = known.get(row);
+				if (!boxes) {
+					boxes = [];
+					for (let col = Math.max(1, from - OVERFLOW_COLUMNS); col <= to; col++) {
+						const box = cellBox(context, row, col);
+						if (box) boxes.push(box);
+					}
+					known.set(row, boxes);
+				}
+				return boxes;
+			},
+		};
+	});
+	const boxes = createMemo(() => {
+		const { context, row } = rowCache();
+		const { from, to } = rowRange();
+		const result = span(rowRange()).flatMap(row);
+		// Merged cells that begin above or left of what is shown.
+		const left = Math.max(1, colRange().from - OVERFLOW_COLUMNS);
+		for (const merge of context.merges) {
+			const begins = merge.row >= from && merge.col >= left;
+			const reaches = merge.row <= to && merge.row + merge.rows > from;
+			const across = merge.col <= colRange().to && merge.col + merge.cols > left;
+			const box = !begins && reaches && across && cellBox(context, merge.row, merge.col);
+			if (box) result.push(box);
+		}
+		return result;
+	});
+
+	const at = (area: Area) => {
+		const { left, top, width, height } = areaRect(area, c.rows(), c.cols());
+		return `left:${left}px;top:${top}px;width:${width}px;height:${height}px`;
+	};
+	const active = createMemo((): Area => {
+		const { row, col } = c.selection().anchor;
+		const merge = c.merges().find((entry) => entry.row === row && entry.col === col);
+		return merge ?? { row, col, rows: 1, cols: 1 };
+	});
+	const isRange = () => c.area().rows !== active().rows || c.area().cols !== active().cols;
+	const cursors = createMemo(() =>
+		session
+			.peers()
+			.flatMap((peer) =>
+				peer.cursor?.sheet === c.sheet() ? [{ peer, area: peer.cursor.area }] : [],
+			),
+	);
+
+	return (
+		<div
+			class="pane"
+			style={`left:${props.cols.offset}px;top:${props.rows.offset}px;width:${props.cols.length}px;height:${props.rows.length}px`}
+		>
+			<div
+				class="layer"
+				style={`transform:translate(${-props.cols.shift}px,${-props.rows.shift}px)`}
+			>
+				<For each={span(rowRange())}>
+					{(row) => (
+						<div
+							class="line-row"
+							style={`top:${c.rows().end(row) - 1}px;width:${c.cols().total}px`}
+						/>
+					)}
+				</For>
+				<For each={span(colRange())}>
+					{(col) => (
+						<div
+							class="line-col"
+							style={`left:${c.cols().end(col) - 1}px;height:${c.rows().total}px`}
+						/>
+					)}
+				</For>
+				<For each={boxes()} keyed={(box) => box.key}>
+					{(box) => (
+						<div class={box().class} style={box().css} data-cell={cellLabel(box().key)}>
+							{box().text}
+						</div>
+					)}
+				</For>
+				<Show when={isRange()}>
+					<div class="selected" style={at(c.area())} />
+				</Show>
+				<For each={cursors()} keyed={(entry) => entry.peer.id}>
+					{(entry) => <PeerCursor peer={entry().peer} style={at(entry().area)} />}
+				</For>
+				<Show when={c.copied()?.sheet === c.sheet() ? c.copied() : undefined}>
+					{(copied) => <div class="copied" style={at(copied().area)} />}
+				</Show>
+				<Show when={!c.editing()}>
+					<div class="active" style={at(active())} />
+					<Show when={session.role() !== "viewer"}>
+						<div
+							class="fill-handle"
+							style={`left:${c.cols().end(c.area().col + c.area().cols - 1)}px;top:${c.rows().end(c.area().row + c.area().rows - 1)}px`}
+							onPointerDown={(event) => props.onFillStart(event)}
+						/>
+					</Show>
+				</Show>
+				<Show when={props.fillTarget}>
+					{(target) => <div class="copied" style={at(target())} />}
+				</Show>
+				<Show when={c.editing()?.pointing}>
+					{(pointing) => <div class="pointing" style={at(pointing().area)} />}
+				</Show>
+			</div>
+		</div>
+	);
+}
+
+const cellLabel = (key: number) => `${columnName(key % 20_000)}${Math.floor(key / 20_000)}`;
+
+function PeerCursor(props: { peer: Peer; style: string }) {
+	return (
+		<div class="peer" style={`${props.style};--peer:${props.peer.color}`}>
+			<span>{props.peer.name}</span>
+		</div>
+	);
+}

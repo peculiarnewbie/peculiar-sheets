@@ -1,0 +1,195 @@
+import { columnNumber, formatDelimited } from "@peculiarnewbie/sheet-core";
+import { createEffect, createSignal, For, Match, Show, Switch } from "solid-js";
+import { AuthPage } from "../AuthPage";
+import type { Me } from "../api";
+import { convert, download } from "../files/convert";
+import { MenuButton } from "../Menu";
+import { followLink } from "../navigation";
+import { CellInput } from "./CellInput";
+import { type Controller, createController } from "./controller";
+import { Grid } from "./Grid";
+import { Icon } from "./Icon";
+import { ShareDialog } from "./ShareDialog";
+import { createSession, type Session } from "./session";
+import { SheetTabs, Toolbar } from "./Toolbar";
+
+const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+export function Editor(props: { id: string; me: Me }) {
+	const session = createSession(props.id);
+	createEffect(session.title, (title) => {
+		document.title = title || "Peculiar Sheets";
+	});
+	const isOpen = () => session.status() === "online" || session.status() === "offline";
+	return (
+		<Switch>
+			<Match when={isOpen()}>
+				<Workspace id={props.id} me={props.me} session={session} />
+			</Match>
+			<Match when={session.status() === "denied" && !props.me.user}>
+				<AuthPage me={props.me} invite={undefined} onSignedIn={async () => location.reload()} />
+			</Match>
+			<Match when={session.status() === "denied"}>
+				<div class="page-message">
+					<p>This spreadsheet doesn't exist, or it hasn't been shared with you.</p>
+					<a href="/" onClick={followLink}>
+						Your spreadsheets
+					</a>
+				</div>
+			</Match>
+			<Match when={session.status() === "failed"}>
+				<p class="page-message">
+					The spreadsheet engine could not start. This browser may not support WebAssembly.
+				</p>
+			</Match>
+			<Match when={session.status() === "loading"}>
+				<p class="page-message">Loading…</p>
+			</Match>
+		</Switch>
+	);
+}
+
+function Workspace(props: { id: string; me: Me; session: Session }) {
+	const { session } = props;
+	const c = createController(session);
+	const [sharing, setSharing] = createSignal(false);
+	const saveState = () =>
+		session.status() === "offline"
+			? session.saving()
+				? "Offline. Your changes will be saved when you reconnect."
+				: "Offline"
+			: session.saving()
+				? "Saving…"
+				: session.role() === "viewer"
+					? "View only"
+					: "Saved";
+
+	async function exportXlsx(): Promise<void> {
+		c.commit();
+		session.setNotice("Preparing the file…");
+		const result = await convert("export-xlsx", session.book().snapshot().bytes);
+		session.setNotice(result.isErr() ? result.error.message : "");
+		if (result.isOk()) download(`${session.title()}.xlsx`, result.value, XLSX);
+	}
+	function exportCsv(): void {
+		c.commit();
+		const book = session.book();
+		const { rows, cols } = book.extent(c.sheet());
+		const text = Array.from({ length: rows }, (_, row) =>
+			Array.from({ length: cols }, (_, col) => book.displayText(c.sheet(), row + 1, col + 1)),
+		);
+		download(`${session.title()}.csv`, formatDelimited(text, ","), "text/csv");
+	}
+
+	return (
+		<div class="editor">
+			<header class="editor-header">
+				<Show when={props.me.user}>
+					<a
+						class="tool"
+						href="/"
+						title="Your spreadsheets"
+						aria-label="Your spreadsheets"
+						onClick={followLink}
+					>
+						<Icon name="home" />
+					</a>
+				</Show>
+				<input
+					class="title"
+					aria-label="Spreadsheet name"
+					value={session.title()}
+					readonly={session.role() === "viewer"}
+					onChange={(event) => {
+						const title = event.currentTarget.value.trim();
+						if (title) session.rename(title);
+						else event.currentTarget.value = session.title();
+					}}
+					onKeyDown={(event) => {
+						if (event.key !== "Enter") return;
+						event.preventDefault(); // or the grid, now focused, would receive it
+						c.focusGrid();
+					}}
+				/>
+				<span class="save-state" role="status">
+					{saveState()}
+				</span>
+				<div class="people">
+					<For each={session.peers()} keyed={(peer) => peer.id}>
+						{(peer) => (
+							<span class="avatar" title={peer().name} style={`background:${peer().color}`}>
+								{Array.from(peer().name)[0]?.toUpperCase()}
+							</span>
+						)}
+					</For>
+				</div>
+				<MenuButton
+					label="Download"
+					class="button"
+					items={[
+						{ label: "Excel (.xlsx)", run: () => void exportXlsx() },
+						{ label: "This sheet as .csv", run: exportCsv },
+					]}
+				>
+					Download
+				</MenuButton>
+				<Show when={session.role() === "owner"}>
+					<button class="button primary" type="button" onClick={() => setSharing(true)}>
+						<Icon name="share" /> Share
+					</button>
+				</Show>
+			</header>
+			<Show when={session.role() !== "viewer"}>
+				<Toolbar controller={c} />
+			</Show>
+			<div class="formula-bar">
+				<NameBox controller={c} />
+				<CellInput controller={c} place="bar" class="formula" label="Contents of the active cell" />
+			</div>
+			<Grid controller={c} />
+			<SheetTabs controller={c} />
+			<Show when={session.notice()}>
+				<div class="toast" role="alert">
+					{session.notice()}
+					<button type="button" aria-label="Dismiss" onClick={() => session.setNotice("")}>
+						✕
+					</button>
+				</div>
+			</Show>
+			<Show when={sharing()}>
+				<ShareDialog id={props.id} close={() => setSharing(false)} />
+			</Show>
+		</div>
+	);
+}
+
+/** Shows the selected cells; type an address such as B20 or A1:C9 to go there. */
+function NameBox(props: { controller: Controller }) {
+	const c = props.controller;
+	return (
+		<input
+			class="name-box"
+			aria-label="Go to cell"
+			value={c.addressLabel()}
+			onFocus={(event) => event.currentTarget.select()}
+			onBlur={(event) => {
+				event.currentTarget.value = c.addressLabel();
+			}}
+			onKeyDown={(event) => {
+				if (event.key === "Escape") c.focusGrid();
+				if (event.key !== "Enter") return;
+				event.preventDefault(); // or the grid, now focused, would receive it
+				const [from, to] = event.currentTarget.value
+					.split(":")
+					.map((part) => /^\s*\$?([A-Za-z]{1,3})\$?(\d{1,7})\s*$/.exec(part))
+					.map((match) =>
+						match?.[1] && match[2]
+							? { row: Number(match[2]), col: columnNumber(match[1]) }
+							: undefined,
+					);
+				if (from) c.goTo(from, to ?? from);
+				c.focusGrid();
+			}}
+		/>
+	);
+}

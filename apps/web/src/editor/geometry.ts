@@ -1,0 +1,102 @@
+import type { Area, CellRef } from "@peculiarnewbie/sheet-core";
+
+/** Pixel positions along one axis. Positions are 1-based, like A1 rows. */
+export class AxisLayout {
+	readonly #ends: Float64Array;
+
+	constructor(
+		readonly count: number,
+		size: (position: number) => number,
+	) {
+		this.#ends = new Float64Array(count + 1);
+		let total = 0;
+		for (let position = 1; position <= count; position++) {
+			total += Math.round(size(position));
+			this.#ends[position] = total;
+		}
+	}
+	get total(): number {
+		return this.#ends[this.count] ?? 0;
+	}
+	start(position: number): number {
+		return this.#ends[Math.min(Math.max(position - 1, 0), this.count)] ?? 0;
+	}
+	end(position: number): number {
+		return this.start(position + 1);
+	}
+	/** The position whose cell covers this pixel, clamped to the sheet. */
+	at(pixel: number): number {
+		let low = 1;
+		let high = this.count;
+		while (low < high) {
+			const middle = (low + high) >> 1;
+			if (this.end(middle) > pixel) high = middle;
+			else low = middle + 1;
+		}
+		return low;
+	}
+}
+
+export interface Selection {
+	/** The active cell: where typing goes. */
+	anchor: CellRef;
+	/** The opposite corner. */
+	focus: CellRef;
+}
+
+export interface Rect {
+	left: number;
+	top: number;
+	width: number;
+	height: number;
+}
+
+export function areaBetween(a: CellRef, b: CellRef): Area {
+	const row = Math.min(a.row, b.row);
+	const col = Math.min(a.col, b.col);
+	return { row, col, rows: Math.abs(a.row - b.row) + 1, cols: Math.abs(a.col - b.col) + 1 };
+}
+
+export function contains(area: Area, cell: CellRef): boolean {
+	return (
+		cell.row >= area.row &&
+		cell.row < area.row + area.rows &&
+		cell.col >= area.col &&
+		cell.col < area.col + area.cols
+	);
+}
+
+export function areaRect(area: Area, rows: AxisLayout, cols: AxisLayout): Rect {
+	const left = cols.start(area.col);
+	const top = rows.start(area.row);
+	return {
+		left,
+		top,
+		width: cols.end(area.col + area.cols - 1) - left,
+		height: rows.end(area.row + area.rows - 1) - top,
+	};
+}
+
+/** Grow an area until it cuts through no merged cell. */
+export function includeMerges(area: Area, merges: readonly Area[]): Area {
+	let result = area;
+	for (let changed = true; changed; ) {
+		changed = false;
+		for (const merge of merges) {
+			const row = Math.min(result.row, merge.row);
+			const col = Math.min(result.col, merge.col);
+			const rows = Math.max(result.row + result.rows, merge.row + merge.rows) - row;
+			const cols = Math.max(result.col + result.cols, merge.col + merge.cols) - col;
+			const touches =
+				merge.row < result.row + result.rows &&
+				result.row < merge.row + merge.rows &&
+				merge.col < result.col + result.cols &&
+				result.col < merge.col + merge.cols;
+			if (touches && (rows !== result.rows || cols !== result.cols)) {
+				result = { row, col, rows, cols };
+				changed = true;
+			}
+		}
+	}
+	return result;
+}

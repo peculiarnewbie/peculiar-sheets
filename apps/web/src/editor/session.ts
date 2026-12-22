@@ -1,0 +1,288 @@
+import wasmUrl from "@ironcalc/wasm/wasm_bg.wasm?url";
+import {
+	type Area,
+	CLOSE,
+	type ClientMessage,
+	decodeSnapshot,
+	initEngine,
+	type Op,
+	type Peer,
+	Replica,
+	type Role,
+	type ServerMessage,
+	type SheetId,
+	type Workbook,
+} from "@peculiarnewbie/sheet-core";
+import { type Accessor, createSignal, onCleanup } from "solid-js";
+import { call } from "../api";
+
+const CURSOR_INTERVAL = 100;
+
+export type Status = "loading" | "online" | "offline" | "denied" | "failed";
+
+export interface Session {
+	status: Accessor<Status>;
+	title: Accessor<string>;
+	role: Accessor<Role>;
+	peers: Accessor<Peer[]>;
+	saving: Accessor<boolean>;
+	notice: Accessor<string>;
+	setNotice(text: string): void;
+	/**
+	 * Changes whenever anything in the document may have changed. The workbook is
+	 * not reactive itself: read this first, then ask `book()`.
+	 */
+	version: Accessor<number>;
+	book(): Workbook;
+	canUndo(): boolean;
+	canRedo(): boolean;
+	/** False if nothing changed; the reason is shown as a notice. */
+	edit(ops: Op[]): boolean;
+	/** For creating and arranging sheets; see Replica.request. */
+	request(ops: Op[]): void;
+	undo(): void;
+	redo(): void;
+	setCursor(sheet: SheetId, area: Area): void;
+	/** Hear about edits made by others, until the calling component is disposed. */
+	onRemoteEdit(listener: (ops: readonly Op[]) => void): void;
+	rename(title: string): void;
+}
+
+/** Connects to a document and keeps it in sync until the owning component is disposed. */
+export function createSession(id: string): Session {
+	const [status, setStatus] = createSignal<Status>("loading");
+	const [title, setTitle] = createSignal("");
+	const [role, setRole] = createSignal<Role>("viewer");
+	const [peers, setPeers] = createSignal<Peer[]>([]);
+	const [saving, setSaving] = createSignal(false);
+	const [notice, setNotice] = createSignal("");
+	const [version, setVersion] = createSignal(0);
+	let replica: Replica | undefined;
+	let socket: WebSocket | undefined;
+	let disposed = false;
+	let attempts = 0;
+	let retry: ReturnType<typeof setTimeout> | undefined;
+	let cursor: { sheet: SheetId; area: Area } | undefined;
+	let cursorTimer: ReturnType<typeof setTimeout> | undefined;
+	const remoteListeners = new Set<(ops: readonly Op[]) => void>();
+	/** Same as role(), readable before pending signal writes are flushed. */
+	let currentRole: Role = "viewer";
+
+	function transmit(message: ClientMessage): void {
+		if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+	}
+
+	function changed(ops: readonly Op[], origin: "local" | "remote"): void {
+		if (origin === "remote") for (const listener of remoteListeners) listener(ops);
+		setSaving(replica?.hasUnsavedChanges ?? false);
+		setVersion((value) => value + 1);
+	}
+
+	function receive(message: ServerMessage): void {
+		switch (message.t) {
+			case "welcome":
+				currentRole = message.role;
+				setRole(message.role);
+				setTitle(message.title);
+				setPeers(message.peers);
+				return;
+			case "ready":
+				attempts = 0;
+				replica?.reconnected();
+				setStatus("online");
+				if (cursor) transmit({ t: "cursor", ...cursor });
+				return;
+			case "commit":
+				replica?.receive(message.commit);
+				setSaving(replica?.hasUnsavedChanges ?? false);
+				return;
+			case "rejected":
+				setNotice(`That change wasn't saved: ${message.message}`);
+				replica?.reject(message.id);
+				return;
+			case "peer":
+				setPeers((list) => [...list.filter((peer) => peer.id !== message.peer.id), message.peer]);
+				return;
+			case "left":
+				setPeers((list) => list.filter((peer) => peer.id !== message.id));
+				return;
+			case "document":
+				setTitle(message.title);
+				return;
+		}
+	}
+
+	/** Fetch the latest stored version; the socket then delivers whatever came after it. */
+	async function load(): Promise<"loaded" | "denied" | "unreachable"> {
+		const response = await fetch(`/api/documents/${id}/snapshot`).catch(() => undefined);
+		if (response?.status === 404) return "denied";
+		const buffer = response?.ok ? await response.arrayBuffer().catch(() => undefined) : undefined;
+		if (!buffer) return "unreachable";
+		if (disposed) return "loaded";
+		const snapshot = decodeSnapshot(buffer);
+		replica = new Replica(snapshot, snapshot.revision, {
+			send: (submission) => transmit({ t: "submit", ...submission }),
+			changed,
+		});
+		changed([], "local");
+		return "loaded";
+	}
+
+	function forget(): void {
+		replica?.dispose();
+		replica = undefined;
+	}
+
+	async function connect(): Promise<void> {
+		if (!replica) {
+			const outcome = await load();
+			if (disposed) return;
+			if (outcome === "denied") setStatus("denied");
+			if (outcome === "unreachable") retryLater();
+			if (outcome !== "loaded" || !replica) return;
+		}
+		const url = new URL(`/api/documents/${id}/live`, location.href);
+		url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+		const current = new WebSocket(url);
+		socket = current;
+		current.onopen = () => transmit({ t: "hello", since: replica?.revision ?? 0 });
+		current.onmessage = (event) => {
+			try {
+				receive(JSON.parse(String(event.data)));
+			} catch (cause) {
+				// Applying a commit failed, so this copy can no longer be trusted.
+				console.error("Lost sync; reloading the document", cause);
+				setStatus("loading");
+				forget();
+				current.close();
+			}
+		};
+		current.onclose = (event) => {
+			if (disposed || socket !== current) return;
+			replica?.disconnected();
+			setPeers([]);
+			if (event.code === CLOSE.reload) {
+				setStatus("loading");
+				forget();
+			}
+			if (event.code === CLOSE.noAccess) setStatus("denied");
+			else void reconnect();
+		};
+	}
+
+	async function reconnect(): Promise<void> {
+		setStatus(replica ? "offline" : "loading");
+		// Browsers hide why an upgrade failed, so ask whether we still have access.
+		const access = await call("GET", `/documents/${id}`);
+		if (disposed) return;
+		if (access.isErr() && access.error.status === 404) {
+			setStatus("denied");
+			return;
+		}
+		retryLater();
+	}
+
+	function retryLater(): void {
+		const delay = Math.min(15_000, 300 * 2 ** attempts++) * (0.75 + Math.random() / 2);
+		retry = setTimeout(() => {
+			retry = undefined;
+			void connect();
+		}, delay);
+	}
+
+	initEngine(fetch(wasmUrl))
+		.then(() => {
+			if (!disposed) return connect();
+		})
+		.catch((cause) => {
+			console.error("Could not start the spreadsheet engine", cause);
+			setStatus("failed");
+		});
+
+	const onOnline = () => {
+		if (!retry) return;
+		clearTimeout(retry);
+		retry = undefined;
+		void connect();
+	};
+	const onBeforeUnload = (event: BeforeUnloadEvent) => {
+		if (replica?.hasUnsavedChanges) event.preventDefault();
+	};
+	window.addEventListener("online", onOnline);
+	window.addEventListener("beforeunload", onBeforeUnload);
+	onCleanup(() => {
+		disposed = true;
+		clearTimeout(retry);
+		clearTimeout(cursorTimer);
+		window.removeEventListener("online", onOnline);
+		window.removeEventListener("beforeunload", onBeforeUnload);
+		socket?.close();
+		replica?.dispose();
+	});
+
+	function requireReplica(): Replica {
+		if (!replica) throw new Error("The document has not loaded yet");
+		return replica;
+	}
+	function mayEdit(): boolean {
+		if (currentRole !== "viewer") return true;
+		setNotice("You can view this spreadsheet but not edit it.");
+		return false;
+	}
+
+	return {
+		status,
+		title,
+		role,
+		peers,
+		saving,
+		notice,
+		setNotice: (text) => {
+			setNotice(text);
+		},
+		version,
+		book: () => requireReplica().view,
+		canUndo: () => replica?.canUndo ?? false,
+		canRedo: () => replica?.canRedo ?? false,
+		edit(ops) {
+			if (!mayEdit()) return false;
+			const result = requireReplica().edit(ops);
+			setNotice(result.isErr() ? result.error.message : "");
+			return result.isOk();
+		},
+		request(ops) {
+			if (mayEdit() && !requireReplica().request(ops)) {
+				setNotice("You're offline. Sheets can be added or arranged once you're back online.");
+			}
+		},
+		undo() {
+			if (mayEdit())
+				requireReplica()
+					.undo()
+					.tapError((error) => setNotice(error.message));
+		},
+		redo() {
+			if (mayEdit())
+				requireReplica()
+					.redo()
+					.tapError((error) => setNotice(error.message));
+		},
+		setCursor(sheet, area) {
+			cursor = { sheet, area };
+			cursorTimer ??= setTimeout(() => {
+				cursorTimer = undefined;
+				if (cursor) transmit({ t: "cursor", ...cursor });
+			}, CURSOR_INTERVAL);
+		},
+		onRemoteEdit(listener) {
+			remoteListeners.add(listener);
+			onCleanup(() => remoteListeners.delete(listener));
+		},
+		rename(next) {
+			setTitle(next);
+			void call("PATCH", `/documents/${id}`, { title: next }).then((result) => {
+				if (result.isErr()) setNotice(result.error.message);
+			});
+		},
+	};
+}

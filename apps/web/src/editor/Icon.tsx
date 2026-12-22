@@ -1,0 +1,37 @@
+/** Line icons on a 16×16 grid. */
+const PATHS = {
+	undo: "M5 3 2 6l3 3M2 6h7.5a3.5 3.5 0 0 1 0 7H6",
+	redo: "m11 3 3 3-3 3M14 6H6.5a3.5 3.5 0 0 0 0 7H10",
+	left: "M2 3h12M2 6.3h8M2 9.6h12M2 13h8",
+	center: "M2 3h12M4 6.3h8M2 9.6h12M4 13h8",
+	right: "M2 3h12M6 6.3h8M2 9.6h12M6 13h8",
+	top: "M2 2h12M8 14V5m-3 3 3-3 3 3",
+	middle: "M2 8h12M8 1v4.5M6 4l2 2 2-2M8 15v-4.5M6 12l2-2 2 2",
+	bottom: "M2 14h12M8 2v9m-3-3 3 3 3-3",
+	wrap: "M2 3h12M2 8h9.5a2.5 2.5 0 0 1 0 5H8m2-2-2 2 2 2M2 13h2",
+	merge: "M2 3v10M14 3v10M4 8h3m-1.5-1.5L7 8 5.5 9.5M12 8H9m1.5-1.5L9 8l1.5 1.5",
+	borders: "M2 2h12v12H2zM8 2v12M2 8h12",
+	freeze: "M2 2h12v12H2zM2 6h12M6 2v12M2 4h12M4 2v12",
+	fill: "m7 2 5 5-5 5-5-5zM7 2 5.5.7M13 10c.8 1.2 1.3 2 1.3 2.6a1.3 1.3 0 0 1-2.6 0c0-.6.5-1.4 1.3-2.6",
+	home: "m2 7 6-5 6 5v7h-4v-4H6v4H2z",
+	share:
+		"M6 7a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5M1.5 14c0-2.5 2-4.5 4.5-4.5s4.5 2 4.5 4.5M13 4v5m-2.5-2.5h5",
+} as const;
+
+export function Icon(props: { name: keyof typeof PATHS }) {
+	return (
+		<svg
+			width="16"
+			height="16"
+			viewBox="0 0 16 16"
+			fill="none"
+			stroke="currentColor"
+			stroke-width="1.4"
+			stroke-linecap="round"
+			stroke-linejoin="round"
+			aria-hidden="true"
+		>
+			<path d={PATHS[props.name]} />
+		</svg>
+	);
+}
