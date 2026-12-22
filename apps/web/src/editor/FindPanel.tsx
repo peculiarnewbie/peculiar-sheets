@@ -1,7 +1,6 @@
 import type { Op } from "@peculiarnewbie/sheet-core";
 import { createEffect, createSignal, onCleanup, onSettled, Show } from "solid-js";
 import type { Controller } from "./controller";
-import { hiddenRows } from "./filter";
 import { type FindOptions, findCells, type Match, replaceCells } from "./find";
 
 const DELAY = 150;
@@ -40,7 +39,7 @@ export function FindPanel(props: {
 		const active = c.sheetNow();
 		const sheets = everywhere() ? book.sheets().map(({ id }) => id) : [active];
 		return sheets.flatMap((sheet) => {
-			const hidden = sheet === active ? c.hiddenNow() : hiddenRows(book, sheet);
+			const hidden = sheet === active ? c.hiddenNow() : book.hiddenRows(sheet);
 			return findCells(book, sheet, query(), options(), hidden);
 		});
 	}

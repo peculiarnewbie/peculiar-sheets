@@ -1,4 +1,4 @@
-import initialize, { type InitInput } from "@ironcalc/wasm";
+import initialize, { type InitInput } from "@peculiarnewbie/ironcalc-wasm";
 
 let ready: Promise<void> | undefined;
 

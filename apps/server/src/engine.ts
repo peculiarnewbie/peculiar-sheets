@@ -1,4 +1,4 @@
-import wasm from "@ironcalc/wasm/wasm_bg.wasm";
+import wasm from "@peculiarnewbie/ironcalc-wasm/wasm_bg.wasm";
 import { initEngine } from "@peculiarnewbie/sheet-core";
 
 /** Workers only run WebAssembly compiled at deploy time, hence the module import. */

@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it } from "bun:test";
 import { type CellInput, Workbook } from "@peculiarnewbie/sheet-core";
 import { initTestEngine } from "../../../../packages/sheet-core/src/testing";
 import { copyCells, pasteCells } from "./clipboard";
-import { columnTexts, dataRegion, hasHeader, hiddenRows, visibleParts } from "./filter";
+import { columnTexts, dataRegion, hasHeader, visibleParts } from "./filter";
 import { findCells, replaceCells } from "./find";
 
 beforeAll(initTestEngine);
@@ -66,7 +66,7 @@ describe("a filter", () => {
 		return result;
 	};
 	it("hides rows by what they show, also rows added below", () => {
-		expect([...hiddenRows(book(), S)]).toEqual([2, 4]);
+		expect([...book().hiddenRows(S)]).toEqual([2, 4]);
 		expect(columnTexts(book(), S, 1)).toEqual([
 			{ text: "Fig", count: 2 },
 			{ text: "Kiwi", count: 1 },
@@ -75,7 +75,7 @@ describe("a filter", () => {
 	});
 	it("keeps hidden rows out of copying and pasting", () => {
 		const table = book();
-		const hidden = hiddenRows(table, S);
+		const hidden = table.hiddenRows(S);
 		expect(visibleParts(area(1, 1, 5, 2), hidden).map(({ row, rows }) => [row, rows])).toEqual([
 			[1, 1],
 			[3, 1],
@@ -91,7 +91,7 @@ describe("a filter", () => {
 	it("offsets formulas by where their rows really are", () => {
 		const table = book();
 		table.apply([{ t: "input", sheet: S, cells: [[3, 3, "=B3*2"]] }]);
-		const hidden = hiddenRows(table, S);
+		const hidden = table.hiddenRows(S);
 		const copied = copyCells(table, S, area(3, 3, 1, 1), false, hidden);
 		const pasted = pasteCells(copied?.text ?? "", copied, table, S, area(4, 3, 2, 1), hidden);
 		table.apply(pasted?.ops ?? []);

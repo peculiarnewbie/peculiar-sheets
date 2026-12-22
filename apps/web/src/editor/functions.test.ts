@@ -5,7 +5,9 @@ import { initEngine, Workbook } from "@peculiarnewbie/sheet-core";
 import { expectsReference, FUNCTIONS, functionPrefix } from "./functions";
 
 beforeAll(() =>
-	initEngine(readFileSync(fileURLToPath(import.meta.resolve("@ironcalc/wasm/wasm_bg.wasm")))),
+	initEngine(
+		readFileSync(fileURLToPath(import.meta.resolve("@peculiarnewbie/ironcalc-wasm/wasm_bg.wasm"))),
+	),
 );
 
 it("only suggests functions the engine has", () => {

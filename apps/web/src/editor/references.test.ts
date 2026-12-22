@@ -5,7 +5,9 @@ import { initEngine } from "@peculiarnewbie/sheet-core";
 import { colorReferences, colorText, referenceAt } from "./references";
 
 beforeAll(() =>
-	initEngine(readFileSync(fileURLToPath(import.meta.resolve("@ironcalc/wasm/wasm_bg.wasm")))),
+	initEngine(
+		readFileSync(fileURLToPath(import.meta.resolve("@peculiarnewbie/ironcalc-wasm/wasm_bg.wasm"))),
+	),
 );
 
 const SHEETS = [

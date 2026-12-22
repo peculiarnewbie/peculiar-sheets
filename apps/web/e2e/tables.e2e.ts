@@ -67,6 +67,8 @@ it("sorts tables by one column or several", async () => {
 it("filters rows for everyone, and leaves hidden ones alone", async () => {
 	await newSheet();
 	await type(FRUIT);
+	await goTo("F1");
+	await type("=SUBTOTAL(9,B2:B6)\n");
 	await goTo("A2");
 	await menuItem("Sort and filter", "Filter");
 	await page.getByRole("button", { name: "Filter column A" }).click();
@@ -76,6 +78,7 @@ it("filters rows for everyone, and leaves hidden ones alone", async () => {
 	await menu.getByRole("button", { name: "Apply" }).click();
 	await cell("A3").waitFor({ state: "detached" });
 	expect((await rowNumbers()).slice(0, 4)).toEqual(["1", "2", "4", "6"]);
+	await expectCell("F1", "5");
 
 	// Arrow keys, sums, formatting and deleting pass over the hidden rows.
 	await goTo("B2");
@@ -99,6 +102,7 @@ it("filters rows for everyone, and leaves hidden ones alone", async () => {
 	await expectCell("B3", "10");
 	await expectCell("B5", "7", other);
 	await expectCell("B4", "", other);
+	await expectCell("F1", "17", other);
 	await other.context().close();
 }, 60_000);
 

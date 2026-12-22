@@ -1,4 +1,4 @@
-import { getTokens, type TokenType } from "@ironcalc/wasm";
+import { getTokens, type TokenType } from "@peculiarnewbie/ironcalc-wasm";
 import { shownParts } from "./typed";
 
 // What a formula's result is, going by the cells it uses. The engine gives a result the

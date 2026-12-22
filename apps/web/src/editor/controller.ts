@@ -10,6 +10,7 @@ import {
 	columnName,
 	createId,
 	fillLine,
+	filteredArea,
 	type Message,
 	namesBefore,
 	type Op,
@@ -32,7 +33,7 @@ import {
 	readCells,
 	usedPart,
 } from "./clipboard";
-import { columnTexts, filteredArea, hasHeader, hiddenRows, tableAt, visibleParts } from "./filter";
+import { columnTexts, hasHeader, tableAt, visibleParts } from "./filter";
 import type { Match } from "./find";
 import { expectsReference, functionPrefix, suggestFunctions } from "./functions";
 import {
@@ -125,17 +126,12 @@ export function createController(session: Session) {
 	const sheetNow = () => currentSheet(session.book().sheets());
 
 	/**
-	 * Rows that the filter hides, worked out once per change to the document. Actions
-	 * leave these rows alone: nobody should lose data they could not see.
+	 * Rows that the filter hides. Actions leave these rows alone: nobody should lose
+	 * data they could not see.
 	 */
-	let filtered = { version: -1, sheet: 0, rows: new Set<number>() as ReadonlySet<number> };
 	const hiddenNow = (): ReadonlySet<number> => {
-		const version = session.version();
-		const id = currentSheet(session.book().sheets());
-		if (filtered.version !== version || filtered.sheet !== id) {
-			filtered = { version, sheet: id, rows: hiddenRows(session.book(), id) };
-		}
-		return filtered.rows;
+		session.version();
+		return session.book().hiddenRows(currentSheet(session.book().sheets()));
 	};
 	const filter = createMemo(() => {
 		session.version();

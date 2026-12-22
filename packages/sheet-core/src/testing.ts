@@ -4,7 +4,7 @@ import { initEngine } from "./engine";
 import type { Workbook } from "./workbook";
 
 export function initTestEngine(): Promise<void> {
-	const wasm = import.meta.resolve("@ironcalc/wasm/wasm_bg.wasm");
+	const wasm = import.meta.resolve("@peculiarnewbie/ironcalc-wasm/wasm_bg.wasm");
 	return initEngine(readFileSync(fileURLToPath(wasm)));
 }
 

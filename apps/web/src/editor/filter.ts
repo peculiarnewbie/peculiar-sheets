@@ -1,7 +1,11 @@
-import type { Area, CellRef, SheetId, Workbook } from "@peculiarnewbie/sheet-core";
+import {
+	type Area,
+	type CellRef,
+	filteredArea,
+	type SheetId,
+	type Workbook,
+} from "@peculiarnewbie/sheet-core";
 import { usedPart } from "./clipboard";
-
-const NOTHING: ReadonlySet<number> = new Set();
 
 /** The block of filled cells around a cell, ending at blank rows and columns. */
 export function dataRegion(book: Workbook, sheet: SheetId, cell: CellRef): Area {
@@ -50,38 +54,6 @@ export function hasHeader(book: Workbook, sheet: SheetId, area: Area): boolean {
 			((below !== "text" && below !== "empty") || (isBold(area.row) && !isBold(area.row + 1)))
 		);
 	});
-}
-
-/** The filter's cells, with rows that were added right below it since. */
-export function filteredArea(book: Workbook, sheet: SheetId): Area | undefined {
-	const area = book.extras(sheet).filter?.area;
-	if (!area) return undefined;
-	const last = book.used(sheet).rows;
-	let { rows } = area;
-	const isFilled = (row: number) => {
-		for (let col = area.col; col < area.col + area.cols; col++) {
-			if (!book.isEmpty(sheet, row, col)) return true;
-		}
-		return false;
-	};
-	while (area.row + rows <= last && isFilled(area.row + rows)) rows += 1;
-	return { ...area, rows };
-}
-
-/** Rows the sheet's filter hides, in ascending order. */
-export function hiddenRows(book: Workbook, sheet: SheetId): ReadonlySet<number> {
-	const columns = book.extras(sheet).filter?.columns ?? [];
-	const area = columns.length > 0 ? filteredArea(book, sheet) : undefined;
-	if (!area) return NOTHING;
-	const unwanted = columns.map(({ col, hidden }) => ({ col, texts: new Set(hidden) }));
-	const result = new Set<number>();
-	const last = Math.min(area.row + area.rows - 1, book.used(sheet).rows);
-	for (let row = area.row + 1; row <= last; row++) {
-		if (unwanted.some(({ col, texts }) => texts.has(book.displayText(sheet, row, col)))) {
-			result.add(row);
-		}
-	}
-	return result;
 }
 
 /** The texts a filtered column shows, each with the number of rows showing it. */

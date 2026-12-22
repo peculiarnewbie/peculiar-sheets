@@ -18,9 +18,6 @@ Formulas are calculated in the browser. The server applies edits without recalcu
   Importing one says what was left out, such as dropdowns or images, and shows rows, columns and sheets
   that were hidden, because there is no way to show them later.
 - `TODAY()` and `NOW()` follow the time zone of whoever is looking, so two people can see different days.
-- `SUBTOTAL` counts the rows a filter hides. The formula engine does not know about filters.
-- `TEXT(A1, "h:mm")` can be a minute short, because the formula engine cuts seconds off instead of rounding
-  them. Cells that show a time are right, as is `TEXT(A1 + 0.1/86400, "h:mm")`.
 - Copying a spreadsheet copies its filters and charts. Comments stay behind.
 - Every edit is kept for good, and anyone who may edit can look at earlier versions and restore them.
   To get rid of something that must not be found in the history, copy the spreadsheet and delete the

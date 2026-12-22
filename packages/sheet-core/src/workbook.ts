@@ -6,7 +6,7 @@ import {
 	type ExtendedCellStyle,
 	Model,
 	type WorksheetProperties,
-} from "@ironcalc/wasm";
+} from "@peculiarnewbie/ironcalc-wasm";
 import {
 	applyExtra,
 	confirmMessages,
@@ -17,6 +17,7 @@ import {
 	type SheetExtras,
 	shiftExtras,
 } from "./extras";
+import { findHiddenRows } from "./filter";
 import {
 	type Area,
 	type Axis,
@@ -74,8 +75,6 @@ export type CellValue =
 const LANGUAGE = "en";
 /** Shows a number with every digit the engine will give out. */
 const EXACT_FORMAT = "0.0000000000000000E+000";
-/** Text that may show a time of day or a length of time. */
-const LIKE_TIME = /\d:\d|\d ?[AP]M\b/i;
 const isDateFormat = (format: string) => {
 	const { date, time } = shownParts(format);
 	return date || time;
@@ -93,36 +92,6 @@ const BORDERS: Record<string, BorderType> = {
 
 function engineArea(sheet: number, area: Area) {
 	return { sheet, row: area.row, column: area.col, width: area.cols, height: area.rows };
-}
-
-/** One cell apart from any document, to have the engine write a number in a format. */
-let sample: Model | undefined;
-const momentTexts = new Map<string, string>();
-
-/**
- * A moment as its format shows it. The engine cuts minutes off instead of rounding them, and
- * most times are no exact fraction of a day: it shows 13:00 - 6:00 as 6:59. So give it a
- * number just past the nearest second.
- */
-function momentText(format: string, number: number): string {
-	const seconds = Math.round(number * 86_400);
-	const key = `${seconds} ${format}`;
-	const known = momentTexts.get(key);
-	if (known !== undefined) return known;
-	if (!sample) {
-		sample = new Model("sample", "en", "UTC", LANGUAGE);
-		sample.pauseEvaluation();
-	}
-	sample.setUserInput(0, 1, 1, String((seconds + 0.01) / 86_400));
-	sample.updateRangeStyle(engineArea(0, { row: 1, col: 1, rows: 1, cols: 1 }), "num_fmt", format);
-	const text = sample.getFormattedCellValue(0, 1, 1);
-	// Its history would grow with every number.
-	sample.undo();
-	sample.undo();
-	sample.flushSendQueue();
-	if (momentTexts.size >= 20_000) momentTexts.clear();
-	momentTexts.set(key, text);
-	return text;
 }
 
 interface FormulaCell {
@@ -144,6 +113,10 @@ export class Workbook {
 	readonly #extras: Map<SheetId, SheetExtras>;
 	/** Answers of `used`, until something changes. */
 	readonly #used = new Map<SheetId, { rows: number; cols: number }>();
+	/** Answers of `hiddenRows`, until something changes. */
+	readonly #hidden = new Map<SheetId, ReadonlySet<number>>();
+	/** Rows the engine was told that a filter hides. It forgets them with their sheet. */
+	readonly #told = new Map<SheetId, ReadonlySet<number>>();
 	/** Times a cell's format was changed for a moment to read what it hides. */
 	#peeks = 0;
 	#sheets: WorksheetProperties[] | undefined;
@@ -280,6 +253,16 @@ export class Workbook {
 		return this.#extras.get(sheet) ?? NO_EXTRAS;
 	}
 
+	/** Rows the sheet's filter hides, in ascending order. SUBTOTAL leaves the same ones out. */
+	hiddenRows(sheet: SheetId): ReadonlySet<number> {
+		let rows = this.#hidden.get(sheet);
+		if (!rows) {
+			rows = findHiddenRows(this, sheet);
+			this.#hidden.set(sheet, rows);
+		}
+		return rows;
+	}
+
 	/** What to type to get exactly this cell. Empty if a formula in another cell fills it. */
 	content(sheet: SheetId, row: number, col: number): string {
 		return this.#content(this.#index(sheet), row, col);
@@ -298,23 +281,14 @@ export class Workbook {
 		}
 		if (type !== 1 || !Number.isNaN(Number(text))) return text;
 		// Dates and times read the way they are shown, which may leave a part of them out.
-		const exact = this.#peek(index, row, col, "general", () =>
-			model.getCellContent(index, row, col),
-		);
-		const typed = readTyped(text);
-		return typed && Math.abs(typed.number - Number(exact)) < 1e-9 ? text : exact;
-	}
-
-	/** Reads a cell as if it had another number format. */
-	#peek(index: number, row: number, col: number, format: string, read: () => string): string {
-		const model = this.#model;
-		model.updateRangeStyle(engineArea(index, { row, col, rows: 1, cols: 1 }), "num_fmt", format);
-		const text = read();
+		this.#setFormat(index, row, col, "general");
+		const exact = model.getCellContent(index, row, col);
 		model.undo();
 		// Emptying the queue costs more than all of the above, so do it now and then.
 		this.#peeks += 1;
 		if (this.#peeks % 1_000 === 0) model.flushSendQueue();
-		return text;
+		const typed = readTyped(text);
+		return typed && Math.abs(typed.number - Number(exact)) < 1e-9 ? text : exact;
 	}
 
 	/** Whether nothing was typed here and no formula fills it. */
@@ -331,25 +305,12 @@ export class Workbook {
 	}
 
 	displayText(sheet: SheetId, row: number, col: number): string {
-		return this.#displayText(this.#index(sheet), row, col);
-	}
-
-	#displayText(index: number, row: number, col: number): string {
-		const model = this.#model;
-		const text = model.getFormattedCellValue(index, row, col);
-		if (!LIKE_TIME.test(text) || model.getCellType(index, row, col) !== 1) return text;
-		const format = this.#format(index, row, col);
-		if (!shownParts(format).time) return text;
-		const read = () => model.getFormattedCellValue(index, row, col);
-		const number = Number(this.#peek(index, row, col, EXACT_FORMAT, read));
-		if (number >= 0) return momentText(format, number);
-		// Below zero, the engine goes one hour too far: -8:31 reads -9:29.
-		return text.startsWith("-") ? `-${momentText(format, -number)}` : text;
+		return this.#model.getFormattedCellValue(this.#index(sheet), row, col);
 	}
 
 	cell(sheet: SheetId, row: number, col: number): CellView {
 		const index = this.#index(sheet);
-		const text = this.#displayText(index, row, col);
+		const text = this.#model.getFormattedCellValue(index, row, col);
 		const type = this.#model.getCellType(index, row, col);
 		return {
 			text,
@@ -481,7 +442,7 @@ export class Workbook {
 		try {
 			for (const op of ops) this.#applyOne(op);
 		} finally {
-			if (!ops.every(isExtraOp)) this.#evaluate();
+			this.#update(ops);
 		}
 	}
 
@@ -498,16 +459,48 @@ export class Workbook {
 		try {
 			for (const op of ops) inverse.push(this.#applyOneInvertible(op));
 		} finally {
-			if (!ops.every(isExtraOp)) this.#evaluate();
+			this.#update(ops);
 		}
 		return inverse.reverse().flat();
 	}
 
+	/** Recalculate as far as these operations call for it. */
+	#update(ops: readonly Op[]): void {
+		if (!ops.every(isExtraOp)) this.#evaluate();
+		else if (ops.some((op) => op.t === "filter")) {
+			this.#hidden.clear();
+			this.#evaluateFilters();
+		}
+	}
+
 	#evaluate(): void {
 		this.#used.clear();
+		this.#hidden.clear();
 		if (this.#evaluates) this.#model.evaluate();
+		this.#evaluateFilters();
 		// The engine queues diffs for its own sync protocol, which is not used here.
 		this.#model.flushSendQueue();
+	}
+
+	/**
+	 * What a filter hides depends on what cells show, and SUBTOTAL on what a filter hides. So
+	 * if other rows are hidden now, calculate once more. The rows stay as they are after that,
+	 * even if a SUBTOTAL inside the filtered cells would hide yet others.
+	 */
+	#evaluateFilters(): void {
+		if (!this.#evaluates) return;
+		let isStale = false;
+		this.#sheetList().forEach(({ sheet_id }, index) => {
+			const rows = this.hiddenRows(sheet_id);
+			const before = this.#told.get(sheet_id);
+			if (rows.size === (before?.size ?? 0) && [...rows].every((row) => before?.has(row))) return;
+			this.#model.setFilteredRows(index, Int32Array.from(rows));
+			this.#told.set(sheet_id, rows);
+			isStale = true;
+		});
+		if (!isStale) return;
+		this.#used.clear();
+		this.#model.evaluate();
 	}
 
 	#applyOne(op: Op): void {
@@ -605,6 +598,7 @@ export class Workbook {
 				return;
 			case "removeSheet":
 				model.deleteSheet(index);
+				this.#told.delete(op.sheet);
 				this.#extents.delete(op.sheet);
 				this.#extras.delete(op.sheet);
 				break;

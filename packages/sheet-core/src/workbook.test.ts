@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
-import { Model } from "@ironcalc/wasm";
+import { Model } from "@peculiarnewbie/ironcalc-wasm";
 import { keepThreads } from "./extras";
 import { type Chart, type Op, parseOps } from "./ops";
 import { decodeSnapshot, encodeSnapshot } from "./snapshot";
@@ -618,4 +618,104 @@ it("keeps text that looks like a number as text", () => {
 		{ text: "- milk", kind: "text" },
 		{ text: "00123", kind: "text" },
 	]);
+});
+
+describe("filters and SUBTOTAL", () => {
+	const filter = (...hidden: string[]): Op => ({
+		t: "filter",
+		sheet: S,
+		filter: { area: area(1, 1, 4, 2), columns: [{ col: 1, hidden }] },
+	});
+	const table = () => {
+		const book = Workbook.create("t");
+		const cells: [number, number, string][] = [
+			[1, 1, "Fruit"],
+			[1, 2, "Kg"],
+			[2, 1, "Fig"],
+			[2, 2, "1"],
+			[3, 1, "Kiwi"],
+			[3, 2, "2"],
+			[4, 1, "Fig"],
+			[4, 2, "4"],
+			[1, 4, "=SUBTOTAL(9,B2:B4)"],
+			[2, 4, "=SUBTOTAL(103,A2:A4)"],
+			[3, 4, "=SUM(B2:B4)"],
+		];
+		book.apply([input(...cells)]);
+		return book;
+	};
+	const shown = (book: Workbook) => [1, 2, 3].map((row) => book.displayText(S, row, 4));
+
+	it("leaves out the rows a filter hides, and only those", () => {
+		const book = table();
+		expect(shown(book)).toEqual(["7", "3", "7"]);
+		book.apply([filter("Fig")]);
+		expect([...book.hiddenRows(S)]).toEqual([2, 4]);
+		expect(shown(book)).toEqual(["2", "1", "7"]);
+		book.apply([filter("Kiwi")]);
+		expect(shown(book)).toEqual(["5", "2", "7"]);
+		book.apply([filter()]);
+		expect(shown(book)).toEqual(["7", "3", "7"]);
+	});
+
+	it("follows edits, new rows, undo and other sheets", () => {
+		const book = table();
+		const undo = book.applyInvertible([filter("Fig")]);
+		book.apply([input([4, 1, "Plum"])]);
+		expect(shown(book)).toEqual(["6", "2", "7"]);
+		book.apply([{ t: "insert", sheet: S, axis: "row", at: 2, count: 1 }]);
+		expect([...book.hiddenRows(S)]).toEqual([3]);
+		expect(book.displayText(S, 1, 4)).toBe("6");
+		book.apply([{ t: "addSheet" }]);
+		const [, second] = book.sheets();
+		if (!second) throw new Error("There is no second sheet");
+		book.apply([{ t: "input", sheet: second.id, cells: [[1, 1, "=SUBTOTAL(9,Sheet1!B2:B5)"]] }]);
+		expect(book.displayText(second.id, 1, 1)).toBe("6");
+		book.apply(undo);
+		expect(book.displayText(second.id, 1, 1)).toBe("7");
+	});
+
+	it("can filter by what SUBTOTAL itself shows", () => {
+		const book = table();
+		book.apply([input([2, 1, "=SUBTOTAL(9,B2:B4)"]), filter("7")]);
+		expect([...book.hiddenRows(S)]).toEqual([2]);
+		expect(book.displayText(S, 1, 4)).toBe("6");
+	});
+
+	it("is right in a copy that was just opened, and gone with its sheet", () => {
+		const book = table();
+		book.apply([filter("Fig")]);
+		expect(shown(Workbook.load(book.snapshot()))).toEqual(["2", "1", "7"]);
+		const other = Workbook.create("t");
+		other.apply([{ t: "addSheet" }]);
+		const last = () => other.sheets().at(-1)?.id ?? 0;
+		const numbers = (): Op => ({
+			t: "input",
+			sheet: last(),
+			cells: [
+				[1, 1, "Kg"],
+				[2, 1, "1"],
+				[3, 1, "2"],
+				[1, 3, "=SUBTOTAL(9,A2:A3)"],
+			],
+		});
+		other.apply([
+			numbers(),
+			{
+				t: "filter",
+				sheet: last(),
+				filter: { area: area(1, 1, 3, 1), columns: [{ col: 1, hidden: ["1"] }] },
+			},
+		]);
+		expect(other.displayText(last(), 1, 3)).toBe("2");
+		other.apply([{ t: "removeSheet", sheet: last() }, { t: "addSheet" }]);
+		other.apply([numbers()]);
+		expect(other.displayText(last(), 1, 3)).toBe("3");
+	});
+
+	it("shows times to the minute in TEXT, too", () => {
+		const book = Workbook.create("t");
+		book.apply([input([1, 1, "0:13"], [1, 2, '=TEXT(A1,"h:mm")'])]);
+		expect(book.displayText(S, 1, 2)).toBe("0:13");
+	});
 });

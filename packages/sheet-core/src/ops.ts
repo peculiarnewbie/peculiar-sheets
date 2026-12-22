@@ -1,4 +1,4 @@
-import type { CellStyle } from "@ironcalc/wasm";
+import type { CellStyle } from "@peculiarnewbie/ironcalc-wasm";
 import { Result, type Result as ResultType } from "better-result";
 import { InvalidOpError } from "./errors";
 import type { CellRef } from "./refs";

@@ -1,4 +1,4 @@
-import engineUrl from "@ironcalc/wasm/wasm_bg.wasm?url";
+import engineUrl from "@peculiarnewbie/ironcalc-wasm/wasm_bg.wasm?url";
 import { type CellInput, initEngine, parseDelimited, Workbook } from "@peculiarnewbie/sheet-core";
 import initXlsx, { exportXlsx, importXlsx } from "@peculiarnewbie/sheet-xlsx";
 import xlsxUrl from "@peculiarnewbie/sheet-xlsx/wasm?url";

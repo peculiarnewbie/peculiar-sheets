@@ -1,4 +1,4 @@
-import wasmUrl from "@ironcalc/wasm/wasm_bg.wasm?url";
+import wasmUrl from "@peculiarnewbie/ironcalc-wasm/wasm_bg.wasm?url";
 import { initEngine } from "@peculiarnewbie/sheet-core";
 
 let engine: Promise<void> | undefined;

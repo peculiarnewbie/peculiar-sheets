@@ -1,4 +1,4 @@
-import { getTokens } from "@ironcalc/wasm";
+import { getTokens } from "@peculiarnewbie/ironcalc-wasm";
 import { type Area, type Axis, axisLimit, MAX_COLS, MAX_ROWS } from "./ops";
 
 // Formula text rewriting driven by the engine's own tokenizer. Function names

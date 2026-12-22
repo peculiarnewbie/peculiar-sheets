@@ -4,6 +4,7 @@ export * from "./engine";
 export * from "./errors";
 export * from "./extras";
 export * from "./fill";
+export { filteredArea } from "./filter";
 export * from "./ops";
 export * from "./protocol";
 export * from "./refs";
