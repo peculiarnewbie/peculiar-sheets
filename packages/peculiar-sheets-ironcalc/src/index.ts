@@ -306,14 +306,14 @@ export function adaptIronCalcModel(
 			if (!engine.canReorderRows(sheetId, indexOrder)) {
 				throw new Error("Invalid IronCalc row order.");
 			}
-			const current = indexOrder.map((_, index) => index);
+			// `remaining` holds the target of each row, in the order the model has them now.
+			const remaining = [...indexOrder];
 			for (let target = 0; target < indexOrder.length; target += 1) {
-				const desired = indexOrder[target];
-				const source = current.indexOf(desired ?? -1);
+				const source = remaining.indexOf(target);
 				if (source === target) continue;
 				model.moveRows(sheetId, source + 1, 1, target - source);
-				const [moved] = current.splice(source, 1);
-				if (moved !== undefined) current.splice(target, 0, moved);
+				remaining.splice(source, 1);
+				remaining.splice(target, 0, target);
 			}
 			changed();
 		},

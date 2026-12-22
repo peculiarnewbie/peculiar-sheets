@@ -96,6 +96,26 @@ describe("IronCalc FormulaEngine conformance", () => {
 		expect(engine.getCellValue({ sheet, row: 0, col: 1 })).toBe(30);
 	});
 
+	test("moves each row to the position its order names", () => {
+		const sheet = engine.findSheetId("Sheet1")!;
+		engine.replaceSheet(sheet, [
+			["cherry", "=A1"],
+			["apple", "=A2"],
+			["banana", "=A3"],
+			["date", "=A4"],
+		]);
+
+		// The value at an index is the new position of the row that is there now.
+		engine.reorderRows(sheet, [2, 0, 1, 3]);
+
+		expect(engine.serializeSheet(sheet)).toEqual([
+			["apple", "=A1"],
+			["banana", "=A2"],
+			["cherry", "=A3"],
+			["date", "=A4"],
+		]);
+	});
+
 	test("shrinks ranges that lose their first or last row", () => {
 		const sheet = engine.findSheetId("Sheet1")!;
 		const other = engine.createSheet("Shrink Other").id;
