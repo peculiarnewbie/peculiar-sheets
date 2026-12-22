@@ -1,0 +1,167 @@
+import { getTokens } from "@ironcalc/wasm";
+import { type Axis, axisLimit, MAX_COLS, MAX_ROWS } from "./ops";
+
+// Formula text rewriting driven by the engine's own tokenizer. Function names
+// such as LOG10, string literals and quoted sheet names are therefore never
+// mistaken for cell references.
+
+export interface CellRef {
+	row: number;
+	col: number;
+}
+
+export function columnName(col: number): string {
+	let rest = col;
+	let name = "";
+	while (rest > 0) {
+		rest -= 1;
+		name = String.fromCharCode(65 + (rest % 26)) + name;
+		rest = Math.floor(rest / 26);
+	}
+	return name;
+}
+
+export function columnNumber(name: string): number {
+	let result = 0;
+	for (const char of name.toUpperCase()) result = result * 26 + char.charCodeAt(0) - 64;
+	return result;
+}
+
+export function cellName(ref: CellRef): string {
+	return `${columnName(ref.col)}${ref.row}`;
+}
+
+/** One side of a reference. A missing row means "whole column", and vice versa. */
+interface Corner {
+	col?: number;
+	row?: number;
+	colLocked: boolean;
+	rowLocked: boolean;
+}
+
+function parseCorner(text: string): Corner | undefined {
+	const match = /^(\$?)([A-Za-z]{1,3})?(\$?)(\d{1,7})?$/.exec(text);
+	if (!match || (!match[2] && !match[4])) return undefined;
+	const letters = match[2];
+	const digits = match[4];
+	return {
+		...(letters ? { col: columnNumber(letters) } : {}),
+		...(digits ? { row: Number(digits) } : {}),
+		colLocked: Boolean(letters) && match[1] === "$",
+		rowLocked: letters ? match[3] === "$" : match[1] === "$",
+	};
+}
+
+function printCorner(corner: Corner): string {
+	const col =
+		corner.col === undefined ? "" : `${corner.colLocked ? "$" : ""}${columnName(corner.col)}`;
+	const row = corner.row === undefined ? "" : `${corner.rowLocked ? "$" : ""}${corner.row}`;
+	return col + row;
+}
+
+function inSheet(corner: Corner): boolean {
+	const { row, col } = corner;
+	return (
+		(row === undefined || (row >= 1 && row <= MAX_ROWS)) &&
+		(col === undefined || (col >= 1 && col <= MAX_COLS))
+	);
+}
+
+interface FoundReference {
+	/** Sheet name when written explicitly. */
+	sheet: string | undefined;
+	corners: Corner[];
+}
+
+/** Replace each reference; the callback returns new corners, "#REF!", or undefined to keep it. */
+function rewriteReferences(
+	formula: string,
+	rewrite: (reference: FoundReference) => Corner[] | "#REF!" | undefined,
+): string {
+	if (!formula.startsWith("=")) return formula;
+	// Token offsets count Unicode scalar values, not UTF-16 units.
+	const chars = Array.from(formula.slice(1));
+	let output = "=";
+	let copied = 0;
+	for (const { token, start, end } of getTokens(chars.join(""))) {
+		if (typeof token !== "object" || !("Reference" in token || "Range" in token)) continue;
+		const raw = chars.slice(start, end).join("");
+		const bang = raw.lastIndexOf("!");
+		const leading = /^\s*/.exec(raw)?.[0] ?? "";
+		const prefix = bang >= 0 ? raw.slice(0, bang + 1) : leading;
+		const corners = raw
+			.slice(prefix.length)
+			.split(":")
+			.map((part) => parseCorner(part.trim()));
+		if (!corners.every((corner) => corner !== undefined)) continue;
+		const named = "Range" in token ? token.Range.sheet : token.Reference.sheet;
+		const next = rewrite({ sheet: named ?? undefined, corners });
+		if (next === undefined) continue;
+		output += chars.slice(copied, start).join("");
+		output += next === "#REF!" ? next : prefix + next.map(printCorner).join(":");
+		copied = end;
+	}
+	return output + chars.slice(copied).join("");
+}
+
+/** Relative references move with the formula, as in copy/paste and fill. */
+export function offsetFormula(formula: string, rows: number, cols: number): string {
+	if (rows === 0 && cols === 0) return formula;
+	return rewriteReferences(formula, ({ corners }) => {
+		const next = corners.map((corner) => ({
+			...corner,
+			...(corner.row === undefined || corner.rowLocked ? {} : { row: corner.row + rows }),
+			...(corner.col === undefined || corner.colLocked ? {} : { col: corner.col + cols }),
+		}));
+		return next.every(inSheet) ? next : "#REF!";
+	});
+}
+
+export interface StructuralChange {
+	kind: "insert" | "remove";
+	axis: Axis;
+	at: number;
+	count: number;
+	/** Name of the sheet whose rows or columns change. */
+	sheetName: string;
+}
+
+export interface ShiftedFormula {
+	text: string;
+	/** A range lost an end but survives. The engine alone would write #REF! here. */
+	shrunk: boolean;
+}
+
+/** Keep references pointing at the same cells across an insert or removal. */
+export function shiftFormula(
+	formula: string,
+	hostSheetName: string,
+	change: StructuralChange,
+): ShiftedFormula {
+	const { axis, at, count } = change;
+	const last = at + count - 1;
+	const target = change.sheetName.toLowerCase();
+	let shrunk = false;
+	const text = rewriteReferences(formula, ({ sheet, corners }) => {
+		if ((sheet ?? hostSheetName).toLowerCase() !== target) return undefined;
+		const positions = corners.map((corner) => corner[axis]);
+		const first = positions[0];
+		const second = positions.length > 1 ? positions[1] : first;
+		if (first === undefined || second === undefined) return undefined;
+		let low = Math.min(first, second);
+		let high = Math.max(first, second);
+		if (change.kind === "insert") {
+			if (low >= at) low += count;
+			if (high >= at) high += count;
+			if (high > axisLimit(axis)) return "#REF!";
+		} else {
+			if (low >= at && high <= last) return "#REF!";
+			if ((low >= at && low <= last) || (high >= at && high <= last)) shrunk = true;
+			low = low > last ? low - count : Math.min(low, at);
+			high = high > last ? high - count : Math.min(high, at - 1);
+		}
+		const ordered = first <= second ? [low, high] : [high, low];
+		return corners.map((corner, index) => ({ ...corner, [axis]: ordered[index] ?? low }));
+	});
+	return { text, shrunk };
+}
