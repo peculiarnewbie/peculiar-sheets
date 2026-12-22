@@ -9,9 +9,9 @@ import type {
 import type {
 	WorkbookCoordinator,
 	WorkbookCoordinatorOptions,
+	WorkbookHistoryResult,
 	WorkbookReferenceResult,
 	WorkbookSheetBinding,
-	WorkbookStructuralOrigin,
 	WorkbookStructuralResult,
 } from "./types";
 import { adaptHyperFormula } from "./formula-engine";
@@ -19,12 +19,14 @@ import { WorkbookBindingMismatchError, WorkbookReferenceInsertError } from "../i
 import { Result, applied, getErrorMessage, isApplied, noop } from "../internal/result";
 import { errorTraceContext, withTraceContext } from "../internal/trace";
 import { toNumber } from "../core/brands";
+import type { HistoryClock, HistoryDirection } from "../core/history";
 import { normalizeRange } from "../core/selection";
 import { addressToA1 } from "../formula/references";
 
-import { createSheetRegistry, type SheetRegistry } from "./registry";
+import { createSheetRegistry, type SheetHistory, type SheetRegistry } from "./registry";
 import { createStructuralEngine } from "./structural-engine";
 import { createHistoryManager } from "./history";
+import { createRowMove, hasSameContent, type RowOperationOrigin } from "./rowMove";
 import { createReferenceSession } from "./references";
 
 // ── Registry access helper ──────────────────────────────────────────────────
@@ -44,6 +46,14 @@ export interface WorkbookCoordinatorInternals {
 	detachController(sheetKey: string, controller: SheetController): void;
 	attachDataGetter(sheetKey: string, getCells: () => CellValue[][]): void;
 	detachDataGetter(sheetKey: string, getCells: () => CellValue[][]): void;
+	/** Orders the edits of all sheets among the row changes of the workbook. */
+	historyClock: HistoryClock;
+	attachHistory(sheetKey: string, history: SheetHistory): void;
+	detachHistory(sheetKey: string, history: SheetHistory): void;
+	/** Compare with a sheet's own history: the highest number goes first. */
+	nextHistoryPlace(direction: HistoryDirection): number | null;
+	/** Whether `cells` is what the last row change left in this sheet. */
+	isLastChange(sheetKey: string, cells: CellValue[][]): boolean;
 	markEngineContentUnconfirmed(sheetKey: string): void;
 	getLastKnownCells(sheetKey: string): CellValue[][];
 	peekHistoryEntries(): ReadonlyArray<{
@@ -96,7 +106,12 @@ export function createWorkbookCoordinator(
 
 	const registry = createSheetRegistry(engine);
 	const structural = createStructuralEngine(engine);
-	const history = createHistoryManager();
+	let lastTick = 0;
+	const tick = () => {
+		lastTick += 1;
+		return lastTick;
+	};
+	const history = createHistoryManager(tick);
 	const references = createReferenceSession();
 
 	const access = registryAccess(registry);
@@ -261,6 +276,32 @@ export function createWorkbookCoordinator(
 			registry.detachDataGetter(sheetKey, getCells);
 		},
 
+		historyClock: {
+			next: tick,
+			record() {
+				// Edits undone before a row change was undone build on that row change.
+				const discarded = history.discardRedo();
+				if (discarded !== null) dropSheetRedoBefore(discarded);
+				return tick();
+			},
+		},
+
+		attachHistory(sheetKey, sheetHistory) {
+			registry.attachHistory(sheetKey, sheetHistory);
+		},
+
+		detachHistory(sheetKey, sheetHistory) {
+			registry.detachHistory(sheetKey, sheetHistory);
+		},
+
+		nextHistoryPlace(direction) {
+			return history.nextPlace(direction);
+		},
+
+		isLastChange(sheetKey, cells) {
+			return hasSameContent(cells, registry.getSheetRuntime(sheetKey).lastKnownCells);
+		},
+
 		markEngineContentUnconfirmed(sheetKey) {
 			registry.markEngineContentUnconfirmed(sheetKey);
 		},
@@ -334,16 +375,43 @@ export function createWorkbookCoordinator(
 		},
 	};
 
+	function dropSheetRedoBefore(undoneAt: number) {
+		for (const runtime of registry.iterSheetRuntimes()) {
+			runtime.history?.dropRedoBefore(undoneAt);
+		}
+	}
+
 	// Wires structural operations to history recording
 	function applyStructuralOp(
-		origin: WorkbookStructuralOrigin,
+		origin: RowOperationOrigin,
 		engineApply: () => void,
 	): WorkbookStructuralResult {
 		return structural.tryApplyStructuralOperation(
 			origin,
 			engineApply,
-			(entry) => history.pushHistoryEntry(entry),
+			(entry) => {
+				history.pushHistoryEntry(entry);
+				dropSheetRedoBefore(Number.POSITIVE_INFINITY);
+			},
 			access,
+		);
+	}
+
+	function stepHistory(direction: HistoryDirection): WorkbookHistoryResult {
+		return history.step(direction, (entry, commit) =>
+			structural.tryRestoreEntry(
+				direction,
+				entry,
+				(sides, operation) => {
+					commit(sides);
+					const changedSheet = registry.getSheetRuntime(operation.sheetKey).formulaName;
+					for (const runtime of registry.iterSheetRuntimes()) {
+						const move = createRowMove(operation, changedSheet, runtime.formulaName);
+						runtime.history?.moveHistoryAcross(direction, entry, move);
+					}
+				},
+				access,
+			),
 		);
 	}
 
@@ -426,15 +494,11 @@ export function createWorkbookCoordinator(
 		},
 
 		undo() {
-			return history.undo((origin, snapshots) =>
-				structural.tryRestoreSnapshots(origin, snapshots, access),
-			);
+			return stepHistory("undo");
 		},
 
 		redo() {
-			return history.redo((origin, snapshots) =>
-				structural.tryRestoreSnapshots(origin, snapshots, access),
-			);
+			return stepHistory("redo");
 		},
 
 		canUndo() {

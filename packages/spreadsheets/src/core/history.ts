@@ -1,6 +1,7 @@
 import type { CellMutation, CellValue, RowReorderMutation, Selection } from "../types";
-import { type RowId } from "./brands";
+import { physicalRow, type RowId, toNumber, visualRow } from "./brands";
 import { buildIndexOrder } from "./indexOrder";
+import { selectCell } from "./selection";
 
 // ── Row Operation Types ─────────────────────────────────────────────────────
 
@@ -35,7 +36,40 @@ interface StoredRowResize {
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
-export type HistoryEntry =
+export type HistoryDirection = "undo" | "redo";
+
+/**
+ * Orders the entries of several histories. Undo takes the entry recorded last
+ * and redo the one undone last, whichever history holds it.
+ */
+export interface HistoryClock {
+	/** Number for an entry that is being undone. */
+	next(): number;
+	/** Number for a new entry, which ends every redo it does not follow. */
+	record(): number;
+}
+
+/** When an entry was recorded and, while it waits for a redo, undone. */
+export interface HistoryPlace {
+	recordedAt: number;
+	undoneAt: number;
+}
+
+/** How cells of one sheet move when rows change somewhere in the workbook. */
+export interface RowMove {
+	/** New index of a row, or null when the row is gone. */
+	row(row: number): number | null;
+	/** Value of a cell at `row` once its references follow. */
+	value(value: CellValue, row: number): CellValue;
+}
+
+export type HistoryEntry = HistoryChange &
+	Partial<HistoryPlace> & {
+		/** What this entry was before rows changed underneath it. */
+		movedFrom?: { change: HistoryPlace["recordedAt"]; entry: HistoryEntry };
+	};
+
+type HistoryChange =
 	| {
 			type: "cell-mutations";
 			forward: CellMutation[];
@@ -420,6 +454,106 @@ export function redo(history: HistoryStack): UndoResult | null {
 				},
 			};
 	}
+}
+
+// ── Shared history ───────────────────────────────────────────────────────────
+
+/** Number that decides whether undo or redo takes its entry from this history. */
+export function nextPlace(history: HistoryStack, direction: HistoryDirection): number | null {
+	return direction === "undo"
+		? (history.undoStack.at(-1)?.recordedAt ?? null)
+		: (history.redoStack.at(-1)?.undoneAt ?? null);
+}
+
+export function placeNewest(
+	entries: readonly HistoryEntry[],
+	place: Partial<HistoryPlace>,
+): HistoryEntry[] {
+	return entries.map((entry, index) =>
+		index === entries.length - 1 ? { ...entry, ...place } : entry,
+	);
+}
+
+function moveMutation(
+	mutation: CellMutation,
+	move: RowMove,
+	keepsRowIds: boolean,
+): CellMutation | null {
+	const from = toNumber(mutation.address.row);
+	const to = move.row(from);
+	if (to === null) return null;
+	const moved = {
+		...mutation,
+		oldValue: move.value(mutation.oldValue, from),
+		newValue: move.value(mutation.newValue, from),
+	};
+	if (to === from) return moved;
+	const { viewAddress: _viewAddress, rowId, ...rest } = moved;
+	return {
+		...rest,
+		...(keepsRowIds && rowId !== undefined ? { rowId } : {}),
+		address: { ...mutation.address, row: physicalRow(to) },
+	};
+}
+
+/** An entry after rows changed, or null when every cell it edits is gone. */
+function moveEntry(
+	entry: HistoryEntry,
+	change: number,
+	move: RowMove,
+	keepsRowIds: boolean,
+): HistoryEntry | null {
+	if (entry.type !== "cell-mutations") return entry;
+	if (entry.movedFrom?.change === change) {
+		// Going back restores what moving may have cost, such as a deleted reference.
+		const { undoneAt } = entry;
+		return { ...entry.movedFrom.entry, ...(undoneAt === undefined ? {} : { undoneAt }) };
+	}
+	const forward = entry.forward.flatMap(
+		(mutation) => moveMutation(mutation, move, keepsRowIds) ?? [],
+	);
+	const [first] = forward;
+	if (!first) return null;
+	const next = { ...entry, forward, movedFrom: { change, entry } };
+	const staysInPlace =
+		forward.length === entry.forward.length &&
+		forward.every((mutation, index) => mutation.address.row === entry.forward[index]?.address.row);
+	if (staysInPlace) return next;
+	const selection = selectCell({
+		row: visualRow(toNumber(first.address.row)),
+		col: first.address.col,
+	});
+	return { ...next, selectionBefore: selection, selectionAfter: selection };
+}
+
+/**
+ * Keep a sheet's history usable when `change`, a change of rows, is undone or
+ * redone out of turn. Edits recorded after it, and edits undone after it was
+ * undone, will be stepped through with the rows as they are from now on.
+ */
+export function moveHistoryAcross(
+	history: HistoryStack,
+	direction: HistoryDirection,
+	change: HistoryPlace,
+	move: RowMove,
+	keepsRowIds: boolean,
+): HistoryStack {
+	const moveNewer = (entries: HistoryEntry[], isNewer: (entry: HistoryEntry) => boolean) =>
+		entries.some(isNewer)
+			? entries.flatMap((entry) =>
+					isNewer(entry) ? (moveEntry(entry, change.recordedAt, move, keepsRowIds) ?? []) : entry,
+				)
+			: entries;
+	const undoStack = moveNewer(
+		history.undoStack,
+		(entry) => (entry.recordedAt ?? 0) > change.recordedAt,
+	);
+	const redoStack =
+		direction === "redo"
+			? moveNewer(history.redoStack, (entry) => (entry.undoneAt ?? 0) > change.undoneAt)
+			: history.redoStack;
+	if (undoStack === history.undoStack && redoStack === history.redoStack) return history;
+	return { undoStack, redoStack };
 }
 
 export function canUndo(history: HistoryStack): boolean {

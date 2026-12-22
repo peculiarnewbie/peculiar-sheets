@@ -31,15 +31,22 @@ import { type CellRowValues, createCellRows } from "./cellRows";
 import {
 	appendMutationHistory,
 	createHistory,
+	type HistoryClock,
+	type HistoryDirection,
+	type HistoryPlace,
 	type HistoryStack,
 	canRedo as histCanRedo,
 	canUndo as histCanUndo,
 	redo as histRedo,
 	undo as histUndo,
+	moveHistoryAcross,
+	nextPlace,
+	placeNewest,
 	pushColumnResizeHistory,
 	pushRowOperationHistory,
 	pushRowReorderHistory,
 	pushRowResizeHistory,
+	type RowMove,
 	type RowOperation,
 	type UndoRedoRowChange,
 	type UndoResult,
@@ -78,6 +85,15 @@ export interface UndoRedoResult {
 export interface HistoryTransitionTransaction {
 	result: UndoRedoResult;
 	rollback(): void;
+}
+
+export interface HostReconcileContext {
+	lastHostRowCount: number;
+	/**
+	 * True when the host only repeats a change the workbook made. Such data
+	 * keeps the undo history, which other new rows would end.
+	 */
+	isWorkbookChange?: () => boolean;
 }
 
 export interface SheetStore {
@@ -136,7 +152,7 @@ export interface SheetStore {
 		data: CellValue[][],
 		columns: ColumnDef[],
 		hostRowIds?: readonly RowId[],
-		context?: { lastHostRowCount: number },
+		context?: HostReconcileContext,
 	): { didChange: boolean; lastHostRowCount: number };
 	/** True when the host supplies `rowIds` (domain keys); grid inserts use provisional keys until fold. */
 	hasHostRowIds(): boolean;
@@ -183,11 +199,21 @@ export interface SheetStore {
 	beginRedo(): HistoryTransitionTransaction | null;
 	canUndo(): boolean;
 	canRedo(): boolean;
+
+	// History shared with other sheets, ordered by `SheetStoreOptions.historyClock`
+	/** Compare with other histories: the highest number is what undo or redo takes next. */
+	nextHistoryPlace(direction: HistoryDirection): number | null;
+	/** Forget entries undone before `undoneAt`. They build on something that is gone. */
+	dropRedoBefore(undoneAt: number): void;
+	/** Let the history follow `change`, which moved rows while newer entries exist. */
+	moveHistoryAcross(direction: HistoryDirection, change: HistoryPlace, move: RowMove): void;
 }
 
 export interface SheetStoreOptions {
 	/** Name formulas use for this sheet, so `Name!A1` follows its own rows. */
 	formulaSheetName?: string;
+	/** Orders this sheet's history among other histories. */
+	historyClock?: HistoryClock;
 }
 
 // ── Factory ──────────────────────────────────────────────────────────────────
@@ -200,6 +226,7 @@ export function createSheetStore(
 ): SheetStore {
 	const rowOperationScope: RowOperationScope =
 		options.formulaSheetName === undefined ? {} : { changedSheet: options.formulaSheetName };
+	const { historyClock } = options;
 	const rowCount = initialData.length;
 	const colCount = columns.length;
 
@@ -260,6 +287,22 @@ export function createSheetStore(
 		if (next === ownedHistory) return;
 		ownedHistory = next;
 		historyChanged();
+	}
+
+	/** Record a history that a new entry was pushed to, or left alone. */
+	function recordHistory(next: HistoryStack): void {
+		if (next === ownedHistory) return;
+		setHistory(next);
+		placeRecordedEntry();
+	}
+
+	function placeRecordedEntry(): void {
+		if (!historyClock) return;
+		const recordedAt = historyClock.record();
+		setHistory((previous) => ({
+			...previous,
+			undoStack: placeNewest(previous.undoStack, { recordedAt }),
+		}));
 	}
 
 	function readHistorySnapshot(): HistoryStack {
@@ -706,8 +749,15 @@ export function createSheetStore(
 		};
 	}
 
-	function applyHistoryPlan(planned: UndoResult, direction: "undo" | "redo"): UndoRedoResult {
+	function applyHistoryPlan(planned: UndoResult, direction: HistoryDirection): UndoRedoResult {
 		setHistory(planned.history);
+		if (historyClock && direction === "undo") {
+			const undoneAt = historyClock.next();
+			setHistory((previous) => ({
+				...previous,
+				redoStack: placeNewest(previous.redoStack, { undoneAt }),
+			}));
+		}
 		setSelection(planned.selection);
 
 		if (planned.rowOp) {
@@ -866,6 +916,7 @@ export function createSheetStore(
 				bumpDataRevision();
 				appendMutationHistory(ownedHistory, mutations, selection(), selection());
 				historyChanged();
+				placeRecordedEntry();
 			}
 			return mutations;
 		},
@@ -968,7 +1019,7 @@ export function createSheetStore(
 			data: CellValue[][],
 			columns: ColumnDef[],
 			hostRowIds?: readonly RowId[],
-			context?: { lastHostRowCount: number },
+			context?: HostReconcileContext,
 		) {
 			const newRowCount = data.length;
 			const newColCount = columns.length;
@@ -1034,11 +1085,9 @@ export function createSheetStore(
 						data,
 						columns,
 						rowIds: hostRowIds,
-						preserveHistory: preservesPendingRowAcknowledgement(
-							previousRowIds,
-							hostRowIds,
-							pending,
-						),
+						preserveHistory:
+							preservesPendingRowAcknowledgement(previousRowIds, hostRowIds, pending) ||
+							(context?.isWorkbookChange?.() ?? false),
 					});
 					didChange = true;
 				} else if (reconcileStableIdentityCells(data, newColCount)) {
@@ -1142,10 +1191,11 @@ export function createSheetStore(
 			if (mutations.length === 0) return;
 			appendMutationHistory(ownedHistory, mutations, selectionBefore, selectionAfter);
 			historyChanged();
+			placeRecordedEntry();
 		},
 
 		pushRowOperation(rowOp: RowOperation, selectionBefore: Selection, selectionAfter: Selection) {
-			setHistory((prev) => pushRowOperationHistory(prev, rowOp, selectionBefore, selectionAfter));
+			recordHistory(pushRowOperationHistory(ownedHistory, rowOp, selectionBefore, selectionAfter));
 		},
 
 		pushRowReorder(
@@ -1153,8 +1203,8 @@ export function createSheetStore(
 			selectionBefore: Selection,
 			selectionAfter: Selection,
 		) {
-			setHistory((prev) =>
-				pushRowReorderHistory(prev, rowReorder, selectionBefore, selectionAfter),
+			recordHistory(
+				pushRowReorderHistory(ownedHistory, rowReorder, selectionBefore, selectionAfter),
 			);
 		},
 
@@ -1163,8 +1213,8 @@ export function createSheetStore(
 			selectionBefore: Selection,
 			selectionAfter: Selection,
 		) {
-			setHistory((prev) =>
-				pushColumnResizeHistory(prev, columnResize, selectionBefore, selectionAfter),
+			recordHistory(
+				pushColumnResizeHistory(ownedHistory, columnResize, selectionBefore, selectionAfter),
 			);
 		},
 
@@ -1173,7 +1223,7 @@ export function createSheetStore(
 			selectionBefore: Selection,
 			selectionAfter: Selection,
 		) {
-			setHistory((prev) => pushRowResizeHistory(prev, rowResize, selectionBefore, selectionAfter));
+			recordHistory(pushRowResizeHistory(ownedHistory, rowResize, selectionBefore, selectionAfter));
 		},
 
 		undo(): UndoRedoResult | null {
@@ -1212,6 +1262,20 @@ export function createSheetStore(
 
 		canUndo: () => histCanUndo(historyState()),
 		canRedo: () => histCanRedo(historyState()),
+
+		nextHistoryPlace: (direction: HistoryDirection) => nextPlace(historyState(), direction),
+
+		dropRedoBefore(undoneAt: number) {
+			const redoStack = ownedHistory.redoStack.filter((entry) => (entry.undoneAt ?? 0) >= undoneAt);
+			if (redoStack.length === ownedHistory.redoStack.length) return;
+			setHistory({ ...ownedHistory, redoStack });
+		},
+
+		moveHistoryAcross(direction: HistoryDirection, change: HistoryPlace, move: RowMove) {
+			setHistory((previous) =>
+				moveHistoryAcross(previous, direction, change, move, hostProvidesRowIds()),
+			);
+		},
 	};
 }
 
@@ -1227,6 +1291,7 @@ export function createReconciler(
 	getColumns: () => ColumnDef[],
 	getRowIds?: () => readonly RowId[] | undefined,
 	onExternalChange?: () => void,
+	isWorkbookChange?: (data: CellValue[][]) => boolean,
 ): void {
 	let lastHostRowCount = untrack(getData).length;
 
@@ -1235,6 +1300,7 @@ export function createReconciler(
 		([data, columns, hostRowIds]) => {
 			const result = store.reconcileFromHost(data, columns, hostRowIds, {
 				lastHostRowCount,
+				...(isWorkbookChange ? { isWorkbookChange: () => isWorkbookChange(data) } : {}),
 			});
 			lastHostRowCount = result.lastHostRowCount;
 

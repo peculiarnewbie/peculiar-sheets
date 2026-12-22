@@ -6,7 +6,8 @@ import type {
 } from "./types";
 import type { WorkbookSheetRuntime } from "./registry";
 import type { FormulaEngine } from "./formula-engine";
-import type { WorkbookHistoryEntry } from "./history";
+import type { RecordedOperation, WorkbookHistoryEntry, WorkbookHistorySides } from "./history";
+import type { HistoryDirection } from "../core/history";
 import type { FormulaSheetId } from "../core/brands";
 import {
 	WorkbookSnapshotBuildError,
@@ -18,6 +19,7 @@ import {
 import { Result, applied, getErrorMessage, type ResultLike } from "../internal/result";
 import { errorTraceContext, withTraceContext } from "../internal/trace";
 import { toNumber } from "../core/brands";
+import { invertRowOperation, moveSheet, type RowOperationOrigin } from "./rowMove";
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -46,15 +48,17 @@ export interface StructuralEngine {
 	tryBuildSnapshots(
 		registry: RegistryAccess,
 	): ResultLike<WorkbookStructuralChange["snapshots"], WorkbookCoordinatorError>;
-	tryRestoreSnapshots(
-		origin: WorkbookStructuralOrigin,
-		snapshots: WorkbookStructuralChange["snapshots"],
+	/** Undo or redo an entry, keeping edits that were made since. */
+	tryRestoreEntry(
+		direction: HistoryDirection,
+		entry: WorkbookHistoryEntry,
+		commit: (sides: WorkbookHistorySides, operation: RowOperationOrigin) => void,
 		registry: RegistryAccess,
 	): ResultLike<WorkbookStructuralChange, WorkbookCoordinatorError>;
 	tryApplyStructuralOperation(
-		origin: WorkbookStructuralOrigin,
+		origin: RowOperationOrigin,
 		apply: () => void,
-		onHistoryPush: (entry: WorkbookHistoryEntry) => void,
+		onHistoryPush: (operation: RecordedOperation) => void,
 		registry: RegistryAccess,
 	): WorkbookStructuralResult;
 }
@@ -66,6 +70,7 @@ function cloneCells(cells: CellValue[][]): CellValue[][] {
 }
 
 function cellsEqual(left: CellValue[][], right: CellValue[][]): boolean {
+	if (left === right) return true;
 	if (left.length !== right.length) return false;
 	for (let rowIndex = 0; rowIndex < left.length; rowIndex += 1) {
 		const leftRow = left[rowIndex];
@@ -78,12 +83,18 @@ function cellsEqual(left: CellValue[][], right: CellValue[][]): boolean {
 	return true;
 }
 
+function snapshotsByKey(
+	snapshots: WorkbookStructuralChange["snapshots"],
+): Map<string, CellValue[][]> {
+	return new Map(snapshots.map((snapshot) => [snapshot.sheetKey, snapshot.cells]));
+}
+
 function scopeChangedSnapshots(
 	before: WorkbookStructuralChange["snapshots"],
 	after: WorkbookStructuralChange["snapshots"],
-): Pick<WorkbookHistoryEntry, "before" | "after"> {
-	const beforeByKey = new Map(before.map((snapshot) => [snapshot.sheetKey, snapshot.cells]));
-	const afterByKey = new Map(after.map((snapshot) => [snapshot.sheetKey, snapshot.cells]));
+): WorkbookHistorySides {
+	const beforeByKey = snapshotsByKey(before);
+	const afterByKey = snapshotsByKey(after);
 	const sheetKeys = new Set([...beforeByKey.keys(), ...afterByKey.keys()]);
 
 	const scopedBefore: WorkbookStructuralChange["snapshots"] = [];
@@ -131,6 +142,18 @@ function normalizeSnapshotRows(rows: unknown[][]): CellValue[][] {
 
 function normalizeSheetContent(cells: CellValue[][]): CellValue[][] {
 	return cells.map((row) => row.map((value) => normalizeEngineValue(value)));
+}
+
+/** Cells a sheet holds now, next to what its store holds. */
+function readSheet(runtime: WorkbookSheetRuntime): {
+	cells: CellValue[][];
+	stored: CellValue[][] | null;
+} {
+	if (!runtime.getCells) return { cells: runtime.lastKnownCells, stored: null };
+	const stored = normalizeSheetContent(runtime.getCells());
+	// Unchanged since the last change went out, so the host has yet to apply that one.
+	const isBehind = runtime.cellsAtLastChange && cellsEqual(stored, runtime.cellsAtLastChange);
+	return { cells: isBehind ? runtime.lastKnownCells : stored, stored };
 }
 
 function originTraceContext(origin: WorkbookStructuralOrigin): Record<string, unknown> {
@@ -415,14 +438,22 @@ export function createStructuralEngine(engine: FormulaEngine): StructuralEngine 
 
 		tryBuildSnapshots,
 
-		tryRestoreSnapshots(origin, snapshots, registry) {
+		tryRestoreEntry(direction, entry, commit, registry) {
+			const origin: WorkbookStructuralOrigin = { type: direction };
 			const trace = withTraceContext({
 				module: "workbook-coordinator",
-				operation: "restoreSnapshots",
+				operation: "restoreEntry",
 				phase: "snapshot",
 				context: originTraceContext(origin),
 			});
-			trace.start({ snapshotCount: snapshots.length });
+			trace.start({ snapshotCount: entry.before.length });
+
+			const changedSheetResult = registry.tryGetSheetRuntime(entry.origin.sheetKey);
+			if (Result.isError(changedSheetResult)) {
+				trace.err(errorTraceContext(changedSheetResult.error));
+				return changedSheetResult;
+			}
+			const changedSheet = changedSheetResult.value.formulaName;
 
 			const rollbackResult = tryCaptureRollbackState(registry);
 			if (Result.isError(rollbackResult)) {
@@ -431,21 +462,39 @@ export function createStructuralEngine(engine: FormulaEngine): StructuralEngine 
 			}
 			const rollback = rollbackResult.value;
 
-			for (const snapshot of snapshots) {
-				const runtimeResult = registry.tryGetSheetRuntime(snapshot.sheetKey);
-				if (Result.isError(runtimeResult)) {
-					return failWithRollback(origin, runtimeResult.error, rollback, registry, trace);
-				}
+			const isUndo = direction === "undo";
+			const operation = isUndo ? invertRowOperation(entry.origin) : entry.origin;
+			const leavingSide = snapshotsByKey(isUndo ? entry.after : entry.before);
+			const enteringSide = snapshotsByKey(isUndo ? entry.before : entry.after);
+			const left: WorkbookStructuralChange["snapshots"] = [];
+			const entered: WorkbookStructuralChange["snapshots"] = [];
+			const storedCells = new Map<WorkbookSheetRuntime, CellValue[][] | null>();
 
-				const runtime = runtimeResult.value;
+			for (const runtime of registry.iterSheetRuntimes()) {
+				const { sheetKey, sheetId, formulaName } = runtime;
+				const { cells, stored } = readSheet(runtime);
+				storedCells.set(runtime, stored);
+				const leaving = leavingSide.get(sheetKey);
+				const entering = enteringSide.get(sheetKey);
+				const recorded = leaving && entering ? { leaving, entering } : null;
+				const next = moveSheet(cells, recorded, operation, changedSheet, formulaName);
+				left.push({ sheetKey, cells });
+				entered.push({ sheetKey, cells: next });
+
+				if (next === cells) {
+					if (cellsEqual(cells, runtime.lastKnownCells)) continue;
+					runtime.lastKnownCells = cloneCells(cells);
+					runtime.engineContentConfirmed = false;
+					continue;
+				}
 				const setResult = Result.try({
 					try: () => {
-						engine.replaceSheet(toNumber(runtime.sheetId), normalizeSheetContent(snapshot.cells));
+						engine.replaceSheet(toNumber(sheetId), normalizeSheetContent(next));
 					},
 					catch: (cause) =>
 						new WorkbookSnapshotRestoreError({
-							sheetKey: snapshot.sheetKey,
-							sheetId: runtime.sheetId,
+							sheetKey,
+							sheetId,
 							message: getErrorMessage(cause),
 							cause,
 						}),
@@ -453,15 +502,21 @@ export function createStructuralEngine(engine: FormulaEngine): StructuralEngine 
 				if (Result.isError(setResult)) {
 					return failWithRollback(origin, setResult.error, rollback, registry, trace);
 				}
-				runtime.lastKnownCells = cloneCells(snapshot.cells);
+				runtime.lastKnownCells = cloneCells(next);
 				runtime.engineContentConfirmed = true;
 			}
 
-			// Restored sheets updated caches directly; unaffected sheets were untouched.
-			// Public payload stays all-sheet without re-serializing the workbook.
-			const rebuiltSnapshots = tryBuildSnapshotsFromCaches(registry);
-			const change = emitChange(origin, rebuiltSnapshots);
-			trace.ok({ snapshotCount: rebuiltSnapshots.length });
+			commit(
+				isUndo ? scopeChangedSnapshots(entered, left) : scopeChangedSnapshots(left, entered),
+				operation,
+			);
+			for (const [runtime, stored] of storedCells) runtime.cellsAtLastChange = stored;
+
+			// Caches hold every sheet as it is now, so the all-sheet payload needs no
+			// second serialize of the workbook.
+			const snapshots = tryBuildSnapshotsFromCaches(registry);
+			const change = emitChange(origin, snapshots);
+			trace.ok({ snapshotCount: snapshots.length });
 			return Result.ok(change);
 		},
 
@@ -501,6 +556,12 @@ export function createStructuralEngine(engine: FormulaEngine): StructuralEngine 
 				const after = yield* tryBuildSnapshots(registry);
 				const scoped = scopeChangedSnapshots(before, after);
 				onHistoryPush({ origin, before: scoped.before, after: scoped.after });
+				const beforeByKey = snapshotsByKey(before);
+				for (const runtime of registry.iterSheetRuntimes()) {
+					runtime.cellsAtLastChange = runtime.getCells
+						? (beforeByKey.get(runtime.sheetKey) ?? null)
+						: null;
+				}
 				// Public subscriber payload stays all-sheet; history retains only changed sheets.
 				return Result.ok(applied(emitChange(origin, after)));
 			});

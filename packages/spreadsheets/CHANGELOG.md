@@ -5,6 +5,33 @@ All notable changes to `peculiar-sheets` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Undo and redo in a workbook take the newest change first, whether it is an
+  edit or a row change. Undoing a row insert, delete or sort used to come before
+  undoing later edits and discarded them for good. A row change that is undone
+  from another sheet, or with `coordinator.undo()`, now keeps later edits and
+  moves them and their references along. A new edit or row change clears redo.
+- Sheets with `rowIds` keep their undo history when the host applies a workbook
+  change.
+- Inserting and deleting rows, and filling, rewrite only real references. Text,
+  function names such as `LOG10`, and other sheets are left alone, and whole
+  rows and quoted sheet names are understood.
+- Deleting the first or last row of a range shrinks the range instead of putting
+  `#REF!` in it.
+- Pasting a copied formula moves its relative references. Cut formulas keep them.
+- Pasting from Excel or Google Sheets no longer clears the cell below, and keeps
+  quoted cells with line breaks or tabs in one cell. Copying quotes such cells.
+- Ctrl+click and Cmd+click add a range to the selection, also on row and column
+  headers. Delete clears every range. Cut clears only the range it copies.
+
+### Changed
+
+- Filling a formula also moves its references to other sheets, and a reference
+  that would leave the sheet becomes `#REF!`.
+
 ## [0.17.0] - 2026-11-05
 
 ### Changed

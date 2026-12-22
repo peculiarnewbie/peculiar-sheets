@@ -1209,6 +1209,20 @@ export default function Grid(props: GridProps) {
 		});
 	}
 
+	/** Undo or redo the newest change, whether this sheet or the workbook recorded it. */
+	function applyHistoryCommand(direction: "undo" | "redo"): void {
+		const coordinator = workbookCoordinator();
+		if (coordinator) {
+			const own = props.store.nextHistoryPlace(direction) ?? 0;
+			const shared = getWorkbookCoordinatorInternals(coordinator).nextHistoryPlace(direction) ?? 0;
+			if (shared > own) {
+				coordinator[direction]();
+				return;
+			}
+		}
+		applyLocalHistoryCommand(direction);
+	}
+
 	function buildCellMutation(
 		viewAddress: VisualCellAddress,
 		newValue: CellValue,
@@ -2409,20 +2423,12 @@ export default function Grid(props: GridProps) {
 				break;
 
 			case "undo": {
-				if (props.workbook && workbookCoordinator()?.canUndo()) {
-					workbookCoordinator()?.undo();
-					break;
-				}
-				applyLocalHistoryCommand("undo");
+				applyHistoryCommand("undo");
 				break;
 			}
 
 			case "redo": {
-				if (props.workbook && workbookCoordinator()?.canRedo()) {
-					workbookCoordinator()?.redo();
-					break;
-				}
-				applyLocalHistoryCommand("redo");
+				applyHistoryCommand("redo");
 				break;
 			}
 
@@ -2804,20 +2810,8 @@ export default function Grid(props: GridProps) {
 					} else applyBatchMutations(buildExternalBatchMutations(writes));
 				},
 				getColumnMeta: (columnId) => props.columns.find((column) => column.id === columnId)?.meta,
-				undo: () => {
-					if (props.workbook && workbookCoordinator()?.canUndo()) {
-						workbookCoordinator()?.undo();
-						return;
-					}
-					applyLocalHistoryCommand("undo");
-				},
-				redo: () => {
-					if (props.workbook && workbookCoordinator()?.canRedo()) {
-						workbookCoordinator()?.redo();
-						return;
-					}
-					applyLocalHistoryCommand("redo");
-				},
+				undo: () => applyHistoryCommand("undo"),
+				redo: () => applyHistoryCommand("redo"),
 				insertRows: (atIndex, count) => handleInsertRows(atIndex, count),
 				deleteRows: (atIndex, count) => handleDeleteRows(atIndex, count),
 				canUndo: () =>

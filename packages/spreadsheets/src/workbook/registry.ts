@@ -1,4 +1,5 @@
 import type { CellValue, SheetController } from "../types";
+import type { HistoryDirection, HistoryPlace, RowMove } from "../core/history";
 import type { WorkbookSheetDefinition } from "./types";
 import type { FormulaSheetId } from "../core/brands";
 import type { FormulaEngine } from "./formula-engine";
@@ -14,6 +15,12 @@ import { formulaSheetId } from "../core/brands";
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
+/** What the workbook needs from the undo history that a mounted sheet keeps. */
+export interface SheetHistory {
+	dropRedoBefore(undoneAt: number): void;
+	moveHistoryAcross(direction: HistoryDirection, change: HistoryPlace, move: RowMove): void;
+}
+
 export interface WorkbookSheetRuntime {
 	sheetKey: string;
 	formulaName: string;
@@ -23,6 +30,9 @@ export interface WorkbookSheetRuntime {
 	lastKnownCells: CellValue[][];
 	/** False until engine content is known to match lastKnownCells. */
 	engineContentConfirmed: boolean;
+	/** What `getCells` gave when subscribers last got a change, which they may not have applied yet. */
+	cellsAtLastChange: CellValue[][] | null;
+	history: SheetHistory | null;
 }
 
 export type RuntimeResult = ResultLike<WorkbookSheetRuntime, WorkbookCoordinatorError>;
@@ -40,6 +50,8 @@ export interface SheetRegistry {
 	detachController(sheetKey: string, controller: SheetController): void;
 	attachDataGetter(sheetKey: string, getCells: () => CellValue[][]): void;
 	detachDataGetter(sheetKey: string, getCells: () => CellValue[][]): void;
+	attachHistory(sheetKey: string, history: SheetHistory): void;
+	detachHistory(sheetKey: string, history: SheetHistory): void;
 	/** Mark that HyperFormula may no longer match lastKnownCells (e.g. after formula-bridge writes). */
 	markEngineContentUnconfirmed(sheetKey: string): void;
 }
@@ -178,6 +190,8 @@ export function createSheetRegistry(engine: FormulaEngine): SheetRegistry {
 				getCells: null,
 				lastKnownCells: [],
 				engineContentConfirmed: false,
+				cellsAtLastChange: null,
+				history: null,
 			});
 			sheetKeysByFormulaName.set(definition.formulaName, definition.sheetKey);
 			trace.ok({ sheetId: sheetIdResult.value });
@@ -233,6 +247,7 @@ export function createSheetRegistry(engine: FormulaEngine): SheetRegistry {
 			const runtime = this.getSheetRuntime(sheetKey);
 			runtime.getCells = getCells;
 			runtime.lastKnownCells = cloneCells(getCells());
+			runtime.cellsAtLastChange = null;
 			// Host data is cached, but the engine may still be empty/stale until sync.
 			runtime.engineContentConfirmed = false;
 		},
@@ -242,8 +257,18 @@ export function createSheetRegistry(engine: FormulaEngine): SheetRegistry {
 			if (runtime.getCells === getCells) {
 				runtime.lastKnownCells = cloneCells(getCells());
 				runtime.getCells = null;
+				runtime.cellsAtLastChange = null;
 				runtime.engineContentConfirmed = false;
 			}
+		},
+
+		attachHistory(sheetKey, history) {
+			this.getSheetRuntime(sheetKey).history = history;
+		},
+
+		detachHistory(sheetKey, history) {
+			const runtime = this.getSheetRuntime(sheetKey);
+			if (runtime.history === history) runtime.history = null;
 		},
 
 		markEngineContentUnconfirmed(sheetKey) {
