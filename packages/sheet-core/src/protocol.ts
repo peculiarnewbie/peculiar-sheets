@@ -12,6 +12,9 @@ export const CLOSE = {
 	noAccess: 4403,
 } as const;
 
+/** Outside of the messages below: the Room's runtime answers this without waking the Room. */
+export const HEARTBEAT = { ask: "ping", answer: "pong" } as const;
+
 export interface Peer {
 	id: string;
 	name: string;

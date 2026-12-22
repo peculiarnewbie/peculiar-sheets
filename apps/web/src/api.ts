@@ -31,6 +31,9 @@ export interface Sharing {
 	members: { userId: string; name: string; email: string; role: Role }[];
 }
 
+/** Reading answers quickly or not at all: a connection can be dead without anyone noticing. */
+const READ_TIMEOUT = 10_000;
+
 export async function call<T>(
 	method: string,
 	path: string,
@@ -40,6 +43,7 @@ export async function call<T>(
 		try: () =>
 			fetch(`/api${path}`, {
 				method,
+				...(method === "GET" ? { signal: AbortSignal.timeout(READ_TIMEOUT) } : {}),
 				...(body === undefined ? {} : { body: body instanceof Blob ? body : JSON.stringify(body) }),
 			}),
 		catch: () => new RequestError({ status: 0, message: "Can't reach the server." }),

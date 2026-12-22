@@ -4,6 +4,7 @@ import {
 	CLOSE,
 	type ClientMessage,
 	decodeSnapshot,
+	HEARTBEAT,
 	initEngine,
 	type Op,
 	type Peer,
@@ -17,6 +18,7 @@ import { type Accessor, createSignal, onCleanup } from "solid-js";
 import { call } from "../api";
 
 const CURSOR_INTERVAL = 100;
+const HEARTBEAT_INTERVAL = 10_000;
 
 export type Status = "loading" | "online" | "offline" | "denied" | "failed";
 
@@ -60,6 +62,10 @@ export function createSession(id: string): Session {
 	let replica: Replica | undefined;
 	let socket: WebSocket | undefined;
 	let disposed = false;
+	/** Whether anything arrived since the last heartbeat. */
+	let isAlive = true;
+	/** Bytes that were waiting to be sent at the last heartbeat. */
+	let unsent = 0;
 	let attempts = 0;
 	let retry: ReturnType<typeof setTimeout> | undefined;
 	let cursor: { sheet: SheetId; area: Area } | undefined;
@@ -145,8 +151,15 @@ export function createSession(id: string): Session {
 		url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
 		const current = new WebSocket(url);
 		socket = current;
-		current.onopen = () => transmit({ t: "hello", since: replica?.revision ?? 0 });
+		current.onopen = () => {
+			isAlive = true;
+			unsent = 0;
+			transmit({ t: "hello", since: replica?.revision ?? 0 });
+		};
 		current.onmessage = (event) => {
+			if (socket !== current) return;
+			isAlive = true;
+			if (event.data === HEARTBEAT.answer) return;
 			try {
 				receive(JSON.parse(String(event.data)));
 			} catch (cause) {
@@ -158,17 +171,39 @@ export function createSession(id: string): Session {
 			}
 		};
 		current.onclose = (event) => {
-			if (disposed || socket !== current) return;
-			replica?.disconnected();
-			setPeers([]);
-			if (event.code === CLOSE.reload) {
-				setStatus("loading");
-				forget();
-			}
-			if (event.code === CLOSE.noAccess) setStatus("denied");
-			else void reconnect();
+			if (!disposed && socket === current) lost(event.code);
 		};
 	}
+
+	function lost(code?: number): void {
+		socket = undefined;
+		replica?.disconnected();
+		setPeers([]);
+		if (code === CLOSE.reload) {
+			setStatus("loading");
+			forget();
+		}
+		if (code === CLOSE.noAccess) setStatus("denied");
+		else void reconnect();
+	}
+
+	/**
+	 * After sleep or a change of network the old connection is dead, but the browser
+	 * may take many minutes to say so. Until then edits would look like being saved.
+	 */
+	const heartbeat = setInterval(() => {
+		if (socket?.readyState !== WebSocket.OPEN) return;
+		const isUploading = socket.bufferedAmount < unsent;
+		if (isAlive || isUploading) {
+			isAlive = false;
+			unsent = socket.bufferedAmount;
+			socket.send(HEARTBEAT.ask);
+			return;
+		}
+		const dead = socket;
+		lost();
+		dead.close();
+	}, HEARTBEAT_INTERVAL);
 
 	async function reconnect(): Promise<void> {
 		setStatus(replica ? "offline" : "loading");
@@ -214,6 +249,7 @@ export function createSession(id: string): Session {
 		disposed = true;
 		clearTimeout(retry);
 		clearTimeout(cursorTimer);
+		clearInterval(heartbeat);
 		window.removeEventListener("online", onOnline);
 		window.removeEventListener("beforeunload", onBeforeUnload);
 		socket?.close();

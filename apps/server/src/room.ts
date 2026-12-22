@@ -7,6 +7,7 @@ import {
 	decodeSnapshot,
 	encodeSnapshot,
 	errorMessage,
+	HEARTBEAT,
 	type Op,
 	type Peer,
 	parseOps,
@@ -88,6 +89,7 @@ export class Room extends DurableObject<Env> {
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
 		migrate(ctx.storage, MIGRATIONS);
+		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(HEARTBEAT.ask, HEARTBEAT.answer));
 	}
 
 	// ── Storage ────────────────────────────────────────────────────────────
