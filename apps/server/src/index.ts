@@ -1,0 +1,99 @@
+import { Result } from "better-result";
+import { ApiError, badRequest, notFound, unauthorized } from "./errors";
+import { isSameOrigin, json, type Reply, respond, titleFrom } from "./http";
+
+export { Directory } from "./directory";
+export { Room } from "./room";
+
+const MAX_UPLOAD = 25 * 1024 * 1024;
+
+/**
+ * Everything under /api; other paths are static files served without this code.
+ * Accounts and sharing go to the Directory, contents to the document's Room.
+ */
+export default {
+	fetch(request, env): Promise<Response> {
+		const isLive = request.headers.get("upgrade") === "websocket";
+		if ((request.method !== "GET" || isLive) && !isSameOrigin(request)) {
+			return Promise.resolve(json({ error: "Cross-site request refused." }, { status: 403 }));
+		}
+		const [, , resource, id, action] = new URL(request.url).pathname.split("/");
+		const { method } = request;
+		if (resource === "documents" && !id && method === "POST") {
+			return respond(() => createDocument(request, env));
+		}
+		if (resource === "documents" && id && action === "copy" && method === "POST") {
+			return respond(() => copyDocument(request, env, id));
+		}
+		if (resource === "documents" && id && action === "snapshot" && method === "GET") {
+			return respond(() => readSnapshot(request, env, id));
+		}
+		if (resource === "documents" && id && action === "live" && method === "GET") {
+			return respond(() => connect(request, env, id));
+		}
+		return env.DIRECTORY.getByName("main").fetch(request);
+	},
+} satisfies ExportedHandler<Env>;
+
+/** An empty body makes an empty document; otherwise it holds engine bytes, from an import. */
+async function createDocument(request: Request, env: Env): Promise<Reply> {
+	const directory = env.DIRECTORY.getByName("main");
+	const user = await directory.user(request.headers.get("cookie"));
+	if (!user) return Result.err(unauthorized());
+	const tooLarge = new ApiError({ status: 413, message: "This file is too large." });
+	if (Number(request.headers.get("content-length") ?? 0) > MAX_UPLOAD) return Result.err(tooLarge);
+	const bytes = new Uint8Array(await request.arrayBuffer());
+	if (bytes.length > MAX_UPLOAD) return Result.err(tooLarge);
+	const title = titleFrom(new URL(request.url).searchParams.get("title"));
+	return store(env, title, user.id, bytes.length > 0 ? bytes : undefined);
+}
+
+async function store(env: Env, title: string, ownerId: string, bytes?: Uint8Array): Promise<Reply> {
+	const id = crypto.randomUUID();
+	if (!(await env.ROOMS.getByName(id).create(id, bytes))) {
+		return Result.err(badRequest("This spreadsheet is damaged or too large to edit here."));
+	}
+	await env.DIRECTORY.getByName("main").addDocument(id, title, ownerId);
+	return Result.ok({ id });
+}
+
+async function copyDocument(request: Request, env: Env, id: string): Promise<Reply> {
+	const directory = env.DIRECTORY.getByName("main");
+	const user = await directory.user(request.headers.get("cookie"));
+	if (!user) return Result.err(unauthorized());
+	const access = await directory.access(id, user.id);
+	if (!access) return Result.err(notFound());
+	const contents = await env.ROOMS.getByName(id).contents();
+	return store(env, titleFrom(`Copy of ${access.title}`), user.id, contents);
+}
+
+async function readSnapshot(request: Request, env: Env, id: string): Promise<Reply> {
+	const directory = env.DIRECTORY.getByName("main");
+	const user = await directory.user(request.headers.get("cookie"));
+	if (!(await directory.access(id, user?.id))) return Result.err(notFound());
+	const room = env.ROOMS.getByName(id);
+	// A checkpoint can replace the snapshot between the two steps, so look again.
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const stored = await env.SNAPSHOTS.get(await room.snapshotKey());
+		if (!stored) continue;
+		return Result.ok(
+			new Response(stored.body, {
+				headers: { "content-type": "application/octet-stream", "cache-control": "no-store" },
+			}),
+		);
+	}
+	throw new Error(`Document ${id} has no snapshot in R2`);
+}
+
+async function connect(request: Request, env: Env, id: string): Promise<Reply> {
+	if (request.headers.get("upgrade") !== "websocket") {
+		return Result.err(new ApiError({ status: 426, message: "Expected a WebSocket." }));
+	}
+	const directory = env.DIRECTORY.getByName("main");
+	const user = await directory.user(request.headers.get("cookie"));
+	if (!(await directory.access(id, user?.id))) return Result.err(notFound());
+	const headers = new Headers(request.headers);
+	headers.delete("x-user");
+	if (user) headers.set("x-user", encodeURIComponent(JSON.stringify(user)));
+	return Result.ok(await env.ROOMS.getByName(id).fetch(new Request(request, { headers })));
+}
