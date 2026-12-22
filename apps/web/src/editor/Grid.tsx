@@ -1,18 +1,26 @@
-import { type Area, type Axis, type CellRef, columnName } from "@peculiarnewbie/sheet-core";
+import {
+	type Area,
+	type Axis,
+	type CellRef,
+	type Chart,
+	columnName,
+} from "@peculiarnewbie/sheet-core";
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { MenuList } from "../Menu";
 import { CellInput } from "./CellInput";
+import { createChartReader, type Handle } from "./Charts";
 import { CommentCard } from "./Comments";
 import type { Controller } from "./controller";
 import { FilterMenu } from "./FilterMenu";
-import { areaRect, contains } from "./geometry";
-import { gridMenu } from "./menus";
+import { areaRect, contains, type Rect } from "./geometry";
+import { chartMenu, gridMenu } from "./menus";
 import { memoTrack, Pane, type Track } from "./Pane";
 
 const HEADER_WIDTH = 48;
 const HEADER_HEIGHT = 24;
 const OVERSCAN = 4;
 const CARD_WIDTH = 290;
+const MIN_CHART = { width: 180, height: 130 };
 const MIN_SIZE: Record<Axis, number> = { row: 10, col: 20 };
 
 type Hit = { part: "cells" | "row" | "col" | "corner"; cell: CellRef };
@@ -31,9 +39,11 @@ export function Grid(props: { controller: Controller }) {
 	const [filtering, setFiltering] = createSignal<
 		{ col: number; left: number; top: number } | undefined
 	>(undefined);
-	const [menu, setMenu] = createSignal<{ x: number; y: number; part: Hit["part"] } | undefined>(
-		undefined,
-	);
+	const [menu, setMenu] = createSignal<
+		{ x: number; y: number; part: Hit["part"]; chart?: string } | undefined
+	>(undefined);
+	/** Where a chart is while it is being dragged. */
+	const [dragged, setDragged] = createSignal<{ id: string; rect: Rect } | undefined>(undefined);
 
 	onSettled(() => {
 		if (!scroller) return;
@@ -92,6 +102,37 @@ export function Grid(props: { controller: Controller }) {
 		if (scroller.scrollLeft + scroller.clientWidth > scroller.scrollWidth - 200) c.grow("col");
 	}
 
+	const readChart = createChartReader(c);
+	const chartRect = ({ cell, dx, dy, width, height }: Chart): Rect => {
+		const cellRect = areaRect({ ...cell, rows: 1, cols: 1 }, c.rows(), c.cols());
+		// A column that has become narrower takes the chart along.
+		const left = cellRect.left + Math.min(dx, cellRect.width);
+		return { left, top: cellRect.top + Math.min(dy, cellRect.height), width, height };
+	};
+	const charts = createMemo(() =>
+		c.charts().map((chart) => {
+			const moving = dragged();
+			return { chart, rect: moving?.id === chart.id ? moving.rect : chartRect(chart) };
+		}),
+	);
+	// A new chart may land outside the part of the sheet that is on screen.
+	createEffect(
+		() => (c.panel()?.kind === "chart" ? c.chart()?.id : undefined),
+		(id) => {
+			const rect = charts().find(({ chart }) => chart.id === id)?.rect;
+			if (!rect || !scroller) return;
+			const width = scroller.clientWidth - HEADER_WIDTH;
+			const height = scroller.clientHeight - HEADER_HEIGHT;
+			const { scrollLeft, scrollTop } = scroller;
+			if (rect.left + rect.width > scrollLeft + width || rect.left < scrollLeft) {
+				scroller.scrollLeft = Math.min(rect.left - 20, rect.left + rect.width + 20 - width);
+			}
+			if (rect.top + rect.height > scrollTop + height || rect.top < scrollTop) {
+				scroller.scrollTop = Math.min(rect.top - 20, rect.top + rect.height + 20 - height);
+			}
+		},
+	);
+
 	createEffect(c.reveal, () => {
 		if (!scroller) return;
 		const { focus } = c.selection();
@@ -134,14 +175,17 @@ export function Grid(props: { controller: Controller }) {
 		return { part, cell: { row, col } };
 	}
 
+	const drag = (event: PointerEvent, move: (cell: CellRef) => void, end?: () => void) =>
+		follow(event, (last) => move(hit(last.clientX, last.clientY).cell), end);
+
 	/** Follow the pointer until it is released, scrolling when it leaves the grid. */
-	function drag(event: PointerEvent, move: (cell: CellRef) => void, end?: () => void): void {
+	function follow(event: PointerEvent, move: (last: PointerEvent) => void, end?: () => void): void {
 		if (!stage || !scroller) return;
 		const target = stage;
 		const area = scroller;
 		target.setPointerCapture(event.pointerId);
 		let last = event;
-		const update = () => move(hit(last.clientX, last.clientY).cell);
+		const update = () => move(last);
 		const onMove = (next: PointerEvent) => {
 			last = next;
 			update();
@@ -206,7 +250,51 @@ export function Grid(props: { controller: Controller }) {
 		}
 	}
 
+	function onChartDrag(event: PointerEvent, chart: Chart, handle: Handle | undefined): void {
+		event.preventDefault();
+		c.selectChart(chart.id);
+		c.focusGrid();
+		const start = chartRect(chart);
+		const from = { left: scroller?.scrollLeft ?? 0, top: scroller?.scrollTop ?? 0 };
+		let rect = start;
+		follow(
+			event,
+			(last) => {
+				const dx = last.clientX - event.clientX + (scroller?.scrollLeft ?? 0) - from.left;
+				const dy = last.clientY - event.clientY + (scroller?.scrollTop ?? 0) - from.top;
+				rect = handle ? resized(start, handle, dx, dy) : moved(start, dx, dy);
+				if (dragged() || Math.hypot(dx, dy) > 3) setDragged({ id: chart.id, rect });
+			},
+			() => {
+				if (dragged()) c.placeChart(chart.id, rect);
+				setDragged(undefined);
+			},
+		);
+	}
+	const moved = (rect: Rect, dx: number, dy: number): Rect => ({
+		...rect,
+		left: Math.min(Math.max(0, rect.left + dx), c.cols().total - 40),
+		top: Math.min(Math.max(0, rect.top + dy), c.rows().total - 40),
+	});
+	function resized(rect: Rect, handle: Handle, dx: number, dy: number): Rect {
+		const along = (start: number, size: number, side: -1 | 0 | 1, by: number, min: number) => {
+			if (side > 0) return [start, Math.min(4_000, Math.max(min, size + by))] as const;
+			// The far side stays where it is.
+			const shift = side < 0 ? Math.min(Math.max(by, -start, size - 4_000), size - min) : 0;
+			return [start + shift, size - shift] as const;
+		};
+		const [left, width] = along(rect.left, rect.width, handle.x, dx, MIN_CHART.width);
+		const [top, height] = along(rect.top, rect.height, handle.y, dy, MIN_CHART.height);
+		return { left, top, width, height };
+	}
+
 	function onDblClick(event: MouseEvent): void {
+		// The grid captured the pointer, so double clicks on charts end up here.
+		const chart = c.chartNow();
+		if (chart) {
+			c.editChart(chart.id);
+			return;
+		}
 		if (event.target instanceof HTMLTextAreaElement || c.editing()) return;
 		if (hit(event.clientX, event.clientY).part !== "cells") return;
 		c.focusGrid();
@@ -347,6 +435,8 @@ export function Grid(props: { controller: Controller }) {
 		return `left:${Math.max(4, x)}px;top:${Math.max(4, y)}px;width:${CARD_WIDTH}px;max-height:${view().height - Math.max(4, y) - 8}px`;
 	};
 
+	const chartItems = (id: string | undefined) => (id ? chartMenu(c, id) : undefined);
+
 	return (
 		<div class="grid" role="region" aria-label="Spreadsheet" ref={scroller} onScroll={onScroll}>
 			<div
@@ -377,6 +467,14 @@ export function Grid(props: { controller: Controller }) {
 												c.commit();
 												const { left, bottom } = button.getBoundingClientRect();
 												setFiltering({ col, left, top: bottom + 2 });
+											}}
+											charts={charts()}
+											readChart={readChart}
+											onChartDrag={onChartDrag}
+											onChartMenu={(event, chart) => {
+												c.selectChart(chart.id);
+												const { clientX: x, clientY: y } = event;
+												setMenu({ x, y, part: "cells", chart: chart.id });
 											}}
 										/>
 									</Show>
@@ -432,8 +530,8 @@ export function Grid(props: { controller: Controller }) {
 						style={`left:${Math.min(open().x, window.innerWidth - 240)}px;top:${Math.min(open().y, window.innerHeight - 330)}px`}
 					>
 						<MenuList
-							label="Cell actions"
-							items={gridMenu(c, open().part)}
+							label={open().chart ? "Chart actions" : "Cell actions"}
+							items={chartItems(open().chart) ?? gridMenu(c, open().part)}
 							close={() => {
 								setMenu(undefined);
 								c.focusGrid();

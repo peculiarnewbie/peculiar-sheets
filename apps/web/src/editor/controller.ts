@@ -5,6 +5,7 @@ import {
 	type BorderKind,
 	type CellInput,
 	type CellRef,
+	type Chart,
 	cellName,
 	columnName,
 	createId,
@@ -27,7 +28,15 @@ import { type CopiedCells, copyCells, paintRows, pasteCells, usedPart } from "./
 import { columnTexts, filteredArea, hasHeader, hiddenRows, tableAt, visibleParts } from "./filter";
 import type { Match } from "./find";
 import { expectsReference, functionPrefix, suggestFunctions } from "./functions";
-import { AxisLayout, areaBetween, contains, includeMerges, type Selection } from "./geometry";
+import {
+	AxisLayout,
+	areaBetween,
+	areaName,
+	contains,
+	includeMerges,
+	type Rect,
+	type Selection,
+} from "./geometry";
 import type { Session } from "./session";
 
 const MIN_ROWS = 1_000;
@@ -47,6 +56,9 @@ export interface Editing {
 	/** The part of `text` that pointing at cells keeps replacing. */
 	pointing?: { start: number; end: number; area: Area; from: CellRef };
 }
+
+/** What is open next to the grid. */
+export type Panel = { kind: "comments" } | { kind: "chart"; sheet: SheetId; chart: string };
 
 export type Controller = ReturnType<typeof createController>;
 
@@ -77,6 +89,9 @@ export function createController(session: Session) {
 	const [composing, setComposing] = createState<{ sheet: SheetId; cell: CellRef } | undefined>(
 		undefined,
 	);
+	/** The selected chart, which keys then act on instead of cells. */
+	const [chosenChart, setChosenChart] = createState<string | undefined>(undefined);
+	const [panel, setPanel] = createState<Panel | undefined>(undefined);
 	/** Cells to highlight as search results. */
 	const [found, setFound] = createState<readonly Match[]>([]);
 	/** Bumped when the active cell should be scrolled into view. */
@@ -128,11 +143,16 @@ export function createController(session: Session) {
 			const book = session.book();
 			const id = currentSheet(book.sheets());
 			const extent = book.extent(id);
-			const count =
-				axis === "row"
-					? Math.max(MIN_ROWS, extent.rows + 100, grown().rows)
-					: Math.max(MIN_COLS, extent.cols + 5, grown().cols);
-			const hidden = axis === "row" ? hiddenNow() : new Set();
+			const isRow = axis === "row";
+			// Leave room for charts that somebody put past the last cell.
+			const chartEnd = Math.max(
+				0,
+				...book.extras(id).charts.map(({ cell }) => cell[axis] + (isRow ? 50 : 10)),
+			);
+			const count = isRow
+				? Math.max(MIN_ROWS, extent.rows + 100, grown().rows, chartEnd)
+				: Math.max(MIN_COLS, extent.cols + 5, grown().cols, chartEnd);
+			const hidden = isRow ? hiddenNow() : new Set();
 			return new AxisLayout(Math.min(count, axisLimit(axis)), (at) =>
 				hidden.has(at) ? 0 : book.size(id, axis, at),
 			);
@@ -179,9 +199,7 @@ export function createController(session: Session) {
 		) {
 			return start;
 		}
-		return height * width === 1
-			? start
-			: `${start}:${cellName({ row: row + height - 1, col: col + width - 1 })}`;
+		return areaName(area());
 	});
 
 	// ── Selection ──────────────────────────────────────────────────────────
@@ -193,6 +211,7 @@ export function createController(session: Session) {
 
 	function select(anchor: CellRef, focus: CellRef = anchor, options?: { reveal?: boolean }): void {
 		tabColumn = undefined;
+		setChosenChart(undefined);
 		setSelection({ anchor: clamp(anchor), focus: clamp(focus) });
 		session.setCursor(sheetNow(), areaNow());
 		if (options?.reveal !== false) setReveal((value) => value + 1);
@@ -203,6 +222,7 @@ export function createController(session: Session) {
 		// While a formula waits for a reference, another sheet is a place to point at.
 		if (!isPointing()) commit();
 		remembered.set(sheetNow(), selection());
+		setChosenChart(undefined);
 		setChosenSheet(id);
 		setGrown({ rows: 0, cols: 0 });
 		const restored = remembered.get(id) ?? single(HOME);
@@ -279,6 +299,7 @@ export function createController(session: Session) {
 
 	function selectLines(axis: Axis, from: number, to: number): void {
 		tabColumn = undefined;
+		setChosenChart(undefined);
 		const last = axis === "row" ? cols().count : rows().count;
 		setSelection(
 			axis === "row"
@@ -300,6 +321,7 @@ export function createController(session: Session) {
 			cols: Math.min(axisLimit("col"), Math.max(grown().cols, from.col + 5, to.col + 5)),
 		});
 		tabColumn = undefined;
+		setChosenChart(undefined);
 		const limit = ({ row, col }: CellRef): CellRef => ({
 			row: Math.min(Math.max(row, 1), axisLimit("row")),
 			col: Math.min(Math.max(col, 1), axisLimit("col")),
@@ -324,6 +346,7 @@ export function createController(session: Session) {
 			session.setNotice("You can view this spreadsheet but not edit it.");
 			return;
 		}
+		setChosenChart(undefined);
 		const { anchor } = selection();
 		const text = options.text ?? session.book().content(sheetNow(), anchor.row, anchor.col);
 		setEditing({
@@ -486,7 +509,8 @@ export function createController(session: Session) {
 	}
 
 	function copy(cut: boolean): string | undefined {
-		if (cut && session.role() === "viewer") return undefined;
+		// With a chart selected, copying the cells behind it would only confuse.
+		if (chartNow() || (cut && session.role() === "viewer")) return undefined;
 		const cells = copyCells(session.book(), sheetNow(), areaNow(), cut, hiddenNow());
 		if (!cells) session.setNotice("That selection is too large to copy.");
 		setCopied(cells);
@@ -701,6 +725,110 @@ export function createController(session: Session) {
 		if (area) sort({ area, header: true }, [{ col, descending }]);
 	}
 
+	// ── Charts ─────────────────────────────────────────────────────────────
+
+	const charts = createMemo(() => {
+		session.version();
+		return session.book().extras(currentSheet(session.book().sheets())).charts;
+	});
+	const chart = createMemo(() => charts().find(({ id }) => id === chosenChart()));
+	const chartNow = () => {
+		const chosen = chosenChart();
+		return session
+			.book()
+			.extras(sheetNow())
+			.charts.find(({ id }) => id === chosen);
+	};
+	/** What a chart of the selected cells, or of the table around them, would show. */
+	function chartCells(): { area: Area; header: boolean; labels: boolean; dates: boolean } {
+		const book = session.book();
+		const id = sheetNow();
+		const target = tableAt(book, id, areaNow(), selection().anchor);
+		const header = hasHeader(book, id, target);
+		const row = target.row + (header ? 1 : 0);
+		const names = { ...target, row, rows: Math.min(20, target.rows - row + target.row), cols: 1 };
+		const kinds = book
+			.values(id, names)
+			.flat()
+			.map(({ kind }) => kind)
+			.filter((kind) => kind !== "empty");
+		const labels = target.cols > 1 && kinds.length > 0 && !kinds.includes("number");
+		return {
+			area: target,
+			header,
+			labels,
+			dates: labels && kinds.every((kind) => kind === "date"),
+		};
+	}
+	function insertChart(): void {
+		const { area: target, header, labels, dates } = chartCells();
+		const book = session.book();
+		const id = sheetNow();
+		const values = labels ? { ...target, col: target.col + 1, cols: target.cols - 1 } : target;
+		if (
+			!book
+				.values(id, {
+					...values,
+					rows: Math.min(100, values.rows),
+					cols: Math.min(20, values.cols),
+				})
+				.flat()
+				.some(({ kind }) => kind === "number")
+		) {
+			session.setNotice("Select the cells to show in the chart, or a cell inside a table.");
+			return;
+		}
+		const cell = { row: target.row, col: Math.min(target.col + target.cols, axisLimit("col")) };
+		// Next to the table, and not exactly on top of the chart before it.
+		const offset = 20 + 24 * charts().filter((other) => other.cell.col === cell.col).length;
+		const added: Chart = {
+			id: createId(),
+			kind: dates || target.rows > 40 ? "line" : "column",
+			title: "",
+			stacked: false,
+			area: target,
+			header,
+			labels,
+			cell,
+			dx: Math.min(offset, 10_000),
+			dy: Math.min(offset - 10, 10_000),
+			width: 520,
+			height: 320,
+		};
+		if (!session.edit([{ t: "chart", sheet: id, chart: added }])) return;
+		setChosenChart(added.id);
+		editChart(added.id);
+	}
+	function changeChart(id: SheetId, chartId: string, change: Partial<Chart>): void {
+		const current = session
+			.book()
+			.extras(id)
+			.charts.find((entry) => entry.id === chartId);
+		if (current) session.edit([{ t: "chart", sheet: id, chart: { ...current, ...change } }]);
+	}
+	function placeChart(chartId: string, { left, top, width, height }: Rect): void {
+		const cell = { row: rows().at(top), col: cols().at(left) };
+		const inside = (value: number) => Math.min(10_000, Math.max(0, Math.round(value)));
+		changeChart(sheetNow(), chartId, {
+			cell,
+			dx: inside(left - cols().start(cell.col)),
+			dy: inside(top - rows().start(cell.row)),
+			width: Math.round(width),
+			height: Math.round(height),
+		});
+	}
+	const removeChart = (id: SheetId, chartId: string): boolean =>
+		session.edit([{ t: "removeChart", sheet: id, id: chartId }]);
+	function selectChart(chartId: string): void {
+		commit();
+		setChosenChart(chartId);
+		// An open panel follows; the rest of the time charts stay out of the way.
+		if (panel()?.kind === "chart") editChart(chartId);
+	}
+	function editChart(chartId: string): void {
+		setPanel({ kind: "chart", sheet: sheetNow(), chart: chartId });
+	}
+
 	// ── Comments ───────────────────────────────────────────────────────────
 
 	const threads = createMemo(() => {
@@ -799,6 +927,19 @@ export function createController(session: Session) {
 		toggleFilter,
 		filterColumn,
 		sortFiltered,
+		charts,
+		chart,
+		chartNow,
+		chartCells,
+		insertChart,
+		changeChart,
+		placeChart,
+		removeChart,
+		selectChart,
+		deselectChart: () => setChosenChart(undefined),
+		editChart,
+		panel,
+		setPanel,
 		threads,
 		openThreadsAt,
 		composing,

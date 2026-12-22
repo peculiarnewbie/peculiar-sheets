@@ -51,6 +51,13 @@ export function gridMenu(c: Controller, part: "cells" | "row" | "col" | "corner"
 	return items.map((item) => ({ ...item, disabled: readOnly }));
 }
 
+export function chartMenu(c: Controller, id: string): MenuItem[] {
+	return [
+		{ label: "Edit chart", run: () => c.editChart(id) },
+		{ label: "Delete chart", danger: true, run: () => c.removeChart(c.sheetNow(), id) },
+	];
+}
+
 export function sortMenu(c: Controller, customSort: () => void): MenuItem[] {
 	const column = c.columnName(c.selection().anchor.col);
 	const isOn = c.filter() !== undefined;

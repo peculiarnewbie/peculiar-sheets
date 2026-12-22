@@ -251,7 +251,9 @@ export class Workbook {
 				for (let row = from; row <= to; row++) {
 					const value = grid[row - area.row]?.[c];
 					if (value && "number" in value) {
-						value.number = Number(model.getFormattedCellValue(index, row, col));
+						// Its last digit is not reliable: 2400 may read 2399.99999999999.
+						const shown = Number(model.getFormattedCellValue(index, row, col));
+						value.number = Number(shown.toPrecision(14));
 					}
 				}
 				model.undo();

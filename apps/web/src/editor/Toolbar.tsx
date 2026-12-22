@@ -212,6 +212,9 @@ export function Toolbar(props: { controller: Controller; onCustomSort: () => voi
 			>
 				<Icon name="addComment" />
 			</button>
+			<Tool label="Insert chart" run={c.insertChart}>
+				<Icon name="column" />
+			</Tool>
 		</div>
 	);
 }

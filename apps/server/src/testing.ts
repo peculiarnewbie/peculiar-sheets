@@ -49,8 +49,17 @@ export async function startTestServer(): Promise<TestServer> {
 			server.origin = `http://localhost:${port}`;
 			running = Bun.spawn(
 				[
-					join(root, "node_modules/.bin/cf"),
-					...["dev", "--", "--port", String(port), "--inspector-port", String(await freePort())],
+					// Without the wrapper script in .bin, whose children outlive it on Windows.
+					...[
+						"node",
+						join(root, "node_modules/cf/bin/cf"),
+						"dev",
+						"--",
+						"--port",
+						String(port),
+						"--inspector-port",
+						String(await freePort()),
+					],
 					...["--persist-to", dataDir, "--env-file", ".dev.vars.example", "--log-level", "error"],
 				],
 				{

@@ -61,6 +61,11 @@ export function editingKey(
 
 /** Keys while moving around the grid. */
 export function gridKey(c: Controller, event: KeyboardEvent, pageRows: number): void {
+	const chart = c.chartNow();
+	if (chart && chartKey(c, event, chart.id)) {
+		event.preventDefault();
+		return;
+	}
 	const { anchor, focus } = c.selection();
 	const extend = event.shiftKey;
 	const jump = isCommand(event);
@@ -86,6 +91,15 @@ export function gridKey(c: Controller, event: KeyboardEvent, pageRows: number): 
 		return true;
 	};
 	if (run()) event.preventDefault();
+}
+
+/** Keys that mean something else while a chart is selected. */
+function chartKey(c: Controller, event: KeyboardEvent, id: string): boolean {
+	if (event.key === "Delete" || event.key === "Backspace") c.removeChart(c.sheetNow(), id);
+	else if (event.key === "Escape") c.deselectChart();
+	else if (event.key === "Enter") c.editChart(id);
+	else return false;
+	return true;
 }
 
 function command(c: Controller, event: KeyboardEvent): boolean {

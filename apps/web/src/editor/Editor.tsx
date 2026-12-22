@@ -1,14 +1,16 @@
-import { columnNumber, formatDelimited } from "@peculiarnewbie/sheet-core";
-import { createEffect, createSignal, For, Match, Show, Switch } from "solid-js";
+import { formatDelimited } from "@peculiarnewbie/sheet-core";
+import { createEffect, createMemo, createSignal, For, Match, Show, Switch } from "solid-js";
 import { AuthPage } from "../AuthPage";
 import type { Me } from "../api";
 import { convert, download } from "../files/convert";
 import { MenuButton } from "../Menu";
 import { followLink } from "../navigation";
 import { CellInput } from "./CellInput";
+import { ChartPanel } from "./ChartPanel";
 import { CommentsPanel } from "./Comments";
 import { type Controller, createController } from "./controller";
 import { FindPanel } from "./FindPanel";
+import { parseArea } from "./geometry";
 import { Grid } from "./Grid";
 import { Icon } from "./Icon";
 import { ShareDialog } from "./ShareDialog";
@@ -58,9 +60,20 @@ function Workspace(props: { id: string; me: Me; session: Session }) {
 	const [sharing, setSharing] = createSignal(false);
 	const [sorting, setSorting] = createSignal(false);
 	const [finding, setFinding] = createSignal<{ replace: boolean } | undefined>(undefined);
-	const [panel, setPanel] = createSignal<"comments" | undefined>(undefined);
-	const togglePanel = (name: "comments") =>
-		setPanel((current) => (current === name ? undefined : name));
+	const showsComments = () => c.panel()?.kind === "comments";
+	/** The chart being edited, unless somebody deleted it. */
+	const edited = createMemo(() => {
+		session.version();
+		const panel = c.panel();
+		if (panel?.kind !== "chart" || !session.book().sheetName(panel.sheet)) return undefined;
+		const { charts } = session.book().extras(panel.sheet);
+		const chart = charts.find(({ id }) => id === panel.chart);
+		return chart && { sheet: panel.sheet, chart };
+	});
+	const closePanel = () => {
+		c.setPanel(undefined);
+		c.focusGrid();
+	};
 	const openFind = (replace: boolean) => {
 		c.commit();
 		setFinding({ replace: replace || (finding()?.replace ?? false) });
@@ -156,12 +169,12 @@ function Workspace(props: { id: string; me: Me; session: Session }) {
 					<Icon name="find" />
 				</button>
 				<button
-					class={{ tool: true, pressed: panel() === "comments" }}
+					class={{ tool: true, pressed: showsComments() }}
 					type="button"
 					title="All comments"
 					aria-label="All comments"
-					aria-pressed={panel() === "comments" ? "true" : "false"}
-					onClick={() => togglePanel("comments")}
+					aria-pressed={showsComments() ? "true" : "false"}
+					onClick={() => c.setPanel(showsComments() ? undefined : { kind: "comments" })}
 				>
 					<Icon name="comment" />
 				</button>
@@ -202,8 +215,18 @@ function Workspace(props: { id: string; me: Me; session: Session }) {
 						/>
 					)}
 				</Show>
-				<Show when={panel() === "comments"}>
-					<CommentsPanel controller={c} close={() => setPanel(undefined)} />
+				<Show when={showsComments()}>
+					<CommentsPanel controller={c} close={closePanel} />
+				</Show>
+				<Show when={edited()}>
+					{(open) => (
+						<ChartPanel
+							controller={c}
+							sheet={open().sheet}
+							chart={open().chart}
+							close={closePanel}
+						/>
+					)}
 				</Show>
 			</div>
 			<SheetTabs controller={c} />
@@ -247,15 +270,11 @@ function NameBox(props: { controller: Controller }) {
 				if (event.key === "Escape") c.focusGrid();
 				if (event.key !== "Enter") return;
 				event.preventDefault(); // or the grid, now focused, would receive it
-				const [from, to] = event.currentTarget.value
-					.split(":")
-					.map((part) => /^\s*\$?([A-Za-z]{1,3})\$?(\d{1,7})\s*$/.exec(part))
-					.map((match) =>
-						match?.[1] && match[2]
-							? { row: Number(match[2]), col: columnNumber(match[1]) }
-							: undefined,
-					);
-				if (from) c.goTo(from, to ?? from);
+				const area = parseArea(event.currentTarget.value);
+				if (area) {
+					const { row, col, rows, cols } = area;
+					c.goTo({ row, col }, { row: row + rows - 1, col: col + cols - 1 });
+				}
 				c.focusGrid();
 			}}
 		/>

@@ -1,8 +1,10 @@
-import { type Area, columnName, type Peer } from "@peculiarnewbie/sheet-core";
+import { type Area, type Chart, columnName, type Peer } from "@peculiarnewbie/sheet-core";
 import { createMemo, For, Show } from "solid-js";
 import { type CellBox, cellBox } from "./boxes";
+import type { ChartData } from "./chartData";
+import { ChartFrame, type Handle } from "./Charts";
 import type { Controller } from "./controller";
-import { areaRect } from "./geometry";
+import { areaRect, type Rect } from "./geometry";
 import { Icon } from "./Icon";
 
 export interface Range {
@@ -38,6 +40,11 @@ interface PaneProps {
 	fillTarget: Area | undefined;
 	onFillStart: (event: PointerEvent) => void;
 	onFilter: (col: number, button: HTMLElement) => void;
+	/** Charts with their places on the sheet. */
+	charts: readonly { chart: Chart; rect: Rect }[];
+	readChart: (chart: Chart) => ChartData;
+	onChartDrag: (event: PointerEvent, chart: Chart, handle: Handle | undefined) => void;
+	onChartMenu: (event: MouseEvent, chart: Chart) => void;
 }
 
 /** A rectangle of cells: the whole grid, or one part of it when rows or columns are frozen. */
@@ -138,6 +145,15 @@ export function Pane(props: PaneProps) {
 		});
 		return cells;
 	});
+	/** A chart that reaches across frozen rows or columns is drawn in several panes. */
+	const charts = createMemo(() => {
+		const { rows, cols } = props;
+		const touches = (start: number, size: number, track: Track) =>
+			start < track.shift + track.length && start + size > track.shift;
+		return props.charts.filter(
+			({ rect }) => touches(rect.top, rect.height, rows) && touches(rect.left, rect.width, cols),
+		);
+	});
 	const isRange = () => c.area().rows !== active().rows || c.area().cols !== active().cols;
 	const cursors = createMemo(() =>
 		session
@@ -237,6 +253,18 @@ export function Pane(props: PaneProps) {
 				<Show when={c.editing()?.pointing}>
 					{(pointing) => <div class="pointing" style={at(pointing().area)} />}
 				</Show>
+				<For each={charts()} keyed={({ chart }) => chart.id}>
+					{(entry) => (
+						<ChartFrame
+							controller={c}
+							chart={entry().chart}
+							rect={entry().rect}
+							read={props.readChart}
+							onDrag={props.onChartDrag}
+							onMenu={props.onChartMenu}
+						/>
+					)}
+				</For>
 			</div>
 		</div>
 	);
