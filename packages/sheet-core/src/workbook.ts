@@ -2,6 +2,7 @@ import {
 	BorderStyle,
 	BorderType,
 	type CellStyle,
+	type ClipboardCell,
 	type ExtendedCellStyle,
 	Model,
 	type WorksheetProperties,
@@ -33,6 +34,8 @@ import {
 import { offsetFormula, shiftFormula } from "./refs";
 import { overlaps } from "./shift";
 import { cellAfterSort, destinations } from "./sort";
+import { describeMoment, readTyped, shownParts, wouldChange } from "./typed";
+import { formatUnit, resultUnit } from "./units";
 
 /** Largest row and column that has ever held content, per sheet. */
 export type Extents = Record<SheetId, { rows: number; cols: number }>;
@@ -41,6 +44,13 @@ export interface WorkbookSnapshot {
 	bytes: Uint8Array;
 	extents: Extents;
 	extras?: Extras;
+}
+
+export interface WorkbookOptions {
+	/** Whether to calculate formulas. The server only stores them. */
+	evaluate?: boolean;
+	/** Where TODAY() and NOW() are calculated for: by default, where this runs. */
+	timeZone?: string;
 }
 
 export interface SheetInfo {
@@ -64,9 +74,12 @@ export type CellValue =
 const LANGUAGE = "en";
 /** Shows a number with every digit the engine will give out. */
 const EXACT_FORMAT = "0.0000000000000000E+000";
-/** A format with a day, month, year, hour or second outside of quotes and brackets. */
-const isDateFormat = (format: string) =>
-	/[dmyhs]/i.test(format.replace(/"[^"]*"|\[[^\]]*\]|\\.|general/gi, ""));
+/** Text that may show a time of day or a length of time. */
+const LIKE_TIME = /\d:\d|\d ?[AP]M\b/i;
+const isDateFormat = (format: string) => {
+	const { date, time } = shownParts(format);
+	return date || time;
+};
 const BORDERS: Record<string, BorderType> = {
 	All: BorderType.All,
 	Inner: BorderType.Inner,
@@ -80,6 +93,36 @@ const BORDERS: Record<string, BorderType> = {
 
 function engineArea(sheet: number, area: Area) {
 	return { sheet, row: area.row, column: area.col, width: area.cols, height: area.rows };
+}
+
+/** One cell apart from any document, to have the engine write a number in a format. */
+let sample: Model | undefined;
+const momentTexts = new Map<string, string>();
+
+/**
+ * A moment as its format shows it. The engine cuts minutes off instead of rounding them, and
+ * most times are no exact fraction of a day: it shows 13:00 - 6:00 as 6:59. So give it a
+ * number just past the nearest second.
+ */
+function momentText(format: string, number: number): string {
+	const seconds = Math.round(number * 86_400);
+	const key = `${seconds} ${format}`;
+	const known = momentTexts.get(key);
+	if (known !== undefined) return known;
+	if (!sample) {
+		sample = new Model("sample", "en", "UTC", LANGUAGE);
+		sample.pauseEvaluation();
+	}
+	sample.setUserInput(0, 1, 1, String((seconds + 0.01) / 86_400));
+	sample.updateRangeStyle(engineArea(0, { row: 1, col: 1, rows: 1, cols: 1 }), "num_fmt", format);
+	const text = sample.getFormattedCellValue(0, 1, 1);
+	// Its history would grow with every number.
+	sample.undo();
+	sample.undo();
+	sample.flushSendQueue();
+	if (momentTexts.size >= 20_000) momentTexts.clear();
+	momentTexts.set(key, text);
+	return text;
 }
 
 interface FormulaCell {
@@ -99,30 +142,41 @@ export class Workbook {
 	readonly #evaluates: boolean;
 	readonly #extents: Map<SheetId, { rows: number; cols: number }>;
 	readonly #extras: Map<SheetId, SheetExtras>;
+	/** Answers of `used`, until something changes. */
+	readonly #used = new Map<SheetId, { rows: number; cols: number }>();
+	/** Times a cell's format was changed for a moment to read what it hides. */
+	#peeks = 0;
 	#sheets: WorksheetProperties[] | undefined;
 
 	private constructor(
 		model: Model,
 		{ extents, extras = {} }: Omit<WorkbookSnapshot, "bytes">,
-		evaluates: boolean,
+		{ evaluate = true, timeZone }: WorkbookOptions,
 	) {
 		this.#model = model;
 		this.#extras = new Map(Object.entries(extras).map(([id, held]) => [Number(id), held]));
-		this.#evaluates = evaluates;
+		this.#evaluates = evaluate;
 		this.#extents = new Map(Object.entries(extents).map(([id, size]) => [Number(id), { ...size }]));
 		// Evaluation runs once per batch in `apply`, not once per cell.
 		model.pauseEvaluation();
+		if (evaluate) {
+			try {
+				model.setTimezone(timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
+			} catch (cause) {
+				console.warn("Unknown time zone, so TODAY() and NOW() are in UTC", cause);
+			}
+		}
 		this.#evaluate();
 	}
 
-	static create(name: string, options: { evaluate?: boolean } = {}): Workbook {
+	static create(name: string, options: WorkbookOptions = {}): Workbook {
 		const model = new Model(name, "en", "UTC", LANGUAGE);
-		return new Workbook(model, { extents: {} }, options.evaluate ?? true);
+		return new Workbook(model, { extents: {} }, options);
 	}
 
-	static load(snapshot: WorkbookSnapshot, options: { evaluate?: boolean } = {}): Workbook {
+	static load(snapshot: WorkbookSnapshot, options: WorkbookOptions = {}): Workbook {
 		const model = Model.fromBytes(snapshot.bytes, LANGUAGE);
-		return new Workbook(model, snapshot, options.evaluate ?? true);
+		return new Workbook(model, snapshot, options);
 	}
 
 	/** Load engine bytes of unknown origin, such as an imported file. */
@@ -174,8 +228,51 @@ export class Workbook {
 	sheetName = (sheet: SheetId): string | undefined =>
 		this.#sheetList().find((entry) => entry.sheet_id === sheet)?.name;
 
+	/** The last row and column that ever held something typed. The same in every copy. */
 	extent(sheet: SheetId): { rows: number; cols: number } {
 		return this.#extents.get(sheet) ?? { rows: 0, cols: 0 };
+	}
+
+	/** The last row and column in use, with the cells that a formula in another cell fills. */
+	used(sheet: SheetId): { rows: number; cols: number } {
+		const known = this.#used.get(sheet);
+		if (known) return known;
+		const index = this.#index(sheet);
+		const { rows, cols } = this.extent(sheet);
+		const used = { rows, cols };
+		// Formulas are inside the extent, so whatever they fill beyond it starts right
+		// next to it.
+		const include = (row: number, col: number) => {
+			const filled = this.#filledBy(index, row, col);
+			if (!filled) return;
+			used.rows = Math.max(used.rows, filled.row + filled.rows - 1);
+			used.cols = Math.max(used.cols, filled.col + filled.cols - 1);
+		};
+		if (rows > 0 && rows < MAX_ROWS) {
+			for (const col of this.#model.getColumnsWithData(index, rows + 1)) include(rows + 1, col);
+		}
+		if (cols > 0 && cols < MAX_COLS) {
+			for (const row of this.#model.getRowsWithData(index, cols + 1)) include(row, cols + 1);
+		}
+		this.#used.set(sheet, used);
+		return used;
+	}
+
+	/** The block this cell belongs to, if a formula in another cell fills it. */
+	filledBy(sheet: SheetId, row: number, col: number): Area | undefined {
+		return this.#filledBy(this.#index(sheet), row, col);
+	}
+
+	#filledBy(index: number, row: number, col: number): Area | undefined {
+		const place = this.#model.getCellArrayStructure(index, row, col);
+		if (typeof place === "string") return undefined;
+		const block =
+			"DynamicChild" in place
+				? place.DynamicChild
+				: "ArrayChild" in place
+					? place.ArrayChild
+					: undefined;
+		return block && { row: block[0], col: block[1], cols: block[2], rows: block[3] };
 	}
 
 	/** The sheet's filter, charts and comments. */
@@ -183,17 +280,76 @@ export class Workbook {
 		return this.#extras.get(sheet) ?? NO_EXTRAS;
 	}
 
+	/** What to type to get exactly this cell. Empty if a formula in another cell fills it. */
 	content(sheet: SheetId, row: number, col: number): string {
-		return this.#model.getCellContent(this.#index(sheet), row, col);
+		return this.#content(this.#index(sheet), row, col);
+	}
+
+	#content(index: number, row: number, col: number): string {
+		const model = this.#model;
+		const text = model.getCellContent(index, row, col);
+		if (text === "" || text.startsWith("=")) return text;
+		if (this.#filledBy(index, row, col)) return "";
+		const type = model.getCellType(index, row, col);
+		if (type === 2) {
+			const isMarked =
+				text.startsWith("'") && model.getCellStyle(index, row, col).style.quote_prefix;
+			return !isMarked && wouldChange(text) ? `'${text}` : text;
+		}
+		if (type !== 1 || !Number.isNaN(Number(text))) return text;
+		// Dates and times read the way they are shown, which may leave a part of them out.
+		const exact = this.#peek(index, row, col, "general", () =>
+			model.getCellContent(index, row, col),
+		);
+		const typed = readTyped(text);
+		return typed && Math.abs(typed.number - Number(exact)) < 1e-9 ? text : exact;
+	}
+
+	/** Reads a cell as if it had another number format. */
+	#peek(index: number, row: number, col: number, format: string, read: () => string): string {
+		const model = this.#model;
+		model.updateRangeStyle(engineArea(index, { row, col, rows: 1, cols: 1 }), "num_fmt", format);
+		const text = read();
+		model.undo();
+		// Emptying the queue costs more than all of the above, so do it now and then.
+		this.#peeks += 1;
+		if (this.#peeks % 1_000 === 0) model.flushSendQueue();
+		return text;
+	}
+
+	/** Whether nothing was typed here and no formula fills it. */
+	isEmpty(sheet: SheetId, row: number, col: number): boolean {
+		return this.#model.getCellContent(this.#index(sheet), row, col) === "";
+	}
+
+	/** What to show somebody who is about to edit this cell. */
+	editText(sheet: SheetId, row: number, col: number): string {
+		const index = this.#index(sheet);
+		const shown = this.#model.getCellContent(index, row, col);
+		const exact = Number(this.#content(index, row, col) || Number.NaN);
+		return Number.isNaN(exact) || !Number.isNaN(Number(shown)) ? shown : describeMoment(exact);
 	}
 
 	displayText(sheet: SheetId, row: number, col: number): string {
-		return this.#model.getFormattedCellValue(this.#index(sheet), row, col);
+		return this.#displayText(this.#index(sheet), row, col);
+	}
+
+	#displayText(index: number, row: number, col: number): string {
+		const model = this.#model;
+		const text = model.getFormattedCellValue(index, row, col);
+		if (!LIKE_TIME.test(text) || model.getCellType(index, row, col) !== 1) return text;
+		const format = this.#format(index, row, col);
+		if (!shownParts(format).time) return text;
+		const read = () => model.getFormattedCellValue(index, row, col);
+		const number = Number(this.#peek(index, row, col, EXACT_FORMAT, read));
+		if (number >= 0) return momentText(format, number);
+		// Below zero, the engine goes one hour too far: -8:31 reads -9:29.
+		return text.startsWith("-") ? `-${momentText(format, -number)}` : text;
 	}
 
 	cell(sheet: SheetId, row: number, col: number): CellView {
 		const index = this.#index(sheet);
-		const text = this.#model.getFormattedCellValue(index, row, col);
+		const text = this.#displayText(index, row, col);
 		const type = this.#model.getCellType(index, row, col);
 		return {
 			text,
@@ -264,7 +420,7 @@ export class Workbook {
 	}
 
 	#showsDate(index: number, row: number, col: number): boolean {
-		return isDateFormat(this.#model.getCellStyle(index, row, col).style.num_fmt);
+		return isDateFormat(this.#format(index, row, col));
 	}
 
 	style(sheet: SheetId, row: number, col: number): CellStyle {
@@ -296,7 +452,7 @@ export class Workbook {
 			.map(({ row, column, width, height }) => ({ row, col: column, rows: height, cols: width }));
 	}
 
-	/** Contents of every non-empty cell, column by column. */
+	/** Every cell that isn't empty, column by column: its formula, or else its value. */
 	*contents(sheet: SheetId): Generator<CellInput> {
 		const index = this.#index(sheet);
 		const { cols } = this.extent(sheet);
@@ -348,6 +504,7 @@ export class Workbook {
 	}
 
 	#evaluate(): void {
+		this.#used.clear();
 		if (this.#evaluates) this.#model.evaluate();
 		// The engine queues diffs for its own sync protocol, which is not used here.
 		this.#model.flushSendQueue();
@@ -369,7 +526,7 @@ export class Workbook {
 			case "input": {
 				const extent = { ...this.extent(op.sheet) };
 				for (const [row, col, text] of op.cells) {
-					model.setUserInput(index, row, col, text);
+					this.#type(index, row, col, text);
 					if (text === "") continue;
 					extent.rows = Math.max(extent.rows, row);
 					extent.cols = Math.max(extent.cols, col);
@@ -434,7 +591,7 @@ export class Workbook {
 					for (const [row, col] of rest) model.setUserInput(index, row, col, "");
 					if (first && (first[0] !== op.area.row || first[1] !== op.area.col)) {
 						model.setUserInput(index, first[0], first[1], "");
-						model.setUserInput(index, op.area.row, op.area.col, first[2]);
+						this.#type(index, op.area.row, op.area.col, first[2]);
 					}
 				}
 				model.mergeCells(engineArea(index, op.area));
@@ -473,6 +630,46 @@ export class Workbook {
 		this.#sheets = undefined;
 	}
 
+	#type(index: number, row: number, col: number, text: string): void {
+		const typed = readTyped(text);
+		if (!typed || typed.known) {
+			this.#model.setUserInput(index, row, col, text);
+			if (text.startsWith("=")) this.#correctFormat(index, row, col, text);
+			return;
+		}
+		this.#model.setUserInput(index, row, col, String(typed.number));
+		const wanted = shownParts(typed.format);
+		const current = shownParts(this.#format(index, row, col));
+		// The format somebody chose stays if it can show what was typed.
+		if (wanted.date ? current.date : wanted.time && current.time) return;
+		this.#setFormat(index, row, col, typed.format);
+	}
+
+	#format(index: number, row: number, col: number): string {
+		return this.#model.getCellStyle(index, row, col).style.num_fmt;
+	}
+
+	#setFormat(index: number, row: number, col: number, format: string): void {
+		const cell = engineArea(index, { row, col, rows: 1, cols: 1 });
+		this.#model.updateRangeStyle(cell, "num_fmt", format);
+	}
+
+	/** The engine shows a difference of dates as a date, and 25 hours as 1:00. */
+	#correctFormat(index: number, row: number, col: number, formula: string): void {
+		const format = this.#format(index, row, col);
+		const given = formatUnit(format);
+		if (given === "number" || given === "length") return;
+		const unit = resultUnit(formula, (cell) => {
+			const name = cell.sheet?.toLowerCase();
+			const sheet = this.#sheetList().findIndex((entry) => entry.name.toLowerCase() === name);
+			if (name !== undefined && sheet < 0) return "number";
+			return formatUnit(this.#format(name === undefined ? index : sheet, cell.row, cell.col));
+		});
+		if (unit === "number") this.#setFormat(index, row, col, "general");
+		if (unit === "length")
+			this.#setFormat(index, row, col, /s/i.test(format) ? "[h]:mm:ss" : "[h]:mm");
+	}
+
 	/**
 	 * Remove rows or columns. The engine turns a range into #REF! as soon as one
 	 * end is removed; spreadsheets shrink it instead, so those formulas are
@@ -504,7 +701,10 @@ export class Workbook {
 		if (op.axis === "row") this.#model.deleteRows(index, op.at, op.count);
 		else this.#model.deleteColumns(index, op.at, op.count);
 		for (const cell of repairs) {
-			this.#model.setUserInput(this.#index(cell.sheet), cell.row, cell.col, cell.text);
+			const at = this.#index(cell.sheet);
+			const format = this.#format(at, cell.row, cell.col);
+			this.#model.setUserInput(at, cell.row, cell.col, cell.text);
+			this.#setFormat(at, cell.row, cell.col, format);
 		}
 		const extent = { ...this.extent(op.sheet) };
 		const key = op.axis === "row" ? "rows" : "cols";
@@ -524,7 +724,7 @@ export class Workbook {
 		const { row, col, cols } = area;
 		const styles = this.capturePaint(sheet, area);
 		const contents = order.map((_, r) =>
-			Array.from({ length: cols }, (_, c) => this.#model.getCellContent(index, row + r, col + c)),
+			Array.from({ length: cols }, (_, c) => this.#content(index, row + r, col + c)),
 		);
 		const extent = { ...this.extent(sheet) };
 		order.forEach((source, target) => {
@@ -532,7 +732,7 @@ export class Workbook {
 			contents[source]?.forEach((text, c) => {
 				if (text === "" && contents[target]?.[c] === "") return;
 				const moved = offsetFormula(text, target - source, 0);
-				this.#model.setUserInput(index, row + target, col + c, moved);
+				this.#type(index, row + target, col + c, moved);
 				if (moved !== "") extent.rows = Math.max(extent.rows, row + target);
 			});
 		});
@@ -573,14 +773,48 @@ export class Workbook {
 		];
 	}
 
+	/** Whether cells may show more than their own style. */
+	#hasRules(index: number): boolean {
+		return this.#model.getConditionalFormattingList(index).length > 0;
+	}
+
+	/** Reads the styles cells have themselves, without what conditional formatting adds. */
+	#ownStyles(index: number, area: Area): (row: number, col: number) => CellStyle {
+		const model = this.#model;
+		if (!this.#hasRules(index)) {
+			return (row, col) => model.getCellStyle(index, row, col).style;
+		}
+		// Only the engine's clipboard gives them out, and it stops at the sheet's last
+		// cell. So put one behind the area for a moment.
+		const last = { row: area.row + area.rows - 1, col: area.col + area.cols - 1 };
+		const behind = {
+			row: Math.min(MAX_ROWS, last.row + 1),
+			col: Math.min(MAX_COLS, last.col + 1),
+			rows: 1,
+			cols: 1,
+		};
+		model.updateRangeStyle(engineArea(index, behind), "font.b", "true");
+		model.setSelectedSheet(index);
+		model.setSelectedCell(area.row, area.col);
+		model.setSelectedRange(area.row, area.col, last.row, last.col);
+		const copied: Map<number, Map<number, ClipboardCell>> = model.copyToClipboard().data;
+		model.undo();
+		model.flushSendQueue();
+		return (row, col) => {
+			const style = copied.get(row)?.get(col)?.style;
+			if (!style) throw new Error(`The engine did not copy row ${row}, column ${col}`);
+			return style;
+		};
+	}
+
 	/** Current styles of a block, as an operation that restores them. */
 	capturePaint(sheet: SheetId, area: Area): PaintOp {
-		const index = this.#index(sheet);
+		const styleOf = this.#ownStyles(this.#index(sheet), area);
 		const palette: CellStyle[] = [];
 		const known = new Map<string, number>();
 		const grid = Array.from({ length: area.rows }, (_, r) =>
 			Array.from({ length: area.cols }, (_, c) => {
-				const { style } = this.#model.getCellStyle(index, area.row + r, area.col + c);
+				const style = styleOf(area.row + r, area.col + c);
 				const key = JSON.stringify(style);
 				let entry = known.get(key);
 				if (entry === undefined) {
@@ -593,6 +827,34 @@ export class Workbook {
 		return { t: "paint", sheet, row: area.row, col: area.col, palette, grid };
 	}
 
+	/** The style of each of these cells, as operations that restore them. */
+	#capturePaints(sheet: SheetId, cells: readonly CellInput[]): PaintOp[] {
+		const captured: PaintOp[] = [];
+		for (let from = 0; from < cells.length; ) {
+			// Cells next to each other are read together; far apart, that would read too much.
+			let block: Area | undefined;
+			let to = from;
+			for (; to < cells.length; to++) {
+				const [row, col] = cells[to] ?? [1, 1];
+				const top = Math.min(block?.row ?? row, row);
+				const left = Math.min(block?.col ?? col, col);
+				const rows = Math.max(block ? block.row + block.rows : 0, row + 1) - top;
+				const cols = Math.max(block ? block.col + block.cols : 0, col + 1) - left;
+				if (block && rows * cols > 4 * (to - from) + 1_000) break;
+				block = { row: top, col: left, rows, cols };
+			}
+			if (!block) break;
+			const { row: top, col: left } = block;
+			const { palette, grid } = this.capturePaint(sheet, block);
+			for (const [row, col] of cells.slice(from, to)) {
+				const style = palette[grid[row - top]?.[col - left] ?? 0];
+				if (style) captured.push({ t: "paint", sheet, row, col, palette: [style], grid: [[0]] });
+			}
+			from = to;
+		}
+		return captured;
+	}
+
 	/** Contents of a block, as an operation that types them back in. */
 	#captureInput(sheet: SheetId, area: Area): Op[] {
 		const index = this.#index(sheet);
@@ -602,7 +864,7 @@ export class Workbook {
 		const lastCol = Math.min(area.col + area.cols - 1, extent.cols);
 		for (let row = area.row; row <= lastRow; row++) {
 			for (let col = area.col; col <= lastCol; col++) {
-				const text = this.#model.getCellContent(index, row, col);
+				const text = this.#content(index, row, col);
 				if (text !== "") cells.push([row, col, text]);
 			}
 		}
@@ -633,18 +895,30 @@ export class Workbook {
 				return this.#sortInvertible(op);
 			case "input": {
 				const index = this.#index(op.sheet);
+				const shown = (row: number, col: number) =>
+					JSON.stringify(this.#model.getCellStyle(index, row, col).style);
+				const own = this.#hasRules(index) ? this.#capturePaints(op.sheet, op.cells) : undefined;
 				const before = op.cells.map(([row, col]) => ({
 					row,
 					col,
-					text: this.#model.getCellContent(index, row, col),
-					style: this.#model.getCellStyle(index, row, col).style,
+					text: this.#content(index, row, col),
+					style: shown(row, col),
 				}));
 				this.#applyOne(op);
 				// Typing "$5" also sets a number format, so undo has to restore that too.
-				const restyle = before.flatMap(({ row, col, style }): Op[] =>
-					JSON.stringify(this.#model.getCellStyle(index, row, col).style) === JSON.stringify(style)
+				const restyle = before.flatMap(({ row, col, style }, at): Op[] =>
+					shown(row, col) === style
 						? []
-						: [{ t: "paint", sheet: op.sheet, row, col, palette: [style], grid: [[0]] }],
+						: [
+								own?.[at] ?? {
+									t: "paint",
+									sheet: op.sheet,
+									row,
+									col,
+									palette: [JSON.parse(style)],
+									grid: [[0]],
+								},
+							],
 				);
 				// A cell can occur twice in one batch; its first value is the original.
 				const cells = before.map(({ row, col, text }): CellInput => [row, col, text]).reverse();

@@ -18,6 +18,8 @@ export function CellInput(props: CellInputProps) {
 	let input: HTMLTextAreaElement | undefined;
 	const c = props.controller;
 	const inCell = props.place === "cell";
+	/** Whether the keys being pressed ask for values only. The paste itself doesn't say. */
+	let valuesOnly = false;
 	const [index, setIndex] = createSignal(0);
 	const [chosen, setChosen] = createSignal(false);
 
@@ -82,6 +84,7 @@ export function CellInput(props: CellInputProps) {
 						}
 					}}
 					onKeyDown={(event) => {
+						valuesOnly = event.shiftKey && event.key.toLowerCase() === "v";
 						if (event.isComposing) return;
 						if (c.editing()) {
 							editingKey(c, event, {
@@ -103,7 +106,8 @@ export function CellInput(props: CellInputProps) {
 						if (c.editing() || !inCell) return;
 						event.preventDefault();
 						const text = event.clipboardData?.getData("text/plain");
-						if (text) c.paste(text);
+						if (text) c.paste(text, valuesOnly);
+						valuesOnly = false;
 					}}
 				/>
 			</div>

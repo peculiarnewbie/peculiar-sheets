@@ -5,13 +5,13 @@ const NOTHING: ReadonlySet<number> = new Set();
 
 /** The block of filled cells around a cell, ending at blank rows and columns. */
 export function dataRegion(book: Workbook, sheet: SheetId, cell: CellRef): Area {
-	const extent = book.extent(sheet);
+	const used = book.used(sheet);
 	let top = cell.row;
 	let bottom = cell.row;
 	let left = cell.col;
 	let right = cell.col;
 	const isFilled = (row: number, col: number) =>
-		row >= 1 && col >= 1 && book.content(sheet, row, col) !== "";
+		row >= 1 && col >= 1 && !book.isEmpty(sheet, row, col);
 	// Corners count, too, or a table with a gap in it would fall apart.
 	const rowIsFilled = (row: number) => {
 		for (let col = left - 1; col <= right + 1; col++) if (isFilled(row, col)) return true;
@@ -24,9 +24,9 @@ export function dataRegion(book: Workbook, sheet: SheetId, cell: CellRef): Area 
 	for (let before = ""; before !== `${top},${bottom},${left},${right}`; ) {
 		before = `${top},${bottom},${left},${right}`;
 		while (top > 1 && rowIsFilled(top - 1)) top -= 1;
-		while (bottom < extent.rows && rowIsFilled(bottom + 1)) bottom += 1;
+		while (bottom < used.rows && rowIsFilled(bottom + 1)) bottom += 1;
 		while (left > 1 && colIsFilled(left - 1)) left -= 1;
-		while (right < extent.cols && colIsFilled(right + 1)) right += 1;
+		while (right < used.cols && colIsFilled(right + 1)) right += 1;
 	}
 	return { row: top, col: left, rows: bottom - top + 1, cols: right - left + 1 };
 }
@@ -56,11 +56,11 @@ export function hasHeader(book: Workbook, sheet: SheetId, area: Area): boolean {
 export function filteredArea(book: Workbook, sheet: SheetId): Area | undefined {
 	const area = book.extras(sheet).filter?.area;
 	if (!area) return undefined;
-	const last = book.extent(sheet).rows;
+	const last = book.used(sheet).rows;
 	let { rows } = area;
 	const isFilled = (row: number) => {
 		for (let col = area.col; col < area.col + area.cols; col++) {
-			if (book.content(sheet, row, col) !== "") return true;
+			if (!book.isEmpty(sheet, row, col)) return true;
 		}
 		return false;
 	};
@@ -75,7 +75,7 @@ export function hiddenRows(book: Workbook, sheet: SheetId): ReadonlySet<number> 
 	if (!area) return NOTHING;
 	const unwanted = columns.map(({ col, hidden }) => ({ col, texts: new Set(hidden) }));
 	const result = new Set<number>();
-	const last = Math.min(area.row + area.rows - 1, book.extent(sheet).rows);
+	const last = Math.min(area.row + area.rows - 1, book.used(sheet).rows);
 	for (let row = area.row + 1; row <= last; row++) {
 		if (unwanted.some(({ col, texts }) => texts.has(book.displayText(sheet, row, col)))) {
 			result.add(row);

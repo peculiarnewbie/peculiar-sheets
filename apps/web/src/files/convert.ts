@@ -6,19 +6,24 @@ export interface Conversion {
 	task: "import-xlsx" | "import-csv" | "export-xlsx";
 	input: Uint8Array;
 }
-export type ConversionResult = { output: Uint8Array } | { error: string };
+export interface Converted {
+	output: Uint8Array<ArrayBuffer>;
+	/** What people should know about the result, or nothing. */
+	news: string;
+}
+export type ConversionResult = Converted | { error: string };
 
 /** Convert between files and engine bytes in a worker that lives only for this file. */
 export function convert(
 	task: Conversion["task"],
 	input: Uint8Array,
-): Promise<ResultType<Uint8Array<ArrayBuffer>, ConversionError>> {
+): Promise<ResultType<Converted, ConversionError>> {
 	return new Promise((resolve) => {
 		const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
 		const finish = (result: ConversionResult) => {
 			worker.terminate();
 			if ("output" in result) {
-				resolve(Result.ok(new Uint8Array(result.output)));
+				resolve(Result.ok(result));
 				return;
 			}
 			console.warn(`${task} failed:`, result.error);

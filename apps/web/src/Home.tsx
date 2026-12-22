@@ -42,13 +42,13 @@ export function Home(props: { user: User; onSignedOut: () => Promise<void> }) {
 		setNotice(result.isErr() ? result.error.message : "");
 		await refresh();
 	}
-	async function open(label: string, path: string, body?: unknown): Promise<void> {
+	async function open(label: string, path: string, body?: unknown, news = ""): Promise<void> {
 		setNotice("");
 		setBusy(label);
 		const result = await call<{ id: string }>("POST", path, body);
 		setBusy("");
 		if (result.isErr()) setNotice(result.error.message);
-		else navigate(`/d/${result.value.id}`);
+		else navigate(`/d/${result.value.id}`, news);
 	}
 	async function importFile(file: File): Promise<void> {
 		const match = /^(.*)\.(xlsx|csv)$/i.exec(file.name);
@@ -67,7 +67,8 @@ export function Home(props: { user: User; onSignedOut: () => Promise<void> }) {
 			return;
 		}
 		const title = encodeURIComponent(match[1] ?? "");
-		await open("Importing…", `/documents?title=${title}`, new Blob([converted.value]));
+		const { output, news } = converted.value;
+		await open("Importing…", `/documents?title=${title}`, new Blob([output]), news);
 	}
 	async function invite(): Promise<void> {
 		const result = await call<{ token: string }>("POST", "/invites");

@@ -24,7 +24,14 @@ import {
 } from "@peculiarnewbie/sheet-core";
 import { type Accessor, createEffect, createMemo, createSignal } from "solid-js";
 import { createState } from "../state";
-import { type CopiedCells, copyCells, paintRows, pasteCells, usedPart } from "./clipboard";
+import {
+	type CopiedCells,
+	copyCells,
+	paintRows,
+	pasteCells,
+	readCells,
+	usedPart,
+} from "./clipboard";
 import { columnTexts, filteredArea, hasHeader, hiddenRows, tableAt, visibleParts } from "./filter";
 import type { Match } from "./find";
 import { expectsReference, functionPrefix, suggestFunctions } from "./functions";
@@ -143,7 +150,7 @@ export function createController(session: Session) {
 			session.version();
 			const book = session.book();
 			const id = currentSheet(book.sheets());
-			const extent = book.extent(id);
+			const used = book.used(id);
 			const isRow = axis === "row";
 			// Leave room for charts that somebody put past the last cell.
 			const chartEnd = Math.max(
@@ -151,8 +158,8 @@ export function createController(session: Session) {
 				...book.extras(id).charts.map(({ cell }) => cell[axis] + (isRow ? 50 : 10)),
 			);
 			const count = isRow
-				? Math.max(MIN_ROWS, extent.rows + 100, grown().rows, chartEnd)
-				: Math.max(MIN_COLS, extent.cols + 5, grown().cols, chartEnd);
+				? Math.max(MIN_ROWS, used.rows + 100, grown().rows, chartEnd)
+				: Math.max(MIN_COLS, used.cols + 5, grown().cols, chartEnd);
 			const hidden = isRow ? hiddenNow() : new Set();
 			return new AxisLayout(Math.min(count, axisLimit(axis)), (at) =>
 				hidden.has(at) ? 0 : book.size(id, axis, at),
@@ -182,7 +189,7 @@ export function createController(session: Session) {
 	const activeContent = createMemo(() => {
 		session.version();
 		const { row, col } = selection().anchor;
-		return session.book().content(sheet(), row, col);
+		return session.book().editText(sheet(), row, col);
 	});
 	const activeStyle = createMemo(() => {
 		session.version();
@@ -232,14 +239,14 @@ export function createController(session: Session) {
 		setReveal((value) => value + 1);
 	}
 
-	const isBlank = (cell: CellRef) => session.book().content(sheetNow(), cell.row, cell.col) === "";
+	const isBlank = (cell: CellRef) => session.book().isEmpty(sheetNow(), cell.row, cell.col);
 
 	/** Ctrl+arrow: the edge of this block of data, or the start of the next one. */
 	function edgeFrom(cell: CellRef, dRow: number, dCol: number): CellRef {
-		const extent = session.book().extent(sheetNow());
+		const used = session.book().used(sheetNow());
 		const step = (from: CellRef) => ({ row: from.row + dRow, col: from.col + dCol });
 		const inside = (at: CellRef) =>
-			at.row >= 1 && at.col >= 1 && at.row <= extent.rows && at.col <= extent.cols;
+			at.row >= 1 && at.col >= 1 && at.row <= used.rows && at.col <= used.cols;
 		let next = step(cell);
 		if (inside(next)) {
 			const throughBlanks = isBlank(cell) || isBlank(next);
@@ -349,7 +356,7 @@ export function createController(session: Session) {
 		}
 		setChosenChart(undefined);
 		const { anchor } = selection();
-		const text = options.text ?? session.book().content(sheetNow(), anchor.row, anchor.col);
+		const text = options.text ?? session.book().editText(sheetNow(), anchor.row, anchor.col);
 		setEditing({
 			cell: anchor,
 			sheet: sheetNow(),
@@ -455,7 +462,7 @@ export function createController(session: Session) {
 		const { row, col } = current.cell;
 		const text = closeBrackets(current.text);
 		if (session.book().sheetName(current.sheet) === undefined) return;
-		if (text !== session.book().content(current.sheet, row, col)) {
+		if (text !== session.book().editText(current.sheet, row, col)) {
 			session.edit([{ t: "input", sheet: current.sheet, cells: [[row, col, text]] }]);
 		}
 		if (current.sheet !== sheetNow()) setSheet(current.sheet);
@@ -529,9 +536,10 @@ export function createController(session: Session) {
 		return cells?.text;
 	}
 
-	function paste(text: string): void {
+	function paste(text: string, valuesOnly: boolean): void {
 		const id = sheetNow();
-		const result = pasteCells(text, copied(), session.book(), id, areaNow(), hiddenNow());
+		const book = session.book();
+		const result = pasteCells(text, copied(), book, id, areaNow(), hiddenNow(), valuesOnly);
 		if (!result) return;
 		if (!session.edit(result.ops)) return;
 		if (copied()?.cut) setCopied(undefined);
@@ -550,6 +558,7 @@ export function createController(session: Session) {
 		if (count <= 0) return;
 		const backwards = vertical ? target.row < source.row : target.col < source.col;
 		const book = session.book();
+		const read = readCells(book, id, source);
 		const cells: CellInput[] = [];
 		const width = vertical ? source.cols : source.rows;
 		for (let line = 0; line < width; line++) {
@@ -559,7 +568,7 @@ export function createController(session: Session) {
 					: { row: source.row + line, col: source.col + offset };
 			const contents = Array.from({ length: sourceLength }, (_, offset) => {
 				const { row, col } = at(offset);
-				return book.content(id, row, col);
+				return read.contents(row, col);
 			});
 			fillLine(contents, count, backwards ? -1 : 1, axis).forEach((text, offset) => {
 				const { row, col } = at(backwards ? -1 - offset : sourceLength + offset);
@@ -632,7 +641,7 @@ export function createController(session: Session) {
 		const book = session.book();
 		const id = sheetNow();
 		let width = 0;
-		for (let row = 1; row <= Math.min(book.extent(id).rows, FIT_ROWS); row++) {
+		for (let row = 1; row <= Math.min(book.used(id).rows, FIT_ROWS); row++) {
 			const text = book.displayText(id, row, at);
 			if (text === "") continue;
 			const { font } = book.style(id, row, at);
@@ -655,7 +664,7 @@ export function createController(session: Session) {
 		const selected = areaNow();
 		if (selected.rows >= rows().count) {
 			// Whole columns: everything on the sheet stays together, below frozen rows.
-			const { rows: height, cols: width } = book.extent(id);
+			const { rows: height, cols: width } = book.used(id);
 			const row = top < height ? top + 1 : 1;
 			const all = { row, col: 1, rows: Math.max(1, height - row + 1), cols: Math.max(1, width) };
 			return { area: all, header: row === 1 && hasHeader(book, id, all) };

@@ -5,7 +5,16 @@ window.addEventListener("popstate", () => setPath(location.pathname));
 
 export { path };
 
-export function navigate(to: string): void {
+let news = "";
+/** What the last page wanted people to know on this one. Gone once it was asked for. */
+export function takeNews(): string {
+	const taken = news;
+	news = "";
+	return taken;
+}
+
+export function navigate(to: string, about = ""): void {
+	news = about;
 	history.pushState(null, "", to);
 	setPath(location.pathname);
 }

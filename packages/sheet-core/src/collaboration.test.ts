@@ -312,7 +312,12 @@ describe("convergence under random interleaving", () => {
 						"$5",
 						"hi",
 						"",
+						"12:30",
+						"46053.5",
+						"'007",
+						"=SEQUENCE(3,2)",
 						`=A${int(10)}+1`,
+						`=A${int(10)}-B${int(10)}`,
 						`=SUM(B${int(4)}:C${4 + int(6)})`,
 						`=${pick(["Sheet1", "Sheet2", "'S1'", "'T2'"])}!B${int(8)}*2`,
 					]);
@@ -323,7 +328,9 @@ describe("convergence under random interleaving", () => {
 				case 5:
 					return { t: "remove", sheet, axis, at: int(size), count: int(2) };
 				case 6:
-					return { t: "style", sheet, area, path: "font.b", value: pick(["true", "false"]) };
+					return next() < 0.5
+						? { t: "style", sheet, area, path: "font.b", value: pick(["true", "false"]) }
+						: { t: "style", sheet, area, path: "num_fmt", value: pick(["yyyy-mm-dd", "h:mm"]) };
 				case 7:
 					return {
 						t: "border",

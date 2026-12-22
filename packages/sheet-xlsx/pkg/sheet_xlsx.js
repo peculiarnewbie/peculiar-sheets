@@ -3,6 +3,77 @@ import { ic_tz_parts, ic_tz_validate } from './snippets/ironcalc_base-2500202885
 import * as import1 from "./snippets/ironcalc_base-2500202885b2b58f/inline0.js"
 
 
+export class Import {
+    static __wrap(ptr) {
+        const obj = Object.create(Import.prototype);
+        obj.__wbg_ptr = ptr;
+        ImportFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        ImportFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_import_free(ptr, 0);
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    get document() {
+        const ret = wasm.__wbg_get_import_document(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+    }
+    /**
+     * What the file holds that the document cannot, such as "charts", for people to read.
+     * @returns {string[]}
+     */
+    get dropped() {
+        const ret = wasm.__wbg_get_import_dropped(this.__wbg_ptr);
+        var v1 = getArrayJsValueFromWasm0(ret[0], ret[1]);
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * Whether anything was hidden. It no longer is: nobody could bring it back.
+     * @returns {boolean}
+     */
+    get revealed() {
+        const ret = wasm.__wbg_get_import_revealed(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
+     * @param {Uint8Array | number[]} arg0
+     */
+    set document(arg0) {
+        const ptr0 = passArray8ToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_import_document(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * What the file holds that the document cannot, such as "charts", for people to read.
+     * @param {string[]} arg0
+     */
+    set dropped(arg0) {
+        const ptr0 = passArrayJsValueToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_import_dropped(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * Whether anything was hidden. It no longer is: nobody could bring it back.
+     * @param {boolean} arg0
+     */
+    set revealed(arg0) {
+        wasm.__wbg_set_import_revealed(this.__wbg_ptr, arg0);
+    }
+}
+if (Symbol.dispose) Import.prototype[Symbol.dispose] = Import.prototype.free;
+
 /**
  * @param {Uint8Array | number[]} document
  * @returns {Uint8Array}
@@ -21,18 +92,16 @@ export function exportXlsx(document) {
 
 /**
  * @param {Uint8Array | number[]} file
- * @returns {Uint8Array}
+ * @returns {Import}
  */
 export function importXlsx(file) {
     const ptr0 = passArray8ToWasm0(file, wasm.__wbindgen_malloc);
     const len0 = WASM_VECTOR_LEN;
     const ret = wasm.importXlsx(ptr0, len0);
-    if (ret[3]) {
-        throw takeFromExternrefTable0(ret[2]);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
     }
-    var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
-    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
-    return v2;
+    return Import.__wrap(ret[0]);
 }
 function __wbg_get_imports() {
     const import0 = {
@@ -89,6 +158,11 @@ function __wbg_get_imports() {
             const ret = Math.random();
             return ret;
         },
+        __wbindgen_generic_0000000000000001: function(arg0, arg1) {
+            // Cast intrinsic for `Ref(String) -> Externref`.
+            const ret = getStringFromWasm0(arg0, arg1);
+            return ret;
+        },
         __wbindgen_init_externref_table: function() {
             const table = wasm.__wbindgen_externrefs;
             table.set(0, undefined);
@@ -105,10 +179,25 @@ function __wbg_get_imports() {
     };
 }
 
+const ImportFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_import_free(ptr, 1));
+
 function addToExternrefTable0(obj) {
     const idx = wasm.__externref_table_alloc();
     wasm.__wbindgen_externrefs.set(idx, obj);
     return idx;
+}
+
+function getArrayJsValueFromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    const mem = getDataViewMemory0();
+    const result = [];
+    for (let i = ptr; i < ptr + 4 * len; i += 4) {
+        result.push(wasm.__wbindgen_externrefs.get(mem.getUint32(i, true)));
+    }
+    wasm.__externref_drop_slice(ptr, len);
+    return result;
 }
 
 function getArrayU8FromWasm0(ptr, len) {
@@ -154,6 +243,16 @@ function passArray8ToWasm0(arg, malloc) {
     const ptr = malloc(arg.length * 1, 1) >>> 0;
     getUint8ArrayMemory0().set(arg, ptr / 1);
     WASM_VECTOR_LEN = arg.length;
+    return ptr;
+}
+
+function passArrayJsValueToWasm0(array, malloc) {
+    const ptr = malloc(array.length * 4, 4) >>> 0;
+    for (let i = 0; i < array.length; i++) {
+        const add = addToExternrefTable0(array[i]);
+        getDataViewMemory0().setUint32(ptr + 4 * i, add, true);
+    }
+    WASM_VECTOR_LEN = array.length;
     return ptr;
 }
 

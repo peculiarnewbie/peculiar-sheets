@@ -18,6 +18,7 @@ import {
 import { type Accessor, createSignal, onCleanup } from "solid-js";
 import { call, type User } from "../api";
 import { startEngine } from "../engine";
+import { takeNews } from "../navigation";
 import { createState } from "../state";
 
 const CURSOR_INTERVAL = 100;
@@ -63,7 +64,7 @@ export function createSession(id: string, user: Accessor<User | null>): Session 
 	const [role, setRole] = createSignal<Role>("viewer");
 	const [peers, setPeers] = createSignal<Peer[]>([]);
 	const [saving, setSaving] = createSignal(false);
-	const [notice, setNotice] = createSignal("");
+	const [notice, setNotice] = createSignal(takeNews());
 	const [version, setVersion] = createState<number>(0);
 	let replica: Replica | undefined;
 	let socket: WebSocket | undefined;

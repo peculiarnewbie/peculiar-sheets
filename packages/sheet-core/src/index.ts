@@ -12,4 +12,5 @@ export * from "./snapshot";
 export * from "./sort";
 export * from "./transform";
 export * from "./tsv";
+export * from "./typed";
 export * from "./workbook";

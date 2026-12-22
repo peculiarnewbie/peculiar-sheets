@@ -1,16 +1,39 @@
 /* tslint:disable */
 /* eslint-disable */
 
+export class Import {
+    private constructor();
+    free(): void;
+    [Symbol.dispose](): void;
+    get document(): Uint8Array;
+    set document(value: Uint8Array | number[]);
+    /**
+     * What the file holds that the document cannot, such as "charts", for people to read.
+     */
+    dropped: string[];
+    /**
+     * Whether anything was hidden. It no longer is: nobody could bring it back.
+     */
+    revealed: boolean;
+}
+
 export function exportXlsx(document: Uint8Array | number[]): Uint8Array;
 
-export function importXlsx(file: Uint8Array | number[]): Uint8Array;
+export function importXlsx(file: Uint8Array | number[]): Import;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_get_import_document: (a: number) => [number, number];
+    readonly __wbg_get_import_dropped: (a: number) => [number, number];
+    readonly __wbg_get_import_revealed: (a: number) => number;
+    readonly __wbg_import_free: (a: number, b: number) => void;
+    readonly __wbg_set_import_document: (a: number, b: number, c: number) => void;
+    readonly __wbg_set_import_dropped: (a: number, b: number, c: number) => void;
+    readonly __wbg_set_import_revealed: (a: number, b: number) => void;
     readonly exportXlsx: (a: number, b: number) => [number, number, number, number];
-    readonly importXlsx: (a: number, b: number) => [number, number, number, number];
+    readonly importXlsx: (a: number, b: number) => [number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
@@ -18,6 +41,7 @@ export interface InitOutput {
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __externref_table_dealloc: (a: number) => void;
+    readonly __externref_drop_slice: (a: number, b: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

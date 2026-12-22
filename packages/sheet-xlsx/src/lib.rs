@@ -1,10 +1,18 @@
 //! XLSX conversion for the browser. Documents cross as IronCalc bytes, the
 //! format `Workbook.adopt` and `Workbook.snapshot` use in sheet-core.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
 
-use ironcalc::{base::Model, export::save_xlsx_to_writer, import::load_from_xlsx_bytes};
+use ironcalc::{
+    base::{
+        Model,
+        types::{SheetState, Workbook},
+    },
+    export::save_xlsx_to_writer,
+    import::load_from_xlsx_bytes,
+};
 use wasm_bindgen::prelude::*;
+use zip::{ZipArchive, ZipWriter, result::ZipError, write::SimpleFileOptions};
 
 const LANGUAGE: &str = "en";
 
@@ -12,11 +20,29 @@ fn message(error: impl std::fmt::Display) -> JsError {
     JsError::new(&error.to_string())
 }
 
+#[wasm_bindgen(getter_with_clone)]
+pub struct Import {
+    pub document: Vec<u8>,
+    /// What the file holds that the document cannot, such as "charts", for people to read.
+    pub dropped: Vec<String>,
+    /// Whether anything was hidden. It no longer is: nobody could bring it back.
+    pub revealed: bool,
+}
+
 #[wasm_bindgen(js_name = importXlsx)]
-pub fn import_xlsx(file: &[u8]) -> Result<Vec<u8>, JsError> {
-    let workbook = load_from_xlsx_bytes(file, "Workbook", "en", "UTC").map_err(message)?;
+pub fn import_xlsx(file: &[u8]) -> Result<Import, JsError> {
+    let mut archive = ZipArchive::new(Cursor::new(file)).map_err(message)?;
+    let dropped = find_dropped(&mut archive).map_err(message)?;
+    let readable = without_comments(&mut archive).map_err(message)?;
+    let source = readable.as_deref().unwrap_or(file);
+    let mut workbook = load_from_xlsx_bytes(source, "Workbook", "en", "UTC").map_err(message)?;
+    let revealed = reveal(&mut workbook);
     let model = Model::from_workbook(workbook, LANGUAGE).map_err(message)?;
-    Ok(model.to_bytes())
+    Ok(Import {
+        document: model.to_bytes(),
+        dropped,
+        revealed,
+    })
 }
 
 #[wasm_bindgen(js_name = exportXlsx)]
@@ -25,4 +51,166 @@ pub fn export_xlsx(document: &[u8]) -> Result<Vec<u8>, JsError> {
     model.evaluate();
     let writer = save_xlsx_to_writer(&model, Cursor::new(Vec::new())).map_err(message)?;
     Ok(writer.into_inner())
+}
+
+type Archive<'a> = ZipArchive<Cursor<&'a [u8]>>;
+
+fn read_part(archive: &mut Archive, name: &str) -> Result<String, ZipError> {
+    let mut bytes = Vec::new();
+    archive.by_name(name)?.read_to_end(&mut bytes)?;
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+}
+
+fn part_names(archive: &Archive) -> Result<Vec<String>, ZipError> {
+    archive
+        .file_names()
+        .map(|name| name.map(|name| name.into_owned()))
+        .collect()
+}
+
+/// Whether an element occurs, with or without a namespace prefix.
+fn has_element(xml: &str, name: &str) -> bool {
+    xml.match_indices(name).any(|(at, _)| {
+        let before = xml[..at].rfind('<').map(|open| &xml[open + 1..at]);
+        let is_start = before.is_some_and(|prefix| {
+            prefix.is_empty()
+                || prefix
+                    .strip_suffix(':')
+                    .is_some_and(|prefix| prefix.chars().all(char::is_alphanumeric))
+        });
+        let ends = xml[at + name.len()..].starts_with([' ', '>', '/', '\n', '\r', '\t']);
+        is_start && ends
+    })
+}
+
+fn find_dropped(archive: &mut Archive) -> Result<Vec<String>, ZipError> {
+    const PARTS: [(&str, &str); 5] = [
+        ("xl/charts/chart", "charts"),
+        ("xl/media/", "images"),
+        ("xl/pivotTables/", "pivot tables"),
+        ("xl/tables/", "table styles"),
+        ("xl/slicers/", "slicers"),
+    ];
+    const ELEMENTS: [(&str, &str); 5] = [
+        ("dataValidation", "dropdowns and other input rules"),
+        ("autoFilter", "filters"),
+        ("sheetProtection", "sheet protection"),
+        ("dataBar", "data bars"),
+        ("iconSet", "icon sets"),
+    ];
+    let names = part_names(archive)?;
+    let mut found: Vec<&str> = Vec::new();
+    // Where comments are kept differs between programs, but not what the part is called.
+    if names.iter().any(|name| {
+        let file = name.rsplit('/').next().unwrap_or(name).to_lowercase();
+        file.starts_with("comment") && file.ends_with(".xml")
+    }) {
+        found.push("comments");
+    }
+    for (prefix, label) in PARTS {
+        if names.iter().any(|name| name.starts_with(prefix)) {
+            found.push(label);
+        }
+    }
+    for name in names
+        .iter()
+        .filter(|name| name.starts_with("xl/worksheets/") && name.ends_with(".xml"))
+    {
+        let sheet = read_part(archive, name)?;
+        for (element, label) in ELEMENTS {
+            if !found.contains(&label) && has_element(&sheet, element) {
+                found.push(label);
+            }
+        }
+    }
+    Ok(found.into_iter().map(str::to_owned).collect())
+}
+
+/// Leaves out the relationships whose type ends like this.
+fn without_relationships(xml: &str, ending: &str) -> String {
+    let mut kept = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Relationship ") {
+        let Some(length) = rest[start..].find('>').map(|end| end + 1) else {
+            break;
+        };
+        let element = &rest[start..start + length];
+        let is_unwanted = ["\"", "'"]
+            .iter()
+            .any(|quote| element.contains(&format!("{ending}{quote}")));
+        kept.push_str(&rest[..start]);
+        if !is_unwanted {
+            kept.push_str(element);
+        }
+        rest = &rest[start + length..];
+        if is_unwanted && !element.ends_with("/>") {
+            rest = rest
+                .find("</Relationship>")
+                .map_or(rest, |end| &rest[end + "</Relationship>".len()..]);
+        }
+    }
+    kept.push_str(rest);
+    kept
+}
+
+/// The file with nothing pointing at its comments, if anything did. IronCalc has no use
+/// for them, and refuses files that say where they are from the root, as openpyxl does.
+fn without_comments(archive: &mut Archive) -> Result<Option<Vec<u8>>, ZipError> {
+    let names = part_names(archive)?;
+    let mut changed: Vec<(String, String)> = Vec::new();
+    for name in names {
+        if !name.starts_with("xl/worksheets/_rels/") {
+            continue;
+        }
+        let xml = read_part(archive, &name)?;
+        let kept = without_relationships(&xml, "/comments");
+        if kept.len() != xml.len() {
+            changed.push((name, kept));
+        }
+    }
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for index in 0..archive.len() {
+        let part = archive.by_index_raw(index)?;
+        let part_name = part.name()?.into_owned();
+        match changed.iter().find(|(name, _)| *name == part_name) {
+            Some((name, xml)) => {
+                writer.start_file(name.as_str(), SimpleFileOptions::default())?;
+                writer.write_all(xml.as_bytes())?;
+            }
+            None => writer.raw_copy_file(part)?,
+        }
+    }
+    Ok(Some(writer.finish()?.into_inner()))
+}
+
+/// Shows hidden sheets, rows and columns, and says whether there were any.
+fn reveal(workbook: &mut Workbook) -> bool {
+    let mut found = false;
+    for sheet in &mut workbook.worksheets {
+        if sheet.state != SheetState::Visible {
+            sheet.state = SheetState::Visible;
+            found = true;
+        }
+        // Some programs hide with a size of nothing. Those get the default size.
+        for row in &mut sheet.rows {
+            found |= row.hidden;
+            if row.hidden && row.height <= 0.0 {
+                row.height = 15.0;
+                row.custom_height = false;
+            }
+            row.hidden = false;
+        }
+        for col in &mut sheet.cols {
+            found |= col.hidden;
+            if col.hidden && col.width <= 0.0 {
+                col.custom_width = false;
+            }
+            col.hidden = false;
+        }
+    }
+    found
 }

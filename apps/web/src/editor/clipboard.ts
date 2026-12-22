@@ -1,6 +1,8 @@
 import {
 	type Area,
 	type CellInput,
+	type CellValue,
+	describeMoment,
 	formatDelimited,
 	type Op,
 	offsetFormula,
@@ -9,6 +11,7 @@ import {
 	runsOf,
 	type SheetId,
 	type Workbook,
+	wouldChange,
 } from "@peculiarnewbie/sheet-core";
 import { visibleParts, visibleRowsFrom } from "./filter";
 import { contains } from "./geometry";
@@ -23,6 +26,8 @@ export interface CopiedCells {
 	/** The rows of `area` that were copied: those a filter does not hide. */
 	rows: number[];
 	contents: string[][];
+	/** The same with results in place of formulas. */
+	values: string[][];
 	paint: PaintOp;
 	cut: boolean;
 }
@@ -37,11 +42,56 @@ function readRows<T>(
 
 /** Drop rows and columns past the last content, so copying a whole column stays cheap. */
 export function usedPart(book: Workbook, sheet: SheetId, area: Area): Area {
-	const extent = book.extent(sheet);
+	const used = book.used(sheet);
 	return {
 		...area,
-		rows: Math.max(1, Math.min(area.rows, extent.rows - area.row + 1)),
-		cols: Math.max(1, Math.min(area.cols, extent.cols - area.col + 1)),
+		rows: Math.max(1, Math.min(area.rows, used.rows - area.row + 1)),
+		cols: Math.max(1, Math.min(area.cols, used.cols - area.col + 1)),
+	};
+}
+
+/** What to type to get a value. */
+function valueText(value: CellValue | undefined): string {
+	switch (value?.kind) {
+		case "date":
+			return describeMoment(value.number);
+		case "number": {
+			// Typing 1e-7 would also choose a format.
+			const text = String(value.number);
+			const digits = { useGrouping: false, maximumSignificantDigits: 15 };
+			return text.includes("e") ? value.number.toLocaleString("en-US", digits) : text;
+		}
+		case "text":
+			return wouldChange(value.text) ? `'${value.text}` : value.text;
+		case "boolean":
+		case "error":
+			return value.text;
+		default:
+			return "";
+	}
+}
+
+/** Reads what to type elsewhere to repeat the cells of a block, or only their values. */
+export function readCells(book: Workbook, sheet: SheetId, area: Area) {
+	// All at once, because that is much cheaper than cell by cell.
+	let results: CellValue[][] | undefined;
+	const result = (row: number, col: number) => {
+		results ??= book.values(sheet, area);
+		return valueText(results[row - area.row]?.[col - area.col]);
+	};
+	return {
+		contents(row: number, col: number): string {
+			const content = book.content(sheet, row, col);
+			if (content !== "") return content;
+			// Filled by a formula. If that comes along, it fills the copy as well.
+			const block = book.filledBy(sheet, row, col);
+			return block && !contains(area, block) ? result(row, col) : "";
+		},
+		values(row: number, col: number): string {
+			const content = book.content(sheet, row, col);
+			const isResult = content.startsWith("=") || book.filledBy(sheet, row, col);
+			return isResult ? result(row, col) : content;
+		},
 	};
 }
 
@@ -69,12 +119,14 @@ export function copyCells(
 	if (rows.length === 0) return undefined;
 	const paint = book.capturePaint(sheet, area);
 	const text = readRows(rows, area, (row, col) => book.displayText(sheet, row, col));
+	const cells = readCells(book, sheet, area);
 	return {
 		text: formatDelimited(text, "\t"),
 		sheet,
 		area,
 		rows,
-		contents: readRows(rows, area, (row, col) => book.content(sheet, row, col)),
+		contents: readRows(rows, area, cells.contents),
+		values: readRows(rows, area, cells.values),
 		paint: { ...paint, grid: rows.map((row) => paint.grid[row - area.row] ?? []) },
 		cut,
 	};
@@ -87,7 +139,8 @@ export interface Paste {
 
 /**
  * Operations that paste `text` at the selection, using `copied` if it is the same
- * text. Rows that a filter hides are passed over, never overwritten unseen.
+ * text. Rows that a filter hides are passed over, never overwritten unseen. With
+ * `valuesOnly`, formulas and formatting stay behind.
  */
 export function pasteCells(
 	text: string,
@@ -96,9 +149,10 @@ export function pasteCells(
 	sheet: SheetId,
 	target: Area,
 	hidden: ReadonlySet<number>,
+	valuesOnly = false,
 ): Paste | undefined {
 	const own = copied && copied.text === text.replaceAll("\r\n", "\n") ? copied : undefined;
-	const source = own?.contents ?? parseDelimited(text, "\t");
+	const source = (valuesOnly ? own?.values : own?.contents) ?? parseDelimited(text, "\t");
 	const height = source.length;
 	const width = Math.max(0, ...source.map((row) => row.length));
 	if (height === 0 || width === 0) return undefined;
@@ -117,7 +171,7 @@ export function pasteCells(
 			const c = offset % width;
 			const col = area.col + offset;
 			const value = source[r]?.[c] ?? "";
-			if (!own || own.cut) return [row, col, value];
+			if (!own || own.cut || valuesOnly) return [row, col, value];
 			const down = row - (own.rows[r] ?? row);
 			return [row, col, offsetFormula(value, down, col - c - own.area.col)];
 		}),
@@ -127,7 +181,7 @@ export function pasteCells(
 		const blank = readRows(own.rows, own.area, (row, col): CellInput => [row, col, ""]).flat();
 		ops.push({ t: "input", sheet: own.sheet, cells: blank });
 	}
-	if (own) {
+	if (own && !valuesOnly) {
 		const { palette, grid } = own.paint;
 		const looks = rows.map((_, index) =>
 			Array.from({ length: cols }, (_, offset) => grid[index % height]?.[offset % width] ?? 0),

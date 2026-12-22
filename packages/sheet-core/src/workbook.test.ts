@@ -1,4 +1,5 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
+import { Model } from "@ironcalc/wasm";
 import { keepThreads } from "./extras";
 import { type Chart, type Op, parseOps } from "./ops";
 import { decodeSnapshot, encodeSnapshot } from "./snapshot";
@@ -262,4 +263,359 @@ describe("operations from the network", () => {
 	])("refuses %j", (op) => {
 		expect(parseOps([op]).isErr()).toBe(true);
 	});
+});
+
+describe("conditional formatting", () => {
+	/** A1:A40 turns red above 50, and green while it is blank. */
+	function withRules(...cells: [number, number, string][]): Workbook {
+		const model = new Model("t", "en", "UTC", "en");
+		model.addConditionalFormatting(0, "A1:A40", {
+			type: "CellIs",
+			operator: "GreaterThan",
+			formula: "50",
+			formula2: null,
+			format: { fill: { color: RED } },
+			stop_if_true: false,
+		});
+		model.addConditionalFormatting(0, "A1:A40", {
+			type: "Blanks",
+			format: { fill: { color: GREEN } },
+			stop_if_true: false,
+		});
+		const book = Workbook.load(Workbook.adopt(model.toBytes()).snapshot());
+		book.apply([input(...cells)]);
+		return book;
+	}
+	const fill = (book: Workbook, row: number) => book.style(S, row, 1).fill.color;
+	const RED = "#FF0000";
+	const GREEN = "#00FF00";
+
+	it("does not become permanent when formatting is undone", () => {
+		const book = withRules([1, 1, "100"]);
+		book.apply(
+			book.applyInvertible([
+				{ t: "style", sheet: S, area: area(1, 1), path: "font.b", value: "true" },
+			]),
+		);
+		expect([fill(book, 1), book.style(S, 1, 1).font.b ?? false]).toEqual([RED, false]);
+		book.apply([input([1, 1, "1"])]);
+		expect(fill(book, 1)).toBeUndefined();
+	});
+
+	it("does not become permanent when typing is undone", () => {
+		const book = withRules([1, 1, "100"], [3, 1, "200"]);
+		book.apply(book.applyInvertible([input([1, 1, "$90"], [3, 1, "80%"])]));
+		expect([fill(book, 1), fill(book, 3)]).toEqual([RED, RED]);
+		book.apply([input([1, 1, "1"], [3, 1, "1"])]);
+		expect([fill(book, 1), fill(book, 3)]).toEqual([undefined, undefined]);
+	});
+
+	it("does not become permanent past the last cell, where a blank row has a colour of its own", () => {
+		const book = withRules([1, 1, "1"]);
+		const blue: Op = {
+			t: "style",
+			sheet: S,
+			area: area(30, 1, 1, 200),
+			path: "fill.color",
+			value: "#0000FF",
+		};
+		book.apply([blue]);
+		expect([fill(book, 1), fill(book, 20), fill(book, 30)]).toEqual([undefined, GREEN, GREEN]);
+		const painted = book.capturePaint(S, area(1, 1, 40, 2));
+		expect(painted.palette.map(({ fill }) => fill.color)).toEqual([undefined, "#0000FF"]);
+		expect(painted.grid.map((cells) => cells.join(""))).toEqual(
+			Array.from({ length: 40 }, (_, index) => (index === 29 ? "11" : "00")),
+		);
+	});
+
+	it("stays with the values when they are sorted, in every copy", () => {
+		const book = withRules([1, 1, "100"], [2, 1, "1"]);
+		const server = Workbook.load(book.snapshot(), { evaluate: false });
+		const sort: Op = { t: "sort", sheet: S, area: area(1, 1, 2, 1), order: [1, 0] };
+		book.apply([sort]);
+		server.apply([sort]);
+		expect([fill(book, 1), fill(book, 2)]).toEqual([undefined, RED]);
+		const block = area(1, 1, 2, 1);
+		expect(server.capturePaint(S, block)).toEqual(book.capturePaint(S, block));
+		book.apply([input([1, 1, "1"], [2, 1, "1"])]);
+		expect([fill(book, 1), fill(book, 2)]).toEqual([undefined, undefined]);
+	});
+});
+
+describe("dates and times", () => {
+	const values = (book: Workbook, block: ReturnType<typeof area>) =>
+		book
+			.values(S, block)
+			.flatMap((row) => row.map((value) => ("number" in value ? value.number : value)));
+
+	it("adds up typed times", () => {
+		const book = Workbook.create("t");
+		book.apply([input([1, 1, "12:30"], [2, 1, "0:45"], [3, 1, "=SUM(A1:A2)"])]);
+		expect(book.displayText(S, 1, 1)).toBe("12:30");
+		expect(values(book, area(3, 1))[0]).toBeCloseTo(13.25 / 24, 10);
+	});
+
+	it("shows every minute as it was typed", () => {
+		const two = (part: number) => String(part).padStart(2, "0");
+		const minutes = Array.from(
+			{ length: 1440 },
+			(_, at) => `${Math.floor(at / 60)}:${two(at % 60)}`,
+		);
+		const columns = [
+			minutes,
+			minutes.map((minute) => `1/31/2026 ${minute}`),
+			minutes.map((minute, at) => `${minute}:${two((at * 7) % 60)}`),
+			minutes.map(
+				(_, at) => `${Math.floor(at / 60) % 12 || 12}:${two(at % 60)} ${at < 720 ? "AM" : "PM"}`,
+			),
+		];
+		const book = Workbook.create("t", { evaluate: false });
+		const typed = columns.flatMap((column, c) =>
+			column.map((text, r): [number, number, string] => [r + 1, c + 1, text]),
+		);
+		book.apply([input(...typed)]);
+		const shown = columns.map((column, c) =>
+			column.map((_, r) => book.displayText(S, r + 1, c + 1)),
+		);
+		expect(shown).toEqual(columns);
+		expect(minutes.map((_, r) => book.cell(S, r + 1, 1).text)).toEqual(minutes);
+	});
+
+	it("shows calculated times to the minute", () => {
+		const book = Workbook.create("t");
+		const format = (row: number, value: string): Op => ({
+			t: "style",
+			sheet: S,
+			area: area(row, 3),
+			path: "num_fmt",
+			value,
+		});
+		book.apply([
+			input(
+				...["h:mm", "h:mm:ss", "h:mm AM/PM", "[h]:mm:ss"].flatMap(
+					(_, r): [number, number, string][] => [
+						[r + 1, 1, "6:00"],
+						[r + 1, 2, "13:00"],
+						[r + 1, 3, `=B${r + 1}-A${r + 1}`],
+					],
+				),
+				[5, 1, "1/31/2026 23:59:59"],
+				[5, 3, "=A5+0.9/86400"],
+			),
+			format(1, "h:mm"),
+			format(2, "h:mm:ss"),
+			format(3, "h:mm AM/PM"),
+			format(4, "[h]:mm:ss"),
+			format(5, "yyyy-mm-dd h:mm"),
+		]);
+		expect([1, 2, 3, 4, 5].map((row) => book.displayText(S, row, 3))).toEqual([
+			"7:00",
+			"7:00:00",
+			"7:00 AM",
+			"7:00:00",
+			"2026-02-01 0:00",
+		]);
+		// Reading them leaves no trace.
+		expect(book.style(S, 1, 3).num_fmt).toBe("h:mm");
+		expect(book.content(S, 1, 3)).toBe("=B1-A1");
+	});
+
+	it("shows a difference as days or as a length of time", () => {
+		const show = (first: string, second: string, formula: string) => {
+			const book = Workbook.create("t");
+			book.apply([input([1, 1, first], [2, 1, second], [3, 1, formula])]);
+			return book.displayText(S, 3, 1);
+		};
+		expect(show("2/3/2026", "1/31/2026", "=A1-A2")).toBe("3");
+		expect(show("2026-01-31", "2026-02-03", "=A1-A2")).toBe("-3");
+		expect(show("2/3/2026", "1/31/2026", "=A1-A2+1")).toBe("4");
+		expect(show("2/3/2026", "1/31/2026", "=(A1-A2)*24")).toBe("72");
+		expect(show("2/3/2026", "1/31/2026", "=DATE(2026,2,4)-$A$2")).toBe("4");
+		expect(show("2/3/2026", "1/31/2026", "=Sheet1!A1-SUM(A2)")).toBe("3");
+		expect(show("1/31/2026 2:05 PM", "Jan 31, 2026", "=A1-A2")).toBe("14:05");
+		expect(show("2/2/2026 14:05:30", "1/31/2026 13:00", "=A1-A2")).toBe("49:05:30");
+		expect(show("13:00", "6:00", "=A1-A2")).toBe("7:00");
+		expect(show("5:30 PM", "9:00 AM", "=A1-A2")).toBe("8:30");
+		expect(show("9:00", "17:31", "=A1-A2")).toBe("-8:31");
+	});
+
+	it("adds up more than a day", () => {
+		const book = Workbook.create("t");
+		book.apply([
+			input(
+				...[1, 2, 3].flatMap((row): [number, number, string][] => [
+					[row, 1, "9:00"],
+					[row, 2, "18:20"],
+					[row, 3, `=B${row}-A${row}`],
+				]),
+				[4, 3, "=SUM(C1:C3)"],
+				[5, 3, "=SUM(B1:B3)"],
+				[6, 3, "=C4*2"],
+				[7, 3, "=C1+C2+C3"],
+				[8, 3, "=A1+C1"],
+			),
+		]);
+		expect([1, 4, 5, 6, 7].map((row) => book.displayText(S, row, 3))).toEqual([
+			"9:20",
+			"28:00",
+			"55:00",
+			"56:00",
+			"28:00",
+		]);
+		expect(book.displayText(S, 8, 3)).toBe("18:20");
+	});
+
+	it("still shows a date or time where the result is one", () => {
+		const show = (first: string, formula: string) => {
+			const book = Workbook.create("t");
+			book.apply([input([1, 1, first], [2, 1, "0:30"], [3, 1, formula])]);
+			return book.displayText(S, 3, 1);
+		};
+		expect(show("1/31/2026", "=A1+1")).toBe("2/01/2026");
+		expect(show("1/31/2026", "=A1-7")).toBe("1/24/2026");
+		expect(show("1/31/2026 13:00", "=A1-A2")).toBe("1/31/2026 12:30");
+		expect(show("9:00 AM", "=A1+A2")).toBe("9:30 AM");
+		expect(show("9:00 AM", "=A1-A2")).toBe("8:30 AM");
+		expect(show("0:20", "=A1*3")).toBe("1:00");
+	});
+
+	it("keeps the format of a formula when a row it uses is deleted", () => {
+		const book = Workbook.create("t");
+		book.apply([
+			input([1, 1, "$1"], [2, 1, "$2"], [3, 1, "$3"], [1, 2, "=SUM(A1:A3)"]),
+			{ t: "style", sheet: S, area: area(1, 2), path: "num_fmt", value: "0.000" },
+			{ t: "remove", sheet: S, axis: "row", at: 3, count: 1 },
+		]);
+		expect(book.content(S, 1, 2)).toBe("=SUM(A1:A2)");
+		expect(book.displayText(S, 1, 2)).toBe("3.000");
+	});
+
+	it("keeps a chosen format that can show what was typed", () => {
+		const book = Workbook.create("t");
+		const format = (row: number, value: string): Op => ({
+			t: "style",
+			sheet: S,
+			area: area(row, 1),
+			path: "num_fmt",
+			value,
+		});
+		book.apply([format(1, "h:mm:ss"), format(2, "yyyy-mm-dd"), format(3, "yyyy-mm-dd")]);
+		book.apply([input([1, 1, "2:05 PM"], [2, 1, "Jan 31, 2026"], [3, 1, "2:05 PM"])]);
+		expect([1, 2, 3].map((row) => book.displayText(S, row, 1))).toEqual([
+			"14:05:00",
+			"2026-01-31",
+			"2:05 PM",
+		]);
+	});
+
+	it("keeps what a format hides when cells are sorted, removed and typed over", () => {
+		const book = Workbook.create("t");
+		const block = area(1, 1, 2, 3);
+		const style = (col: number, value: string): Op => ({
+			t: "style",
+			sheet: S,
+			area: area(1, col, 2, 1),
+			path: "num_fmt",
+			value,
+		});
+		book.apply([
+			input([1, 1, "46053.5"], [2, 1, "46020.25"], [1, 2, "46053"], [2, 2, "46020"]),
+			input([1, 3, "0.123456789"], [2, 3, "0.987654321"]),
+			...[style(1, "yyyy-mm-dd"), style(2, "mmmm yyyy"), style(3, "h:mm")],
+		]);
+		const before = describeWorkbook(book);
+		const exact = [46053.5, 46053, 0.123456789, 46020.25, 46020, 0.987654321];
+		expect(values(book, block)).toEqual(exact);
+		const changes: Op[][] = [
+			[{ t: "sort", sheet: S, area: block, order: [1, 0] }],
+			[{ t: "remove", sheet: S, axis: "row", at: 1, count: 1 }],
+			[input([1, 1, "x"], [1, 2, "x"], [1, 3, "x"])],
+			[{ t: "merge", sheet: S, area: block }],
+		];
+		for (const ops of changes) {
+			book.apply(book.applyInvertible(ops));
+			expect(values(book, block)).toEqual(exact);
+			expect(describeWorkbook(book)).toEqual(before);
+		}
+		book.apply([{ t: "sort", sheet: S, area: block, order: [1, 0] }]);
+		expect(values(book, block)).toEqual([...exact.slice(3), ...exact.slice(0, 3)]);
+	});
+
+	it("offers a moment for editing, not a bare number", () => {
+		const book = Workbook.create("t");
+		const cells = input([1, 1, "46053.5"], [2, 1, "1/31/2026"], [3, 1, "=A1"], [4, 1, "'007"]);
+		const date: Op = {
+			t: "style",
+			sheet: S,
+			area: area(1, 1),
+			path: "num_fmt",
+			value: "yyyy-mm-dd",
+		};
+		book.apply([cells, date]);
+		expect([1, 2, 3, 4].map((row) => book.editText(S, row, 1))).toEqual([
+			"1/31/2026 12:00:00",
+			"1/31/2026",
+			"=A1",
+			"'007",
+		]);
+	});
+
+	afterEach(() => {
+		setSystemTime();
+	});
+	it("calculates TODAY and NOW where the reader is", () => {
+		setSystemTime(new Date("2026-12-22T22:15:00Z"));
+		const source = Workbook.create("t");
+		source.apply([input([1, 1, "=TODAY()"], [2, 1, "=NOW()"])]);
+		const shown = (timeZone: string) => {
+			const book = Workbook.load(source.snapshot(), { timeZone });
+			return values(book, area(1, 1, 2, 1)).map((value) => Number(value));
+		};
+		const [today = 0, now = 0] = shown("Asia/Jakarta");
+		expect(today).toBe(46379);
+		expect(now).toBeCloseTo(46379 + 5.25 / 24, 6);
+		expect(shown("America/New_York")[0]).toBe(46378);
+		expect(shown("Not/AZone")[0]).toBe(46378);
+	});
+});
+
+describe("formulas that fill several cells", () => {
+	const column = (book: Workbook, col: number, rows = 4) =>
+		Array.from({ length: rows }, (_, index) => book.displayText(S, index + 1, col));
+
+	it("counts filled cells as used, but not as typed", () => {
+		const book = Workbook.create("t");
+		book.apply([input([2, 2, "=SEQUENCE(10,3)"])]);
+		expect(book.extent(S)).toEqual({ rows: 2, cols: 2 });
+		expect(book.used(S)).toEqual({ rows: 11, cols: 4 });
+		book.apply([input([2, 2, "=SEQUENCE(1,3)"])]);
+		expect(book.used(S)).toEqual({ rows: 2, cols: 4 });
+		book.apply([input([2, 2, "5"], [20, 1, "x"])]);
+		expect(book.used(S)).toEqual({ rows: 20, cols: 2 });
+	});
+
+	it("does not type their results back in", () => {
+		const book = Workbook.create("t");
+		book.apply([input([1, 1, "=SEQUENCE(4)"], [9, 1, "z"])]);
+		expect([book.content(S, 2, 1), book.editText(S, 2, 1)]).toEqual(["", "2"]);
+		book.apply(book.applyInvertible([{ t: "remove", sheet: S, axis: "row", at: 2, count: 1 }]));
+		expect(column(book, 1)).toEqual(["1", "2", "3", "4"]);
+	});
+});
+
+it("keeps text that looks like a number as text", () => {
+	const model = new Model("t", "en", "UTC", "en");
+	const plain = model.getCellStyle(0, 1, 1).style;
+	["'00123", "'- milk"].forEach((text, index) => {
+		model.setUserInput(0, index + 1, 1, text);
+		// As in files: text, without the mark that is needed to type it.
+		model.setSelectedCell(index + 1, 1);
+		model.onPasteStyles([[plain]]);
+	});
+	const book = Workbook.load(Workbook.adopt(model.toBytes()).snapshot());
+	book.apply([{ t: "sort", sheet: S, area: area(1, 1, 2, 1), order: [1, 0] }]);
+	expect([1, 2].map((row) => book.cell(S, row, 1))).toMatchObject([
+		{ text: "- milk", kind: "text" },
+		{ text: "00123", kind: "text" },
+	]);
 });

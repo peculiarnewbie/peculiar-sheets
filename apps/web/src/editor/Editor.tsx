@@ -113,12 +113,12 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 		session.setNotice("Preparing the file…");
 		const result = await convert("export-xlsx", session.book().snapshot().bytes);
 		session.setNotice(result.isErr() ? result.error.message : "");
-		if (result.isOk()) download(`${session.title()}.xlsx`, result.value, XLSX);
+		if (result.isOk()) download(`${session.title()}.xlsx`, result.value.output, XLSX);
 	}
 	function exportCsv(): void {
 		c.commit();
 		const book = session.book();
-		const { rows, cols } = book.extent(c.sheet());
+		const { rows, cols } = book.used(c.sheet());
 		const text = Array.from({ length: rows }, (_, row) =>
 			Array.from({ length: cols }, (_, col) => book.displayText(c.sheet(), row + 1, col + 1)),
 		);

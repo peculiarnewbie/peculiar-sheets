@@ -1,5 +1,6 @@
 import { expect, it } from "bun:test";
 import { readFile } from "node:fs/promises";
+import { makeXlsx } from "../../../packages/sheet-xlsx/src/testing";
 import {
 	cell,
 	click,
@@ -176,6 +177,48 @@ it("copies, cuts, pastes and fills", async () => {
 	await shot("06-filled");
 }, 60_000);
 
+it("pastes only values when asked", async () => {
+	await newSheet();
+	await type("10\n=A1/4\n=SEQUENCE(2)\n");
+	await goTo("A1:A4");
+	await press("Control+b", "Control+c");
+	await goTo("C1");
+	await press("Control+Shift+V");
+	await expectCell("C2", "2.5");
+	await expectCell("C4", "2");
+	await goTo("C2");
+	expect(await formulaBar().inputValue()).toBe("2.5");
+	const weight = (address: string) =>
+		cell(address).evaluate((element) => Number(getComputedStyle(element).fontWeight));
+	expect([await weight("A2"), await weight("C2")]).toEqual([700, 400]);
+	// Without Shift, everything comes along again.
+	await goTo("E1");
+	await press("Control+v");
+	await expectCell("E4", "2");
+	await goTo("E2");
+	expect(await formulaBar().inputValue()).toBe("=E1/4");
+}, 60_000);
+
+it("understands times and dates", async () => {
+	await newSheet();
+	await type("12:30\n0:45\n=SUM(A1:A2)\nJan 31, 2026\n1/31/2026 2:05 PM\n=A5-A4\n");
+	await expectCell("A3", "13:15");
+	await expectCell("A4", "Jan 31, 2026");
+	await expectCell("A5", "1/31/2026 2:05 PM");
+	await expectCell("A6", "14:05");
+	// A format that hides the time doesn't lose it.
+	await goTo("A5");
+	await page.getByRole("button", { name: "Number format" }).click();
+	await page.getByRole("menuitem", { name: /^Date 2026/ }).click();
+	await expectCell("A5", "2026-01-31");
+	expect(await formulaBar().inputValue()).toBe("1/31/2026 14:05:00");
+	await press("F2", "Enter");
+	await expectCell("A5", "2026-01-31");
+	await goTo("A5");
+	expect(await formulaBar().inputValue()).toBe("1/31/2026 14:05:00");
+	await shot("06-times");
+}, 60_000);
+
 it("formats cells", async () => {
 	await newSheet();
 	await type("Total\t1234.5\n");
@@ -307,7 +350,7 @@ it("lets two people edit together, and guests only look", async () => {
 
 it("exports to Excel and CSV, and imports both", async () => {
 	await newSheet();
-	await type("Tea\t4\nTotal\t=B1*3\n");
+	await type("Tea\t4\nTotal\t=B1*3\n=SEQUENCE(2,3)\n");
 	const save = async (name: string) => {
 		await page.getByRole("button", { name: "Download" }).click();
 		const waiting = page.waitForEvent("download");
@@ -316,19 +359,44 @@ it("exports to Excel and CSV, and imports both", async () => {
 	};
 	const xlsx = await save("Excel (.xlsx)");
 	const csv = await save("This sheet as .csv");
-	expect((await readFile(csv, "utf8")).trim().split(/\r?\n/)).toEqual(["Tea,4", "Total,12"]);
-	const bring = async (name: string, path: string) => {
+	expect((await readFile(csv, "utf8")).trim().split(/\r?\n/)).toEqual([
+		"Tea,4,",
+		"Total,12,",
+		"1,2,3",
+		"4,5,6",
+	]);
+	const bring = async (name: string, buffer: Buffer) => {
 		await page.goto(server.origin);
-		const buffer = await readFile(path);
 		await page.locator("input[type=file]").setInputFiles({ name, mimeType: "", buffer });
 		await page.locator(".grid").waitFor();
 		await expectCell("B2", "12");
 		expect(await page.getByLabel("Spreadsheet name").inputValue()).toBe("Shopping list");
 	};
-	await bring("Shopping list.xlsx", xlsx);
+	const news = page.getByText("Not imported from this file");
+	await bring("Shopping list.xlsx", await readFile(xlsx));
+	await expectCell("C4", "6");
+	expect(await news.count()).toBe(0);
 	await goTo("B2");
 	expect(await formulaBar().inputValue()).toBe("=B1*3");
-	await bring("Shopping list.csv", csv);
+	await bring("Shopping list.csv", await readFile(csv));
+	const foreign = makeXlsx(
+		[
+			{
+				name: "Shopping",
+				xml: '<sheetData><row r="2" hidden="1"><c r="B2"><v>12</v></c></row></sheetData>',
+				relationships: { rId1: ["comments", "/xl/comments/comment1.xml"] },
+			},
+		],
+		{ "xl/comments/comment1.xml": "<comments/>", "xl/charts/chart1.xml": "<chart/>" },
+	);
+	await bring("Shopping list.xlsx", Buffer.from(foreign));
+	expect(await news.textContent()).toContain(
+		"Not imported from this file: comments and charts. Rows, columns or sheets that were hidden are visible now.",
+	);
+	await shot("15-import-news");
+	await page.reload();
+	await expectCell("B2", "12");
+	expect(await news.count()).toBe(0);
 }, 60_000);
 
 it("invites people, who sign up and see what is shared with them", async () => {

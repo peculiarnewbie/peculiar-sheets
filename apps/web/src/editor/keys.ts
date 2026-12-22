@@ -81,7 +81,7 @@ export function gridKey(c: Controller, event: KeyboardEvent, pageRows: number): 
 		else if (event.key === "Enter" || event.key === "F2") c.startEditing();
 		else if (event.key === "Home") goTo(from.row, 1);
 		else if (event.key === "End") {
-			goTo(from.row, Math.max(1, c.session.book().extent(c.sheet()).cols));
+			goTo(from.row, Math.max(1, c.session.book().used(c.sheet()).cols));
 		} else if (event.key === "PageDown") goTo(from.row + pageRows, from.col);
 		else if (event.key === "PageUp") goTo(from.row - pageRows, from.col);
 		else if (event.key === "Delete" || event.key === "Backspace") c.clear();
@@ -133,8 +133,8 @@ function command(c: Controller, event: KeyboardEvent): boolean {
 			c.select({ row: 1, col: 1 });
 			return true;
 		case "end": {
-			const extent = c.session.book().extent(c.sheet());
-			c.select({ row: Math.max(1, extent.rows), col: Math.max(1, extent.cols) });
+			const used = c.session.book().used(c.sheet());
+			c.select({ row: Math.max(1, used.rows), col: Math.max(1, used.cols) });
 			return true;
 		}
 		default:
