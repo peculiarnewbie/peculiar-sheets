@@ -1,13 +1,13 @@
-import wasmUrl from "@ironcalc/wasm/wasm_bg.wasm?url";
 import {
 	type Area,
 	CLOSE,
 	type ClientMessage,
 	decodeSnapshot,
 	HEARTBEAT,
-	initEngine,
 	type Message,
+	OPENING_HEADER,
 	type Op,
+	type Opening,
 	type Peer,
 	Replica,
 	type Role,
@@ -17,12 +17,14 @@ import {
 } from "@peculiarnewbie/sheet-core";
 import { type Accessor, createSignal, onCleanup } from "solid-js";
 import { call, type User } from "../api";
+import { startEngine } from "../engine";
 import { createState } from "../state";
 
 const CURSOR_INTERVAL = 100;
 const HEARTBEAT_INTERVAL = 10_000;
 
-export type Status = "loading" | "online" | "offline" | "denied" | "failed";
+/** "connecting": the document is up to date and usable, but the server hasn't answered yet. */
+export type Status = "loading" | "connecting" | "online" | "offline" | "denied" | "failed";
 
 export interface Session {
 	/** Who comments from here are by. */
@@ -55,7 +57,7 @@ export interface Session {
 }
 
 /** Connects to a document and keeps it in sync until the owning component is disposed. */
-export function createSession(id: string, user: User | null): Session {
+export function createSession(id: string, user: Accessor<User | null>): Session {
 	const [status, setStatus] = createSignal<Status>("loading");
 	const [title, setTitle] = createSignal("");
 	const [role, setRole] = createSignal<Role>("viewer");
@@ -122,19 +124,45 @@ export function createSession(id: string, user: User | null): Session {
 		}
 	}
 
-	/** Fetch the latest stored version; the socket then delivers whatever came after it. */
-	async function load(): Promise<"loaded" | "denied" | "unreachable"> {
+	const engine = startEngine().then(
+		() => true,
+		(cause) => {
+			console.error("Could not start the spreadsheet engine", cause);
+			return false;
+		},
+	);
+
+	async function download(): Promise<
+		{ buffer: ArrayBuffer; opening: Opening | undefined } | "denied" | "unreachable"
+	> {
 		const response = await fetch(`/api/documents/${id}/snapshot`).catch(() => undefined);
 		if (response?.status === 404) return "denied";
 		const buffer = response?.ok ? await response.arrayBuffer().catch(() => undefined) : undefined;
 		if (!buffer) return "unreachable";
+		const header = response?.headers.get(OPENING_HEADER);
+		return { buffer, opening: header ? JSON.parse(decodeURIComponent(header)) : undefined };
+	}
+
+	/** Fetch the latest stored version; the socket then delivers whatever came after it. */
+	async function load(): Promise<"loaded" | "denied" | "unreachable" | "failed"> {
+		const [stored, hasEngine] = await Promise.all([download(), engine]);
+		if (!hasEngine) return "failed";
+		if (typeof stored === "string") return stored;
 		if (disposed) return "loaded";
-		const snapshot = decodeSnapshot(buffer);
+		const snapshot = decodeSnapshot(stored.buffer);
 		replica = new Replica(snapshot, snapshot.revision, {
 			send: (submission) => transmit({ t: "submit", ...submission }),
 			changed,
 		});
+		// Until the server is ready, edits wait as they do when offline.
+		replica.disconnected();
 		changed([], "local");
+		if (stored.opening) {
+			setTitle(stored.opening.title);
+			currentRole = stored.opening.role;
+			setRole(currentRole);
+			setStatus("connecting");
+		}
 		return "loaded";
 	}
 
@@ -145,21 +173,20 @@ export function createSession(id: string, user: User | null): Session {
 	}
 
 	async function connect(): Promise<void> {
-		if (!replica) {
-			const outcome = await load();
-			if (disposed) return;
-			if (outcome === "denied") setStatus("denied");
-			if (outcome === "unreachable") retryLater();
-			if (outcome !== "loaded" || !replica) return;
-		}
 		const url = new URL(`/api/documents/${id}/live`, location.href);
 		url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
 		const current = new WebSocket(url);
 		socket = current;
+		// The connection is made while the document loads, but the server can only be
+		// asked for what came after it, and closing only matters, once that is here.
+		let isLoaded = replica !== undefined;
+		const greet = () => {
+			if (isLoaded) transmit({ t: "hello", since: replica?.revision ?? 0 });
+		};
 		current.onopen = () => {
 			isAlive = true;
 			unsent = 0;
-			transmit({ t: "hello", since: replica?.revision ?? 0 });
+			greet();
 		};
 		current.onmessage = (event) => {
 			if (socket !== current) return;
@@ -176,8 +203,21 @@ export function createSession(id: string, user: User | null): Session {
 			}
 		};
 		current.onclose = (event) => {
-			if (!disposed && socket === current) lost(event.code);
+			if (isLoaded && !disposed && socket === current) lost(event.code);
 		};
+		if (isLoaded) return;
+		const outcome = await load();
+		if (disposed) return;
+		if (outcome !== "loaded") {
+			socket = undefined;
+			current.close();
+			if (outcome === "unreachable") retryLater();
+			else setStatus(outcome);
+			return;
+		}
+		isLoaded = true;
+		if (current.readyState === WebSocket.OPEN) greet();
+		else if (current.readyState !== WebSocket.CONNECTING) lost();
 	}
 
 	function lost(code?: number): void {
@@ -204,7 +244,7 @@ export function createSession(id: string, user: User | null): Session {
 	 * may take many minutes to say so. Until then edits would look like being saved.
 	 */
 	const heartbeat = setInterval(() => {
-		if (socket?.readyState !== WebSocket.OPEN) return;
+		if (!replica || socket?.readyState !== WebSocket.OPEN) return;
 		const isUploading = socket.bufferedAmount < unsent;
 		if (isAlive || isUploading) {
 			isAlive = false;
@@ -237,14 +277,10 @@ export function createSession(id: string, user: User | null): Session {
 		}, delay);
 	}
 
-	initEngine(fetch(wasmUrl))
-		.then(() => {
-			if (!disposed) return connect();
-		})
-		.catch((cause) => {
-			console.error("Could not start the spreadsheet engine", cause);
-			setStatus("failed");
-		});
+	connect().catch((cause) => {
+		console.error("Could not open the spreadsheet", cause);
+		setStatus("failed");
+	});
 
 	const onOnline = () => {
 		if (!retry) return;
@@ -279,7 +315,10 @@ export function createSession(id: string, user: User | null): Session {
 	}
 
 	return {
-		author: user ? { id: user.id, name: user.name } : { name: "Guest" },
+		get author() {
+			const current = user();
+			return current ? { id: current.id, name: current.name } : { name: "Guest" };
+		},
 		status,
 		title,
 		role,
@@ -301,7 +340,11 @@ export function createSession(id: string, user: User | null): Session {
 		},
 		request(ops) {
 			if (mayEdit() && !requireReplica().request(ops)) {
-				setNotice("You're offline. Sheets can be added or arranged once you're back online.");
+				setNotice(
+					status() === "connecting"
+						? "Still connecting. Please try again in a moment."
+						: "You're offline. Sheets can be added or arranged once you're back online.",
+				);
 			}
 		},
 		undo() {

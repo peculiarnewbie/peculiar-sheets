@@ -322,10 +322,13 @@ export class Room extends DurableObject<Env> {
 		return true;
 	}
 
-	/** Where the latest snapshot is. Newer commits follow over the WebSocket. */
-	snapshotKey(): string {
+	/** Where the latest snapshot is. Unless it is current, newer commits follow over the WebSocket. */
+	latestSnapshot(): { key: string; isCurrent: boolean } {
 		const { id, snapshotRevision } = this.#requireDocument();
-		return snapshotKey(id, snapshotRevision);
+		return {
+			key: snapshotKey(id, snapshotRevision),
+			isCurrent: snapshotRevision === this.#revision(),
+		};
 	}
 
 	/** Current contents for a copy, including edits newer than the stored snapshot. */

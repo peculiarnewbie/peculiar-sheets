@@ -1,5 +1,5 @@
 import { exports } from "cloudflare:workers";
-import type { WorkbookSnapshot } from "@peculiarnewbie/sheet-core";
+import { OPENING_HEADER, type Opening, type WorkbookSnapshot } from "@peculiarnewbie/sheet-core";
 import { Result } from "better-result";
 import { ApiError, badRequest, notFound, unauthorized } from "./errors";
 import { listVersions, readVersion, restoreVersion } from "./history";
@@ -85,13 +85,20 @@ async function copyDocument(request: Request, id: string): Promise<Reply> {
 async function readSnapshot(request: Request, env: Env, id: string): Promise<Reply> {
 	const directory = exports.Directory.getByName("main");
 	const user = await directory.user(request.headers.get("cookie"));
-	if (!(await directory.access(id, user?.id))) return Result.err(notFound());
+	const access = await directory.access(id, user?.id);
+	if (!access) return Result.err(notFound());
 	const room = exports.Room.getByName(id);
 	// A checkpoint can replace the snapshot between the two steps, so look again.
 	for (let attempt = 0; attempt < 3; attempt++) {
-		const stored = await env.SNAPSHOTS.get(await room.snapshotKey());
+		const { key, isCurrent } = await room.latestSnapshot();
+		const stored = await env.SNAPSHOTS.get(key);
 		if (!stored) continue;
-		return Result.ok(binary(stored.body));
+		const response = binary(stored.body);
+		if (isCurrent) {
+			const opening: Opening = { title: access.title, role: access.role };
+			response.headers.set(OPENING_HEADER, encodeURIComponent(JSON.stringify(opening)));
+		}
+		return Result.ok(response);
 	}
 	throw new Error(`Document ${id} has no snapshot in R2`);
 }

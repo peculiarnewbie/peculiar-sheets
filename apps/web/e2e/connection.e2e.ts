@@ -113,3 +113,32 @@ it("notices a connection that died without closing", async () => {
 	await colleague.close();
 	await leave(network);
 }, 60_000);
+
+it("shows a spreadsheet before the connection is made, if that can't be out of date", async () => {
+	const visitor = await owner.newPage();
+	/** Connections open but nothing ever answers. */
+	await visitor.routeWebSocket(/\/live$/, () => {});
+	await visitor.goto(server.origin);
+	await visitor.getByRole("button", { name: "New spreadsheet" }).click();
+	await visitor.locator(".grid").waitFor();
+	expect(await visitor.getByLabel("Spreadsheet name").inputValue()).toBe("Untitled spreadsheet");
+	await visitor.getByText("Saved", { exact: true }).waitFor();
+	await type("mine\n", visitor);
+	await expectCell("A1", "mine", visitor);
+	await visitor.getByText("Saving…", { exact: true }).waitFor();
+	const { pathname } = new URL(visitor.url());
+
+	// Somebody else's edit is not in the stored version yet, so now it has to wait.
+	await page.goto(server.origin + pathname);
+	await page.locator(".grid").waitFor();
+	await type("theirs\n");
+	await page.getByText("Saved", { exact: true }).waitFor();
+	const late = await owner.newPage();
+	await late.routeWebSocket(/\/live$/, () => {});
+	await late.goto(server.origin + pathname);
+	await late.getByText("Loading…").waitFor();
+	await late.waitForTimeout(500);
+	expect(await late.locator(".grid").count()).toBe(0);
+	await late.close();
+	await visitor.close();
+}, 60_000);

@@ -1,6 +1,7 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { call, type DocumentListing, type User } from "./api";
 import { CopyButton } from "./CopyButton";
+import { startEngine } from "./engine";
 import { convert } from "./files/convert";
 import { MenuButton, type MenuItem } from "./Menu";
 import { followLink, navigate } from "./navigation";
@@ -24,6 +25,8 @@ export function Home(props: { user: User; onSignedOut: () => Promise<void> }) {
 	onSettled(() => {
 		document.title = "Peculiar Sheets";
 		void refresh();
+		// Ready by the time a spreadsheet is opened, which also reports it if this fails.
+		startEngine().catch(() => {});
 	});
 
 	const visible = createMemo(() => {

@@ -17,6 +17,16 @@ export const CLOSE = {
 /** Outside of the messages below: the Room's runtime answers this without waking the Room. */
 export const HEARTBEAT = { ask: "ping", answer: "pong" } as const;
 
+/**
+ * Comes with a snapshot that nothing was committed after, as a header holding
+ * URI-encoded JSON. Such a document can be shown before its Room was reached.
+ */
+export interface Opening {
+	title: string;
+	role: Role;
+}
+export const OPENING_HEADER = "x-opening";
+
 export interface Peer {
 	id: string;
 	name: string;

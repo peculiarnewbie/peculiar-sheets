@@ -10,8 +10,8 @@ import { ChartPanel } from "./ChartPanel";
 import { CommentsPanel } from "./Comments";
 import { type Controller, createController } from "./controller";
 import { FindPanel } from "./FindPanel";
-import { parseArea } from "./geometry";
 import { Grid } from "./Grid";
+import { parseArea } from "./geometry";
 import { HistoryView } from "./HistoryView";
 import { Icon } from "./Icon";
 import { ShareDialog } from "./ShareDialog";
@@ -21,28 +21,45 @@ import { SheetTabs, Toolbar } from "./Toolbar";
 
 const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
-export function Editor(props: { id: string; me: Me }) {
-	const session = createSession(props.id, props.me.user);
+/** `me` is undefined until the server has said who this is. */
+export function Editor(props: { id: string; me: Me | undefined }) {
+	const session = createSession(props.id, () => props.me?.user ?? null);
 	createEffect(session.title, (title) => {
 		document.title = title || "Peculiar Sheets";
 	});
 	const [showsHistory, setShowsHistory] = createSignal(false);
-	const isOpen = () => session.status() === "online" || session.status() === "offline";
+	const isLoading = () => !props.me || session.status() === "loading";
+	const isOpen = () => ["connecting", "online", "offline"].includes(session.status());
+	const openedBy = () => (isOpen() ? props.me : undefined);
+	/** Somebody without an account, who may have access after signing in. */
+	const visitor = () => (session.status() === "denied" && !props.me?.user ? props.me : undefined);
 	return (
 		<Switch>
-			<Match when={isOpen() && showsHistory()}>
+			<Match when={session.status() === "failed"}>
+				<p class="page-message">
+					The spreadsheet engine could not start. This browser may not support WebAssembly.
+				</p>
+			</Match>
+			<Match when={isLoading()}>
+				<p class="page-message">Loading…</p>
+			</Match>
+			<Match when={openedBy() && showsHistory()}>
 				<HistoryView id={props.id} session={session} close={() => setShowsHistory(false)} />
 			</Match>
-			<Match when={isOpen()}>
-				<Workspace
-					id={props.id}
-					me={props.me}
-					session={session}
-					showHistory={() => setShowsHistory(true)}
-				/>
+			<Match when={openedBy()}>
+				{(me) => (
+					<Workspace
+						id={props.id}
+						me={me()}
+						session={session}
+						showHistory={() => setShowsHistory(true)}
+					/>
+				)}
 			</Match>
-			<Match when={session.status() === "denied" && !props.me.user}>
-				<AuthPage me={props.me} invite={undefined} onSignedIn={async () => location.reload()} />
+			<Match when={visitor()}>
+				{(me) => (
+					<AuthPage me={me()} invite={undefined} onSignedIn={async () => location.reload()} />
+				)}
 			</Match>
 			<Match when={session.status() === "denied"}>
 				<div class="page-message">
@@ -51,14 +68,6 @@ export function Editor(props: { id: string; me: Me }) {
 						Your spreadsheets
 					</a>
 				</div>
-			</Match>
-			<Match when={session.status() === "failed"}>
-				<p class="page-message">
-					The spreadsheet engine could not start. This browser may not support WebAssembly.
-				</p>
-			</Match>
-			<Match when={session.status() === "loading"}>
-				<p class="page-message">Loading…</p>
 			</Match>
 		</Switch>
 	);

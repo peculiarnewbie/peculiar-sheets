@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { CLOSE, Workbook } from "@peculiarnewbie/sheet-core";
+import { CLOSE, OPENING_HEADER, Workbook } from "@peculiarnewbie/sheet-core";
 import { admin, open, Person, SETUP_CODE, setup, type, until } from "./testing";
 
 // Talks to the Worker over HTTP and WebSockets like a browser would.
@@ -74,6 +74,23 @@ describe("accounts", () => {
 });
 
 describe("documents", () => {
+	it("says when a snapshot is all there is, so that it can be shown at once", async () => {
+		const id = await admin.create("Plan%20%C3%A9");
+		await admin.json("PATCH", `/api/documents/${id}`, { linkAccess: "viewer" });
+		const opening = async (person: Person) => {
+			const response = await person.call("GET", `/api/documents/${id}/snapshot`);
+			const header = response.headers.get(OPENING_HEADER);
+			return header && JSON.parse(decodeURIComponent(header));
+		};
+		expect(await opening(admin)).toEqual({ title: "Plan é", role: "owner" });
+		expect(await opening(new Person())).toEqual({ title: "Plan é", role: "viewer" });
+		const { replica, socket } = await open(admin, id);
+		replica.edit([type(1, 1, "newer")]);
+		await until(() => replica.revision === 1, "the edit");
+		expect(await opening(admin)).toBeNull();
+		socket.close();
+	});
+
 	it("hides documents from people without access, and applies roles", async () => {
 		const ada = await Person.join("ada-roles");
 		const bob = await Person.join("bob-roles");
