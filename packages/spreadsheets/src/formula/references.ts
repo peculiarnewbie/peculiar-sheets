@@ -3,7 +3,8 @@ import { toNumber } from "../core/brands";
 import { normalizeRange } from "../core/selection";
 
 const A1_REFERENCE_PATTERN = /(?<![A-Za-z0-9_!])(\$?[A-Z]{1,3}\$?\d+)(?::(\$?[A-Z]{1,3}\$?\d+))?/g;
-const A1_ROW_OP_REFERENCE_PATTERN = /(?<![A-Za-z0-9_!])(\$?[A-Z]{1,3}\$?\d+)(?::(\$?[A-Z]{1,3}\$?\d+))?/gi;
+const A1_ROW_OP_REFERENCE_PATTERN =
+	/(?<![A-Za-z0-9_!])(\$?[A-Z]{1,3}\$?\d+)(?::(\$?[A-Z]{1,3}\$?\d+))?/gi;
 
 export function columnIndexToLetters(col: number): string {
 	let index = col;
@@ -47,26 +48,19 @@ export function isFormulaValue(value: CellValue): boolean {
 	return typeof value === "string" && isFormulaText(value);
 }
 
-export function shiftFormulaByDelta(
-	formula: string,
-	rowDelta: number,
-	colDelta: number,
-): string {
+export function shiftFormulaByDelta(formula: string, rowDelta: number, colDelta: number): string {
 	if (!isFormulaText(formula)) return formula;
 
-	return formula.replace(
-		A1_REFERENCE_PATTERN,
-		(match, startRef: string, endRef?: string) => {
-			const shiftedStart = shiftA1Reference(startRef, rowDelta, colDelta);
-			if (!shiftedStart) return match;
-			if (!endRef) return shiftedStart;
+	return formula.replace(A1_REFERENCE_PATTERN, (match, startRef: string, endRef?: string) => {
+		const shiftedStart = shiftA1Reference(startRef, rowDelta, colDelta);
+		if (!shiftedStart) return match;
+		if (!endRef) return shiftedStart;
 
-			const shiftedEnd = shiftA1Reference(endRef, rowDelta, colDelta);
-			if (!shiftedEnd) return match;
+		const shiftedEnd = shiftA1Reference(endRef, rowDelta, colDelta);
+		if (!shiftedEnd) return match;
 
-			return `${shiftedStart}:${shiftedEnd}`;
-		},
-	);
+		return `${shiftedStart}:${shiftedEnd}`;
+	});
 }
 
 export function canInsertReferenceAtCaret(
@@ -104,11 +98,7 @@ interface StructuralRowRefResult {
 	value: string;
 }
 
-function shiftA1Reference(
-	reference: string,
-	rowDelta: number,
-	colDelta: number,
-): string | null {
+function shiftA1Reference(reference: string, rowDelta: number, colDelta: number): string | null {
 	const parsed = parseA1Reference(reference);
 	if (!parsed) return null;
 
@@ -141,9 +131,7 @@ function shiftA1ReferenceForRowInsert(
 	const parsed = parseA1Reference(reference);
 	if (!parsed) return null;
 
-	const nextRow = parsed.rowIndex >= insertAtRow
-		? parsed.rowIndex + count
-		: parsed.rowIndex;
+	const nextRow = parsed.rowIndex >= insertAtRow ? parsed.rowIndex + count : parsed.rowIndex;
 
 	return serializeA1Reference({
 		...parsed,

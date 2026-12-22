@@ -1,4 +1,11 @@
-import type { CellRange, CellValue, EditModeState, FormulaEngineConfig, SheetController, VisualCellAddress } from "../types";
+import type {
+	CellRange,
+	CellValue,
+	EditModeState,
+	FormulaEngineConfig,
+	SheetController,
+	VisualCellAddress,
+} from "../types";
 import type {
 	WorkbookCoordinator,
 	WorkbookCoordinatorOptions,
@@ -8,17 +15,8 @@ import type {
 	WorkbookStructuralResult,
 } from "./types";
 import { adaptHyperFormula } from "./formula-engine";
-import {
-	WorkbookBindingMismatchError,
-	WorkbookReferenceInsertError,
-} from "../internal/errors";
-import {
-	Result,
-	applied,
-	getErrorMessage,
-	isApplied,
-	noop,
-} from "../internal/result";
+import { WorkbookBindingMismatchError, WorkbookReferenceInsertError } from "../internal/errors";
+import { Result, applied, getErrorMessage, isApplied, noop } from "../internal/result";
 import { errorTraceContext, withTraceContext } from "../internal/trace";
 import { toNumber } from "../core/brands";
 import { normalizeRange } from "../core/selection";
@@ -80,7 +78,7 @@ function formatReferenceText(referenceText: string, range: CellRange): string {
 	const cellRef = addressToA1(range.start);
 	if (referenceText === `${cellRef}:${cellRef}`) return cellRef;
 	if (referenceText.endsWith(`!${cellRef}:${cellRef}`)) {
-		return referenceText.slice(0, -(`:${cellRef}`).length);
+		return referenceText.slice(0, -`:${cellRef}`.length);
 	}
 	return referenceText;
 }
@@ -162,13 +160,14 @@ export function createWorkbookCoordinator(
 			};
 			const referenceResult = Result.try({
 				try: () => engine.formatRange(sheetRange, source.sheetId),
-				catch: (cause) => new WorkbookReferenceInsertError({
-					operation: "simpleCellRangeToString",
-					sourceSheetKey,
-					targetSheetKey,
-					message: getErrorMessage(cause),
-					cause,
-				}),
+				catch: (cause) =>
+					new WorkbookReferenceInsertError({
+						operation: "simpleCellRangeToString",
+						sourceSheetKey,
+						targetSheetKey,
+						message: getErrorMessage(cause),
+						cause,
+					}),
 			});
 			if (Result.isError(referenceResult)) return referenceResult;
 			if (!referenceResult.value) {
@@ -181,13 +180,14 @@ export function createWorkbookCoordinator(
 					sourceController.insertReferenceText(referenceText);
 					targetController.setReferenceHighlight(normalized);
 				},
-				catch: (cause) => new WorkbookReferenceInsertError({
-					operation: "applyReference",
-					sourceSheetKey,
-					targetSheetKey,
-					message: getErrorMessage(cause),
-					cause,
-				}),
+				catch: (cause) =>
+					new WorkbookReferenceInsertError({
+						operation: "applyReference",
+						sourceSheetKey,
+						targetSheetKey,
+						message: getErrorMessage(cause),
+						cause,
+					}),
 			});
 			if (Result.isError(applyReferenceResult)) return applyReferenceResult;
 
@@ -239,7 +239,10 @@ export function createWorkbookCoordinator(
 		detachController(sheetKey, controller) {
 			registry.detachController(sheetKey, controller);
 			const currentSession = references.currentSession;
-			if (currentSession?.sourceSheetKey === sheetKey || currentSession?.targetSheetKey === sheetKey) {
+			if (
+				currentSession?.sourceSheetKey === sheetKey ||
+				currentSession?.targetSheetKey === sheetKey
+			) {
 				clearReferenceHighlights();
 			}
 			withTraceContext({
@@ -271,11 +274,13 @@ export function createWorkbookCoordinator(
 				beforeSheetKeys: entry.before.map((snapshot) => snapshot.sheetKey),
 				afterSheetKeys: entry.after.map((snapshot) => snapshot.sheetKey),
 				beforeCellCount: entry.before.reduce(
-					(total, snapshot) => total + snapshot.cells.reduce((rowTotal, row) => rowTotal + row.length, 0),
+					(total, snapshot) =>
+						total + snapshot.cells.reduce((rowTotal, row) => rowTotal + row.length, 0),
 					0,
 				),
 				afterCellCount: entry.after.reduce(
-					(total, snapshot) => total + snapshot.cells.reduce((rowTotal, row) => rowTotal + row.length, 0),
+					(total, snapshot) =>
+						total + snapshot.cells.reduce((rowTotal, row) => rowTotal + row.length, 0),
 					0,
 				),
 			}));
@@ -380,10 +385,13 @@ export function createWorkbookCoordinator(
 				}).noop({ reason: "invalid-count" });
 				return Result.ok(noop("invalid-count"));
 			}
-			return applyStructuralOp(
-				{ type: "insertRows", sheetKey, atIndex, count },
-				() => { engine.insertRows(toNumber(registry.getSheetRuntime(sheetKey).sheetId), toNumber(atIndex), count); },
-			);
+			return applyStructuralOp({ type: "insertRows", sheetKey, atIndex, count }, () => {
+				engine.insertRows(
+					toNumber(registry.getSheetRuntime(sheetKey).sheetId),
+					toNumber(atIndex),
+					count,
+				);
+			});
 		},
 
 		deleteRows(sheetKey, atIndex, count) {
@@ -396,16 +404,24 @@ export function createWorkbookCoordinator(
 				}).noop({ reason: "invalid-count" });
 				return Result.ok(noop("invalid-count"));
 			}
-			return applyStructuralOp(
-				{ type: "deleteRows", sheetKey, atIndex, count },
-				() => { engine.deleteRows(toNumber(registry.getSheetRuntime(sheetKey).sheetId), toNumber(atIndex), count); },
-			);
+			return applyStructuralOp({ type: "deleteRows", sheetKey, atIndex, count }, () => {
+				engine.deleteRows(
+					toNumber(registry.getSheetRuntime(sheetKey).sheetId),
+					toNumber(atIndex),
+					count,
+				);
+			});
 		},
 
 		setRowOrder(sheetKey, indexOrder) {
 			return applyStructuralOp(
 				{ type: "setRowOrder", sheetKey, indexOrder: [...indexOrder] },
-				() => { engine.reorderRows(toNumber(registry.getSheetRuntime(sheetKey).sheetId), indexOrder.map(toNumber)); },
+				() => {
+					engine.reorderRows(
+						toNumber(registry.getSheetRuntime(sheetKey).sheetId),
+						indexOrder.map(toNumber),
+					);
+				},
 			);
 		},
 
@@ -446,9 +462,5 @@ export type {
 	WorkbookStructuralOrigin,
 	WorkbookStructuralResult,
 } from "./types";
-export type {
-	WorkbookSheetRuntime,
-} from "./registry";
-export type {
-	HyperFormulaWorkbookLike,
-} from "./hf-interface";
+export type { WorkbookSheetRuntime } from "./registry";
+export type { HyperFormulaWorkbookLike } from "./hf-interface";

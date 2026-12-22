@@ -1,14 +1,10 @@
-import type { WorkbookStructuralChange, WorkbookStructuralOrigin, WorkbookHistoryResult } from "./types";
-import {
-	WorkbookHistoryError,
-	type WorkbookCoordinatorError,
-} from "../internal/errors";
-import {
-	Result,
-	applied,
-	noop,
-	type ResultLike,
-} from "../internal/result";
+import type {
+	WorkbookStructuralChange,
+	WorkbookStructuralOrigin,
+	WorkbookHistoryResult,
+} from "./types";
+import { WorkbookHistoryError, type WorkbookCoordinatorError } from "../internal/errors";
+import { Result, applied, noop, type ResultLike } from "../internal/result";
 import { errorTraceContext, withTraceContext } from "../internal/trace";
 
 // ── Types ───────────────────────────────────────────────────────────────────
@@ -22,15 +18,17 @@ export interface WorkbookHistoryEntry {
 export interface HistoryManager {
 	canUndo(): boolean;
 	canRedo(): boolean;
-	undo(restoreSnapshots: (
-		origin: WorkbookStructuralOrigin,
-		snapshots: WorkbookStructuralChange["snapshots"],
-	) => ResultLike<WorkbookStructuralChange, WorkbookCoordinatorError>,
+	undo(
+		restoreSnapshots: (
+			origin: WorkbookStructuralOrigin,
+			snapshots: WorkbookStructuralChange["snapshots"],
+		) => ResultLike<WorkbookStructuralChange, WorkbookCoordinatorError>,
 	): WorkbookHistoryResult;
-	redo(restoreSnapshots: (
-		origin: WorkbookStructuralOrigin,
-		snapshots: WorkbookStructuralChange["snapshots"],
-	) => ResultLike<WorkbookStructuralChange, WorkbookCoordinatorError>,
+	redo(
+		restoreSnapshots: (
+			origin: WorkbookStructuralOrigin,
+			snapshots: WorkbookStructuralChange["snapshots"],
+		) => ResultLike<WorkbookStructuralChange, WorkbookCoordinatorError>,
 	): WorkbookHistoryResult;
 	pushHistoryEntry(entry: WorkbookHistoryEntry): void;
 	/** Test/inspection helper: retained history entries in stack order. */

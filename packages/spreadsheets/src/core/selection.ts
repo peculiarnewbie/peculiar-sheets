@@ -80,7 +80,11 @@ export function moveSelection(
 	return selectCell(next);
 }
 
-function moveAddress(addr: VisualCellAddress, direction: Direction, bounds: Bounds): VisualCellAddress {
+function moveAddress(
+	addr: VisualCellAddress,
+	direction: Direction,
+	bounds: Bounds,
+): VisualCellAddress {
 	switch (direction) {
 		case "up":
 			return { row: visualRow(Math.max(0, addr.row - 1)), col: addr.col };

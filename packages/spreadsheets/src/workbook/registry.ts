@@ -1,7 +1,5 @@
 import type { CellValue, SheetController } from "../types";
-import type {
-	WorkbookSheetDefinition,
-} from "./types";
+import type { WorkbookSheetDefinition } from "./types";
 import type { FormulaSheetId } from "../core/brands";
 import type { FormulaEngine } from "./formula-engine";
 import {
@@ -10,11 +8,7 @@ import {
 	WorkbookStructuralOperationError,
 	type WorkbookCoordinatorError,
 } from "../internal/errors";
-import {
-	Result,
-	getErrorMessage,
-	type ResultLike,
-} from "../internal/result";
+import { Result, getErrorMessage, type ResultLike } from "../internal/result";
 import { errorTraceContext, withTraceContext } from "../internal/trace";
 import { formulaSheetId } from "../core/brands";
 
@@ -34,7 +28,10 @@ export interface WorkbookSheetRuntime {
 export type RuntimeResult = ResultLike<WorkbookSheetRuntime, WorkbookCoordinatorError>;
 
 export interface SheetRegistry {
-	bindSheet(definition: WorkbookSheetDefinition, coordinator: unknown): { coordinator: unknown; sheetKey: string; formulaName: string };
+	bindSheet(
+		definition: WorkbookSheetDefinition,
+		coordinator: unknown,
+	): { coordinator: unknown; sheetKey: string; formulaName: string };
 	getController(sheetKey: string): SheetController | null;
 	tryGetSheetRuntime(sheetKey: string): RuntimeResult;
 	getSheetRuntime(sheetKey: string): WorkbookSheetRuntime;
@@ -55,14 +52,14 @@ function cloneCells(cells: CellValue[][]): CellValue[][] {
 
 // ── Factory ─────────────────────────────────────────────────────────────────
 
-export function createSheetRegistry(
-	engine: FormulaEngine,
-): SheetRegistry {
+export function createSheetRegistry(engine: FormulaEngine): SheetRegistry {
 	const sheets = new Map<string, WorkbookSheetRuntime>();
 	const sheetKeysByFormulaName = new Map<string, string>();
 
 	// Ensure a sheet exists in the formula engine (getById or create).
-	function tryEnsureSheetId(formulaName: string): ResultLike<FormulaSheetId, WorkbookCoordinatorError> {
+	function tryEnsureSheetId(
+		formulaName: string,
+	): ResultLike<FormulaSheetId, WorkbookCoordinatorError> {
 		const trace = withTraceContext({
 			module: "workbook-coordinator",
 			operation: "ensureSheetId",
@@ -73,12 +70,13 @@ export function createSheetRegistry(
 
 		const existingIdResult = Result.try({
 			try: () => engine.findSheetId(formulaName),
-			catch: (cause) => new WorkbookStructuralOperationError({
-				operation: "getSheetId",
-				formulaName,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new WorkbookStructuralOperationError({
+					operation: "getSheetId",
+					formulaName,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 		if (Result.isError(existingIdResult)) {
 			trace.err(errorTraceContext(existingIdResult.error));
@@ -91,12 +89,13 @@ export function createSheetRegistry(
 
 		const addedNameResult = Result.try({
 			try: () => engine.createSheet(formulaName),
-			catch: (cause) => new WorkbookStructuralOperationError({
-				operation: "addSheet",
-				formulaName,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new WorkbookStructuralOperationError({
+					operation: "addSheet",
+					formulaName,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 		if (Result.isError(addedNameResult)) {
 			trace.err(errorTraceContext(addedNameResult.error));
@@ -105,12 +104,13 @@ export function createSheetRegistry(
 
 		const addedIdResult = Result.try({
 			try: () => addedNameResult.value.id,
-			catch: (cause) => new WorkbookStructuralOperationError({
-				operation: "getAddedSheetId",
-				formulaName,
-				message: getErrorMessage(cause),
-				cause,
-			}),
+			catch: (cause) =>
+				new WorkbookStructuralOperationError({
+					operation: "getAddedSheetId",
+					formulaName,
+					message: getErrorMessage(cause),
+					cause,
+				}),
 		});
 		if (Result.isError(addedIdResult)) {
 			trace.err(errorTraceContext(addedIdResult.error));
@@ -204,10 +204,12 @@ export function createSheetRegistry(
 		tryGetSheetRuntime(sheetKey) {
 			const runtime = sheets.get(sheetKey);
 			if (!runtime) {
-				return Result.err(new WorkbookSheetNotRegisteredError({
-					sheetKey,
-					message: `Workbook sheet "${sheetKey}" is not registered.`,
-				}));
+				return Result.err(
+					new WorkbookSheetNotRegisteredError({
+						sheetKey,
+						message: `Workbook sheet "${sheetKey}" is not registered.`,
+					}),
+				);
 			}
 			return Result.ok(runtime);
 		},

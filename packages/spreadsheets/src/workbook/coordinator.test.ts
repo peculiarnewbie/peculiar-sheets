@@ -4,14 +4,18 @@ import type { CellRange, CellValue, SheetController } from "../types";
 import { columnIdx, physicalRow } from "../core/brands";
 import { createFormulaBridge } from "../formula/bridge";
 import { setInternalTraceSink, type InternalTraceEvent } from "../internal/trace";
-import { Result, isApplied, isNoop, type OperationOutcome, type ResultLike } from "../internal/result";
+import {
+	Result,
+	isApplied,
+	isNoop,
+	type OperationOutcome,
+	type ResultLike,
+} from "../internal/result";
 import { createWorkbookCoordinator, getWorkbookCoordinatorInternals } from "./coordinator";
 
 const HyperFormula = HyperFormulaNS.HyperFormula ?? HyperFormulaNS.default;
 
-function createStubController(
-	overrides: Partial<SheetController> = {},
-): SheetController {
+function createStubController(overrides: Partial<SheetController> = {}): SheetController {
 	return {
 		getSelection: () => ({
 			ranges: [],
@@ -102,9 +106,9 @@ describe("workbook coordinator", () => {
 
 		coordinator.bindSheet({ sheetKey: "data", formulaName: "Data" });
 
-		expect(() =>
-			coordinator.bindSheet({ sheetKey: "summary", formulaName: "Data" })
-		).toThrow(/already used/i);
+		expect(() => coordinator.bindSheet({ sheetKey: "summary", formulaName: "Data" })).toThrow(
+			/already used/i,
+		);
 	});
 
 	it("inserts cross-sheet references through attached controllers", () => {
@@ -117,13 +121,19 @@ describe("workbook coordinator", () => {
 		const insertedTexts: string[] = [];
 		const highlightedRanges: Array<CellRange | null> = [];
 
-		internals.attachController(summary.sheetKey, createStubController({
-			canInsertReference: () => true,
-			insertReferenceText: (text) => insertedTexts.push(text),
-		}));
-		internals.attachController(data.sheetKey, createStubController({
-			setReferenceHighlight: (range) => highlightedRanges.push(range),
-		}));
+		internals.attachController(
+			summary.sheetKey,
+			createStubController({
+				canInsertReference: () => true,
+				insertReferenceText: (text) => insertedTexts.push(text),
+			}),
+		);
+		internals.attachController(
+			data.sheetKey,
+			createStubController({
+				setReferenceHighlight: (range) => highlightedRanges.push(range),
+			}),
+		);
 
 		const inserted = coordinator.insertReference(summary.sheetKey, data.sheetKey, {
 			start: { row: 0, col: 0 },
@@ -132,10 +142,12 @@ describe("workbook coordinator", () => {
 
 		expectAppliedResult(inserted);
 		expect(insertedTexts).toEqual(["Data!A1:A2"]);
-		expect(highlightedRanges).toEqual([{
-			start: { row: 0, col: 0 },
-			end: { row: 1, col: 0 },
-		}]);
+		expect(highlightedRanges).toEqual([
+			{
+				start: { row: 0, col: 0 },
+				end: { row: 1, col: 0 },
+			},
+		]);
 	});
 
 	it("emits workbook snapshots for insert, delete, and undo/redo", () => {
@@ -145,8 +157,15 @@ describe("workbook coordinator", () => {
 		const summary = coordinator.bindSheet({ sheetKey: "summary", formulaName: "Summary" });
 		const internals = getWorkbookCoordinatorInternals(coordinator);
 
-		let dataCells: CellValue[][] = [["Alpha", 10], ["Beta", 20], ["Gamma", 30]];
-		let summaryCells: CellValue[][] = [["Total", "=SUM(Data!B1:B3)"], ["Mid", "=Data!B2"]];
+		let dataCells: CellValue[][] = [
+			["Alpha", 10],
+			["Beta", 20],
+			["Gamma", 30],
+		];
+		let summaryCells: CellValue[][] = [
+			["Total", "=SUM(Data!B1:B3)"],
+			["Mid", "=Data!B2"],
+		];
 
 		internals.attachDataGetter(data.sheetKey, () => dataCells);
 		internals.attachDataGetter(summary.sheetKey, () => summaryCells);
@@ -189,8 +208,15 @@ describe("workbook coordinator", () => {
 		const summary = coordinator.bindSheet({ sheetKey: "summary", formulaName: "Summary" });
 		const internals = getWorkbookCoordinatorInternals(coordinator);
 
-		const dataCells: CellValue[][] = [["Alpha", 10], ["Beta", 20], ["Gamma", 30]];
-		const summaryCells: CellValue[][] = [["First", "=Data!A1"], ["Total", "=SUM(Data!B1:B3)"]];
+		const dataCells: CellValue[][] = [
+			["Alpha", 10],
+			["Beta", 20],
+			["Gamma", 30],
+		];
+		const summaryCells: CellValue[][] = [
+			["First", "=Data!A1"],
+			["Total", "=SUM(Data!B1:B3)"],
+		];
 
 		internals.attachDataGetter(data.sheetKey, () => dataCells);
 		internals.attachDataGetter(summary.sheetKey, () => summaryCells);
@@ -201,7 +227,9 @@ describe("workbook coordinator", () => {
 
 		expect(nextData[0]?.[0]).toBe("Gamma");
 		expect(nextSummary[0]?.[1]).toBe("=Data!A1");
-		expect(hf.getSheetValues(internals.getFormulaEngineConfig(summary).sheetId!)[0]?.[1]).toBe("Gamma");
+		expect(hf.getSheetValues(internals.getFormulaEngineConfig(summary).sheetId!)[0]?.[1]).toBe(
+			"Gamma",
+		);
 	});
 
 	it("returns noop Results and emits noop traces for invalid structural operations", () => {
@@ -212,11 +240,14 @@ describe("workbook coordinator", () => {
 		coordinator.bindSheet({ sheetKey: "data", formulaName: "Data" });
 
 		expectNoopResult(coordinator.insertRows("data", 0, 0), "invalid-count");
-		expect(traceEvents.some((event) =>
-			event.operation === "insertRows" &&
-			event.status === "noop" &&
-			event.context.reason === "invalid-count"
-		)).toBe(true);
+		expect(
+			traceEvents.some(
+				(event) =>
+					event.operation === "insertRows" &&
+					event.status === "noop" &&
+					event.context.reason === "invalid-count",
+			),
+		).toBe(true);
 	});
 
 	it("returns noop Results and emits noop traces when no active reference source exists", () => {
@@ -233,11 +264,14 @@ describe("workbook coordinator", () => {
 		});
 
 		expectNoopResult(inserted, "missing-controller");
-		expect(traceEvents.some((event) =>
-			event.operation === "insertReference" &&
-			event.status === "noop" &&
-			event.context.reason === "missing-controller"
-		)).toBe(true);
+		expect(
+			traceEvents.some(
+				(event) =>
+					event.operation === "insertReference" &&
+					event.status === "noop" &&
+					event.context.reason === "missing-controller",
+			),
+		).toBe(true);
 	});
 
 	it("emits an error trace when rollback capture fails before mutation", () => {
@@ -253,11 +287,14 @@ describe("workbook coordinator", () => {
 
 		const result = coordinator.insertRows("data", 0, 1);
 		expect(Result.isError(result)).toBe(true);
-		expect(traceEvents.some((event) =>
-			event.operation === "captureRollbackState" &&
-			event.status === "err" &&
-			event.context.message === "snapshot build failed"
-		)).toBe(true);
+		expect(
+			traceEvents.some(
+				(event) =>
+					event.operation === "captureRollbackState" &&
+					event.status === "err" &&
+					event.context.message === "snapshot build failed",
+			),
+		).toBe(true);
 
 		hf.getSheetSerialized = original;
 	});
@@ -284,8 +321,15 @@ describe("workbook coordinator", () => {
 			const summary = coordinator.bindSheet({ sheetKey: "summary", formulaName: "Summary" });
 			const internals = getWorkbookCoordinatorInternals(coordinator);
 
-			const dataCells: CellValue[][] = [["Alpha", 10], ["Beta", 20], ["Gamma", 30]];
-			const summaryCells: CellValue[][] = [["Total", "=SUM(Data!B1:B3)"], ["Mid", "=Data!B2"]];
+			const dataCells: CellValue[][] = [
+				["Alpha", 10],
+				["Beta", 20],
+				["Gamma", 30],
+			];
+			const summaryCells: CellValue[][] = [
+				["Total", "=SUM(Data!B1:B3)"],
+				["Mid", "=Data!B2"],
+			];
 			internals.attachDataGetter(data.sheetKey, () => dataCells);
 			internals.attachDataGetter(summary.sheetKey, () => summaryCells);
 
@@ -323,10 +367,16 @@ describe("workbook coordinator", () => {
 		}
 
 		function expectUnchangedAtomicState(fixture: AtomicFixture) {
-			expect(fixture.hf.getSheetSerialized(fixture.dataSheetId)).toEqual(fixture.baselineSerialized.data);
-			expect(fixture.hf.getSheetSerialized(fixture.summarySheetId)).toEqual(fixture.baselineSerialized.summary);
+			expect(fixture.hf.getSheetSerialized(fixture.dataSheetId)).toEqual(
+				fixture.baselineSerialized.data,
+			);
+			expect(fixture.hf.getSheetSerialized(fixture.summarySheetId)).toEqual(
+				fixture.baselineSerialized.summary,
+			);
 			expect(fixture.internals.getLastKnownCells("data")).toEqual(fixture.baselineLastKnown.data);
-			expect(fixture.internals.getLastKnownCells("summary")).toEqual(fixture.baselineLastKnown.summary);
+			expect(fixture.internals.getLastKnownCells("summary")).toEqual(
+				fixture.baselineLastKnown.summary,
+			);
 			expect(fixture.coordinator.canUndo()).toBe(false);
 			expect(fixture.coordinator.canRedo()).toBe(true);
 			expect(fixture.changes).toHaveLength(0);
@@ -339,7 +389,9 @@ describe("workbook coordinator", () => {
 			fixture.summaryCells[0]![0] = "Total!";
 			fixture.baselineSerialized = {
 				data: structuredClone(fixture.hf.getSheetSerialized(fixture.dataSheetId)) as CellValue[][],
-				summary: structuredClone(fixture.hf.getSheetSerialized(fixture.summarySheetId)) as CellValue[][],
+				summary: structuredClone(
+					fixture.hf.getSheetSerialized(fixture.summarySheetId),
+				) as CellValue[][],
 			};
 			fixture.baselineLastKnown = {
 				data: fixture.internals.getLastKnownCells("data"),
@@ -433,10 +485,9 @@ describe("workbook coordinator", () => {
 				"engine restore was incomplete",
 			);
 			expect(fixture.changes).toHaveLength(0);
-			expect(traceEvents.some((event) =>
-				event.operation === "insertRows" &&
-				event.status === "err"
-			)).toBe(true);
+			expect(
+				traceEvents.some((event) => event.operation === "insertRows" && event.status === "err"),
+			).toBe(true);
 
 			fixture.hf.addRows = originalAddRows;
 			fixture.hf.setSheetContent = originalSetSheetContent;
@@ -450,8 +501,15 @@ describe("workbook coordinator", () => {
 			const summary = coordinator.bindSheet({ sheetKey: "summary", formulaName: "Summary" });
 			const internals = getWorkbookCoordinatorInternals(coordinator);
 
-			const dataCells: CellValue[][] = [["Alpha", 10], ["Beta", 20], ["Gamma", 30]];
-			const summaryCells: CellValue[][] = [["Total", "=SUM(Data!B1:B3)"], ["Mid", "=Data!B2"]];
+			const dataCells: CellValue[][] = [
+				["Alpha", 10],
+				["Beta", 20],
+				["Gamma", 30],
+			];
+			const summaryCells: CellValue[][] = [
+				["Total", "=SUM(Data!B1:B3)"],
+				["Mid", "=Data!B2"],
+			];
 			internals.attachDataGetter(data.sheetKey, () => dataCells);
 			internals.attachDataGetter(summary.sheetKey, () => summaryCells);
 
@@ -543,7 +601,11 @@ describe("workbook coordinator", () => {
 			const unrelated = coordinator.bindSheet({ sheetKey: "unrelated", formulaName: "Unrelated" });
 			const internals = getWorkbookCoordinatorInternals(coordinator);
 
-			const dataCells: CellValue[][] = [["Alpha", 10], ["Beta", 20], ["Gamma", 30]];
+			const dataCells: CellValue[][] = [
+				["Alpha", 10],
+				["Beta", 20],
+				["Gamma", 30],
+			];
 			const summaryCells: CellValue[][] = [["Total", "=SUM(Data!B1:B3)"]];
 			const unrelatedCells: CellValue[][] = [["Note", "unchanged"]];
 			internals.attachDataGetter(data.sheetKey, () => dataCells);
@@ -595,8 +657,9 @@ describe("workbook coordinator", () => {
 				"summary",
 				"unrelated",
 			]);
-			expect(undoChange.snapshots.find((snapshot) => snapshot.sheetKey === "summary")?.cells[0]?.[1])
-				.toBe("=SUM(Data!B1:B3)");
+			expect(
+				undoChange.snapshots.find((snapshot) => snapshot.sheetKey === "summary")?.cells[0]?.[1],
+			).toBe("=SUM(Data!B1:B3)");
 
 			hf.setSheetContent = originalSet;
 			hf.getSheetSerialized = originalGet;
@@ -609,22 +672,33 @@ describe("workbook coordinator", () => {
 			const summary = coordinator.bindSheet({ sheetKey: "summary", formulaName: "Summary" });
 			const internals = getWorkbookCoordinatorInternals(coordinator);
 
-			let dataCells: CellValue[][] = [["Alpha", 10], ["Beta", 20], ["Gamma", 30]];
-			let summaryCells: CellValue[][] = [["Total", "=SUM(Data!B1:B3)"], ["Mid", "=Data!B2"]];
+			let dataCells: CellValue[][] = [
+				["Alpha", 10],
+				["Beta", 20],
+				["Gamma", 30],
+			];
+			let summaryCells: CellValue[][] = [
+				["Total", "=SUM(Data!B1:B3)"],
+				["Mid", "=Data!B2"],
+			];
 			internals.attachDataGetter(data.sheetKey, () => dataCells);
 			internals.attachDataGetter(summary.sheetKey, () => summaryCells);
 
 			const insertChange = expectAppliedResult(coordinator.insertRows(data.sheetKey, 1, 1));
 			dataCells = insertChange.snapshots.find((snapshot) => snapshot.sheetKey === "data")!.cells;
-			summaryCells = insertChange.snapshots.find((snapshot) => snapshot.sheetKey === "summary")!.cells;
+			summaryCells = insertChange.snapshots.find(
+				(snapshot) => snapshot.sheetKey === "summary",
+			)!.cells;
 
 			for (let cycle = 0; cycle < 3; cycle += 1) {
 				const undoChange = expectAppliedResult(coordinator.undo());
-				expect(undoChange.snapshots.find((snapshot) => snapshot.sheetKey === "summary")?.cells[0]?.[1])
-					.toBe("=SUM(Data!B1:B3)");
+				expect(
+					undoChange.snapshots.find((snapshot) => snapshot.sheetKey === "summary")?.cells[0]?.[1],
+				).toBe("=SUM(Data!B1:B3)");
 				const redoChange = expectAppliedResult(coordinator.redo());
-				expect(redoChange.snapshots.find((snapshot) => snapshot.sheetKey === "summary")?.cells[0]?.[1])
-					.toBe("=SUM(Data!B1:B4)");
+				expect(
+					redoChange.snapshots.find((snapshot) => snapshot.sheetKey === "summary")?.cells[0]?.[1],
+				).toBe("=SUM(Data!B1:B4)");
 			}
 		});
 	});

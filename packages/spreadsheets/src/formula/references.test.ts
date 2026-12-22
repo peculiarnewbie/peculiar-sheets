@@ -28,10 +28,12 @@ describe("formula references", () => {
 	it("serializes addresses and ranges as A1 references", () => {
 		expect(addressToA1({ row: 0, col: 0 })).toBe("A1");
 		expect(addressToA1({ row: 9, col: 27 })).toBe("AB10");
-		expect(rangeToA1({
-			start: { row: 1, col: 1 },
-			end: { row: 3, col: 3 },
-		})).toBe("B2:D4");
+		expect(
+			rangeToA1({
+				start: { row: 1, col: 1 },
+				end: { row: 3, col: 3 },
+			}),
+		).toBe("B2:D4");
 	});
 
 	it("detects formula text", () => {

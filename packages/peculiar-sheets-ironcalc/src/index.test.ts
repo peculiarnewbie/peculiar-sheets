@@ -38,7 +38,9 @@ describe("IronCalc FormulaEngine conformance", () => {
 	test("coalesces batch notifications and recalculates dependencies", () => {
 		const sheet = engine.findSheetId("Sheet1")!;
 		let revisions = 0;
-		const unsubscribe = engine.subscribe(() => { revisions += 1; });
+		const unsubscribe = engine.subscribe(() => {
+			revisions += 1;
+		});
 
 		engine.transaction(() => {
 			engine.setCell({ sheet, row: 0, col: 0 }, 10);
@@ -57,10 +59,15 @@ describe("IronCalc FormulaEngine conformance", () => {
 		engine.replaceSheet(summary.id, [["=Sheet1!A1*3"]]);
 
 		expect(engine.getCellValue({ sheet: summary.id, row: 0, col: 0 })).toBe(21);
-		expect(engine.formatRange({
-			start: { sheet: summary.id, row: 0, col: 0 },
-			end: { sheet: summary.id, row: 1, col: 1 },
-		}, data)).toBe("'Sales Summary'!A1:B2");
+		expect(
+			engine.formatRange(
+				{
+					start: { sheet: summary.id, row: 0, col: 0 },
+					end: { sheet: summary.id, row: 1, col: 1 },
+				},
+				data,
+			),
+		).toBe("'Sales Summary'!A1:B2");
 	});
 
 	test("inserts, deletes, and reorders rows while preserving formulas", () => {

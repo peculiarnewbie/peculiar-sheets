@@ -75,12 +75,8 @@ describe("clipboard", () => {
 		];
 
 		it("should build mutations for paste", () => {
-			const parsed: CellValue[][] = [
-				[10, 20],
-			];
-			const currentCells: CellValue[][] = [
-				[1, 2, 3],
-			];
+			const parsed: CellValue[][] = [[10, 20]];
+			const currentCells: CellValue[][] = [[1, 2, 3]];
 			const mutations = buildPasteMutations(parsed, { row: 0, col: 0 }, currentCells, columns);
 			expect(mutations).toHaveLength(2);
 			expect(mutations[0]!.oldValue).toBe(1);
@@ -90,12 +86,8 @@ describe("clipboard", () => {
 		});
 
 		it("should skip non-editable columns", () => {
-			const parsed: CellValue[][] = [
-				[10, 20, 30],
-			];
-			const currentCells: CellValue[][] = [
-				[1, 2, 3],
-			];
+			const parsed: CellValue[][] = [[10, 20, 30]];
+			const currentCells: CellValue[][] = [[1, 2, 3]];
 			const mutations = buildPasteMutations(parsed, { row: 0, col: 0 }, currentCells, columns);
 			expect(mutations).toHaveLength(2); // Column C is not editable
 		});

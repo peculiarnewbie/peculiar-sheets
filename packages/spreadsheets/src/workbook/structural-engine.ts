@@ -1,5 +1,9 @@
 import type { CellValue } from "../types";
-import type { WorkbookStructuralChange, WorkbookStructuralOrigin, WorkbookStructuralResult } from "./types";
+import type {
+	WorkbookStructuralChange,
+	WorkbookStructuralOrigin,
+	WorkbookStructuralResult,
+} from "./types";
 import type { WorkbookSheetRuntime } from "./registry";
 import type { FormulaEngine } from "./formula-engine";
 import type { WorkbookHistoryEntry } from "./history";
@@ -11,12 +15,7 @@ import {
 	WorkbookStructuralRollbackError,
 	type WorkbookCoordinatorError,
 } from "../internal/errors";
-import {
-	Result,
-	applied,
-	getErrorMessage,
-	type ResultLike,
-} from "../internal/result";
+import { Result, applied, getErrorMessage, type ResultLike } from "../internal/result";
 import { errorTraceContext, withTraceContext } from "../internal/trace";
 import { toNumber } from "../core/brands";
 
@@ -41,8 +40,12 @@ type RollbackState = {
 
 export interface StructuralEngine {
 	subscribe(listener: (change: WorkbookStructuralChange) => void): () => void;
-	trySyncRegisteredSheetsToEngine(registry: RegistryAccess): ResultLike<void, WorkbookCoordinatorError>;
-	tryBuildSnapshots(registry: RegistryAccess): ResultLike<WorkbookStructuralChange["snapshots"], WorkbookCoordinatorError>;
+	trySyncRegisteredSheetsToEngine(
+		registry: RegistryAccess,
+	): ResultLike<void, WorkbookCoordinatorError>;
+	tryBuildSnapshots(
+		registry: RegistryAccess,
+	): ResultLike<WorkbookStructuralChange["snapshots"], WorkbookCoordinatorError>;
 	tryRestoreSnapshots(
 		origin: WorkbookStructuralOrigin,
 		snapshots: WorkbookStructuralChange["snapshots"],
@@ -106,7 +109,12 @@ function normalizeEngineValue(value: CellValue): CellValue {
 
 function normalizeSnapshotValue(value: unknown): CellValue {
 	if (value === undefined) return null;
-	if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+	if (
+		value === null ||
+		typeof value === "string" ||
+		typeof value === "number" ||
+		typeof value === "boolean"
+	) {
 		return value;
 	}
 	return String(value);
@@ -140,12 +148,12 @@ function originTraceContext(origin: WorkbookStructuralOrigin): Record<string, un
 
 // ── Factory ─────────────────────────────────────────────────────────────────
 
-export function createStructuralEngine(
-	engine: FormulaEngine,
-): StructuralEngine {
+export function createStructuralEngine(engine: FormulaEngine): StructuralEngine {
 	const listeners = new Set<(change: WorkbookStructuralChange) => void>();
 
-	function tryCaptureRollbackState(registry: RegistryAccess): ResultLike<RollbackState, WorkbookCoordinatorError> {
+	function tryCaptureRollbackState(
+		registry: RegistryAccess,
+	): ResultLike<RollbackState, WorkbookCoordinatorError> {
 		const trace = withTraceContext({
 			module: "workbook-coordinator",
 			operation: "captureRollbackState",
@@ -162,12 +170,13 @@ export function createStructuralEngine(
 			} else {
 				const serializedResult = Result.try({
 					try: () => engine.serializeSheet(toNumber(runtime.sheetId)),
-					catch: (cause) => new WorkbookSnapshotBuildError({
-						sheetKey: runtime.sheetKey,
-						sheetId: runtime.sheetId,
-						message: getErrorMessage(cause),
-						cause,
-					}),
+					catch: (cause) =>
+						new WorkbookSnapshotBuildError({
+							sheetKey: runtime.sheetKey,
+							sheetId: runtime.sheetId,
+							message: getErrorMessage(cause),
+							cause,
+						}),
 				});
 				if (Result.isError(serializedResult)) {
 					trace.err({
@@ -258,12 +267,13 @@ export function createStructuralEngine(
 				try: () => {
 					engine.replaceSheet(toNumber(runtime.sheetId), normalizeSheetContent(sheet.engineCells));
 				},
-				catch: (cause) => new WorkbookSnapshotRestoreError({
-					sheetKey: sheet.sheetKey,
-					sheetId: runtime.sheetId,
-					message: getErrorMessage(cause),
-					cause,
-				}),
+				catch: (cause) =>
+					new WorkbookSnapshotRestoreError({
+						sheetKey: sheet.sheetKey,
+						sheetId: runtime.sheetId,
+						message: getErrorMessage(cause),
+						cause,
+					}),
 			});
 			if (Result.isError(setResult)) {
 				trace.err(errorTraceContext(setResult.error));
@@ -277,7 +287,9 @@ export function createStructuralEngine(
 		return Result.ok();
 	}
 
-	function trySyncRegisteredSheetsToEngine(registry: RegistryAccess): ResultLike<void, WorkbookCoordinatorError> {
+	function trySyncRegisteredSheetsToEngine(
+		registry: RegistryAccess,
+	): ResultLike<void, WorkbookCoordinatorError> {
 		const trace = withTraceContext({
 			module: "workbook-coordinator",
 			operation: "syncRegisteredSheetsToEngine",
@@ -289,24 +301,22 @@ export function createStructuralEngine(
 			const cells = runtime.getCells ? runtime.getCells() : runtime.lastKnownCells;
 			const normalized = normalizeSheetContent(cells);
 			// Skip engine writes only when host content matches a previously confirmed engine state.
-			if (
-				runtime.engineContentConfirmed &&
-				cellsEqual(normalized, runtime.lastKnownCells)
-			) {
+			if (runtime.engineContentConfirmed && cellsEqual(normalized, runtime.lastKnownCells)) {
 				continue;
 			}
 			const setResult = Result.try({
 				try: () => {
 					engine.replaceSheet(toNumber(runtime.sheetId), normalized);
 				},
-				catch: (cause) => new WorkbookStructuralOperationError({
-					operation: "syncRegisteredSheetsToEngine",
-					sheetKey: runtime.sheetKey,
-					formulaName: runtime.formulaName,
-					sheetId: runtime.sheetId,
-					message: getErrorMessage(cause),
-					cause,
-				}),
+				catch: (cause) =>
+					new WorkbookStructuralOperationError({
+						operation: "syncRegisteredSheetsToEngine",
+						sheetKey: runtime.sheetKey,
+						formulaName: runtime.formulaName,
+						sheetId: runtime.sheetId,
+						message: getErrorMessage(cause),
+						cause,
+					}),
 			});
 			if (Result.isError(setResult)) {
 				trace.err({
@@ -324,7 +334,9 @@ export function createStructuralEngine(
 		return Result.ok();
 	}
 
-	function tryBuildSnapshots(registry: RegistryAccess): ResultLike<WorkbookStructuralChange["snapshots"], WorkbookCoordinatorError> {
+	function tryBuildSnapshots(
+		registry: RegistryAccess,
+	): ResultLike<WorkbookStructuralChange["snapshots"], WorkbookCoordinatorError> {
 		const trace = withTraceContext({
 			module: "workbook-coordinator",
 			operation: "buildSnapshots",
@@ -336,12 +348,13 @@ export function createStructuralEngine(
 		for (const runtime of registry.iterSheetRuntimes()) {
 			const serializedResult = Result.try({
 				try: () => engine.serializeSheet(toNumber(runtime.sheetId)),
-				catch: (cause) => new WorkbookSnapshotBuildError({
-					sheetKey: runtime.sheetKey,
-					sheetId: runtime.sheetId,
-					message: getErrorMessage(cause),
-					cause,
-				}),
+				catch: (cause) =>
+					new WorkbookSnapshotBuildError({
+						sheetKey: runtime.sheetKey,
+						sheetId: runtime.sheetId,
+						message: getErrorMessage(cause),
+						cause,
+					}),
 			});
 			if (Result.isError(serializedResult)) {
 				trace.err({
@@ -370,12 +383,13 @@ export function createStructuralEngine(
 		for (const listener of listeners) {
 			const listenerResult = Result.try({
 				try: () => listener(change),
-				catch: (cause) => new WorkbookStructuralOperationError({
-					operation: "emitChange",
-					...originTraceContext(origin),
-					message: getErrorMessage(cause),
-					cause,
-				}),
+				catch: (cause) =>
+					new WorkbookStructuralOperationError({
+						operation: "emitChange",
+						...originTraceContext(origin),
+						message: getErrorMessage(cause),
+						cause,
+					}),
 			});
 			if (Result.isError(listenerResult)) {
 				withTraceContext({
@@ -392,7 +406,9 @@ export function createStructuralEngine(
 	return {
 		subscribe(listener) {
 			listeners.add(listener);
-			return () => { listeners.delete(listener); };
+			return () => {
+				listeners.delete(listener);
+			};
 		},
 
 		trySyncRegisteredSheetsToEngine,
@@ -426,12 +442,13 @@ export function createStructuralEngine(
 					try: () => {
 						engine.replaceSheet(toNumber(runtime.sheetId), normalizeSheetContent(snapshot.cells));
 					},
-					catch: (cause) => new WorkbookSnapshotRestoreError({
-						sheetKey: snapshot.sheetKey,
-						sheetId: runtime.sheetId,
-						message: getErrorMessage(cause),
-						cause,
-					}),
+					catch: (cause) =>
+						new WorkbookSnapshotRestoreError({
+							sheetKey: snapshot.sheetKey,
+							sheetId: runtime.sheetId,
+							message: getErrorMessage(cause),
+							cause,
+						}),
 				});
 				if (Result.isError(setResult)) {
 					return failWithRollback(origin, setResult.error, rollback, registry, trace);
@@ -469,13 +486,16 @@ export function createStructuralEngine(
 				// Post-sync caches match engine; avoid a second full-workbook serialize for `before`.
 				const before = tryBuildSnapshotsFromCaches(registry);
 				yield* Result.try({
-					try: () => { apply(); },
-					catch: (cause) => new WorkbookStructuralOperationError({
-						operation: origin.type,
-						...originTraceContext(origin),
-						message: getErrorMessage(cause),
-						cause,
-					}),
+					try: () => {
+						apply();
+					},
+					catch: (cause) =>
+						new WorkbookStructuralOperationError({
+							operation: origin.type,
+							...originTraceContext(origin),
+							message: getErrorMessage(cause),
+							cause,
+						}),
 				});
 				// Structural HF ops can rewrite formulas on dependent sheets — serialize once for public `after`.
 				const after = yield* tryBuildSnapshots(registry);

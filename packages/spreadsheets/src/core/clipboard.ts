@@ -4,10 +4,7 @@ import { normalizeRange } from "./selection";
 
 // ── TSV Serialization ────────────────────────────────────────────────────────
 
-export function serializeToTSV(
-	cells: CellValue[][],
-	range: CellRange,
-): string {
+export function serializeToTSV(cells: CellValue[][], range: CellRange): string {
 	const nr = normalizeRange(range);
 	const lines: string[] = [];
 
@@ -27,9 +24,7 @@ export function parseTSV(text: string): CellValue[][] {
 	if (!text.trim()) return [];
 
 	// Windows clipboards deliver CRLF line endings.
-	return text.split(/\r?\n/).map((line) =>
-		line.split("\t").map((cell) => parseCellValue(cell)),
-	);
+	return text.split(/\r?\n/).map((line) => line.split("\t").map((cell) => parseCellValue(cell)));
 }
 
 // ── Paste Logic ──────────────────────────────────────────────────────────────
