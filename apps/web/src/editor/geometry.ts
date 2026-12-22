@@ -97,6 +97,22 @@ export function contains(area: Area, cell: CellRef): boolean {
 	);
 }
 
+/** Tells which cells of an area lie under a merged one, where nothing can be written. */
+export function coveredCells(area: Area, merges: readonly Area[]): (cell: CellRef) => boolean {
+	const covered = new Set<string>();
+	const key = ({ row, col }: CellRef) => `${row},${col}`;
+	for (const merge of merges) {
+		const bottom = Math.min(merge.row + merge.rows, area.row + area.rows);
+		const right = Math.min(merge.col + merge.cols, area.col + area.cols);
+		for (let row = Math.max(merge.row, area.row); row < bottom; row++) {
+			for (let col = Math.max(merge.col, area.col); col < right; col++) {
+				if (row !== merge.row || col !== merge.col) covered.add(key({ row, col }));
+			}
+		}
+	}
+	return (cell) => covered.size > 0 && covered.has(key(cell));
+}
+
 export function areaRect(area: Area, rows: AxisLayout, cols: AxisLayout): Rect {
 	const left = cols.start(area.col);
 	const top = rows.start(area.row);

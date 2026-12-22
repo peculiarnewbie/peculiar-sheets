@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { type CellInput, Workbook } from "@peculiarnewbie/sheet-core";
 import { initTestEngine } from "../../../../packages/sheet-core/src/testing";
-import { copyCells, pasteCells } from "./clipboard";
+import { copiedBlock, copyCells, pasteCells, textBlock } from "./clipboard";
 import { columnTexts, dataRegion, hasHeader, visibleParts } from "./filter";
 import { findCells, replaceCells } from "./find";
 
@@ -83,7 +83,7 @@ describe("a filter", () => {
 		]);
 		const copied = copyCells(table, S, area(1, 1, 5, 2), false, hidden);
 		expect(copied?.text).toBe("Fruit\tKg\nKiwi\t2\n\t4");
-		const pasted = pasteCells("9\n8\n7", undefined, table, S, area(2, 2, 1, 1), hidden);
+		const pasted = pasteCells(textBlock("9\n8\n7"), table, S, area(2, 2, 1, 1), hidden);
 		table.apply(pasted?.ops ?? []);
 		const column = [1, 2, 3, 4, 5, 6, 7].map((row) => table.content(S, row, 2));
 		expect(column).toEqual(["Kg", "1", "9", "3", "8", "7", ""]);
@@ -93,7 +93,8 @@ describe("a filter", () => {
 		table.apply([{ t: "input", sheet: S, cells: [[3, 3, "=B3*2"]] }]);
 		const hidden = table.hiddenRows(S);
 		const copied = copyCells(table, S, area(3, 3, 1, 1), false, hidden);
-		const pasted = pasteCells(copied?.text ?? "", copied, table, S, area(4, 3, 2, 1), hidden);
+		if (!copied) throw new Error("Nothing was copied");
+		const pasted = pasteCells(copiedBlock(copied, false), table, S, area(4, 3, 2, 1), hidden);
 		table.apply(pasted?.ops ?? []);
 		expect(table.content(S, 4, 3)).toBe("");
 		expect(table.content(S, 5, 3)).toBe("=B5*2");

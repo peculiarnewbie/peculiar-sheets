@@ -8,12 +8,14 @@ import {
 	type Chart,
 	cellName,
 	columnName,
+	copyLine,
 	createId,
 	fillLine,
 	filteredArea,
 	type Message,
 	namesBefore,
 	type Op,
+	offsetFormula,
 	overlaps,
 	rebase,
 	type SheetId,
@@ -26,13 +28,18 @@ import {
 import { type Accessor, createEffect, createMemo, createSignal } from "solid-js";
 import { createState } from "../state";
 import {
+	type CellBlock,
 	type CopiedCells,
+	copiedBlock,
 	copyCells,
+	MAX_COPY_CELLS,
 	paintRows,
 	pasteCells,
-	readCells,
+	textBlock,
 	usedPart,
 } from "./clipboard";
+import { writeHtml } from "./copiedHtml";
+import { fillEnd, spread } from "./fill";
 import { columnTexts, hasHeader, tableAt, visibleParts } from "./filter";
 import type { Match } from "./find";
 import { expectsReference, functionPrefix, suggestFunctions } from "./functions";
@@ -41,12 +48,15 @@ import {
 	areaBetween,
 	areaName,
 	contains,
+	coveredCells,
 	includeMerges,
 	type Rect,
 	type Selection,
 } from "./geometry";
+import { readHtml } from "./pastedHtml";
 import { type ColoredReference, colorReferences, referenceAt } from "./references";
 import type { Session } from "./session";
+import { isFrom, type PastedData, readCopied, writeCopied } from "./transfer";
 
 const MIN_ROWS = 1_000;
 const MIN_COLS = 26;
@@ -464,6 +474,34 @@ export function createController(session: Session) {
 		if (current.sheet !== sheetNow()) setSheet(current.sheet);
 	}
 
+	/**
+	 * Ctrl+Enter: type the same into every selected cell. False if there is only one. If they
+	 * are too many, what was typed stays there to be used otherwise.
+	 */
+	function commitToAll(): boolean {
+		const current = editing();
+		if (!current || current.sheet !== sheetNow()) return false;
+		const cells = selectedCells();
+		if (!cells) return true;
+		if (cells.length < 2) return false;
+		setEditing(undefined);
+		const { row, col } = current.cell;
+		const text = closeBrackets(current.text);
+		const typed = cells.map((cell): CellInput => {
+			return [cell.row, cell.col, offsetFormula(text, cell.row - row, cell.col - col)];
+		});
+		session.edit([{ t: "input", sheet: current.sheet, cells: typed }]);
+		return true;
+	}
+
+	/** F4: fix the reference at the caret, or let it move again. */
+	function cycleReference(from: number, to: number): void {
+		const current = editing();
+		if (!current) return;
+		const next = session.book().cycleReference(current.text, from, to);
+		setText(next.text, next.to);
+	}
+
 	// Someone else's inserted or removed rows must not leave us typing into, or
 	// having selected, a different cell than before.
 	session.onRemoteEdit((ops) => {
@@ -497,6 +535,26 @@ export function createController(session: Session) {
 
 	// ── Changing cells ─────────────────────────────────────────────────────
 
+	/** Whether that many cells are too many to change at once, which is then said. */
+	function isTooMuch(area: Area): boolean {
+		if (area.rows * area.cols <= MAX_COPY_CELLS) return false;
+		session.setNotice("That is too much to change at once. Select fewer cells.");
+		return true;
+	}
+
+	/** The selected cells that can be written to. Undefined if they are too many. */
+	function selectedCells(): CellRef[] | undefined {
+		const target = areaNow();
+		if (isTooMuch(target)) return undefined;
+		const isCovered = coveredCells(target, session.book().merges(sheetNow()));
+		return visibleNow().flatMap((part) =>
+			Array.from({ length: part.rows * part.cols }, (_, index) => ({
+				row: part.row + Math.floor(index / part.cols),
+				col: part.col + (index % part.cols),
+			})).filter((cell) => !isCovered(cell)),
+		);
+	}
+
 	function clear(): void {
 		const id = sheetNow();
 		const cells = visibleNow().flatMap((part): CellInput[] => {
@@ -523,75 +581,120 @@ export function createController(session: Session) {
 		session.edit(visibleNow().map((part) => ({ t: "border", sheet: id, area: part, kind, color })));
 	}
 
-	function copy(cut: boolean): string | undefined {
+	function clearFormatting(): void {
+		const target = areaNow();
+		if (isTooMuch(target)) return;
+		const id = sheetNow();
+		const shown = visibleNow().flatMap((part) =>
+			Array.from({ length: part.rows }, (_, index) => part.row + index),
+		);
+		const line = Array.from({ length: target.cols }, () => 0);
+		const palette = [session.book().plainStyle(id)];
+		const { row, col } = target;
+		const grid = shown.map(() => line);
+		session.edit(paintRows({ t: "paint", sheet: id, row, col, palette, grid }, shown));
+	}
+
+	/** Copy the selection, and return what goes on the clipboard. */
+	function copy(cut: boolean): PastedData | undefined {
 		// With a chart selected, copying the cells behind it would only confuse.
 		if (chartNow() || (cut && session.role() === "viewer")) return undefined;
 		const cells = copyCells(session.book(), sheetNow(), areaNow(), cut, hiddenNow());
 		if (!cells) session.setNotice("That selection is too large to copy.");
 		setCopied(cells);
-		return cells?.text;
+		if (!cells) return undefined;
+		const html = writeHtml(cells, session.book()) ?? "";
+		return { text: cells.text, html, data: writeCopied(cells) };
 	}
 
-	function paste(text: string, valuesOnly: boolean): void {
-		const id = sheetNow();
-		const book = session.book();
-		const result = pasteCells(text, copied(), book, id, areaNow(), hiddenNow(), valuesOnly);
-		if (!result) return;
+	/** The most that can be made of what another tab or app put on the clipboard. */
+	function readPasted({ text, html, data }: PastedData, valuesOnly: boolean): CellBlock {
+		if (data) {
+			const read = readCopied(data, valuesOnly);
+			if (read.isOk()) return read.value;
+			console.warn("Pasting without the copied cells' own data:", read.error.message);
+		}
+		const table =
+			html && !valuesOnly ? readHtml(html, session.book().plainStyle(sheetNow())) : undefined;
+		return table ?? textBlock(text);
+	}
+
+	function paste(pasted: PastedData, valuesOnly: boolean): void {
+		const known = copied();
+		const own = known && isFrom(known, pasted) ? known : undefined;
+		const block = own ? copiedBlock(own, valuesOnly) : readPasted(pasted, valuesOnly);
+		// An image, for example, comes without any text.
+		if (block.contents.length === 0) return;
+		const cut = own?.cut ? own : undefined;
+		const result = pasteCells(block, session.book(), sheetNow(), areaNow(), hiddenNow(), cut);
+		if (!result) {
+			session.setNotice("That is too much to paste at once.");
+			return;
+		}
 		if (!session.edit(result.ops)) return;
-		if (copied()?.cut) setCopied(undefined);
-		const { row, col, rows: height, cols: width } = result.area;
-		select({ row, col }, { row: row + height - 1, col: col + width - 1 }, { reveal: false });
+		if (cut) setCopied(undefined);
+		selectArea(result.area);
+	}
+
+	/** Select cells just written, which may lie beyond the rows and columns shown so far. */
+	function selectArea({ row, col, rows: height, cols: width }: Area): void {
+		tabColumn = undefined;
+		setChosenChart(undefined);
+		const last = { row: row + height - 1, col: col + width - 1 };
+		setSelection({ anchor: { row, col }, focus: last });
+		session.setCursor(sheetNow(), areaNow());
 	}
 
 	/** Continue the selected cells into `target`, which extends them along one axis. */
 	function fill(target: Area): void {
-		const id = sheetNow();
-		const source = areaNow();
-		const vertical = target.cols === source.cols && target.col === source.col;
-		const axis: Axis = vertical ? "row" : "col";
-		const sourceLength = vertical ? source.rows : source.cols;
-		const count = (vertical ? target.rows : target.cols) - sourceLength;
-		if (count <= 0) return;
-		const backwards = vertical ? target.row < source.row : target.col < source.col;
-		const book = session.book();
-		const read = readCells(book, id, source);
-		const cells: CellInput[] = [];
-		const width = vertical ? source.cols : source.rows;
-		for (let line = 0; line < width; line++) {
-			const at = (offset: number): CellRef =>
-				vertical
-					? { row: source.row + offset, col: source.col + line }
-					: { row: source.row + line, col: source.col + offset };
-			const contents = Array.from({ length: sourceLength }, (_, offset) => {
-				const { row, col } = at(offset);
-				return read.contents(row, col);
-			});
-			fillLine(contents, count, backwards ? -1 : 1, axis).forEach((text, offset) => {
-				const { row, col } = at(backwards ? -1 - offset : sourceLength + offset);
-				cells.push([row, col, text]);
-			});
-		}
-		const paint = book.capturePaint(id, source);
-		const wrap = (value: number, length: number) => ((value % length) + length) % length;
-		const grid = Array.from({ length: target.rows }, (_, r) =>
-			Array.from({ length: target.cols }, (_, c) => {
-				const row = paint.grid[wrap(target.row + r - source.row, source.rows)];
-				return row?.[wrap(target.col + c - source.col, source.cols)] ?? 0;
-			}),
-		);
+		if (isTooMuch(target)) return;
+		const ops = spread(session.book(), sheetNow(), areaNow(), target, hiddenNow(), fillLine);
+		if (ops.length > 0 && session.edit(ops)) selectArea(target);
+	}
+	/** Double click on the fill handle: fill down as far as the table goes. */
+	function fillTable(): void {
+		const target = fillEnd(session.book(), sheetNow(), areaNow(), hiddenNow());
+		if (target) fill(target);
+	}
+
+	/** Ctrl+D and Ctrl+R: the first selected row or column again in the others. */
+	function repeatFirst(axis: Axis): void {
+		const target = areaNow();
+		if (isTooMuch(target)) return;
 		const hidden = hiddenNow();
-		const shown = visibleParts(target, hidden).flatMap((part) =>
-			Array.from({ length: part.rows }, (_, index) => part.row + index),
-		);
-		const looks = shown.map((row) => grid[row - target.row] ?? []);
-		const done = session.edit([
-			...paintRows({ ...paint, row: target.row, col: target.col, grid: looks }, shown),
-			{ t: "input", sheet: id, cells: cells.filter(([row]) => !hidden.has(row)) },
-		]);
-		if (done) {
-			const { row, col, rows: height, cols: across } = target;
-			select({ row, col }, { row: row + height - 1, col: col + across - 1 }, { reveal: false });
+		const size = axis === "row" ? "rows" : "cols";
+		// With nothing to repeat it in, the line before is meant.
+		let first = target[size] === 1 ? target[axis] - 1 : target[axis];
+		if (axis === "row") while (target.rows === 1 && hidden.has(first)) first -= 1;
+		if (first < 1) return;
+		const source = { ...target, [axis]: first, [size]: 1 };
+		const whole = { ...target, [axis]: first, [size]: target[axis] + target[size] - first };
+		const ops = spread(session.book(), sheetNow(), source, whole, hidden, copyLine);
+		if (ops.length > 0) session.edit(ops);
+	}
+
+	/** Ctrl+Enter: the active cell again in all selected ones. */
+	function repeatActive(): void {
+		if ((selectedCells() ?? []).length < 2) return;
+		const book = session.book();
+		const id = sheetNow();
+		const cell = { ...selection().anchor, rows: 1, cols: 1 };
+		const cells = copyCells(book, id, cell, false, new Set());
+		const result = cells && pasteCells(copiedBlock(cells, false), book, id, areaNow(), hiddenNow());
+		if (result) session.edit(result.ops);
+	}
+
+	/** Write into the active cell, or at the caret if one is being edited. */
+	function insertText(text: string, from?: number, to?: number): void {
+		const current = editing();
+		if (current) {
+			const start = from ?? current.caret;
+			const after = current.text.slice(to ?? start);
+			setText(current.text.slice(0, start) + text + after, start + text.length);
+			return;
 		}
+		const { row, col } = selection().anchor;
+		session.edit([{ t: "input", sheet: sheetNow(), cells: [[row, col, text]] }]);
 	}
 
 	// ── Rows, columns and sheets ───────────────────────────────────────────
@@ -987,6 +1090,8 @@ export function createController(session: Session) {
 		suggestions,
 		acceptSuggestion,
 		commit,
+		commitToAll,
+		cycleReference,
 		cancel,
 		isPointing,
 		pointAt,
@@ -998,7 +1103,12 @@ export function createController(session: Session) {
 		clearCopied: () => setCopied(undefined),
 		copy,
 		paste,
+		clearFormatting,
 		fill,
+		fillTable,
+		repeatFirst,
+		repeatActive,
+		insertText,
 		insert,
 		remove,
 		resize,

@@ -28,7 +28,10 @@ export function gridMenu(c: Controller, part: "cells" | "row" | "col" | "corner"
 			{ label: `Delete ${count(cols, "column")}`, run: () => c.remove("col") },
 		);
 	}
-	items.push({ label: "Clear contents", separated: true, run: () => c.clear() });
+	items.push(
+		{ label: "Clear contents", separated: true, run: () => c.clear() },
+		{ label: "Clear formatting", run: () => c.clearFormatting() },
+	);
 	if (part === "cells") items.push({ label: "Comment", run: c.startComment });
 	if (part !== "row" && !wholeRows) {
 		items.push(

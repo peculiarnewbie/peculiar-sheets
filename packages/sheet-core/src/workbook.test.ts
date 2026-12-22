@@ -23,6 +23,35 @@ describe("workbook", () => {
 		expect(book.cell(S, 4, 1).kind).toBe("error");
 	});
 
+	it("switches references between moving and fixed", () => {
+		const book = Workbook.create("t");
+		const press = (text: string, from: number, to = from) => {
+			const steps = [{ text, from, to }];
+			for (let i = 0; i < 4; i++) {
+				const last = steps.at(-1) ?? { text, from, to };
+				steps.push(book.cycleReference(last.text, last.from, last.to));
+			}
+			return steps.slice(1).map((step) => step.text);
+		};
+		expect(press("=A1+B2", 3)).toEqual(["=$A$1+B2", "=A$1+B2", "=$A1+B2", "=A1+B2"]);
+		expect(press("=A1+B2", 0, 6)[0]).toBe("=$A$1+$B$2");
+		// The caret stays with its reference, also behind a character of two halves.
+		const step = book.cycleReference('="🎉"&A1', 8, 8);
+		expect(step).toEqual({ text: '="🎉"&$A$1', from: 10, to: 10 });
+		expect(book.cycleReference("A1 is text", 1, 1).text).toBe("A1 is text");
+	});
+
+	it("knows how cells look that nobody formatted", () => {
+		const book = Workbook.create("t");
+		const plain = book.plainStyle(S);
+		book.apply([
+			{ t: "style", sheet: S, area: area(1, 1), path: "font.b", value: "true" },
+			{ t: "style", sheet: S, area: area(1, 1), path: "num_fmt", value: "0.00" },
+			{ t: "paint", sheet: S, row: 1, col: 1, palette: [plain], grid: [[0]] },
+		]);
+		expect(book.style(S, 1, 1)).toEqual(book.style(S, 5, 5));
+	});
+
 	it("reads exact values without leaving a trace", () => {
 		const book = Workbook.create("t");
 		const typed = ["=1/3", "12/22/2026", "=A2+0.5", "50%", "$1,234.567", "'0012", "=TRUE", "=1/0"];

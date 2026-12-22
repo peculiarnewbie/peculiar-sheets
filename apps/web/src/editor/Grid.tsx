@@ -302,7 +302,9 @@ export function Grid(props: {
 		if (event.target instanceof HTMLTextAreaElement || c.editing()) return;
 		if (hit(event.clientX, event.clientY).part !== "cells") return;
 		c.focusGrid();
-		c.startEditing();
+		const under = document.elementFromPoint(event.clientX, event.clientY);
+		if (under?.classList.contains("fill-handle")) c.fillTable();
+		else c.startEditing();
 	}
 
 	function onFillStart(event: PointerEvent): void {

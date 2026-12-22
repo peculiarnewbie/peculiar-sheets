@@ -87,7 +87,7 @@ export function cellBox(context: BoxContext, row: number, col: number): CellBox 
 }
 
 /** Colours come from other people's documents and end up in a style attribute. */
-function safeColor(value: string | undefined): string | undefined {
+export function safeColor(value: string | undefined): string | undefined {
 	return value && HEX.test(value) ? value : undefined;
 }
 

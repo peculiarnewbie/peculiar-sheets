@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import type { Controller } from "./controller";
 import { editingKey, gridKey } from "./keys";
 import { colorText } from "./references";
+import { COPIED_TYPE } from "./transfer";
 
 interface CellInputProps {
 	controller: Controller;
@@ -105,8 +106,10 @@ export function CellInput(props: CellInputProps) {
 					onPaste={(event) => {
 						if (c.editing() || !inCell) return;
 						event.preventDefault();
-						const text = event.clipboardData?.getData("text/plain");
-						if (text) c.paste(text, valuesOnly);
+						const read = (type: string) => event.clipboardData?.getData(type) ?? "";
+						const text = read("text/plain");
+						const pasted = { text, html: read("text/html"), data: read(COPIED_TYPE) };
+						if (text || pasted.html) c.paste(pasted, valuesOnly);
 						valuesOnly = false;
 					}}
 				/>
@@ -137,7 +140,10 @@ export function CellInput(props: CellInputProps) {
 	function copy(event: ClipboardEvent, cut: boolean): void {
 		if (c.editing() || !inCell) return;
 		event.preventDefault();
-		const text = c.copy(cut);
-		if (text !== undefined) event.clipboardData?.setData("text/plain", text);
+		const copied = c.copy(cut);
+		if (!copied) return;
+		event.clipboardData?.setData("text/plain", copied.text);
+		event.clipboardData?.setData(COPIED_TYPE, copied.data);
+		if (copied.html) event.clipboardData?.setData("text/html", copied.html);
 	}
 }

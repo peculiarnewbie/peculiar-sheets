@@ -1,7 +1,14 @@
 import { beforeAll, describe, expect, it } from "bun:test";
-import { type CellInput, type Op, Workbook } from "@peculiarnewbie/sheet-core";
+import { type Area, type CellInput, type Op, Workbook } from "@peculiarnewbie/sheet-core";
 import { initTestEngine } from "../../../../packages/sheet-core/src/testing";
-import { copyCells, pasteCells } from "./clipboard";
+import {
+	type CellBlock,
+	type CopiedCells,
+	copiedBlock,
+	copyCells,
+	pasteCells,
+	textBlock,
+} from "./clipboard";
 
 beforeAll(initTestEngine);
 
@@ -14,6 +21,11 @@ function column(texts: string[]): Workbook {
 	book.apply([{ t: "input", sheet: S, cells }]);
 	return book;
 }
+function put(book: Workbook, block: CellBlock, target: Area, cut?: CopiedCells): void {
+	const pasted = pasteCells(block, book, S, target, NONE, cut);
+	if (!pasted) throw new Error("Nothing was pasted");
+	book.apply(pasted.ops);
+}
 /** Copies from column A to column C, and returns what is there then. */
 function paste(
 	book: Workbook,
@@ -22,9 +34,9 @@ function paste(
 	cut = false,
 ) {
 	const copied = copyCells(book, S, area(rows[0], 1, rows[1], 1), cut, NONE);
-	const target = area(1, 3, 1, 1);
-	const pasted = pasteCells(copied?.text ?? "", copied, book, S, target, NONE, valuesOnly);
-	book.apply(pasted?.ops ?? []);
+	if (!copied) throw new Error("Nothing was copied");
+	const block = copiedBlock(copied, valuesOnly);
+	put(book, block, area(1, 3, 1, 1), cut ? copied : undefined);
 	return Array.from({ length: rows[1] }, (_, index) => book.content(S, index + 1, 3));
 }
 
@@ -93,5 +105,85 @@ describe("cells that a formula fills", () => {
 		const book = column(["=SEQUENCE(4)"]);
 		const copied = copyCells(book, S, area(1, 1, 10_000, 1), false, NONE);
 		expect(copied?.text).toBe("1\n2\n3\n4");
+	});
+});
+
+describe("merged cells", () => {
+	const texts = (book: Workbook, target: Area) =>
+		Array.from({ length: target.rows }, (_, r) =>
+			Array.from({ length: target.cols }, (_, c) =>
+				book.content(S, target.row + r, target.col + c),
+			),
+		);
+	/** A1:B1 merged over two columns of numbers. */
+	function table(): Workbook {
+		const book = column(["Title", "1", "3"]);
+		book.apply([
+			{ t: "input", sheet: S, cells: [[2, 2, "2"]] },
+			{ t: "merge", sheet: S, area: area(1, 1, 1, 2) },
+		]);
+		return book;
+	}
+	const copy = (book: Workbook, from: Area, cut = false) => {
+		const copied = copyCells(book, S, from, cut, NONE);
+		if (!copied) throw new Error("Nothing was copied");
+		return copied;
+	};
+
+	it("come along, as often as the block is repeated", () => {
+		const book = table();
+		put(book, copiedBlock(copy(book, area(1, 1, 2, 2)), false), area(5, 1, 4, 2));
+		expect(book.merges(S)).toEqual([area(1, 1, 1, 2), area(5, 1, 1, 2), area(7, 1, 1, 2)]);
+		expect(texts(book, area(5, 1, 4, 2))).toEqual([
+			["Title", ""],
+			["1", "2"],
+			["Title", ""],
+			["1", "2"],
+		]);
+	});
+
+	it("can be cut", () => {
+		const book = table();
+		const copied = copy(book, area(1, 1, 2, 2), true);
+		put(book, copiedBlock(copied, false), area(5, 1, 1, 1), copied);
+		expect(
+			texts(book, area(1, 1, 2, 2))
+				.flat()
+				.join(""),
+		).toBe("");
+		expect(texts(book, area(5, 1, 2, 2))).toEqual([
+			["Title", ""],
+			["1", "2"],
+		]);
+	});
+
+	it("take a single value without coming apart", () => {
+		const book = table();
+		put(book, copiedBlock(copy(book, area(3, 1, 1, 1)), false), area(1, 1, 1, 2));
+		expect(texts(book, area(1, 1, 1, 2))).toEqual([["3", ""]]);
+		expect(book.merges(S)).toEqual([area(1, 1, 1, 2)]);
+	});
+
+	it("give way to text that needs the room, and only then", () => {
+		const book = table();
+		put(book, textBlock("New\t\n8\t9"), area(1, 1, 1, 1));
+		expect(book.merges(S)).toEqual([area(1, 1, 1, 2)]);
+		expect(texts(book, area(1, 1, 2, 2))).toEqual([
+			["New", ""],
+			["8", "9"],
+		]);
+		put(book, textBlock("a\tb\n\t"), area(1, 1, 1, 1));
+		expect(book.merges(S)).toEqual([]);
+		expect(texts(book, area(1, 1, 1, 2))).toEqual([["a", "b"]]);
+	});
+
+	it("are undone together with the paste", () => {
+		const book = table();
+		const before = copy(book, area(1, 1, 3, 2));
+		const pasted = pasteCells(textBlock("a\tb\nc\td"), book, S, area(1, 1, 1, 1), NONE);
+		const undo = book.applyInvertible(pasted?.ops ?? []);
+		book.apply(undo);
+		const after = copy(book, area(1, 1, 3, 2));
+		expect([after.contents, after.merges]).toEqual([before.contents, before.merges]);
 	});
 });

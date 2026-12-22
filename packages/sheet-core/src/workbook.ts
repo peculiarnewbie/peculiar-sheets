@@ -388,6 +388,28 @@ export class Workbook {
 		return this.#model.getCellStyle(this.#index(sheet), row, col).style;
 	}
 
+	/** The style of cells that nobody formatted. The last cell of a sheet stands for them. */
+	plainStyle(sheet: SheetId): CellStyle {
+		return this.style(sheet, MAX_ROWS, MAX_COLS);
+	}
+
+	/**
+	 * Switches the references at the selected part of a formula from A1 to $A$1, A$1, $A1
+	 * and back, as F4 does.
+	 */
+	cycleReference(
+		text: string,
+		from: number,
+		to: number,
+	): { text: string; from: number; to: number } {
+		// The engine counts characters, and JavaScript the halves of some of them.
+		const count = (end: number) => Array.from(text.slice(0, end)).length;
+		const [next, start, end] = this.#model.cycleReference(text, count(from), count(to));
+		const chars = Array.from(next);
+		const place = (position: number) => chars.slice(0, position).join("").length;
+		return { text: next, from: place(start), to: place(end) };
+	}
+
 	color(color: CellStyle["fill"]["color"]): string | undefined {
 		return color === undefined ? undefined : this.#model.resolveColor(color);
 	}

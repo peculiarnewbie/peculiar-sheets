@@ -167,6 +167,44 @@ export function offsetFormula(formula: string, rows: number, cols: number): stri
 	});
 }
 
+const isInside = (area: Area, row: number, col: number) =>
+	row >= area.row && row < area.row + area.rows && col >= area.col && col < area.col + area.cols;
+
+/**
+ * A formula as Google Sheets puts it on the clipboard: `R[0]C[-1]` is the cell to the
+ * left. Undefined if it uses anything but cells of `block`, which is what gets copied:
+ * where it is pasted, other cells would be in those places.
+ */
+export function toRelative(formula: string, at: CellRef, block: Area): string | undefined {
+	let isComplete = !/#REF!/i.test(formula);
+	const text = rewriteReferences(formula, ({ sheet, corners }) => {
+		const places = corners.map(({ row, col, rowLocked, colLocked }) => {
+			const isKnown = row !== undefined && col !== undefined && !rowLocked && !colLocked;
+			if (!isKnown || !isInside(block, row, col)) return undefined;
+			return `R[${row - at.row}]C[${col - at.col}]`;
+		});
+		if (sheet !== undefined || places.includes(undefined)) isComplete = false;
+		return places.join(":");
+	});
+	return isComplete ? text : undefined;
+}
+
+const RELATIVE =
+	/"(?:[^"]|"")*"|(?<![\w.])(?:R\[(-?\d+)\]C\[(-?\d+)\]|(?:R\d+|R\[-?\d+\])?(?:C\d+|C\[-?\d+\])|R\[-?\d+\]|R\d+)(?![\w.(])|['!]/g;
+
+/** Reads what `toRelative` writes, with the same limits. */
+export function fromRelative(formula: string, at: CellRef, block: Area): string | undefined {
+	let isComplete = true;
+	const text = formula.replace(RELATIVE, (found, down?: string, across?: string) => {
+		if (found.startsWith('"')) return found;
+		const cell = { row: at.row + Number(down), col: at.col + Number(across) };
+		// Anything else is a fixed place, a whole row or column, or on another sheet.
+		if (down === undefined || !isInside(block, cell.row, cell.col)) isComplete = false;
+		return isComplete ? cellName(cell) : found;
+	});
+	return isComplete ? text : undefined;
+}
+
 /** References to the sheet `from` name it `to` instead. */
 export function renameInFormula(formula: string, from: string, to: string): string {
 	return rewriteReferences(formula, ({ sheet, corners, prefix }) => {

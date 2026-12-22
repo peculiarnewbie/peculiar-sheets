@@ -6,8 +6,10 @@ import {
 	columnName,
 	columnNumber,
 	formulaReferences,
+	fromRelative,
 	offsetFormula,
 	shiftFormula,
+	toRelative,
 } from "./refs";
 import { initTestEngine } from "./testing";
 import { formatDelimited, parseDelimited } from "./tsv";
@@ -111,5 +113,34 @@ describe("fill", () => {
 		expect(fillLine(["7"], 2, 1, "col")).toEqual(["7", "7"]);
 		expect(fillLine(["=A1"], 2, 1, "row")).toEqual(["=A2", "=A3"]);
 		expect(fillLine(["=A1"], 2, 1, "col")).toEqual(["=B1", "=C1"]);
+	});
+});
+
+describe("formulas on the clipboard", () => {
+	const block = { row: 2, col: 2, rows: 3, cols: 3 };
+	const at = { row: 3, col: 4 };
+
+	it("are written relative to their cell, and read back", () => {
+		const pairs = [
+			["=B3*2", "=R[0]C[-2]*2"],
+			["=SUM(B2:D4)", "=SUM(R[-1]C[-2]:R[1]C[0])"],
+			['="A1 is "&C3&"R[0]C[0]"', '="A1 is "&R[0]C[-1]&"R[0]C[0]"'],
+			["=LOG10(B4)+1", "=LOG10(R[1]C[-2])+1"],
+			["=PI()", "=PI()"],
+		] as const;
+		for (const [formula, relative] of pairs) {
+			expect(toRelative(formula, at, block)).toBe(relative);
+			expect(fromRelative(relative, at, block)).toBe(formula);
+		}
+	});
+
+	it("stay behind if they need cells that don't come along", () => {
+		for (const formula of ["=A3", "=B5", "=SUM(B2:B9)", "=$B$3", "=B:B", "=Other!B3", "=#REF!"]) {
+			expect([formula, toRelative(formula, at, block)]).toEqual([formula, undefined]);
+		}
+		const relatives = ["=R[0]C[-3]", "=R[9]C[0]", "=R3C2", "=C[0]:C[0]", "=R[0]:R[0]"];
+		for (const text of [...relatives, "=Other!R[0]C[0]", "='My sheet'!R[0]C[0]", "=#REF!"]) {
+			expect([text, fromRelative(text, at, block)]).toEqual([text, undefined]);
+		}
 	});
 });

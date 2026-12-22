@@ -12,7 +12,7 @@ export interface TypedNumber {
 
 const DAY = 86_400_000;
 const EPOCH = Date.UTC(1899, 11, 30);
-const MONTHS = [
+export const MONTHS = [
 	"january",
 	"february",
 	"march",
@@ -62,10 +62,18 @@ function readTime(text: string): Part | undefined {
 	return { number, format: half ? `${format} AM/PM` : format };
 }
 
-function serialNumber(year: number, month: number, day: number): number | undefined {
+export function serialNumber(year: number, month: number, day: number): number | undefined {
 	const at = new Date(Date.UTC(year, month - 1, day));
 	const isReal = at.getUTCMonth() === month - 1 && at.getUTCDate() === day;
 	return isReal && year >= 1900 ? (at.getTime() - EPOCH) / DAY : undefined;
+}
+
+/** `month` counts from January 1900, and `time` is the part of the day that has passed. */
+export function momentParts(number: number): { month: number; day: number; time: number } {
+	const date = Math.floor(number + 1e-9);
+	const at = new Date(EPOCH + date * DAY);
+	const month = (at.getUTCFullYear() - 1900) * 12 + at.getUTCMonth();
+	return { month, day: at.getUTCDate(), time: number - date };
 }
 
 /** As in the engine: 29 is 2029 and 30 is 1930. */
