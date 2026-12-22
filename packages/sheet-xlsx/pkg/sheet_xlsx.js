@@ -40,12 +40,24 @@ export class Import {
         return v1;
     }
     /**
-     * Whether anything was hidden. It no longer is: nobody could bring it back.
-     * @returns {boolean}
+     * What was hidden and no longer is, because nobody could bring it back.
+     * @returns {string[]}
      */
     get revealed() {
         const ret = wasm.__wbg_get_import_revealed(this.__wbg_ptr);
-        return ret !== 0;
+        var v1 = getArrayJsValueFromWasm0(ret[0], ret[1]);
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * What the document holds and gives back to Excel, but the app does not show.
+     * @returns {string[]}
+     */
+    get unseen() {
+        const ret = wasm.__wbg_get_import_unseen(this.__wbg_ptr);
+        var v1 = getArrayJsValueFromWasm0(ret[0], ret[1]);
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
     }
     /**
      * @param {Uint8Array | number[]} arg0
@@ -65,11 +77,22 @@ export class Import {
         wasm.__wbg_set_import_dropped(this.__wbg_ptr, ptr0, len0);
     }
     /**
-     * Whether anything was hidden. It no longer is: nobody could bring it back.
-     * @param {boolean} arg0
+     * What was hidden and no longer is, because nobody could bring it back.
+     * @param {string[]} arg0
      */
     set revealed(arg0) {
-        wasm.__wbg_set_import_revealed(this.__wbg_ptr, arg0);
+        const ptr0 = passArrayJsValueToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_import_revealed(this.__wbg_ptr, ptr0, len0);
+    }
+    /**
+     * What the document holds and gives back to Excel, but the app does not show.
+     * @param {string[]} arg0
+     */
+    set unseen(arg0) {
+        const ptr0 = passArrayJsValueToWasm0(arg0, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_import_unseen(this.__wbg_ptr, ptr0, len0);
     }
 }
 if (Symbol.dispose) Import.prototype[Symbol.dispose] = Import.prototype.free;

@@ -45,6 +45,30 @@ export function overlaps(a: Area, b: Area): boolean {
 	);
 }
 
+/** Grow an area until it cuts through no merged cell. */
+export function includeMerges(area: Area, merges: readonly Area[]): Area {
+	let result = area;
+	for (let changed = true; changed; ) {
+		changed = false;
+		for (const merge of merges) {
+			const row = Math.min(result.row, merge.row);
+			const col = Math.min(result.col, merge.col);
+			const rows = Math.max(result.row + result.rows, merge.row + merge.rows) - row;
+			const cols = Math.max(result.col + result.cols, merge.col + merge.cols) - col;
+			const touches =
+				merge.row < result.row + result.rows &&
+				result.row < merge.row + merge.rows &&
+				merge.col < result.col + result.cols &&
+				result.col < merge.col + merge.cols;
+			if (touches && (rows !== result.rows || cols !== result.cols)) {
+				result = { row, col, rows, cols };
+				changed = true;
+			}
+		}
+	}
+	return result;
+}
+
 export interface Run {
 	/** Position in the list the run was made from. */
 	index: number;

@@ -2,19 +2,14 @@ import type { BorderKind, StylePath } from "@peculiarnewbie/sheet-core";
 import type { JSX } from "@solidjs/web";
 import { createMemo, For, Show } from "solid-js";
 import { MenuButton } from "../Menu";
+import { ColorButton } from "./ColorButton";
 import type { Controller } from "./controller";
 import { Icon } from "./Icon";
 import { freezeMenu, sortMenu } from "./menus";
-import { changeDecimals, NUMBER_FORMATS } from "./numberFormats";
+import { changeDecimals, numberFormats } from "./numberFormats";
 import { createSummary, formatNumber } from "./summary";
 
 const FONT_SIZES = [8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 24, 30, 36, 48];
-const COLORS = [
-	..."#000000 #434343 #666666 #999999 #b7b7b7 #d9d9d9 #efefef #ffffff".split(" "),
-	..."#c62828 #e65100 #f9a825 #2e7d32 #00838f #1565c0 #4527a0 #ad1457".split(" "),
-	..."#ef9a9a #ffcc80 #fff59d #a5d6a7 #80deea #90caf9 #b39ddb #f48fb1".split(" "),
-	..."#fdecea #fff3e0 #fffde7 #e8f5e9 #e0f7fa #e3f2fd #ede7f6 #fce4ec".split(" "),
-];
 const BORDERS: readonly { label: string; kind: BorderKind }[] = [
 	{ label: "All borders", kind: "All" },
 	{ label: "Inner borders", kind: "Inner" },
@@ -34,8 +29,9 @@ export function Toolbar(props: { controller: Controller; onCustomSort: () => voi
 	const canRedo = createMemo(() => session.version() >= 0 && session.canRedo());
 	const horizontal = () => style().alignment?.horizontal ?? "general";
 	const vertical = () => style().alignment?.vertical ?? "bottom";
+	const formats = createMemo(() => numberFormats(c.locale()));
 	const numberFormat = () =>
-		NUMBER_FORMATS.find(({ format }) => format === style().num_fmt)?.label ?? "Custom";
+		formats().find(({ format }) => format === style().num_fmt)?.label ?? "Custom";
 
 	/** Finish typing first, so that the action applies to what is on screen. */
 	const act = (action: () => void) => () => {
@@ -80,7 +76,7 @@ export function Toolbar(props: { controller: Controller; onCustomSort: () => voi
 			<MenuButton
 				label="Number format"
 				class="tool wide"
-				items={NUMBER_FORMATS.map(({ label, format, example }) => ({
+				items={formats().map(({ label, format, example }) => ({
 					label: example ? `${label}  ${example}` : label,
 					checked: numberFormat() === label,
 					run: set("num_fmt", format),
@@ -160,6 +156,13 @@ export function Toolbar(props: { controller: Controller; onCustomSort: () => voi
 			<Tool label="Merge cells" pressed={c.selectionIsMerged()} run={c.toggleMerge}>
 				<Icon name="merge" />
 			</Tool>
+			<Tool
+				label="Conditional formatting"
+				pressed={c.panel()?.kind === "rules"}
+				run={() => c.setPanel(c.panel()?.kind === "rules" ? undefined : { kind: "rules" })}
+			>
+				<Icon name="rules" />
+			</Tool>
 			<hr />
 			<For each={["left", "center", "right"] as const}>
 				{(side) => (
@@ -212,57 +215,19 @@ export function Toolbar(props: { controller: Controller; onCustomSort: () => voi
 			>
 				<Icon name="addComment" />
 			</button>
+			<button
+				type="button"
+				class="tool"
+				title="Insert link (Ctrl+K)"
+				aria-label="Insert link"
+				onClick={() => c.startLink()}
+			>
+				<Icon name="link" />
+			</button>
 			<Tool label="Insert chart" run={c.insertChart}>
 				<Icon name="column" />
 			</Tool>
 		</div>
-	);
-}
-
-function ColorButton(props: {
-	label: string;
-	current: string | undefined;
-	clear: string;
-	choose: (color: string) => void;
-	children: JSX.Element;
-}) {
-	return (
-		<MenuButton
-			label={props.label}
-			panel={(close) => (
-				<>
-					<button
-						type="button"
-						onClick={() => {
-							close();
-							props.choose("");
-						}}
-					>
-						{props.clear}
-					</button>
-					<div class="swatches">
-						<For each={COLORS}>
-							{(color) => (
-								<button
-									type="button"
-									title={color}
-									aria-label={color}
-									style={`background:${color}`}
-									onClick={() => {
-										close();
-										props.choose(color);
-									}}
-								/>
-							)}
-						</For>
-					</div>
-				</>
-			)}
-		>
-			<span class="color-tool" style={`--current:${props.current ?? "transparent"}`}>
-				{props.children}
-			</span>
-		</MenuButton>
 	);
 }
 
@@ -271,6 +236,7 @@ export function SheetTabs(props: { controller: Controller }) {
 	const { session } = c;
 	const readOnly = () => session.role() === "viewer";
 	const summary = createSummary(c);
+	const shown = (value: number) => formatNumber(value, c.locale());
 	const rename = () => {
 		const id = c.sheet();
 		const current = session.book().sheetName(id) ?? "";
@@ -360,12 +326,12 @@ export function SheetTabs(props: { controller: Controller }) {
 				{(selected) => (
 					<div class="summary" role="status" aria-label="Selected cells">
 						<Show when={selected().numbers > 0}>
-							<span>Sum {formatNumber(selected().sum)}</span>
-							<span>Average {formatNumber(selected().average)}</span>
-							<span class="extra">Min {formatNumber(selected().min)}</span>
-							<span class="extra">Max {formatNumber(selected().max)}</span>
+							<span>Sum {shown(selected().sum)}</span>
+							<span>Average {shown(selected().average)}</span>
+							<span class="extra">Min {shown(selected().min)}</span>
+							<span class="extra">Max {shown(selected().max)}</span>
 						</Show>
-						<span>Count {formatNumber(selected().count)}</span>
+						<span>Count {shown(selected().count)}</span>
 					</div>
 				)}
 			</Show>

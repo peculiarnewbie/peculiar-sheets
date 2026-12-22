@@ -1,4 +1,12 @@
-import { type Area, type CellStyle, fromRelative } from "@peculiarnewbie/sheet-core";
+import {
+	type Area,
+	type CellStyle,
+	fromRelative,
+	type LinkedCell,
+	type Locale,
+	readLocal,
+	safeTarget,
+} from "@peculiarnewbie/sheet-core";
 import { Result } from "better-result";
 import { type CellBlock, MAX_COPY_CELLS } from "./clipboard";
 import { asText, officeFormat, readShown, settleFormulas, usableFormats } from "./foreign";
@@ -245,11 +253,21 @@ interface Content {
 	isText: boolean;
 }
 
+/** Where a cell links to, if all of its text does. */
+function linkOf(cell: HTMLElement): string | undefined {
+	const given = cell.getAttribute("data-sheets-hyperlink");
+	const [link, ...others] = cell.querySelectorAll("a[href]");
+	const isWhole = link && others.length === 0 && shownText([link]) === shownText(cell.childNodes);
+	const target = given ?? (isWhole ? link.getAttribute("href") : undefined);
+	return target ? safeTarget({ type: "External", target }) : undefined;
+}
+
 /** The value of a cell, as exactly as the app gives it. */
-function contentOf(cell: HTMLElement, look: Look, isSpreadsheet: boolean): Content {
+function contentOf(cell: HTMLElement, look: Look, isSpreadsheet: boolean, locale: Locale): Content {
 	const seen = shownText(cell.childNodes);
 	// In a spreadsheet, what shows as a formula is text.
-	const shown = isSpreadsheet && seen.startsWith("=") ? asText(seen) : seen;
+	const local = readLocal(isSpreadsheet && seen.startsWith("=") ? asText(seen) : seen, locale);
+	const shown = local.format === undefined ? local.text : asText(seen);
 	const relative = cell.getAttribute("data-sheets-formula");
 	const formula = relative?.startsWith("=") ? { formula: relative } : {};
 	// LibreOffice: the value, and after two numbers for languages its format. It also writes
@@ -274,9 +292,12 @@ function contentOf(cell: HTMLElement, look: Look, isSpreadsheet: boolean): Conte
 		if (google[1] === 4) return { ...more, text: google[4] ? "TRUE" : "FALSE", isText: false };
 		return { ...more, text: shown, isText: false };
 	}
-	const text = look.format === undefined ? shown : readShown(seen, look.format);
+	const text = look.format === undefined ? local.text : readShown(seen, look.format, locale);
 	const isText = asText(text) === text;
-	return { text, shown, isText, ...(look.format === undefined ? {} : { format: look.format }) };
+	// What Office calls its short date is written differently everywhere.
+	const isShort = look.format === "m/d/yyyy" && local.format !== undefined;
+	const format = isShort ? local.format : (look.format ?? local.format);
+	return { text, shown, isText, ...(format === undefined ? {} : { format }) };
 }
 
 interface PlacedCell {
@@ -361,9 +382,9 @@ function commonSize(looks: readonly Look[]): number {
 
 /**
  * The table on the clipboard, if that is all there is on it. `plain` is the style of a cell
- * that nobody formatted.
+ * that nobody formatted. Numbers and dates are read the way this locale writes them.
  */
-export function readHtml(html: string, plain: CellStyle): CellBlock | undefined {
+export function readHtml(html: string, plain: CellStyle, locale: Locale): CellBlock | undefined {
 	const source = html.replace(/(?<![\w-])mso-number-format\s*:/gi, `${FORMAT_PROPERTY}:`);
 	const page = new DOMParser().parseFromString(source, "text/html");
 	const isGoogle = page.querySelector("google-sheets-html-origin, [data-sheets-root]") !== null;
@@ -392,7 +413,7 @@ export function readHtml(html: string, plain: CellStyle): CellBlock | undefined 
 
 	const found = placed.map(({ element, area, around }) => {
 		const look = { ...around, ...read(element), ...lookInside(element, read) };
-		return { area, look, content: contentOf(element, look, isSpreadsheet) };
+		return { area, look, content: contentOf(element, look, isSpreadsheet, locale) };
 	});
 	const formats = usableFormats(found.flatMap(({ content }) => content.format ?? []));
 	const usualSize = isGoogle
@@ -406,6 +427,10 @@ export function readHtml(html: string, plain: CellStyle): CellBlock | undefined 
 	const grid = contents.map((row) => row.map(() => 0));
 	const entries = new Map<string, number>();
 	const merges: Area[] = [];
+	const links = placed.flatMap(({ element, area }): LinkedCell[] => {
+		const target = linkOf(element);
+		return target ? [[area.row, area.col, { type: "External", target }]] : [];
+	});
 	let hasFormulas = false;
 	for (const { area, content, look } of found) {
 		const isUsable = content.format !== undefined && formats.has(content.format);
@@ -445,6 +470,8 @@ export function readHtml(html: string, plain: CellStyle): CellBlock | undefined 
 		contents: hasFormulas ? settleFormulas(contents, results) : contents,
 		paint: { palette, grid },
 		merges,
+		// Addresses without a link are left alone only where somebody could have made one.
+		...(isSpreadsheet || links.length > 0 ? { links } : {}),
 		origin: { rows: contents.map((_, index) => index + 1), col: 1 },
 	};
 }

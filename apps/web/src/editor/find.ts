@@ -1,4 +1,10 @@
-import type { CellInput, SheetId, Workbook } from "@peculiarnewbie/sheet-core";
+import {
+	type CellInput,
+	DEFAULT_LOCALE,
+	localInput,
+	type SheetId,
+	type Workbook,
+} from "@peculiarnewbie/sheet-core";
 
 export interface FindOptions {
 	matchCase: boolean;
@@ -22,7 +28,12 @@ function pattern(query: string, options: FindOptions): RegExp {
 	);
 }
 
-/** Cells that show the text, row by row, leaving out rows that are hidden. */
+/** What somebody would type to get this cell, whose content is known already. */
+function typedText(book: Workbook, { sheet, row, col }: Match, content: string): string {
+	return book.locale.id === DEFAULT_LOCALE ? content : book.editText(sheet, row, col);
+}
+
+/** Cells that show the text, row by row, leaving out those that are out of sight. */
 export function findCells(
 	book: Workbook,
 	sheet: SheetId,
@@ -38,8 +49,10 @@ export function findCells(
 		const isFormula = content.startsWith("=");
 		const found =
 			book.displayText(sheet, row, col).search(wanted) >= 0 ||
-			((!isFormula || options.formulas) && content.search(wanted) >= 0);
-		if (found) matches.push({ sheet, row, col });
+			((!isFormula || options.formulas) &&
+				typedText(book, { sheet, row, col }, content).search(wanted) >= 0);
+		if (!found || book.isHidden(sheet, "row", row) || book.isHidden(sheet, "col", col)) continue;
+		matches.push({ sheet, row, col });
 	}
 	return matches.sort((a, b) => a.row - b.row || a.col - b.col);
 }
@@ -60,10 +73,11 @@ export function replaceCells(
 	for (const { sheet, row, col } of matches) {
 		const content = book.content(sheet, row, col);
 		if (content.startsWith("=") && !options.formulas) continue;
-		const next = content.replace(wanted, () => replacement);
-		if (next === content) continue;
+		const typed = typedText(book, { sheet, row, col }, content);
+		const next = typed.replace(wanted, () => replacement);
+		if (next === typed) continue;
 		const cells = result.get(sheet) ?? [];
-		cells.push([row, col, next]);
+		cells.push(localInput(row, col, next, book.locale));
 		result.set(sheet, cells);
 	}
 	return result;

@@ -1,13 +1,18 @@
 import { shiftChart, shiftFilter } from "./extras";
 import {
 	type Area,
+	type CellInput,
 	isStructural,
+	type LinkInput,
+	type NameOp,
 	type Op,
 	type PaintOp,
 	type SheetId,
 	type StructuralOp,
+	sheetOf,
 } from "./ops";
-import { renameInFormula, shiftFormula } from "./refs";
+import { renameInFormula, renameNameInFormula, shiftFormula } from "./refs";
+import { mapRule, shiftRule } from "./rules";
 import { overlaps, shiftArea, shiftCell, shiftSpan } from "./shift";
 import { shiftSort, transformOverSort } from "./sort";
 
@@ -94,11 +99,46 @@ function renameSheetIn(op: Op, change: Op & { t: "renameSheet" }): Op {
 	const { was, name } = change;
 	if (op.t === "renameSheet" && op.sheet === change.sheet) return { ...op, was: name };
 	if (op.t === "removeSheet" && op.sheet === change.sheet) return { ...op, was: name };
-	if (op.t !== "input" || was === undefined) return op;
-	return {
-		...op,
-		cells: op.cells.map(([row, col, text]) => [row, col, renameInFormula(text, was, name)]),
-	};
+	return was === undefined ? op : mapFormulas(op, (text) => renameInFormula(text, was, name));
+}
+
+/** Rewrites the formulas that an operation writes. `host` is the sheet they are on. */
+function mapFormulas(op: Op, change: (formula: string, host?: SheetId) => string): Op {
+	switch (op.t) {
+		case "input":
+			return {
+				...op,
+				cells: op.cells.map(([row, col, text, ...format]): CellInput => {
+					return [row, col, text.startsWith("=") ? change(text, op.sheet) : text, ...format];
+				}),
+			};
+		case "link":
+			return {
+				...op,
+				cells: op.cells.map(([row, col, link]): LinkInput => {
+					if (link?.type !== "Internal") return [row, col, link];
+					return [row, col, { ...link, location: change(`=${link.location}`, op.sheet).slice(1) }];
+				}),
+			};
+		case "rule": {
+			const rule = mapRule(op.rule.rule, (formula) => change(formula, op.sheet));
+			return { ...op, rule: { ...op.rule, rule } };
+		}
+		case "name":
+			return op.formula === null ? op : { ...op, formula: change(`=${op.formula}`).slice(1) };
+		default:
+			return op;
+	}
+}
+
+const isSameName = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+function renameNameIn(op: Op, against: NameOp, to: string): Op {
+	const next = mapFormulas(op, (text) => renameNameInFormula(text, against.name, to));
+	if (next.t !== "name" || next.scope !== against.scope || !isSameName(next.name, against.name)) {
+		return next;
+	}
+	return { ...next, name: to };
 }
 
 /**
@@ -107,35 +147,46 @@ function renameSheetIn(op: Op, change: Op & { t: "renameSheet" }): Op {
  */
 export function transform(op: Op, against: Op, names: SheetNames): Op[] {
 	if (against.t === "removeSheet") {
-		return op.t !== "addSheet" && op.sheet === against.sheet ? [] : [op];
+		const isGone = sheetOf(op) === against.sheet || (op.t === "name" && op.scope === against.sheet);
+		return isGone ? [] : [op];
+	}
+	if (against.t === "name") {
+		const { rename } = against;
+		return [rename === undefined ? op : renameNameIn(op, against, rename)];
 	}
 	if (against.t === "renameSheet") return [renameSheetIn(op, against)];
 	if (against.t === "sort") return transformOverSort(op, against);
 	if (!isStructural(against)) return [op];
 
-	let current = op;
-	if (current.t === "input") {
-		const hostName = names(current.sheet);
-		const sheetName = names(against.sheet);
-		if (hostName !== undefined && sheetName !== undefined) {
-			const change = { ...against, kind: against.t, sheetName };
-			current = {
-				...current,
-				cells: current.cells.map(([row, col, text]) => [
-					row,
-					col,
-					text.startsWith("=") ? shiftFormula(text, hostName, change).text : text,
-				]),
-			};
-		}
+	const sheetName = names(against.sheet);
+	if (op.t === "rule" && op.sheet === against.sheet) {
+		// Its formulas belong to its first cell, which this may remove.
+		const rule = shiftRule(op.rule, against, sheetName ?? "");
+		return rule ? [{ ...op, rule }] : [];
 	}
-	if (current.t === "addSheet" || current.sheet !== against.sheet) return [current];
+	const change = { ...against, kind: against.t, sheetName: sheetName ?? "" };
+	const current =
+		sheetName === undefined
+			? op
+			: mapFormulas(op, (text, host) => {
+					// Names have no sheet of their own: they always say which one they mean.
+					const hostName = host === undefined ? "" : names(host);
+					return hostName === undefined ? text : shiftFormula(text, hostName, change).text;
+				});
+	if (sheetOf(current) !== against.sheet) return [current];
 
 	switch (current.t) {
 		case "input": {
-			const cells = current.cells.flatMap(([row, col, text]): typeof current.cells => {
-				const moved = shiftArea({ row, col, rows: 1, cols: 1 }, against);
-				return moved ? [[moved.row, moved.col, text]] : [];
+			const cells = current.cells.flatMap(([row, col, ...typed]): CellInput[] => {
+				const moved = shiftCell({ row, col }, against);
+				return moved ? [[moved.row, moved.col, ...typed]] : [];
+			});
+			return cells.length > 0 ? [{ ...current, cells }] : [];
+		}
+		case "link": {
+			const cells = current.cells.flatMap(([row, col, link]): LinkInput[] => {
+				const moved = shiftCell({ row, col }, against);
+				return moved ? [[moved.row, moved.col, link]] : [];
 			});
 			return cells.length > 0 ? [{ ...current, cells }] : [];
 		}
@@ -148,7 +199,8 @@ export function transform(op: Op, against: Op, names: SheetNames): Op[] {
 		}
 		case "paint":
 			return shiftPaint(current, against);
-		case "size": {
+		case "size":
+		case "hide": {
 			if (current.axis !== against.axis) return [current];
 			const span = shiftSpan(current, against);
 			return span ? [{ ...current, ...span }] : [];
@@ -181,7 +233,13 @@ export function transform(op: Op, against: Op, names: SheetNames): Op[] {
 }
 
 function movesOthers(op: Op): boolean {
-	return isStructural(op) || op.t === "removeSheet" || op.t === "renameSheet" || op.t === "sort";
+	return (
+		isStructural(op) ||
+		op.t === "removeSheet" ||
+		op.t === "renameSheet" ||
+		op.t === "sort" ||
+		(op.t === "name" && op.rename !== undefined)
+	);
 }
 
 /**

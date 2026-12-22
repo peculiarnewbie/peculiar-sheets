@@ -52,6 +52,19 @@ describe("workbook", () => {
 		expect(book.style(S, 1, 1)).toEqual(book.style(S, 5, 5));
 	});
 
+	it("undoes typing over a text that got the format of another cell", () => {
+		const book = Workbook.create("t");
+		const plain = book.plainStyle(S);
+		book.apply([
+			input([1, 1, "'007"]),
+			{ t: "paint", sheet: S, row: 1, col: 1, palette: [plain], grid: [[0]] },
+		]);
+		expect(book.content(S, 1, 1)).toBe("'007");
+		const before = describeWorkbook(book);
+		book.apply(book.applyInvertible([input([1, 1, "=B1+1"])]));
+		expect(describeWorkbook(book)).toEqual(before);
+	});
+
 	it("reads exact values without leaving a trace", () => {
 		const book = Workbook.create("t");
 		const typed = ["=1/3", "12/22/2026", "=A2+0.5", "50%", "$1,234.567", "'0012", "=TRUE", "=1/0"];
@@ -261,7 +274,11 @@ it("keeps comments when an earlier version comes back", () => {
 		resolved: false,
 		messages: [],
 	});
-	const held = (...threads: ReturnType<typeof thread>[]) => ({ charts: [], threads });
+	const held = (...threads: ReturnType<typeof thread>[]) => ({
+		charts: [],
+		threads,
+		rules: [],
+	});
 	const then = { 1: held(thread("moved", 1), thread("deleted", 2)), 3: held(thread("back", 5)) };
 	const now = { 1: held(thread("moved", 9), thread("new", 4)), 2: held(thread("orphan", 7)) };
 	const kept = keepThreads(then, now, [1, 3]);
@@ -315,7 +332,7 @@ describe("conditional formatting", () => {
 		book.apply([input(...cells)]);
 		return book;
 	}
-	const fill = (book: Workbook, row: number) => book.style(S, row, 1).fill.color;
+	const fill = (book: Workbook, row: number) => book.shownStyle(S, row, 1).fill.color;
 	const RED = "#FF0000";
 	const GREEN = "#00FF00";
 
@@ -329,6 +346,18 @@ describe("conditional formatting", () => {
 		expect([fill(book, 1), book.style(S, 1, 1).font.b ?? false]).toEqual([RED, false]);
 		book.apply([input([1, 1, "1"])]);
 		expect(fill(book, 1)).toBeUndefined();
+	});
+
+	it("keeps out of the cell's own style, also next to merged cells", () => {
+		const book = withRules([1, 1, "100"]);
+		book.apply([{ t: "merge", sheet: S, area: area(1, 1, 3, 1) }]);
+		const [own] = book.applyInvertible([
+			{ t: "style", sheet: S, area: area(2, 1, 1, 2), path: "font.i", value: "true" },
+		]);
+		expect(own?.t === "paint" ? own.palette.map((style) => style.fill.color) : own).toEqual([
+			undefined,
+		]);
+		expect([fill(book, 1), book.style(S, 1, 1).fill.color]).toEqual([RED, undefined]);
 	});
 
 	it("does not become permanent when typing is undone", () => {

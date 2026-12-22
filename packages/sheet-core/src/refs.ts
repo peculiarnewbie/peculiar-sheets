@@ -31,6 +31,34 @@ export function cellName(ref: CellRef): string {
 	return `${columnName(ref.col)}${ref.row}`;
 }
 
+/** An area as it is written in formulas: "B2", or "A1:C9". */
+export function areaName({ row, col, rows, cols }: Area): string {
+	const first = cellName({ row, col });
+	return rows * cols === 1
+		? first
+		: `${first}:${cellName({ row: row + rows - 1, col: col + cols - 1 })}`;
+}
+
+export function areaBetween(a: CellRef, b: CellRef): Area {
+	const row = Math.min(a.row, b.row);
+	const col = Math.min(a.col, b.col);
+	return { row, col, rows: Math.abs(a.row - b.row) + 1, cols: Math.abs(a.col - b.col) + 1 };
+}
+
+/** Reads "B20" or "A1:C9", with or without dollar signs. */
+export function parseArea(text: string): Area | undefined {
+	const corners = text.split(":").map((part): CellRef | undefined => {
+		const match = /^\s*\$?([A-Za-z]{1,3})\$?(\d{1,7})\s*$/.exec(part);
+		if (!match?.[1] || !match[2]) return undefined;
+		return {
+			row: Math.min(Math.max(1, Number(match[2])), MAX_ROWS),
+			col: Math.min(columnNumber(match[1]), MAX_COLS),
+		};
+	});
+	const [from, to = from] = corners;
+	return from && to && corners.length <= 2 ? areaBetween(from, to) : undefined;
+}
+
 /** One side of a reference. A missing row means "whole column", and vice versa. */
 interface Corner {
 	col?: number;
@@ -212,6 +240,47 @@ export function renameInFormula(formula: string, from: string, to: string): stri
 		const leading = /^\s*/.exec(prefix)?.[0] ?? "";
 		return leading + sheetPrefix(to) + corners.map(printCorner).join(":");
 	});
+}
+
+interface FoundName {
+	name: string;
+	/** Where it is written, in characters after the equals sign. */
+	start: number;
+	end: number;
+}
+
+/** Words that are neither functions nor cells. */
+function* findNames(chars: readonly string[]): Generator<FoundName> {
+	const tokens = getTokens(chars.join(""));
+	for (const [index, { token, start, end }] of tokens.entries()) {
+		if (typeof token !== "object" || !("Ident" in token)) continue;
+		if (tokens[index + 1]?.token === "LeftParenthesis") continue;
+		const spaces = /^\s*/.exec(chars.slice(start, end).join(""))?.[0].length ?? 0;
+		yield { name: token.Ident, start: start + spaces, end };
+	}
+}
+
+/** The names a formula uses, such as `price`, in the order written. */
+export function formulaNames(formula: string): FoundName[] {
+	if (!formula.startsWith("=")) return [];
+	const chars = Array.from(formula.slice(1));
+	const offset = (count: number) => 1 + chars.slice(0, count).join("").length;
+	return [...findNames(chars)].map(({ name, start, end }) => ({
+		name,
+		start: offset(start),
+		end: offset(end),
+	}));
+}
+
+/** Uses of the name `from` say `to` instead. */
+export function renameNameInFormula(formula: string, from: string, to: string): string {
+	if (!formula.startsWith("=")) return formula;
+	let text = formula;
+	for (const { name, start, end } of formulaNames(formula).reverse()) {
+		if (name.toLowerCase() !== from.toLowerCase()) continue;
+		text = text.slice(0, start) + to + text.slice(end);
+	}
+	return text;
 }
 
 export interface StructuralChange {

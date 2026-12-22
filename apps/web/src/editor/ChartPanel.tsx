@@ -1,9 +1,8 @@
 import type { Chart, SheetId } from "@peculiarnewbie/sheet-core";
-import { CHART_KINDS } from "@peculiarnewbie/sheet-core";
+import { areaName, CHART_KINDS, parseArea } from "@peculiarnewbie/sheet-core";
 import { createSignal, For, Show } from "solid-js";
 import { CHART_NAMES } from "./Charts";
 import type { Controller } from "./controller";
-import { areaName, parseArea } from "./geometry";
 import { Icon } from "./Icon";
 
 /** Everything about one chart that can't be done with the pointer. */

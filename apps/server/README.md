@@ -13,11 +13,16 @@ Formulas are calculated in the browser. The server applies edits without recalcu
 
 ## Good to know
 
-- Sorting, filters, charts and comments are shared: everyone with the spreadsheet open sees the same.
-- `.xlsx` files carry cells and formatting, but not filters, charts or comments, in either direction.
-  Importing one says what was left out, such as dropdowns or images, and shows rows, columns and sheets
-  that were hidden, because there is no way to show them later.
-- `TODAY()` and `NOW()` follow the time zone of whoever is looking, so two people can see different days.
+- Sorting, filters, charts, comments, hidden rows and columns, and the spreadsheet's settings are shared:
+  everyone with the spreadsheet open sees the same.
+- `.xlsx` files carry cells, formatting, names, links, conditional formatting, and hidden rows and columns,
+  but not filters, charts or comments, in either direction. Importing one says what was left out, such as
+  dropdowns or images. Hidden sheets become visible, because there is no way to show them later, and so do
+  hidden rows if the file has a filter.
+- The locale in a spreadsheet's settings decides how numbers and dates are read and shown. Changing it
+  changes no cell: a text such as `31/1/2026` stays a text until it is typed again.
+- `TODAY()` and `NOW()` follow the time zone in the spreadsheet's settings. Without one they follow whoever
+  is looking, so two people can see different days.
 - Copying a spreadsheet copies its filters and charts. Comments stay behind.
 - Every edit is kept for good, and anyone who may edit can look at earlier versions and restore them.
   To get rid of something that must not be found in the history, copy the spreadsheet and delete the

@@ -25,22 +25,29 @@ pub struct Import {
     pub document: Vec<u8>,
     /// What the file holds that the document cannot, such as "charts", for people to read.
     pub dropped: Vec<String>,
-    /// Whether anything was hidden. It no longer is: nobody could bring it back.
-    pub revealed: bool,
+    /// What the document holds and gives back to Excel, but the app does not show.
+    pub unseen: Vec<String>,
+    /// What was hidden and no longer is, because nobody could bring it back.
+    pub revealed: Vec<String>,
 }
 
 #[wasm_bindgen(js_name = importXlsx)]
 pub fn import_xlsx(file: &[u8]) -> Result<Import, JsError> {
     let mut archive = ZipArchive::new(Cursor::new(file)).map_err(message)?;
-    let dropped = find_dropped(&mut archive).map_err(message)?;
+    let Findings {
+        dropped,
+        unseen,
+        is_filtered,
+    } = inspect(&mut archive).map_err(message)?;
     let readable = without_comments(&mut archive).map_err(message)?;
     let source = readable.as_deref().unwrap_or(file);
     let mut workbook = load_from_xlsx_bytes(source, "Workbook", "en", "UTC").map_err(message)?;
-    let revealed = reveal(&mut workbook);
+    let revealed = reveal(&mut workbook, is_filtered);
     let model = Model::from_workbook(workbook, LANGUAGE).map_err(message)?;
     Ok(Import {
         document: model.to_bytes(),
         dropped,
+        unseen,
         revealed,
     })
 }
@@ -84,7 +91,14 @@ fn has_element(xml: &str, name: &str) -> bool {
     })
 }
 
-fn find_dropped(archive: &mut Archive) -> Result<Vec<String>, ZipError> {
+struct Findings {
+    dropped: Vec<String>,
+    unseen: Vec<String>,
+    /// Whether a filter hides rows.
+    is_filtered: bool,
+}
+
+fn inspect(archive: &mut Archive) -> Result<Findings, ZipError> {
     const PARTS: [(&str, &str); 5] = [
         ("xl/charts/chart", "charts"),
         ("xl/media/", "images"),
@@ -92,15 +106,16 @@ fn find_dropped(archive: &mut Archive) -> Result<Vec<String>, ZipError> {
         ("xl/tables/", "table styles"),
         ("xl/slicers/", "slicers"),
     ];
-    const ELEMENTS: [(&str, &str); 5] = [
+    const ELEMENTS: [(&str, &str); 3] = [
         ("dataValidation", "dropdowns and other input rules"),
         ("autoFilter", "filters"),
         ("sheetProtection", "sheet protection"),
-        ("dataBar", "data bars"),
-        ("iconSet", "icon sets"),
     ];
+    const UNSEEN: [(&str, &str); 2] = [("dataBar", "data bars"), ("iconSet", "icon sets")];
     let names = part_names(archive)?;
     let mut found: Vec<&str> = Vec::new();
+    let mut unseen: Vec<&str> = Vec::new();
+    let mut is_filtered = false;
     // Where comments are kept differs between programs, but not what the part is called.
     if names.iter().any(|name| {
         let file = name.rsplit('/').next().unwrap_or(name).to_lowercase();
@@ -113,18 +128,30 @@ fn find_dropped(archive: &mut Archive) -> Result<Vec<String>, ZipError> {
             found.push(label);
         }
     }
-    for name in names
-        .iter()
-        .filter(|name| name.starts_with("xl/worksheets/") && name.ends_with(".xml"))
-    {
-        let sheet = read_part(archive, name)?;
-        for (element, label) in ELEMENTS {
-            if !found.contains(&label) && has_element(&sheet, element) {
-                found.push(label);
+    for name in names.iter().filter(|name| name.ends_with(".xml")) {
+        let is_sheet = name.starts_with("xl/worksheets/");
+        if !is_sheet && !name.starts_with("xl/tables/") {
+            continue;
+        }
+        let part = read_part(archive, name)?;
+        is_filtered |= has_element(&part, "filterColumn");
+        if !is_sheet {
+            continue;
+        }
+        for (elements, list) in [(&ELEMENTS[..], &mut found), (&UNSEEN[..], &mut unseen)] {
+            for (element, label) in elements {
+                if !list.contains(label) && has_element(&part, element) {
+                    list.push(label);
+                }
             }
         }
     }
-    Ok(found.into_iter().map(str::to_owned).collect())
+    let owned = |list: Vec<&str>| list.into_iter().map(str::to_owned).collect();
+    Ok(Findings {
+        dropped: owned(found),
+        unseen: owned(unseen),
+        is_filtered,
+    })
 }
 
 /// Leaves out the relationships whose type ends like this.
@@ -187,30 +214,37 @@ fn without_comments(archive: &mut Archive) -> Result<Option<Vec<u8>>, ZipError> 
     Ok(Some(writer.finish()?.into_inner()))
 }
 
-/// Shows hidden sheets, rows and columns, and says whether there were any.
-fn reveal(workbook: &mut Workbook) -> bool {
-    let mut found = false;
+/// Shows hidden sheets, and rows hidden by a filter that is not imported. Says what it was.
+/// Files do not tell which rows a filter hides, so with one all hidden rows are shown.
+fn reveal(workbook: &mut Workbook, is_filtered: bool) -> Vec<String> {
+    let mut sheets = false;
+    let mut rows = false;
     for sheet in &mut workbook.worksheets {
         if sheet.state != SheetState::Visible {
             sheet.state = SheetState::Visible;
-            found = true;
+            sheets = true;
         }
-        // Some programs hide with a size of nothing. Those get the default size.
+        // Some programs hide with a size of nothing. Those get the default size, or they
+        // would stay out of sight whatever people do.
         for row in &mut sheet.rows {
-            found |= row.hidden;
             if row.hidden && row.height <= 0.0 {
                 row.height = 15.0;
                 row.custom_height = false;
             }
-            row.hidden = false;
+            if is_filtered && row.hidden {
+                row.hidden = false;
+                rows = true;
+            }
         }
         for col in &mut sheet.cols {
-            found |= col.hidden;
             if col.hidden && col.width <= 0.0 {
                 col.custom_width = false;
             }
-            col.hidden = false;
         }
     }
-    found
+    [(sheets, "sheets"), (rows, "rows")]
+        .into_iter()
+        .filter(|(found, _)| *found)
+        .map(|(_, name)| name.to_owned())
+        .collect()
 }

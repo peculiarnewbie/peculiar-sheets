@@ -3,6 +3,8 @@ import { createEffect, createSignal, For, Show } from "solid-js";
 
 export interface MenuItem {
 	label: string;
+	/** Less important words after the label. */
+	detail?: string;
 	run: () => void;
 	disabled?: boolean;
 	danger?: boolean;
@@ -39,6 +41,9 @@ export function MenuList(props: { items: MenuItem[]; close: () => void; label: s
 					>
 						<span class="menu-check">{item.checked ? "✓" : ""}</span>
 						{item.label}
+						<Show when={item.detail}>
+							<small>{item.detail}</small>
+						</Show>
 					</button>
 				)}
 			</For>

@@ -1,0 +1,191 @@
+diff --git a/base/src/actions.rs b/base/src/actions.rs
+index 5989342b7f879ebb550be6fb8c470f054d236f64..ad93920a7c329223ac7a6e5312e44bd9d14469ba 100644
+--- a/base/src/actions.rs
++++ b/base/src/actions.rs
+@@ -510,8 +510,15 @@ impl<'a> Model<'a> {
+             | Cell::BooleanCell { .. }
+             | Cell::NumberCell { .. }
+             | Cell::ErrorCell { .. }
+-            | Cell::SharedString { .. }
+-            | Cell::CellFormula { .. } => {
++            | Cell::SharedString { .. } => {
++                // A value stays what it is. Typing it again would make a number of the
++                // text "007", for example.
++                let worksheet = self.workbook.worksheet_mut(sheet)?;
++                worksheet.update_cell(target_row, target_column, source_cell)?;
++                worksheet.remove_cell(source_row, source_column)?;
++                return Ok(());
++            }
++            Cell::CellFormula { .. } => {
+                 // This is a regular cell, we can just move it.
+             }
+             Cell::SpillCell { a, .. } => {
+@@ -636,6 +643,9 @@ impl<'a> Model<'a> {
+         // Merged ranges are remapped at the end; take them out so the cell moves
+         // (which go through `set_user_input`) do not trip the covered-cell guard.
+         let merged_cells = std::mem::take(&mut self.workbook.worksheet_mut(sheet)?.merged_cells);
++        // Links are remapped at the end as well. Typing an address again links it, so
++        // take them out, and drop those that the moves create.
++        let links = std::mem::take(&mut self.workbook.worksheet_mut(sheet)?.links);
+         let worksheet = self.workbook.worksheet(sheet)?;
+         let all_rows = worksheet.sheet_data.rows();
+         for row in all_rows {
+@@ -651,6 +661,7 @@ impl<'a> Model<'a> {
+         }
+ 
+         // Links move with their cells
++        self.workbook.worksheet_mut(sheet)?.links = links;
+         displace_links(self.workbook.worksheet_mut(sheet)?, |r, c| {
+             if c >= column {
+                 Some((r, c + column_count))
+@@ -752,6 +763,9 @@ impl<'a> Model<'a> {
+         // Merged ranges are remapped at the end; take them out so the cell moves
+         // (which go through `set_user_input`) do not trip the covered-cell guard.
+         let merged_cells = std::mem::take(&mut self.workbook.worksheet_mut(sheet)?.merged_cells);
++        // Links are remapped at the end as well. Typing an address again links it, so
++        // take them out, and drop those that the moves create.
++        let links = std::mem::take(&mut self.workbook.worksheet_mut(sheet)?.links);
+         // first column being deleted
+         let column_start = column;
+         // last column being deleted
+@@ -774,6 +788,7 @@ impl<'a> Model<'a> {
+             }
+         }
+         // Links move with their cells; the links of the deleted columns are removed
++        self.workbook.worksheet_mut(sheet)?.links = links;
+         displace_links(self.workbook.worksheet_mut(sheet)?, |r, c| {
+             if c < column_start {
+                 Some((r, c))
+@@ -1023,6 +1038,9 @@ impl<'a> Model<'a> {
+         // Merged ranges are remapped at the end; take them out so the cell moves
+         // (which go through `set_user_input`) do not trip the covered-cell guard.
+         let merged_cells = std::mem::take(&mut self.workbook.worksheet_mut(sheet)?.merged_cells);
++        // Links are remapped at the end as well. Typing an address again links it, so
++        // take them out, and drop those that the moves create.
++        let links = std::mem::take(&mut self.workbook.worksheet_mut(sheet)?.links);
+         // Move cells
+         let worksheet = &self.workbook.worksheet(sheet)?;
+         let mut all_rows = worksheet.sheet_data.rows();
+@@ -1056,6 +1074,7 @@ impl<'a> Model<'a> {
+         self.workbook.worksheets[sheet as usize].rows = new_rows;
+ 
+         // Links move with their cells
++        self.workbook.worksheet_mut(sheet)?.links = links;
+         displace_links(self.workbook.worksheet_mut(sheet)?, |r, c| {
+             if r >= row {
+                 Some((r + row_count, c))
+@@ -1123,6 +1142,9 @@ impl<'a> Model<'a> {
+         // Merged ranges are remapped at the end; take them out so the cell moves
+         // (which go through `set_user_input`) do not trip the covered-cell guard.
+         let merged_cells = std::mem::take(&mut self.workbook.worksheet_mut(sheet)?.merged_cells);
++        // Links are remapped at the end as well. Typing an address again links it, so
++        // take them out, and drop those that the moves create.
++        let links = std::mem::take(&mut self.workbook.worksheet_mut(sheet)?.links);
+         // Move cells
+         let worksheet = &self.workbook.worksheet(sheet)?;
+         let all_rows = worksheet.sheet_data.rows();
+@@ -1160,6 +1182,7 @@ impl<'a> Model<'a> {
+         self.workbook.worksheets[sheet as usize].rows = new_rows;
+ 
+         // Links move with their cells; the links of the deleted rows are removed
++        self.workbook.worksheet_mut(sheet)?.links = links;
+         displace_links(self.workbook.worksheet_mut(sheet)?, |r, c| {
+             if r < row {
+                 Some((r, c))
+diff --git a/base/src/test/user_model/test_links.rs b/base/src/test/user_model/test_links.rs
+index ee1f5364bdcc4e0c4663cf1fdb8dc95e0739f530..1ba7c9c5e79d80bf343e1aaf9219c9efc1b4f07a 100644
+--- a/base/src/test/user_model/test_links.rs
++++ b/base/src/test/user_model/test_links.rs
+@@ -652,3 +652,46 @@ fn cross_sheet_cut_paste_moves_the_link() {
+     assert_eq!(model.get_cell_link(0, 1, 1), Ok(Some(example_link())));
+     assert_eq!(model.get_cell_link(1, 3, 3), Ok(None));
+ }
++
++#[test]
++fn moving_addresses_around_does_not_link_them() {
++    type Change = fn(&mut UserModel) -> Result<(), String>;
++    let changes: [(Change, i32, i32); 4] = [
++        (|model| model.insert_rows(0, 1, 1), 1, 0),
++        (|model| model.delete_rows(0, 1, 1), -1, 0),
++        (|model| model.insert_columns(0, 1, 1), 0, 1),
++        (|model| model.delete_columns(0, 1, 1), 0, -1),
++    ];
++    for (change, rows, columns) in changes {
++        let mut model = UserModel::from_model(new_empty_model());
++        // somebody took the link off this one
++        model
++            .set_user_input(0, 5, 2, "https://plain.example")
++            .unwrap();
++        model.delete_cell_link(0, 5, 2).unwrap();
++        // these are next to each other, so they pass over each other's places
++        for row in 6..=7 {
++            model
++                .set_user_input(0, row, 2, "https://shown.example")
++                .unwrap();
++            model
++                .set_cell_link(0, row, 2, link_to(&format!("https://{row}.example")), None)
++                .unwrap();
++        }
++        model.set_cell_link(0, 8, 2, example_link(), None).unwrap();
++        change(&mut model).unwrap();
++
++        assert_eq!(model.get_links(0).unwrap().len(), 3);
++        assert_eq!(model.get_cell_link(0, 5 + rows, 2 + columns), Ok(None));
++        for row in 6..=7 {
++            assert_eq!(
++                model.get_cell_link(0, row + rows, 2 + columns),
++                Ok(Some(link_to(&format!("https://{row}.example"))))
++            );
++        }
++        assert_eq!(
++            model.get_cell_link(0, 8 + rows, 2 + columns),
++            Ok(Some(example_link()))
++        );
++    }
++}
+diff --git a/base/src/test/user_model/test_row_column.rs b/base/src/test/user_model/test_row_column.rs
+index da46a16191d055b872ed06b33ddd453726585170..f57e068cb5e3d6f981104a257083465003a309fd 100644
+--- a/base/src/test/user_model/test_row_column.rs
++++ b/base/src/test/user_model/test_row_column.rs
+@@ -315,3 +315,41 @@ fn delete_column_with_spill_cell_undo_clears_stale_spill() {
+     // Column G and beyond must be empty
+     assert_eq!(model.get_formatted_cell_value(0, 1, 7).unwrap(), "");
+ }
++
++#[test]
++fn text_stays_text_when_it_moves() {
++    type Change = fn(&mut UserModel) -> Result<(), String>;
++    let changes: [(Change, i32, i32); 4] = [
++        (|model| model.insert_rows(0, 1, 1), 1, 0),
++        (|model| model.delete_rows(0, 1, 1), -1, 0),
++        (|model| model.insert_columns(0, 1, 1), 0, 1),
++        (|model| model.delete_columns(0, 1, 1), 0, -1),
++    ];
++    let texts = [
++        "'007",
++        "'1/2/2026",
++        "'TRUE",
++        "'=A1",
++        "'5%",
++        "'#N/A",
++        "12",
++        "TRUE",
++        "#N/A",
++    ];
++    for (change, rows, columns) in changes {
++        let mut model = UserModel::from_model(new_empty_model());
++        for (row, text) in (5..).zip(texts) {
++            model.set_user_input(0, row, 2, text).unwrap();
++        }
++        let kinds: Vec<_> = (5..)
++            .take(texts.len())
++            .map(|row| model.get_cell_type(0, row, 2))
++            .collect();
++        change(&mut model).unwrap();
++        for ((row, text), kind) in (5..).zip(texts).zip(kinds) {
++            let (row, column) = (row + rows, 2 + columns);
++            assert_eq!(model.get_cell_content(0, row, column), Ok(text.to_string()));
++            assert_eq!(model.get_cell_type(0, row, column), kind);
++        }
++    }
++}

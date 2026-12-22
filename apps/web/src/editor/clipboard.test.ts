@@ -1,5 +1,13 @@
 import { beforeAll, describe, expect, it } from "bun:test";
-import { type Area, type CellInput, type Op, Workbook } from "@peculiarnewbie/sheet-core";
+import {
+	type Area,
+	type CellInput,
+	type Link,
+	localeOf,
+	type Op,
+	type Rule,
+	Workbook,
+} from "@peculiarnewbie/sheet-core";
 import { initTestEngine } from "../../../../packages/sheet-core/src/testing";
 import {
 	type CellBlock,
@@ -21,8 +29,8 @@ function column(texts: string[]): Workbook {
 	book.apply([{ t: "input", sheet: S, cells }]);
 	return book;
 }
-function put(book: Workbook, block: CellBlock, target: Area, cut?: CopiedCells): void {
-	const pasted = pasteCells(block, book, S, target, NONE, cut);
+function put(book: Workbook, block: CellBlock, target: Area, source?: CopiedCells): void {
+	const pasted = pasteCells(block, book, S, target, NONE, source);
 	if (!pasted) throw new Error("Nothing was pasted");
 	book.apply(pasted.ops);
 }
@@ -36,7 +44,7 @@ function paste(
 	const copied = copyCells(book, S, area(rows[0], 1, rows[1], 1), cut, NONE);
 	if (!copied) throw new Error("Nothing was copied");
 	const block = copiedBlock(copied, valuesOnly);
-	put(book, block, area(1, 3, 1, 1), cut ? copied : undefined);
+	put(book, block, area(1, 3, 1, 1), copied);
 	return Array.from({ length: rows[1] }, (_, index) => book.content(S, index + 1, 3));
 }
 
@@ -166,13 +174,13 @@ describe("merged cells", () => {
 
 	it("give way to text that needs the room, and only then", () => {
 		const book = table();
-		put(book, textBlock("New\t\n8\t9"), area(1, 1, 1, 1));
+		put(book, textBlock("New\t\n8\t9", localeOf("en")), area(1, 1, 1, 1));
 		expect(book.merges(S)).toEqual([area(1, 1, 1, 2)]);
 		expect(texts(book, area(1, 1, 2, 2))).toEqual([
 			["New", ""],
 			["8", "9"],
 		]);
-		put(book, textBlock("a\tb\n\t"), area(1, 1, 1, 1));
+		put(book, textBlock("a\tb\n\t", localeOf("en")), area(1, 1, 1, 1));
 		expect(book.merges(S)).toEqual([]);
 		expect(texts(book, area(1, 1, 1, 2))).toEqual([["a", "b"]]);
 	});
@@ -180,10 +188,111 @@ describe("merged cells", () => {
 	it("are undone together with the paste", () => {
 		const book = table();
 		const before = copy(book, area(1, 1, 3, 2));
-		const pasted = pasteCells(textBlock("a\tb\nc\td"), book, S, area(1, 1, 1, 1), NONE);
+		const pasted = pasteCells(
+			textBlock("a\tb\nc\td", localeOf("en")),
+			book,
+			S,
+			area(1, 1, 1, 1),
+			NONE,
+		);
 		const undo = book.applyInvertible(pasted?.ops ?? []);
 		book.apply(undo);
 		const after = copy(book, area(1, 1, 3, 2));
 		expect([after.contents, after.merges]).toEqual([before.contents, before.merges]);
+	});
+});
+
+describe("links", () => {
+	const site: Link = { type: "External", target: "https://example.org/" };
+	const cells = (book: Workbook, target: Area) =>
+		book.links(S, target).map(([row, col, link]) => [row, col, link.type]);
+	function linked(): Workbook {
+		const book = column(["Site", "https://example.com", "plain"]);
+		book.apply([{ t: "link", sheet: S, cells: [[1, 1, site]] }]);
+		return book;
+	}
+
+	it("come along with the look they had, and give way to what is pasted over them", () => {
+		const book = linked();
+		const red: Op = {
+			t: "style",
+			sheet: S,
+			area: area(1, 1, 1, 1),
+			path: "font.color",
+			value: "#ff0000",
+		};
+		book.apply([red]);
+		paste(book, [1, 3], false);
+		expect(cells(book, area(1, 3, 3, 1))).toEqual([
+			[1, 3, "External"],
+			[2, 3, "External"],
+		]);
+		expect(book.style(S, 1, 3)).toEqual(book.style(S, 1, 1));
+		const plain = copyCells(book, S, area(3, 1, 1, 1), false, NONE);
+		if (!plain) throw new Error("Nothing was copied");
+		put(book, copiedBlock(plain, false), area(1, 3, 2, 1), plain);
+		expect(cells(book, area(1, 3, 3, 1))).toEqual([]);
+	});
+
+	it("stay on cells that only get other values", () => {
+		const book = linked();
+		put(book, textBlock("Other", localeOf("en")), area(1, 1, 1, 1));
+		expect(book.link(S, 1, 1)).toBeUndefined();
+		put(book, textBlock("www.example.net", localeOf("en")), area(4, 1, 1, 1));
+		expect(book.link(S, 4, 1)).toBeDefined();
+	});
+
+	it("are gone after cutting, unless taken back", () => {
+		const book = linked();
+		const before = book.snapshot();
+		const copied = copyCells(book, S, area(1, 1, 2, 1), true, NONE);
+		if (!copied) throw new Error("Nothing was copied");
+		const pasted = pasteCells(copiedBlock(copied, false), book, S, area(5, 2, 1, 1), NONE, copied);
+		const undo = book.applyInvertible(pasted?.ops ?? []);
+		expect(cells(book, area(1, 1, 9, 9))).toEqual([
+			[5, 2, "External"],
+			[6, 2, "External"],
+		]);
+		book.apply(undo);
+		const whole = Workbook.load(before);
+		expect(book.links(S, area(1, 1, 9, 9))).toEqual(whole.links(S, area(1, 1, 9, 9)));
+	});
+});
+
+describe("conditional formatting", () => {
+	const rule: Rule = {
+		id: "big",
+		areas: [area(1, 1, 3, 1)],
+		rule: {
+			type: "Formula",
+			formula: "=A1>1",
+			format: { fill: { color: "#00ff00" } },
+			stop_if_true: false,
+		},
+	};
+	it("follows copied cells, but not their values", () => {
+		const book = column(["1", "2", "3"]);
+		book.apply([{ t: "rule", sheet: S, rule }]);
+		paste(book, [1, 3], true);
+		expect(book.shownStyle(S, 3, 3).fill.color).toBeUndefined();
+		paste(book, [1, 3], false);
+		expect(book.shownStyle(S, 3, 3).fill.color).toBe("#00ff00");
+		expect(book.shownStyle(S, 1, 3).fill.color).toBeUndefined();
+		// It is the look of the rule, and not of the cell.
+		expect(book.style(S, 3, 3).fill.color).toBeUndefined();
+	});
+});
+
+describe("text from other apps", () => {
+	it("is read the way the document's locale writes it", () => {
+		const book = column([]);
+		book.apply([{ t: "settings", settings: { locale: "de" } }]);
+		put(book, textBlock("1.234,5\t31.1.2026\n=SUM(1,5;2)\tMilch", book.locale), area(1, 1, 1, 1));
+		const shown = [1, 2].map((row) => [1, 2].map((col) => book.displayText(S, row, col)));
+		expect(shown).toEqual([
+			["1.234,50", "31.1.2026"],
+			["3,5", "Milch"],
+		]);
+		expect(book.content(S, 2, 1)).toBe("=SUM(1.5,2)");
 	});
 });

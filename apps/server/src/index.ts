@@ -79,7 +79,8 @@ async function copyDocument(request: Request, id: string): Promise<Reply> {
 	const access = await directory.access(id, user.id);
 	if (!access) return Result.err(notFound());
 	const contents = await exports.Room.getByName(id).contents();
-	return store(titleFrom(`Copy of ${access.title}`), user.id, contents);
+	// Tuples get lost in the RPC types.
+	return store(titleFrom(`Copy of ${access.title}`), user.id, contents as WorkbookSnapshot);
 }
 
 async function readSnapshot(request: Request, env: Env, id: string): Promise<Reply> {

@@ -1,9 +1,9 @@
-import type { Chart } from "@peculiarnewbie/sheet-core";
+import { areaName, type Chart } from "@peculiarnewbie/sheet-core";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
-import { type ChartData, readChart } from "./chartData";
 import { ChartView } from "./ChartView";
+import { type ChartData, readChart } from "./chartData";
 import type { Controller } from "./controller";
-import { areaName, type Rect } from "./geometry";
+import type { Rect } from "./geometry";
 import { Icon } from "./Icon";
 
 export const CHART_NAMES: Record<Chart["kind"], string> = {

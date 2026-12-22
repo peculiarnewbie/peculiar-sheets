@@ -8,12 +8,14 @@ import { followLink } from "../navigation";
 import { CellInput } from "./CellInput";
 import { ChartPanel } from "./ChartPanel";
 import { CommentsPanel } from "./Comments";
-import { type Controller, createController } from "./controller";
+import { createController } from "./controller";
 import { FindPanel } from "./FindPanel";
 import { Grid } from "./Grid";
-import { parseArea } from "./geometry";
 import { HistoryView } from "./HistoryView";
 import { Icon } from "./Icon";
+import { NameBox, NamesPanel } from "./NamesPanel";
+import { RulesPanel } from "./RulesPanel";
+import { SettingsDialog } from "./SettingsDialog";
 import { ShareDialog } from "./ShareDialog";
 import { SortDialog } from "./SortDialog";
 import { createSession, type Session } from "./session";
@@ -78,6 +80,7 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 	const c = createController(session);
 	const [sharing, setSharing] = createSignal(false);
 	const [sorting, setSorting] = createSignal(false);
+	const [setting, setSetting] = createSignal(false);
 	const [finding, setFinding] = createSignal<{ replace: boolean } | undefined>(undefined);
 	const showsComments = () => c.panel()?.kind === "comments";
 	/** The chart being edited, unless somebody deleted it. */
@@ -129,13 +132,16 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 		<div
 			class="editor"
 			onKeyDown={(event) => {
-				// The browser's own search only sees the cells that are on screen.
 				const key = event.key.toLowerCase();
-				if (!(event.ctrlKey || event.metaKey) || event.altKey || !(key === "f" || key === "h")) {
-					return;
+				if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+				if (key === "f" || key === "h") {
+					// The browser's own search only sees the cells that are on screen.
+					event.preventDefault();
+					openFind(key === "h");
+				} else if (key === "k" && !event.shiftKey) {
+					event.preventDefault();
+					c.startLink();
 				}
-				event.preventDefault();
-				openFind(key === "h");
 			}}
 		>
 			<header class="editor-header">
@@ -210,6 +216,18 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 					>
 						<Icon name="history" />
 					</button>
+					<button
+						class="tool"
+						type="button"
+						title="Settings"
+						aria-label="Settings"
+						onClick={() => {
+							c.commit();
+							setSetting(true);
+						}}
+					>
+						<Icon name="settings" />
+					</button>
 				</Show>
 				<MenuButton
 					label="Download"
@@ -251,6 +269,12 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 				<Show when={showsComments()}>
 					<CommentsPanel controller={c} close={closePanel} />
 				</Show>
+				<Show when={c.panel()?.kind === "names"}>
+					<NamesPanel controller={c} close={closePanel} />
+				</Show>
+				<Show when={c.panel()?.kind === "rules"}>
+					<RulesPanel controller={c} close={closePanel} />
+				</Show>
 				<Show when={edited()}>
 					{(open) => (
 						<ChartPanel
@@ -274,6 +298,15 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 			<Show when={sharing()}>
 				<ShareDialog id={props.id} close={() => setSharing(false)} />
 			</Show>
+			<Show when={setting()}>
+				<SettingsDialog
+					controller={c}
+					close={() => {
+						setSetting(false);
+						c.focusGrid();
+					}}
+				/>
+			</Show>
 			<Show when={sorting()}>
 				<SortDialog
 					controller={c}
@@ -284,32 +317,5 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 				/>
 			</Show>
 		</div>
-	);
-}
-
-/** Shows the selected cells; type an address such as B20 or A1:C9 to go there. */
-function NameBox(props: { controller: Controller }) {
-	const c = props.controller;
-	return (
-		<input
-			class="name-box"
-			aria-label="Go to cell"
-			value={c.addressLabel()}
-			onFocus={(event) => event.currentTarget.select()}
-			onBlur={(event) => {
-				event.currentTarget.value = c.addressLabel();
-			}}
-			onKeyDown={(event) => {
-				if (event.key === "Escape") c.focusGrid();
-				if (event.key !== "Enter") return;
-				event.preventDefault(); // or the grid, now focused, would receive it
-				const area = parseArea(event.currentTarget.value);
-				if (area) {
-					const { row, col, rows, cols } = area;
-					c.goTo({ row, col }, { row: row + rows - 1, col: col + cols - 1 });
-				}
-				c.focusGrid();
-			}}
-		/>
 	);
 }

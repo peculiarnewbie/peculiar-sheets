@@ -1,4 +1,4 @@
-import { parseOps } from "@peculiarnewbie/sheet-core";
+import { type LinkedCell, parseOps } from "@peculiarnewbie/sheet-core";
 import { Result, type Result as ResultType, TaggedError } from "better-result";
 import type { CellBlock, CopiedCells } from "./clipboard";
 
@@ -17,9 +17,10 @@ export interface PastedData {
 
 export class UnreadableCopyError extends TaggedError("UnreadableCopyError")<{ message: string }> {}
 
-export function writeCopied({ id, contents, values, paint, merges, rows, area }: CopiedCells) {
-	const { palette, grid } = paint;
-	const cells = { contents, values, paint: { palette, grid }, merges, rows, col: area.col };
+export function writeCopied(copied: CopiedCells): string {
+	const { id, contents, values, merges, links, rows, area } = copied;
+	const { palette, grid } = copied.paint;
+	const cells = { contents, values, paint: { palette, grid }, merges, links, rows, col: area.col };
 	return `${id}\n${JSON.stringify(cells)}`;
 }
 
@@ -56,7 +57,8 @@ export function readCopied(
 		catch: () => new UnreadableCopyError({ message: "not JSON" }),
 	}).andThen((raw): ResultType<CellBlock, UnreadableCopyError> => {
 		if (typeof raw !== "object" || raw === null) return refuse("not an object");
-		const { contents, values, paint, merges, rows, col }: Record<string, unknown> = { ...raw };
+		const read: Record<string, unknown> = { ...raw };
+		const { contents, values, paint, merges, links, rows, col } = read;
 		const height = Array.isArray(contents) ? contents.length : 0;
 		const width = Array.isArray(contents) && Array.isArray(contents[0]) ? contents[0].length : 0;
 		if (height === 0 || width === 0) return refuse("no cells");
@@ -68,6 +70,7 @@ export function readCopied(
 			return refuse("unknown origin");
 		}
 		if (!Array.isArray(merges)) return refuse("merged cells are not a list");
+		if (!Array.isArray(links)) return refuse("links are not a list");
 		const at = { sheet: 0, row: 1, col: 1 };
 		const looks = typeof paint === "object" && paint !== null ? paint : {};
 		const areas = merges.map((merge: unknown) => {
@@ -78,13 +81,21 @@ export function readCopied(
 		return parseOps([
 			{ ...looks, ...at, t: "paint" },
 			...areas.map((area) => ({ t: "merge", sheet: 0, area })),
+			...links.map((link: unknown) => {
+				const [row, col, target]: unknown[] = Array.isArray(link) ? link : [];
+				return { t: "link", sheet: 0, cells: [[Number(row) + 1, Number(col) + 1, target]] };
+			}),
 		])
 			.mapError(({ message }) => new UnreadableCopyError({ message }))
 			.andThen((ops): ResultType<CellBlock, UnreadableCopyError> => {
 				const checked: NonNullable<CellBlock["merges"]> = [];
+				const linked: LinkedCell[] = [];
 				let painted: CellBlock["paint"];
 				for (const op of ops) {
 					if (op.t === "paint") painted = { palette: op.palette, grid: op.grid };
+					for (const [row, col, link] of op.t === "link" ? op.cells : []) {
+						if (link && row <= height && col <= width) linked.push([row - 1, col - 1, link]);
+					}
 					if (op.t !== "merge") continue;
 					const { row, col, rows, cols } = op.area;
 					if (row + rows - 1 > height || col + cols - 1 > width) return refuse("merged too far");
@@ -93,7 +104,9 @@ export function readCopied(
 				if (painted?.grid.length !== height || painted.grid[0]?.length !== width) {
 					return refuse("formatting of another size");
 				}
-				return Result.ok({ contents, paint: painted, merges: checked, origin: { rows, col } });
+				const origin = { rows, col };
+				const known = { paint: painted, merges: checked, links: linked, isOwn: true };
+				return Result.ok({ contents, ...known, origin });
 			});
 	});
 }

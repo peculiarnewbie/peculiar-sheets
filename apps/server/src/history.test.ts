@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { CLOSE, decodeSnapshot, Workbook } from "@peculiarnewbie/sheet-core";
+import { CLOSE, decodeSnapshot, type Op, Workbook } from "@peculiarnewbie/sheet-core";
 import { admin, open, Person, setup, type, until } from "./testing";
 import { type CommitInfo, groupVersions } from "./versions";
 
@@ -105,6 +105,34 @@ describe("versions", () => {
 		// What was replaced is still there to go back to.
 		const replaced = await load(admin, id, brought.revision - 1);
 		expect(replaced.content(1, 2, 1)).toBe("second");
+	});
+
+	it("have the settings, names and rules of their time", async () => {
+		const id = await admin.create();
+		const a = await open(admin, id);
+		const settings = (locale: string): Op => ({ t: "settings", settings: { locale } });
+		const name = (formula: string): Op => ({ t: "name", name: "rate", formula });
+		const rule = (color: string): Op => ({
+			...{ t: "rule", sheet: 1 },
+			rule: {
+				id: "big",
+				areas: [{ row: 1, col: 1, rows: 1, cols: 1 }],
+				rule: {
+					...{ type: "Formula", formula: "=A1>1", stop_if_true: false },
+					format: { fill: { color } },
+				},
+			},
+		});
+		a.replica.edit([type(1, 1, "2.5"), settings("de"), name("Sheet1!$A$1"), rule("#ff0000")]);
+		await until(() => a.replica.revision === 1, "the first edit");
+		a.replica.edit([settings("fr"), name("Sheet1!$B$1"), rule("#00ff00")]);
+		await until(() => a.replica.revision === 2, "the second edit");
+		await admin.json("POST", `/api/documents/${id}/versions/1/restore`);
+		const { view } = (await open(admin, id)).replica;
+		expect(view.settings).toEqual({ locale: "de" });
+		expect(view.displayText(1, 1, 1)).toBe("2,5");
+		expect(view.names()).toMatchObject([{ name: "rate", formula: "Sheet1!$A$1" }]);
+		expect(view.color(view.shownStyle(1, 1, 1).fill.color)?.toLowerCase()).toBe("#ff0000");
 	});
 
 	it("are only for people who may edit", async () => {

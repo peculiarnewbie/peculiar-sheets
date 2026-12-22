@@ -1,7 +1,8 @@
-import { createSignal } from "solid-js";
+import { createSignal, Show } from "solid-js";
+import { Icon } from "./editor/Icon";
 
 /** Copies text, including on plain-HTTP origins where the clipboard API is missing. */
-export function CopyButton(props: { text: string }) {
+export function CopyButton(props: { text: string; compact?: boolean }) {
 	const [copied, setCopied] = createSignal(false);
 	function copy(): void {
 		const onCopy = (event: ClipboardEvent) => {
@@ -15,8 +16,17 @@ export function CopyButton(props: { text: string }) {
 		setTimeout(() => setCopied(false), 1_500);
 	}
 	return (
-		<button class="button" type="button" onClick={copy}>
-			{copied() ? "Copied" : "Copy link"}
-		</button>
+		<Show
+			when={props.compact}
+			fallback={
+				<button class="button" type="button" onClick={copy}>
+					{copied() ? "Copied" : "Copy link"}
+				</button>
+			}
+		>
+			<button class="tool" type="button" title="Copy link" aria-label="Copy link" onClick={copy}>
+				<Icon name={copied() ? "check" : "copy"} />
+			</button>
+		</Show>
 	);
 }

@@ -20,15 +20,28 @@ export function functionPrefix(text: string, caret: number): string {
 	if (!text.startsWith("=")) return "";
 	const before = text.slice(1, caret);
 	if ((before.split('"').length - 1) % 2 === 1) return "";
-	return /(?:^|[^A-Za-z0-9_.$!'])([A-Za-z][A-Za-z0-9.]*)$/.exec(before)?.[1] ?? "";
+	return /(?:^|[^\p{L}\p{N}_.$!'])([\p{L}_][\p{L}\p{N}_.]*)$/u.exec(before)?.[1] ?? "";
 }
 
-export function suggestFunctions(prefix: string): string[] {
-	const start = prefix.toUpperCase();
-	return start ? FUNCTIONS.filter((name) => name.startsWith(start)).slice(0, 8) : [];
+export interface Suggestion {
+	text: string;
+	/** Functions are followed by a bracket, named ranges are not. */
+	kind: "function" | "name";
+}
+
+/** What the word being typed could become. `names` are the document's own. */
+export function suggest(prefix: string, names: readonly string[]): Suggestion[] {
+	const start = prefix.toLowerCase();
+	// Pressing Tab after a complete name must not make another one of it.
+	if (start === "" || names.some((name) => name.toLowerCase() === start)) return [];
+	const isMatch = (name: string) => name.toLowerCase().startsWith(start);
+	return [
+		...names.filter(isMatch).map((text): Suggestion => ({ text, kind: "name" })),
+		...FUNCTIONS.filter(isMatch).map((text): Suggestion => ({ text, kind: "function" })),
+	].slice(0, 8);
 }
 
 /** True where a clicked cell should be inserted as a reference. */
 export function expectsReference(text: string, caret: number): boolean {
-	return text.startsWith("=") && /[=+\-*/^(,:&<>]\s*$/.test(text.slice(0, caret));
+	return text.startsWith("=") && /[=+\-*/^(,;:&<>]\s*$/.test(text.slice(0, caret));
 }

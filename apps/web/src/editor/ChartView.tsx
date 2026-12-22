@@ -60,7 +60,10 @@ export function ChartView(props: {
 		const share =
 			entry.share === undefined
 				? ""
-				: entry.share.toLocaleString("en-US", { style: "percent", maximumFractionDigits: 1 });
+				: entry.share.toLocaleString(props.data.locale.id, {
+						style: "percent",
+						maximumFractionDigits: 1,
+					});
 		return [row === undefined ? "" : props.text(row, entry.series.col), share]
 			.filter(Boolean)
 			.join(" · ");

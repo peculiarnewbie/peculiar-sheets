@@ -383,16 +383,19 @@ it("exports to Excel and CSV, and imports both", async () => {
 		[
 			{
 				name: "Shopping",
-				xml: '<sheetData><row r="2" hidden="1"><c r="B2"><v>12</v></c></row></sheetData>',
+				xml: '<sheetData><row r="2"><c r="B2"><v>12</v></c></row><row r="3" hidden="1"><c r="B3"><v>13</v></c></row></sheetData>',
 				relationships: { rId1: ["comments", "/xl/comments/comment1.xml"] },
 			},
 		],
 		{ "xl/comments/comment1.xml": "<comments/>", "xl/charts/chart1.xml": "<chart/>" },
 	);
 	await bring("Shopping list.xlsx", Buffer.from(foreign));
-	expect(await news.textContent()).toContain(
-		"Not imported from this file: comments and charts. Rows, columns or sheets that were hidden are visible now.",
-	);
+	const told = (await news.textContent()) ?? "";
+	expect(told).toContain("Not imported from this file: comments and charts.");
+	expect(told).not.toContain("visible now");
+	expect(await cell("B3").count()).toBe(0);
+	await page.getByRole("button", { name: "Unhide row 3" }).click();
+	await expectCell("B3", "13");
 	await shot("15-import-news");
 	await page.reload();
 	await expectCell("B2", "12");

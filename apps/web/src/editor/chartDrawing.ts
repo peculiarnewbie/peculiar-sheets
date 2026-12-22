@@ -1,4 +1,9 @@
-import type { Chart } from "@peculiarnewbie/sheet-core";
+import {
+	type Chart,
+	DEFAULT_LOCALE,
+	describeMoment,
+	type Locale,
+} from "@peculiarnewbie/sheet-core";
 import { type ChartData, type Series, seriesColor } from "./chartData";
 
 /** Where everything in a chart goes, worked out without a browser. */
@@ -104,25 +109,35 @@ function createScale(low: number, high: number, length: number, perTick: number)
 	return { ticks, at: (value) => (value - first) / span };
 }
 
+/** What a cell shows next to its digits, such as "$" or "kg". */
+const UNIT_BEFORE = /^[-(]?\s*((?:\p{Sc}|\p{L}){1,3}[./]?\s?)(?=\d)/u;
+const UNIT_AFTER = /\d(\s?(?:\p{Sc}|\p{L}){1,3}\.?)\)?$/u;
+
 /** Writes the numbers on an axis the way the cells show them, but shorter. */
-export function tickText(ticks: readonly number[], sample: string): (value: number) => string {
+export function tickText(
+	ticks: readonly number[],
+	sample: string,
+	locale = DEFAULT_LOCALE,
+): (value: number) => string {
 	const step = Math.abs((ticks[1] ?? 1) - (ticks[0] ?? 0));
 	const largest = Math.max(...ticks.map(Math.abs));
 	const decimals = Math.min(12, Math.max(0, 1 - Math.floor(Math.log10(step))));
 	const isPercent = sample.trim().endsWith("%");
-	const symbol = /^[-(]?([$€£¥₹₩₽])/.exec(sample.trim())?.[1] ?? "";
-	const format = new Intl.NumberFormat("en-US", {
+	const before = UNIT_BEFORE.exec(sample.trim())?.[1] ?? "";
+	const after = before ? "" : (UNIT_AFTER.exec(sample.trim())?.[1] ?? "");
+	const format = new Intl.NumberFormat(locale, {
 		...(isPercent
 			? { style: "percent", maximumFractionDigits: Math.max(0, decimals - 2) }
 			: largest >= 10_000
 				? { notation: "compact", maximumFractionDigits: 2 }
 				: { maximumFractionDigits: decimals }),
 	});
-	return (value) => (value < 0 ? "-" : "") + symbol + format.format(Math.abs(value));
+	return (value) => (value < 0 ? "-" : "") + before + format.format(Math.abs(value)) + after;
 }
 
 /** A spreadsheet's day number as a date. */
-function dayText(value: number): string {
+function dayText(value: number, locale: Locale): string {
+	if (locale.id !== DEFAULT_LOCALE) return describeMoment(Math.floor(value), locale);
 	return new Date((value - 25_569) * 86_400_000).toISOString().slice(0, 10);
 }
 
@@ -197,7 +212,7 @@ function drawSeries(
 	const bottom = isBar ? TEXT_HEIGHT + 6 : TEXT_HEIGHT + 8;
 	const along = isBar ? space.width - 30 : space.height - bottom - 6;
 	const scale = createScale(from, to, along, isBar ? 80 : 44);
-	const tick = tickText(scale.ticks, data.sample);
+	const tick = tickText(scale.ticks, data.sample, data.locale.id);
 	const side = isBar
 		? Math.min(widest, space.width * 0.35) + 8
 		: Math.max(...scale.ticks.map((value) => measure(tick(value)))) + 8;
@@ -402,7 +417,7 @@ function drawDots(data: ChartData, space: Frame, measure: Measure): Drawing {
 		return high < 0 && high > low / 2 ? [low, 0] : [low, high];
 	};
 	const down = createScale(...reach(ys), space.height - 34, 44);
-	const tickY = tickText(down.ticks, data.sample);
+	const tickY = tickText(down.ticks, data.sample, data.locale.id);
 	const side = Math.max(...down.ticks.map((value) => measure(tickY(value)))) + 8;
 	const width = Math.max(20, space.width - side - 16);
 	const wide = createScale(
@@ -410,7 +425,9 @@ function drawDots(data: ChartData, space: Frame, measure: Measure): Drawing {
 		width,
 		90,
 	);
-	const tickX = data.acrossIsDate ? dayText : tickText(wide.ticks, "");
+	const tickX = data.acrossIsDate
+		? (value: number) => dayText(value, data.locale)
+		: tickText(wide.ticks, "", data.locale.id);
 	const plot = {
 		left: space.left + side,
 		top: space.top + 8,
@@ -500,7 +517,10 @@ function drawPie(data: ChartData, width: number, height: number, measure: Measur
 			? [{ point: -1, value: rest, name: `${others} others`, color: seriesColor(-1) }]
 			: []),
 	];
-	const percent = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
+	const percent = new Intl.NumberFormat(data.locale.id, {
+		style: "percent",
+		maximumFractionDigits: 1,
+	});
 	const room = Math.min(130, width * 0.3);
 	const radius = Math.max(10, Math.min(height / 2 - 14, width / 2 - room - 14));
 	const x = width / 2;

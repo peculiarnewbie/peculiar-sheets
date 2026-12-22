@@ -1,4 +1,13 @@
-import type { Area, CellInput, Op, PaintOp, SortOp, StructuralOp } from "./ops";
+import {
+	type Area,
+	type CellInput,
+	type LinkInput,
+	type Op,
+	type PaintOp,
+	type SortOp,
+	type StructuralOp,
+	sheetOf,
+} from "./ops";
 import { type CellRef, offsetFormula } from "./refs";
 import { overlaps, runsOf, shiftArea } from "./shift";
 import type { CellValue } from "./workbook";
@@ -140,7 +149,7 @@ function sortAfterSort(op: SortOp, sort: SortOp, places: readonly number[]): Op[
 
 /** Restate an operation written without knowledge of `sort`, so it can run after it. */
 export function transformOverSort(op: Op, sort: SortOp): Op[] {
-	if (op.t === "addSheet" || op.sheet !== sort.sheet) return [op];
+	if (sheetOf(op) !== sort.sheet) return [op];
 	const places = destinations(sort.order);
 	const move = (cell: CellRef) => cellAfterSort(sort, places, cell);
 	switch (op.t) {
@@ -148,10 +157,17 @@ export function transformOverSort(op: Op, sort: SortOp): Op[] {
 			return [
 				{
 					...op,
-					cells: op.cells.map(([row, col, text]): CellInput => {
+					cells: op.cells.map(([row, col, text, ...format]): CellInput => {
 						const to = move({ row, col });
-						return [to.row, col, offsetFormula(text, to.row - row, 0)];
+						return [to.row, col, offsetFormula(text, to.row - row, 0), ...format];
 					}),
+				},
+			];
+		case "link":
+			return [
+				{
+					...op,
+					cells: op.cells.map(([row, col, link]): LinkInput => [move({ row, col }).row, col, link]),
 				},
 			];
 		case "style":

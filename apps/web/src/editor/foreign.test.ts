@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it } from "bun:test";
+import { localeOf } from "@peculiarnewbie/sheet-core";
 import { initTestEngine } from "../../../../packages/sheet-core/src/testing";
 import { officeFormat, readShown, settleFormulas, usableFormats } from "./foreign";
 
@@ -42,16 +43,31 @@ describe("what a cell shows", () => {
 			["9:30", "h:mm", String(9.5 / 24)],
 		] as const;
 		for (const [shown, format, typed] of cells) {
-			expect([shown, readShown(shown, format)]).toEqual([shown, typed]);
+			expect([shown, readShown(shown, format, localeOf("en"))]).toEqual([shown, typed]);
+		}
+	});
+	it("is read the way the document's locale writes it", () => {
+		const cells = [
+			["1.234,50", "#,##0.00", "1234.5"],
+			["1.234,50 €", '#,##0.00 "€"', "1234.50"],
+			["-12,5%", "0.0%", "-0.125"],
+			["31.01.2026", "m/d/yyyy", "46053"],
+			["31.01.26", "dd.mm.yy", "46053"],
+			["1,20E+03", "0.00E+00", "1200"],
+			["Milch", "0.00", "Milch"],
+		] as const;
+		for (const [shown, format, typed] of cells) {
+			expect([shown, readShown(shown, format, localeOf("de"))]).toEqual([shown, typed]);
 		}
 	});
 	it("stays text where it is text", () => {
-		expect(readShown("007", "@")).toBe("'007");
-		expect(readShown("milk", "@")).toBe("milk");
-		expect(readShown("milk", "0.00")).toBe("milk");
-		expect(readShown("31/01/2026", "m/d/yyyy")).toBe("31/01/2026");
+		const read = (text: string, format: string) => readShown(text, format, localeOf("en"));
+		expect(read("007", "@")).toBe("'007");
+		expect(read("milk", "@")).toBe("milk");
+		expect(read("milk", "0.00")).toBe("milk");
+		expect(read("31/01/2026", "m/d/yyyy")).toBe("31/01/2026");
 		// A decimal comma, which would be read as thousands.
-		expect(readShown("1.234,50", "#,##0.00")).toBe("1.234,50");
+		expect(read("1.234,50", "#,##0.00")).toBe("1.234,50");
 	});
 });
 

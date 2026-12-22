@@ -3,11 +3,13 @@
 export const memory: WebAssembly.Memory;
 export const __wbg_get_import_document: (a: number) => [number, number];
 export const __wbg_get_import_dropped: (a: number) => [number, number];
-export const __wbg_get_import_revealed: (a: number) => number;
+export const __wbg_get_import_revealed: (a: number) => [number, number];
+export const __wbg_get_import_unseen: (a: number) => [number, number];
 export const __wbg_import_free: (a: number, b: number) => void;
 export const __wbg_set_import_document: (a: number, b: number, c: number) => void;
 export const __wbg_set_import_dropped: (a: number, b: number, c: number) => void;
-export const __wbg_set_import_revealed: (a: number, b: number) => void;
+export const __wbg_set_import_revealed: (a: number, b: number, c: number) => void;
+export const __wbg_set_import_unseen: (a: number, b: number, c: number) => void;
 export const exportXlsx: (a: number, b: number) => [number, number, number, number];
 export const importXlsx: (a: number, b: number) => [number, number, number];
 export const __wbindgen_malloc: (a: number, b: number) => number;

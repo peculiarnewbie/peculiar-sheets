@@ -9,6 +9,7 @@ import type {
 	StructuralOp,
 	Thread,
 } from "./ops";
+import { type Rule, shiftRules } from "./rules";
 import { shiftArea, shiftCell, shiftSpan } from "./shift";
 
 /** What a sheet holds besides cells. The engine knows nothing of these. */
@@ -16,13 +17,17 @@ export interface SheetExtras {
 	readonly filter?: Filter;
 	readonly charts: readonly Chart[];
 	readonly threads: readonly Thread[];
+	readonly rules: readonly Rule[];
 }
 export type Extras = Record<SheetId, SheetExtras>;
 
-export const NO_EXTRAS: SheetExtras = { charts: [], threads: [] };
+export const NO_EXTRAS: SheetExtras = { charts: [], threads: [], rules: [] };
 
-function withFilter({ charts, threads }: SheetExtras, filter: Filter | null | undefined) {
-	return { ...(filter ? { filter } : {}), charts, threads };
+function withFilter(
+	{ filter: _, ...rest }: SheetExtras,
+	filter: Filter | null | undefined,
+): SheetExtras {
+	return filter ? { ...rest, filter } : rest;
 }
 
 function changeThread(
@@ -34,17 +39,19 @@ function changeThread(
 	return { ...extras, threads };
 }
 
+/** Puts an entry where another with its id was, unless told where. */
+function withEntry<T extends { id: string }>(entries: readonly T[], entry: T, at?: number): T[] {
+	const place = entries.findIndex(({ id }) => id === entry.id);
+	const others = entries.filter((_, index) => index !== place);
+	return others.toSpliced(at ?? (place < 0 ? others.length : place), 0, entry);
+}
+
 export function applyExtra(extras: SheetExtras, op: ExtraOp): SheetExtras {
 	switch (op.t) {
 		case "filter":
 			return withFilter(extras, op.filter);
-		case "chart": {
-			const known = extras.charts.some(({ id }) => id === op.chart.id);
-			const charts = known
-				? extras.charts.map((chart) => (chart.id === op.chart.id ? op.chart : chart))
-				: [...extras.charts, op.chart];
-			return { ...extras, charts };
-		}
+		case "chart":
+			return { ...extras, charts: withEntry(extras.charts, op.chart, op.at) };
 		case "removeChart":
 			return { ...extras, charts: extras.charts.filter(({ id }) => id !== op.id) };
 		case "comment": {
@@ -70,6 +77,10 @@ export function applyExtra(extras: SheetExtras, op: ExtraOp): SheetExtras {
 			return changeThread(extras, op.thread, (thread) => ({ ...thread, cell: op.cell }));
 		case "removeComment":
 			return { ...extras, threads: extras.threads.filter(({ id }) => id !== op.thread) };
+		case "rule":
+			return { ...extras, rules: withEntry(extras.rules, op.rule, op.at) };
+		case "removeRule":
+			return { ...extras, rules: extras.rules.filter(({ id }) => id !== op.id) };
 	}
 }
 
@@ -82,13 +93,22 @@ export function invertExtra(before: SheetExtras, op: ExtraOp): Op[] {
 		case "chart":
 		case "removeChart": {
 			const id = op.t === "chart" ? op.chart.id : op.id;
-			const chart = before.charts.find((entry) => entry.id === id);
-			if (chart) return [{ t: "chart", sheet, chart }];
+			const at = before.charts.findIndex((entry) => entry.id === id);
+			const chart = before.charts[at];
+			if (chart) return [{ t: "chart", sheet, chart, at }];
 			return op.t === "chart" ? [{ t: "removeChart", sheet, id }] : [];
 		}
 		case "moveComment": {
 			const cell = before.threads.find(({ id }) => id === op.thread)?.cell;
 			return cell ? [{ t: "moveComment", sheet, thread: op.thread, cell }] : [];
+		}
+		case "rule":
+		case "removeRule": {
+			const id = op.t === "rule" ? op.rule.id : op.id;
+			const at = before.rules.findIndex((entry) => entry.id === id);
+			const rule = before.rules[at];
+			if (rule) return [{ t: "rule", sheet, rule, at }];
+			return op.t === "rule" ? [{ t: "removeRule", sheet, id }] : [];
 		}
 		default:
 			return [];
@@ -121,20 +141,26 @@ function shiftThread(thread: Thread, change: StructuralOp): Thread {
 	return cell ? { ...rest, cell } : rest;
 }
 
-export function shiftExtras(extras: SheetExtras, change: StructuralOp): SheetExtras {
+export function shiftExtras(
+	extras: SheetExtras,
+	change: StructuralOp,
+	sheetName: string,
+): SheetExtras {
 	return withFilter(
 		{
 			charts: extras.charts.map((chart) => shiftChart(chart, change)),
 			threads: extras.threads.map((thread) => shiftThread(thread, change)),
+			rules: shiftRules(extras.rules, change, sheetName),
 		},
 		extras.filter && shiftFilter(extras.filter, change),
 	);
 }
 
 /** What inserting the rows or columns again does not bring back by itself. */
-export function repairExtras(before: SheetExtras, removal: RemoveOp): Op[] {
+export function repairExtras(before: SheetExtras, removal: RemoveOp, sheetName: string): Op[] {
 	const { sheet } = removal;
-	const after = shiftExtras(shiftExtras(before, removal), { ...removal, t: "insert" });
+	const removed = shiftExtras(before, removal, sheetName);
+	const after = shiftExtras(removed, { ...removal, t: "insert" }, sheetName);
 	const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 	const charts = before.charts.filter(
 		(chart) =>
@@ -147,12 +173,22 @@ export function repairExtras(before: SheetExtras, removal: RemoveOp): Op[] {
 		cell && !after.threads.find((thread) => thread.id === id)?.cell ? [{ thread: id, cell }] : [],
 	);
 	return [
+		...repairRules(sheet, before.rules, after.rules),
 		...(before.filter && !same(before.filter, after.filter)
 			? [{ t: "filter" as const, sheet, filter: before.filter }]
 			: []),
 		...charts.map((chart): Op => ({ t: "chart", sheet, chart })),
 		...threads.map((moved): Op => ({ t: "moveComment", sheet, ...moved })),
 	];
+}
+
+/** Restores the rules that differ from before, and those that are gone. */
+export function repairRules(sheet: SheetId, before: readonly Rule[], after: readonly Rule[]): Op[] {
+	return before.flatMap((rule, at): Op[] => {
+		const now = after.find(({ id }) => id === rule.id);
+		const isSame = now !== undefined && JSON.stringify(now) === JSON.stringify(rule);
+		return isSame ? [] : [{ t: "rule", sheet, rule, at }];
+	});
 }
 
 // ── Comments ───────────────────────────────────────────────────────────────

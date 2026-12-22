@@ -1,14 +1,16 @@
-import type {
-	Area,
-	Axis,
-	CellInput,
-	CellRef,
-	fillLine,
-	Op,
-	SheetId,
-	Workbook,
+import {
+	type Area,
+	type Axis,
+	type CellInput,
+	type CellRef,
+	copyRules,
+	createId,
+	type fillLine,
+	type Op,
+	type SheetId,
+	type Workbook,
 } from "@peculiarnewbie/sheet-core";
-import { paintRows, readCells } from "./clipboard";
+import { changedLinks, paintRows, readCells } from "./clipboard";
 import { dataRegion, visibleParts } from "./filter";
 import { coveredCells } from "./geometry";
 
@@ -58,9 +60,32 @@ export function spread(
 			return looks[wrap(target.col + c - source.col, source.cols)] ?? 0;
 		});
 	});
+	const linkAt = new Map(
+		book.links(sheet, source).map(([row, col, link]) => [`${row},${col}`, link]),
+	);
+	const links = changedLinks(book, sheet, target, cells, true, (row, col) => {
+		const from = {
+			row: wrap(row - source.row, source.rows),
+			col: wrap(col - source.col, source.cols),
+		};
+		return linkAt.get(`${source.row + from.row},${source.col + from.col}`);
+	});
+	const { rules } = book.extras(sheet);
+	const painted = paintRows({ ...paint, row: target.row, col: target.col, grid }, shown);
 	return [
-		...paintRows({ ...paint, row: target.row, col: target.col, grid }, shown),
+		...painted,
 		{ t: "input", sheet, cells },
+		// Attaching a link changes how its cell looks.
+		...(links.length > 0 ? [{ t: "link" as const, sheet, cells: links }, ...painted] : []),
+		// A filter's hidden rows would tear the areas of conditional formatting apart.
+		...(shown.length === target.rows
+			? copyRules(
+					{ sheet, rules },
+					{ sheet, rules },
+					{ from: source, to: target, start: source },
+					createId,
+				)
+			: []),
 	];
 }
 

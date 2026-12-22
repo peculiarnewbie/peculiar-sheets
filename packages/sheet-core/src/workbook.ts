@@ -2,8 +2,8 @@ import {
 	BorderStyle,
 	BorderType,
 	type CellStyle,
-	type ClipboardCell,
 	type ExtendedCellStyle,
+	type Link,
 	Model,
 	type WorksheetProperties,
 } from "@peculiarnewbie/ironcalc-wasm";
@@ -14,26 +14,44 @@ import {
 	invertExtra,
 	NO_EXTRAS,
 	repairExtras,
+	repairRules,
 	type SheetExtras,
 	shiftExtras,
 } from "./extras";
 import { findHiddenRows } from "./filter";
+import { isAddress, looksLinked } from "./links";
+import { DEFAULT_LOCALE, type Locale, localeOf, showLocal } from "./locale";
 import {
 	type Area,
 	type Axis,
 	type CellInput,
 	type ExtraOp,
+	type InputOp,
 	isExtraOp,
+	type LinkInput,
+	type LinkOp,
 	MAX_COLS,
 	MAX_ROWS,
+	type NameOp,
 	type Op,
 	type PaintOp,
 	type RemoveOp,
+	type Settings,
 	type SheetId,
 	type SortOp,
+	type StructuralOp,
 } from "./ops";
-import { offsetFormula, shiftFormula } from "./refs";
-import { overlaps } from "./shift";
+import {
+	areaName,
+	offsetFormula,
+	parseArea,
+	renameInFormula,
+	renameNameInFormula,
+	sheetPrefix,
+	shiftFormula,
+} from "./refs";
+import { mapRule, mapRules, type Rule, type RuleInput } from "./rules";
+import { includeMerges, overlaps, runsOf } from "./shift";
 import { cellAfterSort, destinations } from "./sort";
 import { describeMoment, readTyped, shownParts, wouldChange } from "./typed";
 import { formatUnit, resultUnit } from "./units";
@@ -44,7 +62,12 @@ export type Extents = Record<SheetId, { rows: number; cols: number }>;
 export interface WorkbookSnapshot {
 	bytes: Uint8Array;
 	extents: Extents;
-	extras?: Extras;
+	/** Older documents lack the rules in it. The engine's bytes hold them as well. */
+	extras?: Record<SheetId, Omit<SheetExtras, "rules"> & { rules?: readonly Rule[] }>;
+	settings?: Settings;
+}
+export interface CurrentSnapshot extends WorkbookSnapshot {
+	extras: Extras;
 }
 
 export interface WorkbookOptions {
@@ -59,11 +82,22 @@ export interface SheetInfo {
 	name: string;
 }
 
+/** A name that formulas can use, such as `price`. */
+export interface DefinedName {
+	name: string;
+	/** The only sheet that knows it, if it isn't the whole document. */
+	scope?: SheetId;
+	/** What it stands for, such as `Sheet1!$A$1:$B$9`. */
+	formula: string;
+}
+
 export interface CellView {
 	text: string;
 	kind: "empty" | "number" | "text" | "boolean" | "error";
 	style: ExtendedCellStyle;
 }
+
+export type LinkedCell = [row: number, col: number, link: Link];
 
 /** What a cell holds, as opposed to how it looks: for adding up, sorting and charts. */
 export type CellValue =
@@ -94,11 +128,41 @@ function engineArea(sheet: number, area: Area) {
 	return { sheet, row: area.row, column: area.col, width: area.cols, height: area.rows };
 }
 
+/** A link without the fields the engine leaves empty. */
+function plainLink(link: Link): Link {
+	const tooltip = link.tooltip ? { tooltip: link.tooltip } : {};
+	return link.type === "Internal"
+		? { type: link.type, location: link.location, ...tooltip }
+		: { type: link.type, target: link.target, ...tooltip };
+}
+
+/** What removing rows or columns, and inserting them again, makes of a formula. */
+function cycle(formula: string, host: string, removal: RemoveOp, sheetName: string): string {
+	const change = { axis: removal.axis, at: removal.at, count: removal.count, sheetName };
+	const removed = shiftFormula(formula, host, { ...change, kind: "remove" }).text;
+	return shiftFormula(removed, host, { ...change, kind: "insert" }).text;
+}
+
+function survives(formula: string, host: string, removal: RemoveOp, sheetName: string): boolean {
+	return cycle(formula, host, removal, sheetName) === formula;
+}
+
 interface FormulaCell {
 	sheet: SheetId;
 	row: number;
 	col: number;
 	text: string;
+}
+
+/** Whether a formula is written properly, whatever its result. */
+export function isFormula(text: string): boolean {
+	const trial = new Model("trial", DEFAULT_LOCALE, "UTC", LANGUAGE);
+	try {
+		trial.setUserInput(0, 1, 1, text);
+		return text.startsWith("=") && trial.getFormattedCellValue(0, 1, 1) !== "#ERROR!";
+	} finally {
+		trial.free();
+	}
 }
 
 /**
@@ -120,26 +184,50 @@ export class Workbook {
 	/** Times a cell's format was changed for a moment to read what it hides. */
 	#peeks = 0;
 	#sheets: WorksheetProperties[] | undefined;
+	/** The rules the engine was last given. */
+	readonly #applied = new Map<SheetId, readonly Rule[]>();
+	/** Links by "row,column", until something changes. */
+	readonly #links = new Map<SheetId, ReadonlyMap<string, Link>>();
+	#settings: Settings;
+	#locale = localeOf(DEFAULT_LOCALE);
+	/** Where this runs, for documents that name no time zone. */
+	readonly #timeZone: string | undefined;
 
 	private constructor(
 		model: Model,
-		{ extents, extras = {} }: Omit<WorkbookSnapshot, "bytes">,
+		{ extents, extras = {}, settings = {} }: Omit<WorkbookSnapshot, "bytes">,
 		{ evaluate = true, timeZone }: WorkbookOptions,
 	) {
 		this.#model = model;
-		this.#extras = new Map(Object.entries(extras).map(([id, held]) => [Number(id), held]));
+		this.#extras = new Map();
 		this.#evaluates = evaluate;
 		this.#extents = new Map(Object.entries(extents).map(([id, size]) => [Number(id), { ...size }]));
+		this.#timeZone = timeZone;
+		this.#settings = settings;
 		// Evaluation runs once per batch in `apply`, not once per cell.
 		model.pauseEvaluation();
-		if (evaluate) {
-			try {
-				model.setTimezone(timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
-			} catch (cause) {
-				console.warn("Unknown time zone, so TODAY() and NOW() are in UTC", cause);
-			}
-		}
+		this.#sheetList().forEach(({ sheet_id }, index) => {
+			const held = extras[sheet_id];
+			const rules = held?.rules ?? this.#readRules(index);
+			this.#applied.set(sheet_id, rules);
+			if (held || rules.length > 0) this.#extras.set(sheet_id, { ...NO_EXTRAS, ...held, rules });
+		});
+		this.#useSettings();
 		this.#evaluate();
+	}
+
+	#useSettings(): void {
+		const { locale = DEFAULT_LOCALE, timeZone } = this.#settings;
+		// Formulas typed later get the date format of the locale, so every copy needs it.
+		this.#model.setDisplayLocale(locale);
+		this.#locale = localeOf(locale);
+		if (!this.#evaluates) return;
+		const here = this.#timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+		try {
+			this.#model.setTimezone(timeZone ?? here);
+		} catch (cause) {
+			console.warn("Unknown time zone, so TODAY() and NOW() are in UTC", cause);
+		}
 	}
 
 	static create(name: string, options: WorkbookOptions = {}): Workbook {
@@ -169,11 +257,12 @@ export class Workbook {
 		return workbook;
 	}
 
-	snapshot(): WorkbookSnapshot {
+	snapshot(): CurrentSnapshot {
 		return {
 			bytes: this.#model.toBytes(),
 			extents: Object.fromEntries(this.#extents),
 			extras: Object.fromEntries(this.#extras),
+			...(Object.keys(this.#settings).length > 0 ? { settings: this.#settings } : {}),
 		};
 	}
 
@@ -248,7 +337,16 @@ export class Workbook {
 		return block && { row: block[0], col: block[1], cols: block[2], rows: block[3] };
 	}
 
-	/** The sheet's filter, charts and comments. */
+	get settings(): Settings {
+		return this.#settings;
+	}
+
+	/** How numbers and dates are written in this document. */
+	get locale(): Locale {
+		return this.#locale;
+	}
+
+	/** The sheet's filter, charts, comments and rules. */
 	extras(sheet: SheetId): SheetExtras {
 		return this.#extras.get(sheet) ?? NO_EXTRAS;
 	}
@@ -300,8 +398,17 @@ export class Workbook {
 	editText(sheet: SheetId, row: number, col: number): string {
 		const index = this.#index(sheet);
 		const shown = this.#model.getCellContent(index, row, col);
-		const exact = Number(this.#content(index, row, col) || Number.NaN);
-		return Number.isNaN(exact) || !Number.isNaN(Number(shown)) ? shown : describeMoment(exact);
+		const content = this.#content(index, row, col);
+		const exact = Number(content || Number.NaN);
+		if (!Number.isNaN(exact) && Number.isNaN(Number(shown))) {
+			return describeMoment(exact, this.#locale);
+		}
+		if (this.#locale.id === DEFAULT_LOCALE) return shown;
+		const type = this.#model.getCellType(index, row, col);
+		// The cell may show a date in a way that nobody types where this locale is from.
+		const typed = type === 1 ? readTyped(content) : undefined;
+		if (typed) return describeMoment(typed.number, this.#locale);
+		return showLocal(shown, type === 2, this.#locale);
 	}
 
 	displayText(sheet: SheetId, row: number, col: number): string {
@@ -369,8 +476,9 @@ export class Workbook {
 					const value = grid[row - area.row]?.[c];
 					if (value && "number" in value) {
 						// Its last digit is not reliable: 2400 may read 2399.99999999999.
-						const shown = Number(model.getFormattedCellValue(index, row, col));
-						value.number = Number(shown.toPrecision(14));
+						const shown = model.getFormattedCellValue(index, row, col);
+						const exact = Number(shown.replace(this.#locale.decimal, "."));
+						value.number = Number(exact.toPrecision(14));
 					}
 				}
 				model.undo();
@@ -384,7 +492,12 @@ export class Workbook {
 		return isDateFormat(this.#format(index, row, col));
 	}
 
+	/** The style a cell has itself, whatever conditional formatting makes of it. */
 	style(sheet: SheetId, row: number, col: number): CellStyle {
+		return this.#model.getOwnCellStyle(this.#index(sheet), row, col);
+	}
+
+	shownStyle(sheet: SheetId, row: number, col: number): CellStyle {
 		return this.#model.getCellStyle(this.#index(sheet), row, col).style;
 	}
 
@@ -414,11 +527,58 @@ export class Workbook {
 		return color === undefined ? undefined : this.#model.resolveColor(color);
 	}
 
+	/** Its height or width in pixels: nothing if it is hidden, except by a filter. */
 	size(sheet: SheetId, axis: Axis, position: number): number {
-		const index = this.#index(sheet);
+		return this.#size(this.#index(sheet), axis, position);
+	}
+
+	#size(index: number, axis: Axis, position: number): number {
 		return axis === "row"
 			? this.#model.getRowHeight(index, position)
 			: this.#model.getColumnWidth(index, position);
+	}
+
+	/** Whether somebody hid this row or column. What the filter hides is in `hiddenRows`. */
+	isHidden(sheet: SheetId, axis: Axis, position: number): boolean {
+		return this.size(sheet, axis, position) === 0;
+	}
+
+	/** The links on cells of a block, without those that formulas make. */
+	links(sheet: SheetId, area: Area): LinkedCell[] {
+		return Array.from(this.#linksIn(this.#index(sheet), area), ([key, link]) => {
+			const [row = 1, col = 1] = key.split(",").map(Number);
+			return [row, col, link];
+		});
+	}
+
+	/** The link on a cell, or the one its HYPERLINK formula makes. */
+	link(sheet: SheetId, row: number, col: number): Link | undefined {
+		let links = this.#links.get(sheet);
+		if (!links) {
+			const found = this.#model.getLinks(this.#index(sheet));
+			links = new Map(found.map((link) => [`${link.row},${link.column}`, plainLink(link)]));
+			this.#links.set(sheet, links);
+		}
+		return links.get(`${row},${col}`);
+	}
+
+	/** Every name that formulas can use, and those Excel uses for its own purposes. */
+	names(): DefinedName[] {
+		return this.#model.getDefinedNameList().map(({ name, scope, formula }) => {
+			const sheet = typeof scope === "number" ? this.#sheetList()[scope]?.sheet_id : undefined;
+			return { name, ...(sheet === undefined ? {} : { scope: sheet }), formula };
+		});
+	}
+
+	/** Whether formulas could use this as a name: not "A1", "R1C1" or "my price". */
+	canBeName(name: string): boolean {
+		try {
+			this.#model.isValidDefinedName(name, undefined, this.#anyPlace());
+			return true;
+		} catch (cause) {
+			// The engine only says so by throwing. It does for names in use as well.
+			return this.names().some((known) => known.name.toLowerCase() === name.toLowerCase());
+		}
 	}
 
 	frozen(sheet: SheetId): { rows: number; cols: number } {
@@ -488,7 +648,8 @@ export class Workbook {
 
 	/** Recalculate as far as these operations call for it. */
 	#update(ops: readonly Op[]): void {
-		if (!ops.every(isExtraOp)) this.#evaluate();
+		const isRule = (op: Op) => op.t === "rule" || op.t === "removeRule";
+		if (!ops.every(isExtraOp) || ops.some(isRule)) this.#evaluate();
 		else if (ops.some((op) => op.t === "filter")) {
 			this.#hidden.clear();
 			this.#evaluateFilters();
@@ -498,6 +659,7 @@ export class Workbook {
 	#evaluate(): void {
 		this.#used.clear();
 		this.#hidden.clear();
+		this.#links.clear();
 		if (this.#evaluates) this.#model.evaluate();
 		this.#evaluateFilters();
 		// The engine queues diffs for its own sync protocol, which is not used here.
@@ -532,16 +694,26 @@ export class Workbook {
 			this.#sheets = undefined;
 			return;
 		}
+		if (op.t === "settings") {
+			this.#settings = op.settings;
+			this.#useSettings();
+			return;
+		}
+		if (op.t === "name") {
+			this.#define(op);
+			return;
+		}
 		const index = this.#index(op.sheet);
 		if (isExtraOp(op)) {
 			this.#extras.set(op.sheet, applyExtra(this.extras(op.sheet), op));
+			this.#applyRules();
 			return;
 		}
 		switch (op.t) {
 			case "input": {
 				const extent = { ...this.extent(op.sheet) };
-				for (const [row, col, text] of op.cells) {
-					this.#type(index, row, col, text);
+				for (const [row, col, text, format] of op.cells) {
+					this.#type(index, row, col, text, format);
 					if (text === "") continue;
 					extent.rows = Math.max(extent.rows, row);
 					extent.cols = Math.max(extent.cols, col);
@@ -553,14 +725,22 @@ export class Workbook {
 				model.updateRangeStyle(engineArea(index, op.area), op.path, op.value);
 				return;
 			case "paint": {
-				const width = op.grid[0]?.length ?? 0;
+				const { row, col, grid, palette } = op;
+				const painted = { row, col, rows: grid.length, cols: grid[0]?.length ?? 0 };
+				// The engine cannot select a part of a merged cell, so what is around stays as it is.
+				const area = includeMerges(painted, this.merges(op.sheet));
 				model.setSelectedSheet(index);
-				model.setSelectedCell(op.row, op.col);
-				model.setSelectedRange(op.row, op.col, op.row + op.grid.length - 1, op.col + width - 1);
+				model.setSelectedCell(area.row, area.col);
+				const last = { row: area.row + area.rows - 1, col: area.col + area.cols - 1 };
+				model.setSelectedRange(area.row, area.col, last.row, last.col);
 				model.onPasteStyles(
-					op.grid.map((cells) =>
-						cells.map((entry) => {
-							const style = op.palette[entry];
+					Array.from({ length: area.rows }, (_, r) =>
+						Array.from({ length: area.cols }, (_, c) => {
+							const entry = grid[area.row + r - row]?.[area.col + c - col];
+							if (entry === undefined) {
+								return model.getOwnCellStyle(index, area.row + r, area.col + c);
+							}
+							const style = palette[entry];
 							if (!style) throw new Error("Paint refers to a missing style");
 							return style;
 						}),
@@ -583,7 +763,7 @@ export class Workbook {
 				extent.rows = Math.min(extent.rows, MAX_ROWS);
 				extent.cols = Math.min(extent.cols, MAX_COLS);
 				this.#extents.set(op.sheet, extent);
-				this.#extras.set(op.sheet, shiftExtras(this.extras(op.sheet), op));
+				this.#shiftRest(op);
 				return;
 			}
 			case "remove":
@@ -592,6 +772,16 @@ export class Workbook {
 			case "size":
 				if (op.axis === "row") model.setRowsHeight(index, op.from, op.to, op.px);
 				else model.setColumnsWidth(index, op.from, op.to, op.px);
+				return;
+			case "hide":
+				if (op.axis === "row") model.setRowsHidden(index, op.from, op.to, op.hidden);
+				else model.setColumnsHidden(index, op.from, op.to, op.hidden);
+				return;
+			case "link":
+				for (const [row, col, link] of op.cells) {
+					if (link) model.setCellLink(index, row, col, link);
+					else this.#unlink(index, row, col);
+				}
 				return;
 			case "freeze":
 				if (op.axis === "row") model.setFrozenRowsCount(index, op.count);
@@ -603,10 +793,12 @@ export class Workbook {
 				const [captured] = this.#captureInput(op.sheet, op.area);
 				if (captured?.t === "input") {
 					const [first, ...rest] = captured.cells;
-					for (const [row, col] of rest) model.setUserInput(index, row, col, "");
+					for (const [row, col] of rest) this.#type(index, row, col, "");
 					if (first && (first[0] !== op.area.row || first[1] !== op.area.col)) {
-						model.setUserInput(index, first[0], first[1], "");
+						const link = model.getCellLink(index, first[0], first[1]);
+						this.#type(index, first[0], first[1], "");
 						this.#type(index, op.area.row, op.area.col, first[2]);
+						if (link) model.setCellLink(index, op.area.row, op.area.col, link);
 					}
 				}
 				model.mergeCells(engineArea(index, op.area));
@@ -621,6 +813,8 @@ export class Workbook {
 			case "removeSheet":
 				model.deleteSheet(index);
 				this.#told.delete(op.sheet);
+				this.#applied.delete(op.sheet);
+				this.#links.delete(op.sheet);
 				this.#extents.delete(op.sheet);
 				this.#extras.delete(op.sheet);
 				break;
@@ -633,12 +827,19 @@ export class Workbook {
 					this.#extents.set(id, { ...this.extent(op.sheet) });
 					// Comments belong to the original.
 					this.#extras.set(id, { ...this.extras(op.sheet), threads: [] });
+					// The engine copied them, too.
+					this.#applied.set(id, this.extras(op.sheet).rules);
 				}
 				break;
 			}
-			case "renameSheet":
+			case "renameSheet": {
+				const before = this.sheetName(op.sheet) ?? op.name;
 				model.renameSheet(index, op.name);
+				this.#sheets = undefined;
+				// It changes the formulas in cells and names, but not these.
+				this.#restate((formula) => renameInFormula(formula, before, op.name));
 				break;
+			}
 			case "moveSheet":
 				model.moveSheet(index, Math.min(op.to, this.#sheetList().length - 1));
 				break;
@@ -646,9 +847,14 @@ export class Workbook {
 		this.#sheets = undefined;
 	}
 
-	#type(index: number, row: number, col: number, text: string): void {
-		const typed = readTyped(text);
-		if (!typed || typed.known) {
+	#type(index: number, row: number, col: number, text: string, format?: string): void {
+		if (text === "") {
+			this.#unlink(index, row, col);
+			this.#model.setUserInput(index, row, col, "");
+			return;
+		}
+		const typed = format === undefined ? readTyped(text) : { number: Number(text), format };
+		if (!typed || ("known" in typed && typed.known)) {
 			this.#model.setUserInput(index, row, col, text);
 			if (text.startsWith("=")) this.#correctFormat(index, row, col, text);
 			return;
@@ -659,6 +865,129 @@ export class Workbook {
 		// The format somebody chose stays if it can show what was typed.
 		if (wanted.date ? current.date : wanted.time && current.time) return;
 		this.#setFormat(index, row, col, typed.format);
+	}
+
+	/** Takes the link off a cell, and the look that it gave the cell. */
+	#unlink(index: number, row: number, col: number): void {
+		if (!this.#model.getCellLink(index, row, col)) return;
+		this.#model.deleteCellLink(index, row, col);
+		if (!looksLinked(this.#model.getCellStyle(index, row, col).style)) return;
+		const cell = engineArea(index, { row, col, rows: 1, cols: 1 });
+		this.#model.updateRangeStyle(cell, "font.u", "false");
+		this.#model.updateRangeStyle(cell, "font.color", "");
+	}
+
+	/** Links on cells of this block that are not made by a formula, by "row,column". */
+	#linksIn(index: number, area: Area): Map<string, Link> {
+		const found = new Map<string, Link>();
+		for (const link of this.#model.getLinks(index)) {
+			const { row, column: col } = link;
+			if (link.dynamic || !overlaps(area, { row, col, rows: 1, cols: 1 })) continue;
+			found.set(`${row},${col}`, plainLink(link));
+		}
+		return found;
+	}
+
+	#anyPlace(): string {
+		return `${sheetPrefix(this.#sheetList()[0]?.name ?? "")}$A$1`;
+	}
+
+	#define({ name, scope, formula, rename }: NameOp): void {
+		const model = this.#model;
+		// It went with its sheet.
+		if (scope !== undefined && this.sheetName(scope) === undefined) return;
+		const within = scope === undefined ? undefined : this.#index(scope);
+		const isKnown = (candidate: string) =>
+			this.names().some(
+				(known) => known.scope === scope && known.name.toLowerCase() === candidate.toLowerCase(),
+			);
+		if (formula === null) {
+			if (isKnown(name)) model.deleteDefinedName(name, within);
+			return;
+		}
+		if (!isKnown(name)) {
+			const wanted = rename ?? name;
+			if (isKnown(wanted)) model.updateDefinedName(wanted, within, wanted, within, formula);
+			else {
+				// It takes new names for places only, but does not mind what they stand for later.
+				model.newDefinedName(wanted, within, this.#anyPlace());
+				model.updateDefinedName(wanted, within, wanted, within, formula);
+			}
+			return;
+		}
+		const isFree = rename?.toLowerCase() === name.toLowerCase() || !isKnown(rename ?? name);
+		const next = rename !== undefined && isFree ? rename : name;
+		model.updateDefinedName(name, within, next, within, formula);
+		if (next !== name) this.#restate((text) => renameNameInFormula(text, name, next));
+	}
+
+	/** Reads the rules of a file, or of a document from before they were kept here. */
+	#readRules(index: number): Rule[] {
+		const model = this.#model;
+		return model.getConditionalFormattingList(index).flatMap((found, place): Rule[] => {
+			const areas = found.range.split(/\s+/).flatMap((name) => parseArea(name) ?? []);
+			if (areas.length === 0) return [];
+			const format = model.getDxfForConditionalFormatting(index, found.index);
+			const { dxf_id: _, ...held } = found.cf_rule as RuleInput & { dxf_id?: number };
+			const rule = { ...held, ...(format ? { format } : {}) } as RuleInput;
+			const withSign = (formula: string) => (formula.startsWith("=") ? formula : `=${formula}`);
+			// The same in every copy, and only until somebody changes the rule.
+			return [{ id: `r${place + 1}`, areas, rule: mapRule(rule, withSign) }];
+		});
+	}
+
+	/** Gives the engine the rules it does not have yet. */
+	#applyRules(): void {
+		const model = this.#model;
+		this.#sheetList().forEach(({ sheet_id }, index) => {
+			const { rules } = this.extras(sheet_id);
+			if (rules === (this.#applied.get(sheet_id) ?? NO_EXTRAS.rules)) return;
+			this.#applied.set(sheet_id, rules);
+			for (let left = model.getConditionalFormattingList(index).length; left > 0; left--) {
+				model.deleteConditionalFormatting(index, left - 1);
+			}
+			// The one added last wins.
+			for (const { areas, rule } of rules.toReversed()) {
+				model.addConditionalFormatting(index, areas.map(areaName).join(" "), rule);
+			}
+		});
+	}
+
+	/**
+	 * Changes the formulas in rules, and the places that links lead to. `settled` is a sheet
+	 * whose rules have changed already.
+	 */
+	#restate(change: (formula: string, sheet: SheetId) => string, settled?: SheetId): void {
+		this.#sheetList().forEach(({ sheet_id }, index) => {
+			const extras = this.extras(sheet_id);
+			const rules = mapRules(extras.rules, (formula) => change(formula, sheet_id));
+			if (rules !== extras.rules && sheet_id !== settled) {
+				this.#extras.set(sheet_id, { ...extras, rules });
+			}
+			for (const found of this.#model.getLinks(index)) {
+				if (found.dynamic || found.type !== "Internal") continue;
+				const location = change(`=${found.location}`, sheet_id).slice(1);
+				if (location === found.location) continue;
+				const link = plainLink({ ...found, location });
+				this.#model.setCellLink(index, found.row, found.column, link);
+			}
+		});
+		this.#applyRules();
+	}
+
+	/** Lets everything follow inserted or removed rows that the engine does not move. */
+	#shiftRest(change: StructuralOp): void {
+		const sheetName = this.sheetName(change.sheet) ?? "";
+		const shift = { ...change, kind: change.t, sheetName };
+		this.#extras.set(change.sheet, shiftExtras(this.extras(change.sheet), change, sheetName));
+		this.#restate((formula, sheet) => {
+			return shiftFormula(formula, this.sheetName(sheet) ?? "", shift).text;
+		}, change.sheet);
+		for (const known of this.names()) {
+			// Names always say which sheet they mean.
+			const formula = shiftFormula(`=${known.formula}`, "", shift).text.slice(1);
+			if (formula !== known.formula) this.#define({ t: "name", ...known, formula });
+		}
 	}
 
 	#format(index: number, row: number, col: number): string {
@@ -726,7 +1055,7 @@ export class Workbook {
 		const key = op.axis === "row" ? "rows" : "cols";
 		extent[key] -= Math.max(0, Math.min(last, extent[key]) - op.at + 1);
 		this.#extents.set(op.sheet, extent);
-		this.#extras.set(op.sheet, shiftExtras(this.extras(op.sheet), op));
+		this.#shiftRest(op);
 	}
 
 	/** Rows with merged cells cannot trade places; the editor says so before it gets here. */
@@ -739,6 +1068,7 @@ export class Workbook {
 		const { sheet, area, order } = op;
 		const { row, col, cols } = area;
 		const styles = this.capturePaint(sheet, area);
+		const links = this.#linksIn(index, area);
 		const contents = order.map((_, r) =>
 			Array.from({ length: cols }, (_, c) => this.#content(index, row + r, col + c)),
 		);
@@ -753,12 +1083,21 @@ export class Workbook {
 			});
 		});
 		this.#extents.set(sheet, extent);
+		// Links go with their text. Typing an address made links of its own.
+		for (const key of this.#linksIn(index, area).keys()) {
+			const [r = 1, c = 1] = key.split(",").map(Number);
+			this.#model.deleteCellLink(index, r, c);
+		}
+		const places = destinations(order);
+		for (const [key, link] of links) {
+			const [r = 1, c = 1] = key.split(",").map(Number);
+			this.#model.setCellLink(index, row + (places[r - row] ?? 0), c, link);
+		}
 		// Typing can change formats, so these come last.
 		const plain = JSON.stringify(styles.grid[0]);
 		if (styles.palette.length > 1 && styles.grid.some((cells) => JSON.stringify(cells) !== plain)) {
 			this.#applyOne({ ...styles, grid: order.map((source) => styles.grid[source] ?? []) });
 		} else this.#applyOne(styles);
-		const places = destinations(order);
 		const extras = this.extras(sheet);
 		this.#extras.set(sheet, {
 			...extras,
@@ -782,55 +1121,19 @@ export class Workbook {
 				repairs.push([area.row + source, col, text]);
 			}
 		});
+		const typed = this.#captureTyped(sheet, repairs);
 		this.#applyOne(op);
-		return [
-			{ ...op, order: destinations(order) },
-			...(repairs.length > 0 ? [{ t: "input" as const, sheet, cells: repairs }] : []),
-		];
-	}
-
-	/** Whether cells may show more than their own style. */
-	#hasRules(index: number): boolean {
-		return this.#model.getConditionalFormattingList(index).length > 0;
-	}
-
-	/** Reads the styles cells have themselves, without what conditional formatting adds. */
-	#ownStyles(index: number, area: Area): (row: number, col: number) => CellStyle {
-		const model = this.#model;
-		if (!this.#hasRules(index)) {
-			return (row, col) => model.getCellStyle(index, row, col).style;
-		}
-		// Only the engine's clipboard gives them out, and it stops at the sheet's last
-		// cell. So put one behind the area for a moment.
-		const last = { row: area.row + area.rows - 1, col: area.col + area.cols - 1 };
-		const behind = {
-			row: Math.min(MAX_ROWS, last.row + 1),
-			col: Math.min(MAX_COLS, last.col + 1),
-			rows: 1,
-			cols: 1,
-		};
-		model.updateRangeStyle(engineArea(index, behind), "font.b", "true");
-		model.setSelectedSheet(index);
-		model.setSelectedCell(area.row, area.col);
-		model.setSelectedRange(area.row, area.col, last.row, last.col);
-		const copied: Map<number, Map<number, ClipboardCell>> = model.copyToClipboard().data;
-		model.undo();
-		model.flushSendQueue();
-		return (row, col) => {
-			const style = copied.get(row)?.get(col)?.style;
-			if (!style) throw new Error(`The engine did not copy row ${row}, column ${col}`);
-			return style;
-		};
+		return [{ ...op, order: destinations(order) }, ...typed];
 	}
 
 	/** Current styles of a block, as an operation that restores them. */
 	capturePaint(sheet: SheetId, area: Area): PaintOp {
-		const styleOf = this.#ownStyles(this.#index(sheet), area);
+		const index = this.#index(sheet);
 		const palette: CellStyle[] = [];
 		const known = new Map<string, number>();
 		const grid = Array.from({ length: area.rows }, (_, r) =>
 			Array.from({ length: area.cols }, (_, c) => {
-				const style = styleOf(area.row + r, area.col + c);
+				const style = this.#model.getOwnCellStyle(index, area.row + r, area.col + c);
 				const key = JSON.stringify(style);
 				let entry = known.get(key);
 				if (entry === undefined) {
@@ -843,32 +1146,29 @@ export class Workbook {
 		return { t: "paint", sheet, row: area.row, col: area.col, palette, grid };
 	}
 
-	/** The style of each of these cells, as operations that restore them. */
-	#capturePaints(sheet: SheetId, cells: readonly CellInput[]): PaintOp[] {
-		const captured: PaintOp[] = [];
-		for (let from = 0; from < cells.length; ) {
-			// Cells next to each other are read together; far apart, that would read too much.
-			let block: Area | undefined;
-			let to = from;
-			for (; to < cells.length; to++) {
-				const [row, col] = cells[to] ?? [1, 1];
-				const top = Math.min(block?.row ?? row, row);
-				const left = Math.min(block?.col ?? col, col);
-				const rows = Math.max(block ? block.row + block.rows : 0, row + 1) - top;
-				const cols = Math.max(block ? block.col + block.cols : 0, col + 1) - left;
-				if (block && rows * cols > 4 * (to - from) + 1_000) break;
-				block = { row: top, col: left, rows, cols };
-			}
-			if (!block) break;
-			const { row: top, col: left } = block;
-			const { palette, grid } = this.capturePaint(sheet, block);
-			for (const [row, col] of cells.slice(from, to)) {
-				const style = palette[grid[row - top]?.[col - left] ?? 0];
-				if (style) captured.push({ t: "paint", sheet, row, col, palette: [style], grid: [[0]] });
-			}
-			from = to;
+	/** Types these cells again. A formula can choose a format as it is typed, so those follow. */
+	#captureTyped(sheet: SheetId, cells: readonly CellInput[]): Op[] {
+		if (cells.length === 0) return [];
+		const columns = Map.groupBy(cells, ([, col]) => col);
+		const looks = Array.from(columns, ([col, inside]) => {
+			const rows = inside.map(([row]) => row).sort((a, b) => a - b);
+			return runsOf(rows).map(({ at, length }) =>
+				this.capturePaint(sheet, { row: at, col, rows: length, cols: 1 }),
+			);
+		});
+		return [{ t: "input", sheet, cells: [...cells] }, ...looks.flat()];
+	}
+
+	/** Contents and links of a block, as operations that restore them. The look comes after. */
+	#captureContents(sheet: SheetId, area: Area): Op[] {
+		const inputs = this.#captureInput(sheet, area);
+		const cells: LinkInput[] = this.links(sheet, area);
+		const linked = new Set(cells.map(([row, col]) => `${row},${col}`));
+		for (const [row, col, text] of inputs.flatMap((op) => (op.t === "input" ? op.cells : []))) {
+			// Somebody took the link off this one, and typing it would bring that back.
+			if (isAddress(text) && !linked.has(`${row},${col}`)) cells.push([row, col, null]);
 		}
-		return captured;
+		return cells.length > 0 ? [...inputs, { t: "link", sheet, cells }] : inputs;
 	}
 
 	/** Contents of a block, as an operation that types them back in. */
@@ -889,13 +1189,79 @@ export class Workbook {
 
 	#captureSizes(sheet: SheetId, axis: Axis, from: number, to: number): Op[] {
 		const runs: { from: number; to: number; px: number }[] = [];
+		const index = this.#index(sheet);
 		for (let position = from; position <= to; position++) {
-			const px = Math.round(this.size(sheet, axis, position));
+			const px = Math.round(this.#fullSize(index, axis, position));
 			const run = runs.at(-1);
 			if (run?.px === px) run.to = position;
 			else runs.push({ from: position, to: position, px });
 		}
 		return runs.map((run) => ({ t: "size", sheet, axis, ...run }));
+	}
+
+	/** The size a row or column has when it isn't hidden. */
+	#fullSize(index: number, axis: Axis, position: number): number {
+		const size = this.#size(index, axis, position);
+		if (size > 0) return size;
+		// The engine only tells while it is visible, so make it so for a moment.
+		if (axis === "row") this.#model.setRowsHidden(index, position, position, false);
+		else this.#model.setColumnsHidden(index, position, position, false);
+		const full = this.#size(index, axis, position);
+		this.#model.undo();
+		return Math.max(full, 2);
+	}
+
+	/** Which of these rows or columns are hidden, as operations that bring that back. */
+	#captureHidden(sheet: SheetId, axis: Axis, from: number, to: number, hidden: boolean): Op[] {
+		const index = this.#index(sheet);
+		const positions: number[] = [];
+		for (let position = from; position <= to; position++) {
+			if ((this.#size(index, axis, position) === 0) === hidden) positions.push(position);
+		}
+		return runsOf(positions).map(({ at, length }) => {
+			return { t: "hide", sheet, axis, from: at, to: at + length - 1, hidden };
+		});
+	}
+
+	#defineInvertible(op: NameOp): Op[] {
+		const find = (name: string) =>
+			this.names().find(
+				(known) => known.scope === op.scope && known.name.toLowerCase() === name.toLowerCase(),
+			);
+		const known = find(op.name);
+		const other = op.rename === undefined ? undefined : find(op.rename);
+		this.#define(op);
+		if (known) {
+			const isRenamed = op.formula !== null && find(known.name)?.name !== known.name;
+			return isRenamed && op.rename !== undefined
+				? [{ ...op, name: op.rename, rename: known.name, formula: known.formula }]
+				: [{ t: "name", ...known }];
+		}
+		if (op.formula === null) return [];
+		if (other) return [{ t: "name", ...other }];
+		const scope = op.scope === undefined ? {} : { scope: op.scope };
+		return [{ t: "name", name: op.rename ?? op.name, ...scope, formula: null }];
+	}
+
+	/**
+	 * Applies an operation that may restyle its cells on the way, as typing "$5" does, and
+	 * returns what undoes that. `always` tells which cells to include in any case. So are
+	 * those that look like links already: taking a new link off again takes that look, too.
+	 */
+	#applyRestyling(op: InputOp | LinkOp, always: (at: number) => boolean): PaintOp[] {
+		const index = this.#index(op.sheet);
+		const styles = op.cells.map(([row, col]) => this.#model.getOwnCellStyle(index, row, col));
+		this.#applyOne(op);
+		return op.cells
+			.flatMap(([row, col], at): PaintOp[] => {
+				const style = styles[at];
+				if (!style) return [];
+				const now = this.#model.getOwnCellStyle(index, row, col);
+				const isSame = JSON.stringify(now) === JSON.stringify(style);
+				if (isSame && !always(at) && !looksLinked(style)) return [];
+				return [{ t: "paint", sheet: op.sheet, row, col, palette: [style], grid: [[0]] }];
+			})
+			.reverse();
 	}
 
 	#invertExtra(op: ExtraOp): Op[] {
@@ -907,38 +1273,61 @@ export class Workbook {
 	#applyOneInvertible(op: Op): Op[] {
 		if (isExtraOp(op)) return this.#invertExtra(op);
 		switch (op.t) {
+			case "name":
+				return this.#defineInvertible(op);
+			case "settings": {
+				const { settings } = this;
+				this.#applyOne(op);
+				return [{ t: "settings", settings }];
+			}
+			case "hide": {
+				const { sheet, axis, from, to, hidden } = op;
+				const inverse = this.#captureHidden(sheet, axis, from, to, !hidden);
+				this.#applyOne(op);
+				return inverse;
+			}
+			case "link": {
+				const index = this.#index(op.sheet);
+				const cells = op.cells.map(([row, col]): LinkInput => {
+					const link = this.#model.getCellLink(index, row, col);
+					return [row, col, link ? plainLink(link) : null];
+				});
+				// Attaching the link again gives the cell the look of one, which it may not have had.
+				const paints = this.#applyRestyling(op, (at) => Boolean(cells[at]?.[2]));
+				return [{ ...op, cells: cells.reverse() }, ...paints];
+			}
 			case "sort":
 				return this.#sortInvertible(op);
 			case "input": {
-				const index = this.#index(op.sheet);
-				const shown = (row: number, col: number) =>
-					JSON.stringify(this.#model.getCellStyle(index, row, col).style);
-				const own = this.#hasRules(index) ? this.#capturePaints(op.sheet, op.cells) : undefined;
-				const before = op.cells.map(([row, col]) => ({
-					row,
-					col,
-					text: this.#content(index, row, col),
-					style: shown(row, col),
-				}));
-				this.#applyOne(op);
-				// Typing "$5" also sets a number format, so undo has to restore that too.
-				const restyle = before.flatMap(({ row, col, style }, at): Op[] =>
-					shown(row, col) === style
-						? []
-						: [
-								own?.[at] ?? {
-									t: "paint",
-									sheet: op.sheet,
-									row,
-									col,
-									palette: [JSON.parse(style)],
-									grid: [[0]],
-								},
-							],
-				);
+				const { sheet } = op;
+				const index = this.#index(sheet);
+				const before = op.cells.map(([row, col]) => {
+					const link = this.#model.getCellLink(index, row, col);
+					return { row, col, text: this.#content(index, row, col), link };
+				});
+				// Typing an address back in makes a link of it, wanted or not.
+				const isUnlinked = (at: number) => {
+					const cell = before[at];
+					return cell !== undefined && !cell.link && isAddress(cell.text);
+				};
+				// So can typing the others here change how they look.
+				const paints = this.#applyRestyling(op, (at) => {
+					const cell = before[at];
+					return isUnlinked(at) || Boolean(cell?.link || /^[=']/.test(cell?.text ?? ""));
+				});
+				const links = before.flatMap(({ row, col, link }, at): LinkInput[] => {
+					if (link) return [[row, col, plainLink(link)]];
+					return isUnlinked(at) || this.#model.getCellLink(index, row, col)
+						? [[row, col, null]]
+						: [];
+				});
 				// A cell can occur twice in one batch; its first value is the original.
 				const cells = before.map(({ row, col, text }): CellInput => [row, col, text]).reverse();
-				return [{ t: "input", sheet: op.sheet, cells }, ...restyle.reverse()];
+				return [
+					{ t: "input", sheet, cells },
+					...(links.length > 0 ? [{ t: "link" as const, sheet, cells: links.reverse() }] : []),
+					...paints,
+				];
 			}
 			case "style": {
 				const inverse = this.capturePaint(op.sheet, op.area);
@@ -981,21 +1370,28 @@ export class Workbook {
 				return [{ ...op, count: op.axis === "row" ? rows : cols }];
 			}
 			case "merge": {
+				const { sheet, area } = op;
+				const { row, col } = area;
 				const inverse: Op[] = [
-					{ t: "unmerge", sheet: op.sheet, area: op.area },
-					this.capturePaint(op.sheet, op.area),
-					...this.#captureInput(op.sheet, op.area),
+					{ t: "unmerge", sheet, area },
+					// The first value moves here if it was somewhere else.
+					{ t: "input", sheet, cells: [[row, col, this.content(sheet, row, col)]] },
+					...this.#captureContents(sheet, area),
+					this.capturePaint(sheet, area),
 				];
 				this.#applyOne(op);
 				return inverse;
 			}
 			case "unmerge": {
-				const before = this.merges(op.sheet);
+				const { sheet } = op;
+				const gone = this.merges(sheet).filter((area) => overlaps(area, op.area));
+				// Merging empties the cells under it, and takes their links and looks.
+				const covered = gone.flatMap((area) => [
+					...this.#captureContents(sheet, area),
+					this.capturePaint(sheet, area),
+				]);
 				this.#applyOne(op);
-				const after = new Set(this.merges(op.sheet).map((area) => JSON.stringify(area)));
-				return before
-					.filter((area) => !after.has(JSON.stringify(area)))
-					.map((area) => ({ t: "merge", sheet: op.sheet, area }));
+				return [...gone.map((area): Op => ({ t: "merge", sheet, area })), ...covered];
 			}
 			case "renameSheet": {
 				const name = this.sheetName(op.sheet) ?? op.name;
@@ -1009,6 +1405,29 @@ export class Workbook {
 		}
 	}
 
+	/** Names, links and other sheets' rules that lose what they refer to, as they are now. */
+	#captureDamaged(op: RemoveOp, sheetName: string): Op[] {
+		const names = this.names().filter(({ formula }) => !survives(`=${formula}`, "", op, sheetName));
+		const { axis, at, count } = op;
+		const others = this.#sheetList().flatMap(({ sheet_id, name }, index): Op[] => {
+			const cells = this.#model.getLinks(index).flatMap((link): LinkInput[] => {
+				if (link.dynamic || link.type !== "Internal") return [];
+				const position = axis === "row" ? link.row : link.column;
+				// Those in the removed cells come back with them.
+				if (sheet_id === op.sheet && position >= at && position < at + count) return [];
+				if (survives(`=${link.location}`, name, op, sheetName)) return [];
+				return [[link.row, link.column, plainLink(link)]];
+			});
+			const { rules } = this.extras(sheet_id);
+			const later = mapRules(rules, (formula) => cycle(formula, name, op, sheetName));
+			return [
+				...(cells.length > 0 ? [{ t: "link" as const, sheet: sheet_id, cells }] : []),
+				...(sheet_id === op.sheet ? [] : repairRules(sheet_id, rules, later)),
+			];
+		});
+		return [...names.map((known): Op => ({ t: "name", ...known })), ...others];
+	}
+
 	#removeInvertible(op: RemoveOp): Op[] {
 		const { sheet, axis, at, count } = op;
 		const last = at + count - 1;
@@ -1020,47 +1439,55 @@ export class Workbook {
 				? { row: at, col: 1, rows: count, cols: styledCols }
 				: { row: 1, col: at, rows: styledRows, cols: count };
 		const restore: Op[] = [
+			...this.#captureContents(sheet, area),
 			this.capturePaint(sheet, area),
-			...this.#captureInput(sheet, area),
 			...this.#captureSizes(sheet, axis, at, last),
+			...this.#captureHidden(sheet, axis, at, last, true),
 		];
 		const merges = this.merges(sheet).filter((merge) => {
 			const start = axis === "row" ? merge.row : merge.col;
 			const length = axis === "row" ? merge.rows : merge.cols;
 			return start <= last && start + length - 1 >= at;
 		});
+		// Merging changes the links and borders under it, also in the rows that stay.
+		const looks = merges.flatMap((merge): Op[] => {
+			const cells = this.links(sheet, merge);
+			const links: Op[] = cells.length > 0 ? [{ t: "link", sheet, cells }] : [];
+			return [...links, this.capturePaint(sheet, merge)];
+		});
 
-		const repairs = repairExtras(this.extras(sheet), op);
 		const sheetName = this.sheetName(sheet) ?? "";
+		const repairs = [
+			...repairExtras(this.extras(sheet), op, sheetName),
+			...this.#captureDamaged(op, sheetName),
+		];
 		const formulas = this.#formulas();
 		// Re-inserting shifts references back, but cannot revive ones that pointed
 		// into the removed cells or regrow a range that lost an end.
 		const damaged = formulas.filter((cell) => {
 			const position = cell[axis];
 			if (cell.sheet === sheet && position >= at && position <= last) return false;
-			const host = this.sheetName(cell.sheet) ?? "";
-			const change = { axis, at, count, sheetName };
-			const removed = shiftFormula(cell.text, host, { ...change, kind: "remove" });
-			if (removed.text === cell.text) return false;
-			return shiftFormula(removed.text, host, { ...change, kind: "insert" }).text !== cell.text;
+			return !survives(cell.text, this.sheetName(cell.sheet) ?? "", op, sheetName);
 		});
+		const typed = Array.from(
+			Map.groupBy(damaged, (cell) => cell.sheet),
+			([id, cells]) =>
+				this.#captureTyped(
+					id,
+					cells.map(({ row, col, text }) => [row, col, text]),
+				),
+		).flat();
 		this.#remove(op, this.#index(sheet), formulas);
 
-		const bySheet = Map.groupBy(damaged, (cell) => cell.sheet);
 		return [
 			{ t: "insert", sheet, axis, at, count },
 			...merges.flatMap((merge): Op[] => [
 				{ t: "unmerge", sheet, area: merge },
 				{ t: "merge", sheet, area: merge },
 			]),
+			...looks,
 			...restore,
-			...[...bySheet].map(
-				([id, cells]): Op => ({
-					t: "input",
-					sheet: id,
-					cells: cells.map(({ row, col, text }): CellInput => [row, col, text]),
-				}),
-			),
+			...typed,
 			...repairs,
 		];
 	}

@@ -37,6 +37,7 @@ export function cellBox(context: BoxContext, row: number, col: number): CellBox 
 	if (!text && !background && !merge && edges.every((edge) => !edge)) return undefined;
 
 	const rect = areaRect(merge ?? { row, col, rows: 1, cols: 1 }, rows, cols);
+	if (rect.width === 0 || rect.height === 0) return undefined; // Hidden
 	const wrap = alignment?.wrap_text === true;
 	const chosen = alignment?.horizontal ?? "general";
 	const horizontal =

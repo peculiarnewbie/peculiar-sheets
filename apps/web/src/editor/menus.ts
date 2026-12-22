@@ -1,7 +1,15 @@
+import type { Axis } from "@peculiarnewbie/sheet-core";
 import type { MenuItem } from "../Menu";
 import type { Controller } from "./controller";
 
 const count = (amount: number, noun: string) => (amount === 1 ? noun : `${amount} ${noun}s`);
+
+function hiding(c: Controller, axis: Axis, amount: number): MenuItem[] {
+	const noun = axis === "row" ? "row" : "column";
+	const hide = { label: `Hide ${count(amount, noun)}`, run: () => c.hide(axis) };
+	const isHiding = c.hiddenRuns(axis).length > 0;
+	return isHiding ? [hide, { label: `Unhide ${noun}s`, run: () => c.unhide(axis) }] : [hide];
+}
 
 /** What can be done with the selected cells, rows or columns. */
 export function gridMenu(c: Controller, part: "cells" | "row" | "col" | "corner"): MenuItem[] {
@@ -15,6 +23,7 @@ export function gridMenu(c: Controller, part: "cells" | "row" | "col" | "corner"
 			{ label: `Insert ${count(rows, "row")} above`, run: () => c.insert("row", "before") },
 			{ label: `Insert ${count(rows, "row")} below`, run: () => c.insert("row", "after") },
 			{ label: `Delete ${count(rows, "row")}`, run: () => c.remove("row") },
+			...hiding(c, "row", rows),
 		);
 	}
 	if (part !== "row" && !wholeRows) {
@@ -26,13 +35,24 @@ export function gridMenu(c: Controller, part: "cells" | "row" | "col" | "corner"
 			},
 			{ label: `Insert ${count(cols, "column")} right`, run: () => c.insert("col", "after") },
 			{ label: `Delete ${count(cols, "column")}`, run: () => c.remove("col") },
+			...hiding(c, "col", cols),
 		);
 	}
 	items.push(
 		{ label: "Clear contents", separated: true, run: () => c.clear() },
 		{ label: "Clear formatting", run: () => c.clearFormatting() },
 	);
-	if (part === "cells") items.push({ label: "Comment", run: c.startComment });
+	if (part === "cells") {
+		const isLinked = c.linkAt(c.selection().anchor) !== undefined;
+		items.push(
+			{ label: "Comment", run: c.startComment },
+			{ label: isLinked ? "Edit link" : "Insert link", run: c.startLink },
+		);
+	}
+	items.push({
+		label: "Conditional formatting",
+		run: () => c.setPanel({ kind: "rules" }),
+	});
 	if (part !== "row" && !wholeRows) {
 		items.push(
 			{ label: "Sort A → Z", run: () => c.quickSort(false) },

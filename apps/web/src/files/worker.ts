@@ -12,8 +12,8 @@ async function convert({ task, input }: Conversion): Promise<Converted> {
 	if (task !== "import-csv") {
 		await initXlsx({ module_or_path: xlsxUrl });
 		if (task === "export-xlsx") return converted(exportXlsx(input));
-		const { document, dropped, revealed } = importXlsx(input);
-		return converted(document, describeLosses(dropped, revealed));
+		const imported = importXlsx(input);
+		return converted(imported.document, describeLosses(imported));
 	}
 	await initEngine(fetch(engineUrl));
 	const workbook = Workbook.create("Imported", { evaluate: false });

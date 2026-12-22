@@ -26,6 +26,21 @@ it("gives every place its own colour, however it is written", () => {
 	expect(colors("=Missing!A1")).toEqual([]);
 });
 
+it("colours names like the cells they stand for", () => {
+	const names = [
+		{ name: "price", formula: "Main!$A$1:$A$9" },
+		{ name: "price", scope: 2, formula: "Other!$C$1" },
+		{ name: "tax", formula: "0.19" },
+	];
+	const formula = "=SUM(Price;A1:A9)*tax+price(1,5)";
+	const [first, second, ...rest] = colorReferences(formula, 1, SHEETS, names);
+	expect(formula.slice(first?.start, first?.end)).toBe("Price");
+	expect(first?.place).toBe(second?.place as never);
+	expect(rest).toEqual([]);
+	const [other] = colorReferences("=price", 2, SHEETS, names);
+	expect(other?.place).toMatchObject({ sheet: 2, area: { row: 1, col: 3 } });
+});
+
 it("knows which reference the caret is at", () => {
 	const references = colorReferences("=C7+B10", 1, SHEETS);
 	const at = [0, 1, 3, 4, 7].map((caret) => referenceAt(references, caret));

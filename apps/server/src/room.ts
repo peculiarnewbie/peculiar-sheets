@@ -4,6 +4,7 @@ import {
 	CLOSE,
 	type ClientMessage,
 	type Commit,
+	type CurrentSnapshot,
 	decodeSnapshot,
 	encodeSnapshot,
 	errorMessage,
@@ -333,7 +334,7 @@ export class Room extends DurableObject<Env> {
 
 	/** Current contents for a copy, including edits newer than the stored snapshot. */
 	async contents(): Promise<WorkbookSnapshot> {
-		const { extras = {}, ...rest } = (await this.#open()).workbook.snapshot();
+		const { extras, ...rest } = (await this.#open()).workbook.snapshot();
 		await this.#scheduleAlarm(); // to unload it again
 		// Comments are between the people here, not for whoever gets the copy.
 		const kept = Object.entries(extras).map(([sheet, held]) => [sheet, { ...held, threads: [] }]);
@@ -381,7 +382,7 @@ export class Room extends DurableObject<Env> {
 	 * stays in the history.
 	 */
 	async restore(
-		version: StoredSnapshot,
+		version: CurrentSnapshot & StoredSnapshot,
 		sheets: readonly SheetId[],
 		userId: string | undefined,
 	): Promise<void> {
@@ -392,7 +393,7 @@ export class Room extends DurableObject<Env> {
 			await this.ctx.blockConcurrencyWhile(async () => {
 				const { workbook } = authority;
 				const now = workbook.sheets().map(({ id: sheet }) => [sheet, workbook.extras(sheet)]);
-				const extras = keepThreads(version.extras ?? {}, Object.fromEntries(now), sheets);
+				const extras = keepThreads(version.extras, Object.fromEntries(now), sheets);
 				const revision = this.#revision() + 1;
 				await this.env.SNAPSHOTS.put(
 					snapshotKey(id, revision),

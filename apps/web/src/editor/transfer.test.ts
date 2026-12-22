@@ -39,6 +39,7 @@ describe("copying to another spreadsheet", () => {
 			style(1, 1, "font.b", "true"),
 			style(2, 2, "num_fmt", "0.00%"),
 			{ t: "merge", sheet: S, area: area(1, 1, 1, 2) },
+			{ t: "link", sheet: S, cells: [[1, 1, { type: "Internal", location: "Sheet1!A2" }]] },
 		]);
 		const copied = copy(book, 2, 2);
 		const data = writeCopied(copied);
@@ -51,6 +52,7 @@ describe("copying to another spreadsheet", () => {
 		expect(other.displayText(S, 6, 4)).toBe("25.00%");
 		expect(other.style(S, 5, 3).font.b).toBe(true);
 		expect(other.merges(S)).toEqual([area(5, 3, 1, 2)]);
+		expect(other.link(S, 5, 3)).toEqual({ type: "Internal", location: "Sheet1!A2" });
 
 		const values = readCopied(data, true);
 		expect(values.isOk() && values.value).toEqual({
@@ -75,6 +77,9 @@ describe("copying to another spreadsheet", () => {
 			{ merges: [area(0, 0, 9, 9)] },
 			{ merges: [area(-1, 0, 1, 1)] },
 			{ merges: "x" },
+			{ links: "x" },
+			{ links: [[0, 0, { type: "External" }]] },
+			{ links: [[0.5, 0, null]] },
 			{ rows: ["1"] },
 			{ col: 0.5 },
 		];

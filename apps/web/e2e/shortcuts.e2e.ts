@@ -122,11 +122,10 @@ it("doesn't reload the page while somebody types", async () => {
 
 it("writes the date and time, and fixes references with F4", async () => {
 	await newSheet();
-	const today = new Date();
+	// Asked in the page, because tests run in UTC, where it can be another day.
+	const today = await page.evaluate(() => new Date().toLocaleDateString("en-US"));
 	await press("Control+;");
-	expect(await contents("A1")).toBe(
-		`${today.getMonth() + 1}/${today.getDate()}/${today.getFullYear()}`,
-	);
+	expect(await contents("A1")).toBe(today);
 	await goTo("A2");
 	await press("Control+Shift+Semicolon");
 	await goTo("A3");

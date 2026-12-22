@@ -1,15 +1,32 @@
 import { expect, it } from "bun:test";
-import { decodeSnapshot, Workbook } from "@peculiarnewbie/sheet-core";
+import { decodeSnapshot, type Op, Workbook } from "@peculiarnewbie/sheet-core";
 import { admin, open, server, setup, type, until } from "./testing";
 
 // On its own because it waits half a minute for a checkpoint.
 
 setup({ account: true });
 
+const looks: Op[] = [
+	{ t: "settings", settings: { locale: "de", timeZone: "Europe/Berlin" } },
+	{ t: "hide", sheet: 1, axis: "row", from: 5, to: 6, hidden: true },
+	{ t: "name", name: "first", formula: "Sheet1!$A$1" },
+	{
+		...{ t: "rule", sheet: 1 },
+		rule: {
+			id: "yellow",
+			areas: [{ row: 1, col: 1, rows: 3, cols: 1 }],
+			rule: {
+				...{ type: "Formula", formula: '=$A1="awake"', stop_if_true: false },
+				format: { fill: { color: "#ffcc00" } },
+			},
+		},
+	},
+];
+
 it("keeps everything across a restart, and moves commits into R2", async () => {
 	const id = await admin.create();
 	const a = await open(admin, id);
-	a.replica.edit([type(1, 1, "kept"), type(2, 1, '=A1&"!"')]);
+	a.replica.edit([type(1, 1, "kept"), type(2, 1, '=A1&"!"'), ...looks]);
 	await until(() => a.replica.revision === 1, "the edit");
 	await server.restart();
 	const b = await open(admin, id);
@@ -37,6 +54,19 @@ it("keeps everything across a restart, and moves commits into R2", async () => {
 		"kept",
 		"kept!",
 		"awake",
+	]);
+	const { view } = c.replica;
+	expect(view.settings).toEqual({ locale: "de", timeZone: "Europe/Berlin" });
+	expect([4, 5, 6, 7].map((row) => view.isHidden(1, "row", row))).toEqual([
+		false,
+		true,
+		true,
+		false,
+	]);
+	expect(view.names().map(({ name }) => name)).toEqual(["first"]);
+	expect([2, 3].map((row) => view.color(view.shownStyle(1, row, 1).fill.color))).toEqual([
+		undefined,
+		"#ffcc00",
 	]);
 
 	// Checkpoints leave the snapshots alone that no commits lead to.

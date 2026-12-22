@@ -1,7 +1,8 @@
-import type { CellStyle } from "@peculiarnewbie/ironcalc-wasm";
+import type { CellStyle, Link } from "@peculiarnewbie/ironcalc-wasm";
 import { Result, type Result as ResultType } from "better-result";
 import { InvalidOpError } from "./errors";
 import type { CellRef } from "./refs";
+import { RULE_TYPES, type Rule, type RuleOp } from "./rules";
 
 // Every document change, local or remote, is one of these operations. Rows and
 // columns are 1-based, as in A1 notation. `sheet` is the engine's stable sheet
@@ -15,10 +16,12 @@ const MAX_STYLED_CELLS = 5_000_000;
 const MAX_OPS = 20_000;
 const MAX_ID = 64;
 const MAX_MESSAGE = 5_000;
+const MAX_LINK = 8_192;
+const MAX_NAME = 255;
 
 export type SheetId = number;
 export type Axis = "row" | "col";
-export type { CellStyle };
+export type { CellStyle, Link };
 
 export interface Area {
 	row: number;
@@ -54,7 +57,12 @@ export const BORDER_KINDS = [
 ] as const;
 export type BorderKind = (typeof BORDER_KINDS)[number];
 
-export type CellInput = [row: number, col: number, text: string];
+/**
+ * `format` is for text that cannot say how it should look: a date typed in another
+ * locale arrives as its number, along with the format that shows it as it was typed.
+ */
+export type CellInput = [row: number, col: number, text: string, format?: string];
+export type LinkInput = [row: number, col: number, link: Link | null];
 
 export interface InputOp {
 	t: "input";
@@ -106,6 +114,21 @@ export interface SizeOp {
 	from: number;
 	to: number;
 	px: number;
+}
+/** Hidden rows and columns keep their size. */
+export interface HideOp {
+	t: "hide";
+	sheet: SheetId;
+	axis: Axis;
+	from: number;
+	to: number;
+	hidden: boolean;
+}
+/** Attaches links to cells, or removes them. Typing an address does this by itself. */
+export interface LinkOp {
+	t: "link";
+	sheet: SheetId;
+	cells: LinkInput[];
 }
 export interface FreezeOp {
 	t: "freeze";
@@ -165,7 +188,8 @@ export interface Chart {
 	height: number;
 }
 export type ChartOp =
-	| { t: "chart"; sheet: SheetId; chart: Chart }
+	/** `at` is its place among the others, the first of which is at the back. */
+	| { t: "chart"; sheet: SheetId; chart: Chart; at?: number }
 	| { t: "removeChart"; sheet: SheetId; id: string };
 
 export interface Message {
@@ -190,7 +214,30 @@ export type CommentOp =
 	| { t: "removeComment"; sheet: SheetId; thread: string };
 
 /** Changes to what a sheet holds besides cells. */
-export type ExtraOp = FilterOp | ChartOp | CommentOp;
+export type ExtraOp = FilterOp | ChartOp | CommentOp | RuleOp;
+
+/** Defines, changes, renames or deletes a name that formulas can use. */
+export interface NameOp {
+	t: "name";
+	name: string;
+	/** The only sheet that knows it. Names in Excel files can have one. */
+	scope?: SheetId;
+	/** What it stands for, such as `Sheet1!$A$1:$B$9`, without an equals sign. */
+	formula: string | null;
+	rename?: string;
+}
+
+/** What belongs to the whole document. */
+export interface Settings {
+	/** How numbers and dates are written. By default as in the United States. */
+	locale?: string;
+	/** Where TODAY() and NOW() are calculated for. By default where each reader is. */
+	timeZone?: string;
+}
+export interface SettingsOp {
+	t: "settings";
+	settings: Settings;
+}
 /**
  * Formulas name the sheets they refer to. `was` is the name before the change,
  * filled in as it is applied, so that formulas written meanwhile can follow.
@@ -210,11 +257,20 @@ export type Op =
 	| BorderOp
 	| StructuralOp
 	| SizeOp
+	| HideOp
+	| LinkOp
 	| FreezeOp
 	| MergeOp
 	| SortOp
 	| ExtraOp
+	| NameOp
+	| SettingsOp
 	| SheetOp;
+
+/** The sheet an operation changes. Some change the document as a whole. */
+export function sheetOf(op: Op): SheetId | undefined {
+	return "sheet" in op ? op.sheet : undefined;
+}
 
 export function isStructural(op: Op): op is StructuralOp {
 	return op.t === "insert" || op.t === "remove";
@@ -240,6 +296,8 @@ export function isExtraOp(op: Op): op is ExtraOp {
 		case "resolve":
 		case "moveComment":
 		case "removeComment":
+		case "rule":
+		case "removeRule":
 			return true;
 		default:
 			return false;
@@ -301,6 +359,8 @@ function color(value: unknown): string {
 	return result;
 }
 
+const place = (value: unknown) =>
+	value === undefined ? {} : { at: int(value, 0, 10_000, "position") };
 const flag = (value: unknown) =>
 	typeof value === "boolean" ? value : fail("expected true or false");
 function identifier(value: unknown): string {
@@ -351,6 +411,28 @@ function message(value: unknown): Message {
 		text: text(raw.text, MAX_MESSAGE, "comment") || fail("comment must not be empty"),
 	};
 }
+function link(value: unknown): Link | null {
+	if (value === null) return null;
+	const raw = fields(value);
+	const tooltip =
+		raw.tooltip === undefined || raw.tooltip === null
+			? {}
+			: { tooltip: text(raw.tooltip, MAX_LINK, "tooltip") };
+	// Where a link may lead is up to those who open it: files hold all kinds.
+	return raw.type === "Internal"
+		? { type: "Internal", location: text(raw.location, MAX_LINK, "link"), ...tooltip }
+		: { type: "External", target: text(raw.target, MAX_LINK, "link"), ...tooltip };
+}
+function rule(value: unknown): Rule {
+	const raw = fields(value);
+	const areas = list(raw.areas, 1_000, "areas").map(area);
+	if (areas.length === 0) fail("a rule needs an area");
+	const held = fields(raw.rule);
+	oneOf(held.type, RULE_TYPES, "rule");
+	if (JSON.stringify(held).length > MAX_TEXT) fail("rule is too long");
+	// The engine deserializes this strictly and rejects a malformed rule.
+	return { id: identifier(raw.id), areas, rule: held as unknown as Rule["rule"] };
+}
 function order(value: unknown, length: number): number[] {
 	const result = list(value, length, "order").map((entry) => int(entry, 0, length - 1, "row"));
 	if (result.length !== length || new Set(result).size !== length) {
@@ -362,6 +444,25 @@ function order(value: unknown, length: number): number[] {
 function parseOp(value: unknown): Op {
 	const raw = fields(value);
 	if (raw.t === "addSheet") return { t: "addSheet" };
+	if (raw.t === "name") {
+		return {
+			t: "name",
+			name: text(raw.name, MAX_NAME, "name"),
+			...(raw.scope === undefined ? {} : { scope: int(raw.scope, 0, 0xffff_ffff, "sheet") }),
+			formula: raw.formula === null ? null : text(raw.formula, 8_192, "formula"),
+			...(raw.rename === undefined ? {} : { rename: text(raw.rename, MAX_NAME, "name") }),
+		};
+	}
+	if (raw.t === "settings") {
+		const { locale, timeZone } = fields(raw.settings);
+		return {
+			t: "settings",
+			settings: {
+				...(locale === undefined ? {} : { locale: text(locale, 40, "locale") }),
+				...(timeZone === undefined ? {} : { timeZone: text(timeZone, 100, "time zone") }),
+			},
+		};
+	}
 	const sheet = int(raw.sheet, 0, 0xffff_ffff, "sheet");
 	switch (raw.t) {
 		case "input":
@@ -369,8 +470,19 @@ function parseOp(value: unknown): Op {
 				t: "input",
 				sheet,
 				cells: list(raw.cells, MAX_CELLS, "cells").map((cell): CellInput => {
+					const parts = list(cell, 4, "cell");
+					const typed = text(parts[2], MAX_TEXT, "cell text");
+					const format = parts.length > 3 ? [text(parts[3], 200, "format")] : [];
+					return [row(parts[0]), col(parts[1]), typed, ...format] as CellInput;
+				}),
+			};
+		case "link":
+			return {
+				t: "link",
+				sheet,
+				cells: list(raw.cells, MAX_CELLS, "cells").map((cell): LinkInput => {
 					const parts = list(cell, 3, "cell");
-					return [row(parts[0]), col(parts[1]), text(parts[2], MAX_TEXT, "cell text")];
+					return [row(parts[0]), col(parts[1]), link(parts[2])];
 				}),
 			};
 		case "style": {
@@ -425,6 +537,12 @@ function parseOp(value: unknown): Op {
 			const to = int(raw.to, from, axisLimit(along), "to");
 			return { t: "size", sheet, axis: along, from, to, px: int(raw.px, 2, 2_000, "size") };
 		}
+		case "hide": {
+			const along = axis(raw.axis);
+			const from = int(raw.from, 1, axisLimit(along), "from");
+			const to = int(raw.to, from, axisLimit(along), "to");
+			return { t: "hide", sheet, axis: along, from, to, hidden: flag(raw.hidden) };
+		}
 		case "freeze":
 			return { t: "freeze", sheet, axis: axis(raw.axis), count: int(raw.count, 0, 100, "count") };
 		case "merge":
@@ -438,7 +556,7 @@ function parseOp(value: unknown): Op {
 		case "filter":
 			return { t: "filter", sheet, filter: raw.filter === null ? null : filter(raw.filter) };
 		case "chart":
-			return { t: "chart", sheet, chart: chart(raw.chart) };
+			return { t: "chart", sheet, chart: chart(raw.chart), ...place(raw.at) };
 		case "removeChart":
 			return { t: "removeChart", sheet, id: identifier(raw.id) };
 		case "comment":
@@ -461,6 +579,15 @@ function parseOp(value: unknown): Op {
 		}
 		case "removeComment":
 			return { t: "removeComment", sheet, thread: identifier(raw.thread) };
+		case "rule":
+			return {
+				t: "rule",
+				sheet,
+				rule: rule(raw.rule),
+				...place(raw.at),
+			};
+		case "removeRule":
+			return { t: "removeRule", sheet, id: identifier(raw.id) };
 		case "removeSheet":
 		case "duplicateSheet":
 			return { t: raw.t, sheet };

@@ -1,7 +1,7 @@
 import { beforeAll, expect, it } from "bun:test";
-import { Workbook } from "@peculiarnewbie/sheet-core";
+import { getSupportedLocales, localeOf } from "@peculiarnewbie/sheet-core";
 import { initTestEngine } from "../../../../packages/sheet-core/src/testing";
-import { changeDecimals, NUMBER_FORMATS } from "./numberFormats";
+import { changeDecimals, numberFormats } from "./numberFormats";
 
 beforeAll(initTestEngine);
 
@@ -19,22 +19,39 @@ it.each([
 	expect(changeDecimals(format, step)).toBe(expected);
 });
 
-it("offers only formats the engine renders as advertised", () => {
-	const book = Workbook.create("Formats");
-	const values: Record<string, string> = {
-		"Whole number": "1234.6",
-		Percent: "0.125",
-		Date: "46053",
-		"Date and time": String(46053 + (14 * 60 + 5.5) / 1440),
-	};
-	NUMBER_FORMATS.forEach(({ label, format, example }, index) => {
-		if (!example) return;
-		const row = index + 1;
-		const area = { row, col: 1, rows: 1, cols: 1 };
-		book.apply([
-			{ t: "input", sheet: 1, cells: [[row, 1, values[label] ?? "1234.5"]] },
-			{ t: "style", sheet: 1, area, path: "num_fmt", value: format },
-		]);
-		expect(`${label}: ${book.displayText(1, row, 1)}`).toBe(`${label}: ${example}`);
-	});
+it("offers formats with an example of each", () => {
+	const offered = (locale: string) =>
+		numberFormats(localeOf(locale)).map(({ label, example }) => `${label}: ${example}`);
+	expect(offered("en")).toEqual([
+		"Automatic: ",
+		"Number: 1,234.50",
+		"Whole number: 1,235",
+		"Percent: 12.50%",
+		"Currency ($): $1,234.50",
+		"Currency (€): €1,234.50",
+		"Date: 2026-01-31",
+		"Date and time: 2026-01-31 14:05",
+	]);
+	expect(offered("de")).toEqual([
+		"Automatic: ",
+		"Number: 1.234,50",
+		"Whole number: 1.235",
+		"Percent: 12,50%",
+		"Currency (€): 1.234,50 €",
+		"Currency ($): 1.234,50 $",
+		"Date: 31.01.2026",
+		"Date and time: 31.01.2026 14:05",
+		"Date (ISO): 2026-01-31",
+	]);
+	expect(offered("pt")).toContain("Currency (R$): R$ 1.234,50");
+	expect(offered("en-IN")).toContain("Currency (₹): ₹1,234.50");
+});
+
+it("has examples in every locale", () => {
+	for (const id of getSupportedLocales()) {
+		for (const { label, example } of numberFormats(localeOf(id)).slice(1)) {
+			expect(`${id} ${label}: ${example}`).toMatch(/\d/);
+			expect(example).not.toContain("#");
+		}
+	}
 });

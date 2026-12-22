@@ -3,14 +3,20 @@ import {
 	type CellInput,
 	type CellRef,
 	type CellValue,
+	copyRules,
 	createId,
 	describeMoment,
 	formatDelimited,
+	isAddress,
+	type LinkedCell,
+	type LinkInput,
+	type Locale,
 	type Op,
 	offsetFormula,
 	overlaps,
 	type PaintOp,
 	parseDelimited,
+	readLocal,
 	runsOf,
 	type SheetId,
 	type Workbook,
@@ -27,10 +33,16 @@ const MAX_TABLE_CELLS = 100_000;
 export interface CellBlock {
 	/** What to type, row by row. All rows are equally long. */
 	contents: string[][];
+	/** The number formats that show contents as they were typed, where they don't say so. */
+	formats?: (string | undefined)[][];
 	/** How the cells look: for each one, which entry of the palette. */
 	paint?: Pick<PaintOp, "palette" | "grid">;
 	/** Merged cells, counted from 0 at the top left. Absent if the source can't tell. */
 	merges?: Area[];
+	/** Links on cells, counted from 0 at the top left. Absent if the source can't tell. */
+	links?: LinkedCell[];
+	/** Whether the cells come from this app, so linked ones need no other look than theirs. */
+	isOwn?: boolean;
 	/** Where the cells were, so that formulas can follow them. */
 	origin?: { rows: number[]; col: number };
 }
@@ -52,6 +64,7 @@ export interface CopiedCells {
 	paint: PaintOp;
 	/** Counted from 0 at the top left. */
 	merges: Area[];
+	links: LinkedCell[];
 	cut: boolean;
 }
 
@@ -157,6 +170,11 @@ export function copyCells(
 			return [];
 		return [{ ...merge, row, col: merge.col - area.col }];
 	});
+	const places = new Map(rows.map((row, index) => [row, index]));
+	const links = book.links(sheet, area).flatMap(([row, col, link]): LinkedCell[] => {
+		const place = places.get(row);
+		return place === undefined ? [] : [[place, col - area.col, link]];
+	});
 	return {
 		id: createId(),
 		text: formatDelimited(shown, "\t"),
@@ -164,6 +182,7 @@ export function copyCells(
 		area,
 		rows,
 		merges,
+		links,
 		contents: readRows(rows, area, cells.contents),
 		values: readRows(rows, area, cells.values),
 		shown,
@@ -176,14 +195,21 @@ export function copyCells(
 /** The copied cells as they were, or only their values. */
 export function copiedBlock(copied: CopiedCells, valuesOnly: boolean): CellBlock {
 	if (valuesOnly) return { contents: copied.values };
-	const { contents, paint, merges, rows, area } = copied;
-	return { contents, paint, merges, origin: { rows, col: area.col } };
+	const { contents, paint, merges, links, rows, area } = copied;
+	return { contents, paint, merges, links, isOwn: true, origin: { rows, col: area.col } };
 }
 
-export function textBlock(text: string): CellBlock {
+/** Text as people with this locale write it. */
+export function textBlock(text: string, locale: Locale): CellBlock {
 	const rows = parseDelimited(text, "\t");
 	const width = Math.max(0, ...rows.map((row) => row.length));
-	return { contents: rows.map((row) => Array.from({ length: width }, (_, col) => row[col] ?? "")) };
+	const cells = rows.map((row) =>
+		Array.from({ length: width }, (_, col) => readLocal(row[col] ?? "", locale)),
+	);
+	return {
+		contents: cells.map((row) => row.map((cell) => cell.text)),
+		formats: cells.map((row) => row.map((cell) => cell.format)),
+	};
 }
 
 export interface Paste {
@@ -193,7 +219,7 @@ export interface Paste {
 
 /**
  * Operations that paste a block at the selection. Rows that a filter hides are passed
- * over, never overwritten unseen. If the block was cut, `cut` says from where. Undefined
+ * over, never overwritten unseen. `source` is what was copied, if that was here. Undefined
  * if there is nothing to paste, or too much.
  */
 export function pasteCells(
@@ -202,9 +228,10 @@ export function pasteCells(
 	sheet: SheetId,
 	target: Area,
 	hidden: ReadonlySet<number>,
-	cut?: CopiedCells,
+	source?: CopiedCells,
 ): Paste | undefined {
 	const { contents, paint, origin } = block;
+	const cut = source?.cut ? source : undefined;
 	const height = contents.length;
 	const width = contents[0]?.length ?? 0;
 	if (height === 0 || width === 0) return undefined;
@@ -244,6 +271,8 @@ export function pasteCells(
 		Array.from({ length: cols }, (_, offset): CellInput => {
 			const col = area.col + offset;
 			const text = textAt(index, offset);
+			const format = block.formats?.[index % height]?.[offset % width];
+			if (format !== undefined) return [row, col, text, format];
 			if (!origin || cut) return [row, col, text];
 			const down = row - (origin.rows[index % height] ?? row);
 			return [row, col, offsetFormula(text, down, col - (offset % width) - origin.col)];
@@ -258,15 +287,46 @@ export function pasteCells(
 		ops.push({ t: "input", sheet: cut.sheet, cells: blank });
 	}
 	for (const merge of split) ops.push({ t: "unmerge", sheet, area: merge });
+	const lookAt = (index: number, offset: number) =>
+		paint?.grid[index % height]?.[offset % width] ?? 0;
 	if (paint) {
-		const { palette, grid } = paint;
+		const { palette } = paint;
 		const looks = rows.map((_, index) =>
-			Array.from({ length: cols }, (_, offset) => grid[index % height]?.[offset % width] ?? 0),
+			Array.from({ length: cols }, (_, offset) => lookAt(index, offset)),
 		);
 		const op: PaintOp = { t: "paint", sheet, row: area.row, col: area.col, palette, grid: looks };
 		ops.push(...paintRows(op, rows));
 	}
 	ops.push({ t: "input", sheet, cells });
+	const linkAt = new Map((block.links ?? []).map(([row, col, link]) => [`${row},${col}`, link]));
+	const links = changedLinks(book, sheet, area, cells, block.links !== undefined, (row, col) =>
+		linkAt.get(`${(places.get(row) ?? 0) % height},${(col - area.col) % width}`),
+	);
+	if (links.length > 0) ops.push({ t: "link", sheet, cells: links });
+	if (paint && block.isOwn) {
+		// Attaching a link changes how its cell looks.
+		for (const [col, linked] of Map.groupBy(links, ([, col]) => col)) {
+			for (const { index, at, length } of runsOf(linked.map(([row]) => row))) {
+				const palette = linked.slice(index, index + length).flatMap(([row]) => {
+					return paint.palette[lookAt(places.get(row) ?? 0, col - area.col)] ?? [];
+				});
+				ops.push({ t: "paint", sheet, row: at, col, palette, grid: palette.map((_, i) => [i]) });
+			}
+		}
+	}
+	// A filter's hidden rows would tear the areas of conditional formatting apart.
+	const isWhole = source?.rows.length === source?.area.rows && rows.length === area.rows;
+	if (paint && source && isWhole) {
+		const { sheet: from } = source;
+		ops.push(
+			...copyRules(
+				{ sheet: from, rules: book.extras(from).rules },
+				{ sheet, rules: book.extras(sheet).rules },
+				{ from: source.area, to: area, cut: source.cut },
+				createId,
+			),
+		);
+	}
 	if (!isSingle) {
 		for (const { at, size } of repeated(block.merges ?? [], { count, cols, height, width })) {
 			const row = rows[at.row];
@@ -286,6 +346,28 @@ export function pasteCells(
 		}
 	}
 	return { ops, area };
+}
+
+/**
+ * What to do about links after typing these cells. Typing an address makes one, and any
+ * other text keeps the one that was there. `isKnown` tells whether `linkAt` knows them all.
+ */
+export function changedLinks(
+	book: Workbook,
+	sheet: SheetId,
+	area: Area,
+	cells: readonly CellInput[],
+	isKnown: boolean,
+	linkAt: (row: number, col: number) => LinkedCell[2] | undefined,
+): LinkInput[] {
+	const here = new Set(book.links(sheet, area).map(([row, col]) => `${row},${col}`));
+	return cells.flatMap(([row, col, text]): LinkInput[] => {
+		const link = linkAt(row, col);
+		if (link) return [[row, col, link]];
+		if (text === "") return [];
+		const makesLink = isAddress(text);
+		return (makesLink ? isKnown : here.has(`${row},${col}`)) ? [[row, col, null]] : [];
+	});
 }
 
 /** The merged cells of a block, once for every time it is repeated. */

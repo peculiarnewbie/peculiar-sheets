@@ -10,7 +10,8 @@ export function initTestEngine(): Promise<void> {
 
 /** Everything a person could see in the top-left corner of each sheet, one line per fact. */
 export function describeWorkbook(book: Workbook): string[] {
-	const facts: string[] = [];
+	const facts: string[] = [describe(book.settings)];
+	facts.push(...book.names().map(describe).sort());
 	for (const { id, name } of book.sheets()) {
 		const plain = JSON.stringify(book.style(id, 200, 200));
 		for (let row = 1; row <= 30; row++) {
@@ -19,15 +20,23 @@ export function describeWorkbook(book: Workbook): string[] {
 				const style = JSON.stringify(book.style(id, row, col));
 				if (text !== "") facts.push(`${name}!${row},${col} = ${text}`);
 				if (style !== plain) facts.push(`${name}!${row},${col} ~ ${style}`);
+				const link = book.link(id, row, col);
+				if (link) facts.push(`${name}!${row},${col} -> ${describe(link)}`);
 			}
 			facts.push(`${name} row ${row}: ${Math.round(book.size(id, "row", row))}`);
 		}
 		for (let col = 1; col <= 14; col++) {
 			facts.push(`${name} col ${col}: ${Math.round(book.size(id, "col", col))}`);
 		}
-		facts.push(`${name} ${JSON.stringify([id, book.frozen(id), book.merges(id)])}`);
-		const { filter, charts, threads } = book.extras(id);
-		for (const extra of [filter, ...charts, ...threads]) {
+		facts.push(`${name} ${JSON.stringify([id, book.frozen(id)])}`);
+		facts.push(
+			...book
+				.merges(id)
+				.map((area) => `${name} merged ${describe(area)}`)
+				.sort(),
+		);
+		const { filter, charts, threads, rules } = book.extras(id);
+		for (const extra of [filter, ...charts, ...threads, ...rules]) {
 			if (extra) facts.push(`${name} ${describe(extra)}`);
 		}
 	}

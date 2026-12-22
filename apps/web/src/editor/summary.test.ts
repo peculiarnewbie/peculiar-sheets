@@ -1,5 +1,5 @@
 import { beforeAll, expect, it } from "bun:test";
-import { Workbook } from "@peculiarnewbie/sheet-core";
+import { localeOf, Workbook } from "@peculiarnewbie/sheet-core";
 import { initTestEngine } from "../../../../packages/sheet-core/src/testing";
 import { formatNumber, Summary } from "./summary";
 
@@ -14,8 +14,8 @@ it("adds up numbers, and counts everything that is not blank", () => {
 	summary.add(book.values(1, { row: 1, col: 1, rows: 4, cols: 1 }));
 	summary.add(book.values(1, { row: 5, col: 1, rows: 4, cols: 1 }));
 	expect(summary).toMatchObject({ count: 7, numbers: 4, min: -5, max: 1200 });
-	expect(formatNumber(summary.sum)).toBe("1,195.3");
-	expect(formatNumber(summary.average)).toBe("298.825");
+	expect(formatNumber(summary.sum, localeOf("en"))).toBe("1,195.3");
+	expect(formatNumber(summary.average, localeOf("en"))).toBe("298.825");
 });
 
 it.each([
@@ -26,5 +26,10 @@ it.each([
 	[0.00001234, "0.00001234"],
 	[1e21, "1e+21"],
 ])("writes %d as %s", (value, text) => {
-	expect(formatNumber(value)).toBe(text);
+	expect(formatNumber(value, localeOf("en"))).toBe(text);
+});
+
+it("writes numbers as the document does", () => {
+	expect(formatNumber(1234567.891, localeOf("de"))).toBe("1.234.567,891");
+	expect(formatNumber(1.5e-7, localeOf("de"))).toBe("1,5e-7");
 });

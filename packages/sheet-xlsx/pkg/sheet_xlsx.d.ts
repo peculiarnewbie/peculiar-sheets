@@ -12,9 +12,13 @@ export class Import {
      */
     dropped: string[];
     /**
-     * Whether anything was hidden. It no longer is: nobody could bring it back.
+     * What was hidden and no longer is, because nobody could bring it back.
      */
-    revealed: boolean;
+    revealed: string[];
+    /**
+     * What the document holds and gives back to Excel, but the app does not show.
+     */
+    unseen: string[];
 }
 
 export function exportXlsx(document: Uint8Array | number[]): Uint8Array;
@@ -27,11 +31,13 @@ export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly __wbg_get_import_document: (a: number) => [number, number];
     readonly __wbg_get_import_dropped: (a: number) => [number, number];
-    readonly __wbg_get_import_revealed: (a: number) => number;
+    readonly __wbg_get_import_revealed: (a: number) => [number, number];
+    readonly __wbg_get_import_unseen: (a: number) => [number, number];
     readonly __wbg_import_free: (a: number, b: number) => void;
     readonly __wbg_set_import_document: (a: number, b: number, c: number) => void;
     readonly __wbg_set_import_dropped: (a: number, b: number, c: number) => void;
-    readonly __wbg_set_import_revealed: (a: number, b: number) => void;
+    readonly __wbg_set_import_revealed: (a: number, b: number, c: number) => void;
+    readonly __wbg_set_import_unseen: (a: number, b: number, c: number) => void;
     readonly exportXlsx: (a: number, b: number) => [number, number, number, number];
     readonly importXlsx: (a: number, b: number) => [number, number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;

@@ -537,6 +537,21 @@ export type Link =
  * only the formula can change it. */
 export type CellLink = { row: number; column: number; dynamic: boolean } & Link;
 
+/** How a locale writes numbers and dates. */
+export interface LocaleInfo {
+  decimal: string;
+  group: string;
+  /** Names of the months, from January. */
+  months: string[];
+  months_short: string[];
+  /** Number format of a date, such as "dd/mm/yy". */
+  short_date: string;
+  currency: string;
+  currency_symbol: string;
+  /** Pattern of an amount of money, with "¤" for the symbol. */
+  currency_format: string;
+}
+
 export interface FmtSettings {
   currency: string;
   currency_format: string;
@@ -680,6 +695,11 @@ export class Model {
     getNamedStyleIncludes(name: string): StyleIncludes;
     getNamedStyleList(): string[];
     getNamedStyle(name: string): CellStyle;
+    /**
+     * The style of a cell itself: without what conditional formatting makes of it, and
+     * without the borders of the cells around it.
+     */
+    getOwnCellStyle(sheet: number, row: number, column: number): CellStyle;
     getRowHeight(sheet: number, row: number): number;
     getRowsWithData(sheet: number, column: number): Int32Array;
     getScrollX(): number;
@@ -753,6 +773,12 @@ export class Model {
     setColumnsHidden(sheet: number, column_start: number, column_end: number, hidden: boolean): void;
     setColumnsWidth(sheet: number, column_start: number, column_end: number, width: number): void;
     /**
+     * Sets the locale in which values are shown, and in which functions such as TEXT,
+     * VALUE and SUMIF write and read them. Input, and the contents of cells, stay in
+     * the locale of the model. This is not saved, sent or undone.
+     */
+    setDisplayLocale(locale: string): void;
+    /**
      * Tells which rows a filter of the application hides, so that SUBTOTAL leaves
      * them out. This replaces the rows given before. They are not saved, sent or
      * undone, and don't follow inserted, deleted or moved rows.
@@ -803,6 +829,11 @@ export function columnNumberFromName(column: string): number;
 export function getAllTimezones(): string[];
 
 /**
+ * How a locale writes numbers and dates
+ */
+export function getLocaleInfo(locale: string): LocaleInfo;
+
+/**
  * Gets all supported locales
  */
 export function getSupportedLocales(): string[];
@@ -833,6 +864,7 @@ export interface InitOutput {
     readonly columnNameFromNumber: (a: number) => [number, number, number, number];
     readonly columnNumberFromName: (a: number, b: number) => [number, number, number];
     readonly getAllTimezones: () => [number, number];
+    readonly getLocaleInfo: (a: number, b: number) => [number, number, number];
     readonly getSupportedLocales: () => [number, number];
     readonly getThemeList: () => any;
     readonly getTokens: (a: number, b: number) => [number, number, number];
@@ -883,6 +915,7 @@ export interface InitOutput {
     readonly model_getNamedStyle: (a: number, b: number, c: number) => [number, number, number];
     readonly model_getNamedStyleIncludes: (a: number, b: number, c: number) => [number, number, number];
     readonly model_getNamedStyleList: (a: number) => [number, number];
+    readonly model_getOwnCellStyle: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly model_getRowHeight: (a: number, b: number, c: number) => [number, number, number];
     readonly model_getRowsWithData: (a: number, b: number, c: number) => [number, number, number, number];
     readonly model_getScrollX: (a: number) => [number, number, number];
@@ -935,6 +968,7 @@ export interface InitOutput {
     readonly model_setCellLink: (a: number, b: number, c: number, d: number, e: any, f: number, g: number) => [number, number];
     readonly model_setColumnsHidden: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly model_setColumnsWidth: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+    readonly model_setDisplayLocale: (a: number, b: number, c: number) => [number, number];
     readonly model_setFilteredRows: (a: number, b: number, c: number, d: number) => [number, number];
     readonly model_setFrozenColumnsCount: (a: number, b: number, c: number) => [number, number];
     readonly model_setFrozenRowsCount: (a: number, b: number, c: number) => [number, number];

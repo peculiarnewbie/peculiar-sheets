@@ -1,9 +1,8 @@
 import { beforeAll, describe, expect, it } from "bun:test";
-import { type Chart, columnNumber, Workbook } from "@peculiarnewbie/sheet-core";
+import { type Chart, columnNumber, parseArea, Workbook } from "@peculiarnewbie/sheet-core";
 import { initTestEngine } from "../../../../packages/sheet-core/src/testing";
 import { readChart } from "./chartData";
 import { drawChart, niceTicks, shorten, spread, tickText } from "./chartDrawing";
-import { parseArea } from "./geometry";
 
 beforeAll(() => initTestEngine());
 
@@ -60,6 +59,18 @@ describe("reading", () => {
 		expect(data.sample).toBe("$1,200.00");
 	});
 
+	it("leaves out rows and columns that somebody hid", () => {
+		const book = sheetOf(SALES);
+		const hide = { t: "hide", sheet: 1, hidden: true } as const;
+		book.apply([
+			{ ...hide, axis: "row", from: 3, to: 3 },
+			{ ...hide, axis: "col", from: 2, to: 2 },
+		]);
+		const data = readChart(book, 1, chart("A1:D4"), new Set());
+		expect(data.rows).toEqual([2, 4]);
+		expect(data.series.map(({ name }) => name)).toEqual(["South"]);
+	});
+
 	it("leaves out rows that the filter hides, and copes with nothing to show", () => {
 		const book = sheetOf(SALES);
 		const data = readChart(book, 1, chart("A1:D4"), new Set([3]));
@@ -110,6 +121,9 @@ describe("axes", () => {
 		expect(tickText([0, 0.25], "12.5%")(0.25)).toBe("25%");
 		expect(tickText([0, 50_000], "7")(150_000)).toBe("150K");
 		expect(tickText([0, 0.05], "0.1")(0.15)).toBe("0.15");
+		expect(tickText([0, 500], "1.200,00 €", "de")(-1500)).toBe("-1.500 €");
+		expect(tickText([0, 0.5], "R$ 1,20", "pt")(1.5)).toBe("R$ 1,5");
+		expect(tickText([0, 5], "7 kg")(10)).toBe("10 kg");
 	});
 
 	it("shortens names and moves labels apart", () => {

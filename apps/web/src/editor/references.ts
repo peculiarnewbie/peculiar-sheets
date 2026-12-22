@@ -1,9 +1,12 @@
 import {
 	type Area,
+	type DefinedName,
+	formulaNames,
 	formulaReferences,
 	type SheetId,
 	type SheetInfo,
 } from "@peculiarnewbie/sheet-core";
+import { findName, namedPlace } from "./names";
 
 // The cells a formula uses are outlined in the grid, each in the colour its
 // name has in the text.
@@ -35,19 +38,31 @@ export function colorReferences(
 	formula: string,
 	home: SheetId,
 	sheets: readonly SheetInfo[],
+	names: readonly DefinedName[] = [],
 ): ColoredReference[] {
 	const places = new Map<string, Place>();
-	return formulaReferences(formula).flatMap(({ start, end, sheet: name, area }) => {
+	const direct = formulaReferences(formula).flatMap(({ start, end, sheet: name, area }) => {
 		const sheet =
 			name === undefined
 				? home
 				: sheets.find((entry) => entry.name.toLowerCase() === name.toLowerCase())?.id;
-		if (sheet === undefined) return [];
+		return sheet === undefined ? [] : [{ start, end, sheet, area }];
+	});
+	const named =
+		names.length === 0
+			? []
+			: formulaNames(formula).flatMap(({ name, start, end }) => {
+					const known = findName(names, name, home);
+					const place = known && namedPlace(known, sheets);
+					return place ? [{ start, end, ...place }] : [];
+				});
+	const found = [...direct, ...named].sort((a, b) => a.start - b.start);
+	return found.map(({ start, end, sheet, area }) => {
 		const key = [sheet, area.row, area.col, area.rows, area.cols].join();
 		const color = COLORS[places.size % COLORS.length] ?? COLORS[0];
 		const place = places.get(key) ?? { sheet, area, color };
 		places.set(key, place);
-		return [{ start, end, place }];
+		return { start, end, place };
 	});
 }
 

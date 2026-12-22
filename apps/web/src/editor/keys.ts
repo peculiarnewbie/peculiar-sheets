@@ -1,3 +1,9 @@
+import {
+	DEFAULT_LOCALE,
+	describeMoment,
+	serialNumber,
+	type Workbook,
+} from "@peculiarnewbie/sheet-core";
 import type { Controller } from "./controller";
 
 const ARROWS: Record<string, readonly [dRow: number, dCol: number]> = {
@@ -7,25 +13,48 @@ const ARROWS: Record<string, readonly [dRow: number, dCol: number]> = {
 	ArrowRight: [0, 1],
 };
 
-/** Today or now, written the way people type it. */
-export function describeNow(parts: "date" | "time" | "both", now = new Date()): string {
-	const date = `${now.getMonth() + 1}/${now.getDate()}/${now.getFullYear()}`;
-	const pad = (value: number) => String(value).padStart(2, "0");
-	const half = now.getHours() < 12 ? "AM" : "PM";
-	const time = `${now.getHours() % 12 || 12}:${pad(now.getMinutes())}:${pad(now.getSeconds())} ${half}`;
+type Moment = "date" | "time" | "both";
+
+/** Today or now, in the document's time zone and written the way its people type it. */
+export function describeNow(
+	parts: Moment,
+	{ locale, settings: { timeZone } }: Pick<Workbook, "locale" | "settings">,
+	now = new Date(),
+): string {
+	const fields = new Intl.DateTimeFormat("en-US", {
+		...(timeZone === undefined ? {} : { timeZone }),
+		hourCycle: "h23",
+		year: "numeric",
+		month: "numeric",
+		day: "numeric",
+		hour: "numeric",
+		minute: "2-digit",
+		second: "2-digit",
+	}).formatToParts(now);
+	const field = (type: Intl.DateTimeFormatPartTypes) =>
+		fields.find((entry) => entry.type === type)?.value ?? "";
+	const today = serialNumber(Number(field("year")), Number(field("month")), Number(field("day")));
+	const date = describeMoment(today ?? 0, locale);
+	const hours = Number(field("hour"));
+	const rest = `${field("minute")}:${field("second")}`;
+	const time =
+		locale.id === DEFAULT_LOCALE
+			? `${hours % 12 || 12}:${rest} ${hours < 12 ? "AM" : "PM"}`
+			: `${hours}:${rest}`;
 	return parts === "both" ? `${date} ${time}` : parts === "date" ? date : time;
 }
 
 /** Ctrl+; for the date, with Shift for the time, and with Shift and Alt for both. */
-function momentKey(event: KeyboardEvent): string | undefined {
+function momentKey(c: Controller, event: KeyboardEvent): string | undefined {
+	const describe = (parts: Moment) => describeNow(parts, c.session.book());
 	if (!event.ctrlKey && !event.metaKey) return undefined;
 	if (event.altKey) {
 		// AltGr counts as Ctrl and Alt, but types a character on many keyboards.
 		const isBoth = event.shiftKey && event.code === "Semicolon";
-		return isBoth && !event.getModifierState("AltGraph") ? describeNow("both") : undefined;
+		return isBoth && !event.getModifierState("AltGraph") ? describe("both") : undefined;
 	}
-	if (event.key === ";") return describeNow("date");
-	return event.key === ":" ? describeNow("time") : undefined;
+	if (event.key === ";") return describe("date");
+	return event.key === ":" ? describe("time") : undefined;
 }
 
 const isCommand = (event: KeyboardEvent) => (event.ctrlKey || event.metaKey) && !event.altKey;
@@ -36,8 +65,7 @@ export function editingKey(
 	event: KeyboardEvent & { currentTarget: HTMLTextAreaElement },
 	suggestion: { index: number; move: (step: number) => void; chosen: boolean },
 ): void {
-	const names = c.suggestions();
-	const highlighted = names[suggestion.index];
+	const highlighted = c.suggestions()[suggestion.index];
 	const finish = (dRow: number, dCol: number) => {
 		event.preventDefault();
 		c.commit();
@@ -46,7 +74,7 @@ export function editingKey(
 	};
 	const arrow = ARROWS[event.key];
 	const { selectionStart, selectionEnd } = event.currentTarget;
-	const moment = momentKey(event);
+	const moment = momentKey(c, event);
 	if (moment) {
 		event.preventDefault();
 		c.insertText(moment, selectionStart, selectionEnd);
@@ -99,23 +127,25 @@ export function gridKey(c: Controller, event: KeyboardEvent, pageRows: number): 
 	const extend = event.shiftKey;
 	const jump = isCommand(event);
 	const arrow = ARROWS[event.key];
-	const goTo = (row: number, col: number) =>
-		extend ? c.select(anchor, { row, col }) : c.select({ row, col });
 	const from = extend ? focus : anchor;
 	const run = (): boolean => {
-		const moment = momentKey(event);
+		const moment = momentKey(c, event);
 		if (moment) c.insertText(moment);
 		else if ((event.ctrlKey || event.metaKey) && event.altKey && event.code === "KeyM") {
 			c.startComment();
-		} else if (arrow) c.move(arrow[0], arrow[1], { extend, jump });
+		} else if (event.altKey && event.key === "Enter") return c.openLink();
+		else if (hidingKey(c, event)) return true;
+		else if (arrow) c.move(arrow[0], arrow[1], { extend, jump });
 		else if (jump) return command(c, event);
 		else if (event.key === "Tab") c.advance(0, extend ? -1 : 1);
 		else if (event.key === "Enter" || event.key === "F2") c.startEditing();
-		else if (event.key === "Home") goTo(from.row, 1);
+		else if (event.key === "Home") c.visit({ row: from.row, col: 1 }, 1, extend);
 		else if (event.key === "End") {
-			goTo(from.row, Math.max(1, c.session.book().used(c.sheet()).cols));
-		} else if (event.key === "PageDown") goTo(from.row + pageRows, from.col);
-		else if (event.key === "PageUp") goTo(from.row - pageRows, from.col);
+			const { cols } = c.session.book().used(c.sheet());
+			c.visit({ row: from.row, col: Math.max(1, cols) }, -1, extend);
+		} else if (event.key === "PageDown") {
+			c.visit({ ...from, row: from.row + pageRows }, 1, extend);
+		} else if (event.key === "PageUp") c.visit({ ...from, row: from.row - pageRows }, -1, extend);
 		else if (event.key === "Delete" || event.key === "Backspace") c.clear();
 		else if (event.key === "Escape") c.clearCopied();
 		else if (event.key === " " && extend) c.selectLines("row", anchor.row, focus.row);
@@ -123,6 +153,17 @@ export function gridKey(c: Controller, event: KeyboardEvent, pageRows: number): 
 		return true;
 	};
 	if (run()) event.preventDefault();
+}
+
+/** Ctrl+Alt+9 hides rows and Ctrl+Shift+9 shows them. For columns it is 0. */
+function hidingKey(c: Controller, event: KeyboardEvent): boolean {
+	const axis = event.code === "Digit9" ? "row" : event.code === "Digit0" ? "col" : undefined;
+	// AltGr counts as Ctrl and Alt, but types a bracket on many keyboards.
+	const isAsked = (event.ctrlKey || event.metaKey) && !event.getModifierState("AltGraph");
+	if (!axis || !isAsked || event.altKey === event.shiftKey) return false;
+	if (event.altKey) c.hide(axis);
+	else c.unhide(axis);
+	return true;
 }
 
 /** Keys that mean something else while a chart is selected. */
@@ -138,9 +179,6 @@ function command(c: Controller, event: KeyboardEvent): boolean {
 	const toggle = (path: "font.b" | "font.i" | "font.u", on: boolean) =>
 		c.setStyle(path, on ? "false" : "true");
 	const { font } = c.activeStyle();
-	const { anchor } = c.selection();
-	const goTo = (row: number, col: number) =>
-		event.shiftKey ? c.select(anchor, { row, col }) : c.select({ row, col });
 	const align = (side: "left" | "center" | "right") => c.setStyle("alignment.horizontal", side);
 	// Whoever may only look gets the browser's own shortcuts, such as reloading.
 	const mayEdit = c.session.role() !== "viewer";
@@ -172,11 +210,12 @@ function command(c: Controller, event: KeyboardEvent): boolean {
 			c.selectLines("col", c.selection().anchor.col, c.selection().focus.col);
 			return true;
 		case "home":
-			goTo(1, 1);
+			c.visit({ row: 1, col: 1 }, 1, event.shiftKey);
 			return true;
 		case "end": {
 			const used = c.session.book().used(c.sheet());
-			goTo(Math.max(1, used.rows), Math.max(1, used.cols));
+			const last = { row: Math.max(1, used.rows), col: Math.max(1, used.cols) };
+			c.visit(last, -1, event.shiftKey);
 			return true;
 		}
 		case "enter":

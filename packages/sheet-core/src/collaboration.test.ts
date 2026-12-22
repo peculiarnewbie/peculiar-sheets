@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { Authority, type Commit, type Submission } from "./authority";
 import { Replica } from "./client";
-import { type Op, parseOps } from "./ops";
+import { type Link, type Op, parseOps } from "./ops";
 import { describeWorkbook, initTestEngine } from "./testing";
 import { Workbook } from "./workbook";
 
@@ -303,7 +303,7 @@ describe("convergence under random interleaving", () => {
 			const cell = { row: int(12), col: int(6) };
 			const id = pick(["x", "y", "z"]);
 			const message = { id: String(next()), author: { name: "?" }, at: 0, text: "Hm" };
-			switch (int(17)) {
+			switch (int(24)) {
 				case 1:
 				case 2:
 				case 3: {
@@ -320,7 +320,12 @@ describe("convergence under random interleaving", () => {
 						`=A${int(10)}-B${int(10)}`,
 						`=SUM(B${int(4)}:C${4 + int(6)})`,
 						`=${pick(["Sheet1", "Sheet2", "'S1'", "'T2'"])}!B${int(8)}*2`,
+						"=price+cost",
+						"https://example.com",
 					]);
+					if (next() < 0.1) {
+						return { t: "input", sheet, cells: [[int(12), int(6), "46053", "d.m.yyyy"]] };
+					}
 					return { t: "input", sheet, cells: [[int(12), int(6), text]] };
 				}
 				case 4:
@@ -350,7 +355,10 @@ describe("convergence under random interleaving", () => {
 				case 12:
 				case 13: {
 					const rows = 1 + int(5);
-					const order = Array.from({ length: rows }, (_, i) => i).sort(() => next() - 0.5);
+					// Not by comparing at random: how often that asks is up to the JavaScript engine.
+					const order = Array.from({ length: rows }, (_, i) => ({ i, at: next() }))
+						.sort((a, b) => a.at - b.at)
+						.map(({ i }) => i);
 					return { t: "sort", sheet, area: { ...area, rows }, order };
 				}
 				case 14: {
@@ -371,6 +379,39 @@ describe("convergence under random interleaving", () => {
 						{ t: "moveComment", sheet, thread: id, cell },
 						{ t: "removeComment", sheet, thread: id },
 					]);
+				case 17:
+				case 18:
+					return { t: "hide", sheet, axis, from: int(size), to: size + 1, hidden: next() < 0.6 };
+				case 19: {
+					const link = pick<Link | null>([
+						null,
+						{ type: "External", target: "https://example.org" },
+						{ type: "Internal", location: `Sheet1!A${int(12)}` },
+						{ type: "Internal", location: `B${int(12)}` },
+					]);
+					return { t: "link", sheet, cells: [[int(12), int(6), link]] };
+				}
+				case 20: {
+					const names = ["price", "cost", "rate"];
+					if (next() < 0.2) return { t: "name", name: pick(names), formula: null };
+					const formula = `${pick(["Sheet1", "Sheet2"])}!$A$${int(10)}:$B$${int(12)}`;
+					const rename = next() < 0.3 ? { rename: pick(names) } : {};
+					return { t: "name", name: pick(names), formula, ...rename };
+				}
+				case 21:
+				case 22: {
+					if (next() < 0.2) return { t: "removeRule", sheet, id };
+					const format = { fill: { color: "#ff0000" } };
+					const formula = pick([`=$A${int(10)}>3`, "=price>1", "=Sheet2!B3=2"]);
+					const rule = { type: "Formula", formula, format, stop_if_true: false } as const;
+					const areas = next() < 0.5 ? [area] : [area, { ...cell, rows: 2, cols: 1 }];
+					const at = next() < 0.3 ? { at: 0 } : {};
+					return { t: "rule", sheet, rule: { id, areas, rule }, ...at };
+				}
+				case 23: {
+					const settings = pick([{}, { locale: "de" }, { timeZone: "Asia/Tokyo" }]);
+					return { t: "settings", settings };
+				}
 				default:
 					return { t: "style", sheet, area, path: "fill.color", value: "#00ff00" };
 			}
@@ -399,6 +440,25 @@ describe("convergence under random interleaving", () => {
 		}
 		net.settle();
 		net.expectConverged();
+		let book = Workbook.load(net.authority.workbook.snapshot());
+		for (let step = 0; step < 10; step++) {
+			const op = randomOp();
+			// Comments are not for undoing.
+			if (/comment|reply|resolve/i.test(op.t)) continue;
+			// Formulas that use a name nobody defined take up one that is renamed to it.
+			const isDefined = (wanted: string) => book.names().some(({ name }) => name === wanted);
+			if (op.t === "name" && op.rename !== undefined && !isDefined(op.rename)) continue;
+			const snapshot = book.snapshot();
+			const before = describeWorkbook(book);
+			try {
+				book.apply(book.applyInvertible([op]));
+			} catch (cause) {
+				// Typing under a merged cell, or merging across one, is refused.
+				expect(String(cause)).toMatch(/merge/);
+				book = Workbook.load(snapshot);
+			}
+			expect(describeWorkbook(book), JSON.stringify(op)).toEqual(before);
+		}
 		if (process.env.FUZZ_STATS)
 			console.log(`seed ${seed}: ${net.log.length} commits, ${net.rejected} refused`);
 	});

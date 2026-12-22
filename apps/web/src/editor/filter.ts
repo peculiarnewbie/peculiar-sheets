@@ -91,6 +91,20 @@ export function visibleParts(area: Area, hidden: ReadonlySet<number>): Area[] {
 	return parts;
 }
 
+/** Those rows of an area that nobody sees: the filter's, and those that somebody hid. */
+export function unseenRows(
+	book: Workbook,
+	sheet: SheetId,
+	{ row, rows }: Area,
+	hidden: ReadonlySet<number>,
+): ReadonlySet<number> {
+	const unseen = new Set<number>();
+	for (let at = row; at < row + rows; at++) {
+		if (hidden.has(at) || book.isHidden(sheet, "row", at)) unseen.add(at);
+	}
+	return unseen;
+}
+
 /** The first `count` rows from `row` on that are on show. */
 export function visibleRowsFrom(row: number, count: number, hidden: ReadonlySet<number>): number[] {
 	const rows: number[] = [];

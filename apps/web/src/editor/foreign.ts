@@ -1,4 +1,11 @@
-import { type CellInput, readTyped, Workbook, wouldChange } from "@peculiarnewbie/sheet-core";
+import {
+	type CellInput,
+	type Locale,
+	readLocal,
+	readTyped,
+	Workbook,
+	wouldChange,
+} from "@peculiarnewbie/sheet-core";
 
 // Making sense of cells from other spreadsheet apps.
 
@@ -36,9 +43,12 @@ const DAY_AND_MONTH = /^(\d{1,2})([/.-])(\d{1,2})(?=\2)/;
 /** Text that stays text when it is typed. */
 export const asText = (text: string) => (wouldChange(text) ? `'${text}` : text);
 
-/** What to type for a cell that shows `text` in this format. */
-export function readShown(text: string, format: string): string {
+/** What to type for a cell that shows `text` in this format, in an app with this locale. */
+export function readShown(text: string, format: string, locale: Locale): string {
 	if (format === "@") return asText(text);
+	const local = readLocal(text, locale);
+	// A date or an amount of money, whose own format takes the place of what it says.
+	if (local.format !== undefined) return local.text;
 	const [positive = ""] = format.replace(/"[^"]*"|\\.|\[[^\]]*\]/g, "").split(";");
 	const dayFirst = /^[^dmy]*d+[^dmy]+m/i.test(positive) && !/mmm/i.test(positive);
 	const moment = readTyped(dayFirst ? text.replace(DAY_AND_MONTH, "$3$2$1") : text);
@@ -47,8 +57,8 @@ export function readShown(text: string, format: string): string {
 	const bare = text.replace(/[\s$€£¥]/g, "");
 	const isNegative = /^\(.*\)$/.test(bare);
 	const [, sign, digits = "", exponent = "", percent] =
-		AMOUNT.exec(isNegative ? bare.slice(1, -1) : bare) ?? [];
-	if (sign === undefined) return text;
+		AMOUNT.exec(readLocal(isNegative ? bare.slice(1, -1) : bare, locale).text) ?? [];
+	if (sign === undefined) return local.text;
 	const amount = Number(digits.replaceAll(",", "") + exponent) / (percent ? 100 : 1);
 	return String(Number((isNegative || sign ? -amount : amount).toPrecision(15)));
 }

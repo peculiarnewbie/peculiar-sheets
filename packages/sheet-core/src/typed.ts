@@ -44,7 +44,7 @@ interface Part {
 	format: string;
 }
 
-function readTime(text: string): Part | undefined {
+export function readTime(text: string): Part | undefined {
 	const match = TIME.exec(text);
 	const short = match ? undefined : HOUR.exec(text);
 	const hour = match?.[1] ?? short?.[1];
@@ -77,7 +77,7 @@ export function momentParts(number: number): { month: number; day: number; time:
 }
 
 /** As in the engine: 29 is 2029 and 30 is 1930. */
-const fullYear = (text: string) =>
+export const fullYear = (text: string) =>
 	text.length === 4 ? Number(text) : Number(text) + (Number(text) < 30 ? 2000 : 1900);
 
 function monthByName(name: string): { month: number; format: string } | undefined {
@@ -148,13 +148,25 @@ export function readTyped(typed: string): TypedNumber | undefined {
 	};
 }
 
+/** How dates are written in a place. */
+export interface DateStyle {
+	order: "dmy" | "mdy" | "ymd";
+	separator: string;
+}
+
 /** Text that types in this moment, to the second. A time of day alone has no date. */
-export function describeMoment(number: number): string {
+export function describeMoment(
+	number: number,
+	{ order, separator }: DateStyle = { order: "mdy", separator: "/" },
+): string {
 	const seconds = Math.round(number * 86_400);
 	const at = new Date(EPOCH + seconds * 1000);
 	const time = at.toISOString().slice(11, 19);
 	if (seconds < 86_400) return time;
-	const date = `${at.getUTCMonth() + 1}/${at.getUTCDate()}/${at.getUTCFullYear()}`;
+	const date = Array.from(order, (letter) => {
+		if (letter === "d") return at.getUTCDate();
+		return letter === "m" ? at.getUTCMonth() + 1 : at.getUTCFullYear();
+	}).join(separator);
 	return seconds % 86_400 === 0 ? date : `${date} ${time}`;
 }
 

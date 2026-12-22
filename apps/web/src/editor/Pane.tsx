@@ -93,10 +93,10 @@ export function Pane(props: PaneProps) {
 		const { context, row } = rowCache();
 		const { from, to } = rowRange();
 		const result = span(rowRange()).flatMap(row);
-		// Merged cells that begin above or left of what is shown.
+		// Merged cells that begin above or left of what is shown, or in a hidden row.
 		const left = Math.max(1, colRange().from - OVERFLOW_COLUMNS);
 		for (const merge of context.merges) {
-			const begins = merge.row >= from && merge.col >= left;
+			const begins = merge.row >= from && merge.col >= left && !context.rows.isHidden(merge.row);
 			const reaches = merge.row <= to && merge.row + merge.rows > from;
 			const across = merge.col <= colRange().to && merge.col + merge.cols > left;
 			const box = !begins && reaches && across && cellBox(context, merge.row, merge.col);
@@ -155,7 +155,7 @@ export function Pane(props: PaneProps) {
 		return span({
 			from: Math.max(area.col, colRange().from),
 			to: Math.min(area.col + area.cols - 1, colRange().to),
-		});
+		}).filter((col) => !c.cols().isHidden(col));
 	});
 	const comments = createMemo(() => {
 		const { from, to } = rowRange();
@@ -167,7 +167,8 @@ export function Pane(props: PaneProps) {
 				cell.row <= to &&
 				cell.col >= colRange().from &&
 				cell.col <= colRange().to &&
-				!c.rows().isHidden(cell.row);
+				!c.rows().isHidden(cell.row) &&
+				!c.cols().isHidden(cell.col);
 			return isShown ? [cell] : [];
 		});
 		return cells;
@@ -207,7 +208,7 @@ export function Pane(props: PaneProps) {
 						/>
 					)}
 				</For>
-				<For each={span(colRange())}>
+				<For each={span(colRange()).filter((col) => !c.cols().isHidden(col))}>
 					{(col) => (
 						<div
 							class="line-col"

@@ -1,26 +1,41 @@
 import {
 	type Area,
 	type Axis,
+	areaBetween,
+	areaName,
 	axisLimit,
 	type BorderKind,
 	type CellInput,
 	type CellRef,
 	type Chart,
+	canonicalFormula,
 	cellName,
 	columnName,
 	copyLine,
 	createId,
+	type DefinedName,
 	fillLine,
 	filteredArea,
+	includeMerges,
+	isFormula,
+	type Link,
+	localInput,
+	localizeFormula,
 	type Message,
 	namesBefore,
 	type Op,
 	offsetFormula,
 	overlaps,
+	parseArea,
+	type Rule,
+	type RuleInput,
+	readLink,
 	rebase,
+	runsOf,
 	type SheetId,
 	type SheetInfo,
 	type StylePath,
+	safeTarget,
 	sheetPrefix,
 	sortedOrder,
 	type Thread,
@@ -30,6 +45,7 @@ import { createState } from "../state";
 import {
 	type CellBlock,
 	type CopiedCells,
+	changedLinks,
 	copiedBlock,
 	copyCells,
 	MAX_COPY_CELLS,
@@ -42,17 +58,17 @@ import { writeHtml } from "./copiedHtml";
 import { fillEnd, spread } from "./fill";
 import { columnTexts, hasHeader, tableAt, visibleParts } from "./filter";
 import type { Match } from "./find";
-import { expectsReference, functionPrefix, suggestFunctions } from "./functions";
+import { expectsReference, functionPrefix, type Suggestion, suggest } from "./functions";
+import { AxisLayout, contains, coveredCells, type Rect, type Selection } from "./geometry";
 import {
-	AxisLayout,
-	areaBetween,
-	areaName,
-	contains,
-	coveredCells,
-	includeMerges,
-	type Rect,
-	type Selection,
-} from "./geometry";
+	findName,
+	fixedReference,
+	isForPeople,
+	namedPlace,
+	readPlace,
+	type SheetArea,
+	shortName,
+} from "./names";
 import { readHtml } from "./pastedHtml";
 import { type ColoredReference, colorReferences, referenceAt } from "./references";
 import type { Session } from "./session";
@@ -72,12 +88,18 @@ export interface Editing {
 	caret: number;
 	/** "enter" replaces the cell and lets arrow keys leave; "edit" moves the caret. */
 	mode: "enter" | "edit";
+	/** Typed over whatever was in the cell, rather than changing it. */
+	isNew?: boolean;
 	/** The part of `text` that pointing at cells keeps replacing. */
 	pointing?: { start: number; end: number; area: Area; from: CellRef };
 }
 
 /** What is open next to the grid. */
-export type Panel = { kind: "comments" } | { kind: "chart"; sheet: SheetId; chart: string };
+export type Panel =
+	| { kind: "comments" }
+	| { kind: "names" }
+	| { kind: "rules" }
+	| { kind: "chart"; sheet: SheetId; chart: string };
 
 export type Controller = ReturnType<typeof createController>;
 
@@ -108,6 +130,10 @@ export function createController(session: Session) {
 	const [composing, setComposing] = createState<{ sheet: SheetId; cell: CellRef } | undefined>(
 		undefined,
 	);
+	/** The cell a link is being written for. */
+	const [linking, setLinking] = createState<{ sheet: SheetId; cell: CellRef } | undefined>(
+		undefined,
+	);
 	/** The selected chart, which keys then act on instead of cells. */
 	const [chosenChart, setChosenChart] = createState<string | undefined>(undefined);
 	const [panel, setPanel] = createState<Panel | undefined>(undefined);
@@ -134,6 +160,16 @@ export function createController(session: Session) {
 	const sheet = createMemo(() => currentSheet(sheets()));
 	/** For event handlers, which must not see a sheet that was just removed. */
 	const sheetNow = () => currentSheet(session.book().sheets());
+	/** How this document writes numbers and dates. */
+	const locale = createMemo(() => {
+		session.version();
+		return session.book().locale;
+	});
+	const names = createMemo<DefinedName[]>(() => {
+		session.version();
+		return session.book().names().filter(isForPeople);
+	});
+	const namesNow = () => session.book().names().filter(isForPeople);
 
 	/**
 	 * Rows that the filter hides. Actions leave these rows alone: nobody should lose
@@ -215,6 +251,22 @@ export function createController(session: Session) {
 		}
 		return areaName(area());
 	});
+	/** The same, but whole columns and rows however many of them the grid shows. */
+	const wholeLines = ({ row, col, rows: height, cols: width }: Area): Area => ({
+		row,
+		col,
+		rows: row === 1 && height >= rows().count ? axisLimit("row") : height,
+		cols: col === 1 && width >= cols().count ? axisLimit("col") : width,
+	});
+	/** The name that the selected cells have. */
+	const selectedName = createMemo(() => {
+		const id = sheet();
+		const selected = shortName(wholeLines(area()));
+		return names().find((known) => {
+			const place = namedPlace(known, sheets());
+			return place?.sheet === id && shortName(place.area) === selected;
+		})?.name;
+	});
 
 	// ── Selection ──────────────────────────────────────────────────────────
 
@@ -223,10 +275,27 @@ export function createController(session: Session) {
 		col: Math.min(Math.max(cell.col, 1), cols().count),
 	});
 
-	function select(anchor: CellRef, focus: CellRef = anchor, options?: { reveal?: boolean }): void {
+	/** Ends what belongs to the cells selected so far. */
+	function leave(): void {
 		tabColumn = undefined;
 		setChosenChart(undefined);
-		setSelection({ anchor: clamp(anchor), focus: clamp(focus) });
+		setLinking(undefined);
+	}
+
+	/** Whichever part of a merged cell is meant, its first cell is the one that holds it. */
+	function wholeCells({ anchor, focus }: Selection): Selection {
+		const merge = session
+			.book()
+			.merges(sheetNow())
+			.find((entry) => contains(entry, anchor));
+		if (!merge) return { anchor, focus };
+		const first = { row: merge.row, col: merge.col };
+		return { anchor: first, focus: contains(merge, focus) ? first : focus };
+	}
+
+	function select(anchor: CellRef, focus: CellRef = anchor, options?: { reveal?: boolean }): void {
+		leave();
+		setSelection(wholeCells({ anchor: clamp(anchor), focus: clamp(focus) }));
 		session.setCursor(sheetNow(), areaNow());
 		if (options?.reveal !== false) setReveal((value) => value + 1);
 	}
@@ -236,7 +305,7 @@ export function createController(session: Session) {
 		// While a formula waits for a reference, another sheet is a place to point at.
 		if (!isPointing()) commit();
 		remembered.set(sheetNow(), selection());
-		setChosenChart(undefined);
+		leave();
 		setChosenSheet(id);
 		setGrown({ rows: 0, cols: 0 });
 		const restored = remembered.get(id) ?? single(HOME);
@@ -247,10 +316,33 @@ export function createController(session: Session) {
 
 	const isBlank = (cell: CellRef) => session.book().isEmpty(sheetNow(), cell.row, cell.col);
 
+	/** The first row or column on screen from this one on. */
+	function onScreen(axis: Axis, from: number, step: number): number | undefined {
+		const id = sheetNow();
+		const filtered = axis === "row" ? hiddenNow() : undefined;
+		const last = (axis === "row" ? rows() : cols()).count;
+		for (let at = from; at >= 1 && at <= last; at += Math.sign(step)) {
+			if (!filtered?.has(at) && !session.book().isHidden(id, axis, at)) return at;
+		}
+		return undefined;
+	}
+	/** The same, or else the last one before it. */
+	const nearest = (axis: Axis, at: number, step: number): number =>
+		onScreen(axis, at, step) ?? onScreen(axis, at, -step) ?? at;
+
+	/** Select a cell, or one that is on screen instead. `step` is where to look for it first. */
+	function visit(cell: CellRef, step: 1 | -1, extend: boolean): void {
+		const { row, col } = clamp(cell);
+		const target = { row: nearest("row", row, step), col: nearest("col", col, step) };
+		if (extend) select(selection().anchor, target);
+		else select(target);
+	}
+
 	/** Ctrl+arrow: the edge of this block of data, or the start of the next one. */
 	function edgeFrom(cell: CellRef, dRow: number, dCol: number): CellRef {
 		const used = session.book().used(sheetNow());
-		const step = (from: CellRef) => ({ row: from.row + dRow, col: from.col + dCol });
+		const [axis, by] = dRow !== 0 ? (["row", dRow] as const) : (["col", dCol] as const);
+		const step = (from: CellRef) => ({ ...from, [axis]: onScreen(axis, from[axis] + by, by) ?? 0 });
 		const inside = (at: CellRef) =>
 			at.row >= 1 && at.col >= 1 && at.row <= used.rows && at.col <= used.cols;
 		let next = step(cell);
@@ -287,9 +379,12 @@ export function createController(session: Session) {
 					row: dRow > 0 && merge ? merge.row + merge.rows - 1 + dRow : from.row + dRow,
 					col: dCol > 0 && merge ? merge.col + merge.cols - 1 + dCol : from.col + dCol,
 				};
-		// Pass over rows the filter hides.
-		const hidden = hiddenNow();
-		while (dRow !== 0 && hidden.has(next.row)) next.row += Math.sign(dRow);
+		// Pass over what is hidden, and stay if there is nothing else.
+		const isInside = ({ row, col }: CellRef) =>
+			row >= 1 && col >= 1 && row <= rows().count && col <= cols().count;
+		if (!isInside(next)) Object.assign(next, from);
+		else if (dRow !== 0) next.row = nearest("row", next.row, dRow);
+		else next.col = nearest("col", next.col, dCol);
 		if (options.extend) select(anchor, next);
 		else {
 			const target = session
@@ -304,7 +399,8 @@ export function createController(session: Session) {
 	function advance(dRow: number, dCol: number): void {
 		const column = dCol === 0 ? tabColumn : (tabColumn ?? selection().anchor.col);
 		if (dRow !== 0 && column !== undefined) {
-			select({ row: selection().anchor.row + dRow, col: column });
+			const { row } = selection().anchor;
+			select({ row: onScreen("row", row + dRow, dRow) ?? row, col: column });
 			return;
 		}
 		move(dRow, dCol);
@@ -312,8 +408,7 @@ export function createController(session: Session) {
 	}
 
 	function selectLines(axis: Axis, from: number, to: number): void {
-		tabColumn = undefined;
-		setChosenChart(undefined);
+		leave();
 		const last = axis === "row" ? cols().count : rows().count;
 		setSelection(
 			axis === "row"
@@ -334,15 +429,24 @@ export function createController(session: Session) {
 			rows: Math.min(axisLimit("row"), Math.max(grown().rows, from.row + 100, to.row + 100)),
 			cols: Math.min(axisLimit("col"), Math.max(grown().cols, from.col + 5, to.col + 5)),
 		});
-		tabColumn = undefined;
-		setChosenChart(undefined);
+		leave();
 		const limit = ({ row, col }: CellRef): CellRef => ({
 			row: Math.min(Math.max(row, 1), axisLimit("row")),
 			col: Math.min(Math.max(col, 1), axisLimit("col")),
 		});
-		setSelection({ anchor: limit(from), focus: limit(to) });
+		setSelection(wholeCells({ anchor: limit(from), focus: limit(to) }));
 		session.setCursor(sheetNow(), areaNow());
 		setReveal((value) => value + 1);
+	}
+
+	/** Select cells that may be on another sheet, or whole columns or rows. */
+	function goToPlace({ sheet: id, area: target }: SheetArea): void {
+		const { row, col, rows: height, cols: width } = target;
+		const last = { row: row + height - 1, col: col + width - 1 };
+		setSheet(id);
+		if (height === axisLimit("row")) selectLines("col", col, last.col);
+		else if (width === axisLimit("col")) selectLines("row", row, last.row);
+		else goTo({ row, col }, last);
 	}
 
 	/** Show more empty rows or columns when someone scrolls to the end. */
@@ -369,6 +473,7 @@ export function createController(session: Session) {
 			text,
 			caret: text.length,
 			mode: options.mode ?? "edit",
+			...(options.text === undefined ? {} : { isNew: true }),
 		});
 	}
 
@@ -389,7 +494,7 @@ export function createController(session: Session) {
 	/** What the formula being typed refers to. */
 	const references = createMemo<ColoredReference[]>(() => {
 		const current = editing();
-		return current ? colorReferences(current.text, current.sheet, sheets()) : [];
+		return current ? colorReferences(current.text, current.sheet, sheets(), names()) : [];
 	});
 	/** The one the caret is at, which includes one just pointed at. */
 	const currentReference = createMemo(() => {
@@ -397,17 +502,22 @@ export function createController(session: Session) {
 		return current && referenceAt(references(), current.caret);
 	});
 
-	const suggestions = createMemo<string[]>(() => {
+	const suggestions = createMemo<Suggestion[]>(() => {
 		const current = editing();
-		return current ? suggestFunctions(functionPrefix(current.text, current.caret)) : [];
+		if (!current) return [];
+		const usable = names()
+			.filter(({ scope }) => scope === undefined || scope === current.sheet)
+			.map(({ name }) => name);
+		return suggest(functionPrefix(current.text, current.caret), usable);
 	});
-	function acceptSuggestion(name: string): void {
+	function acceptSuggestion({ text, kind }: Suggestion): void {
 		const current = editing();
 		if (!current) return;
 		const start = current.caret - functionPrefix(current.text, current.caret).length;
 		const after = current.text.slice(current.caret);
-		const inserted = after.startsWith("(") ? name : `${name}(`;
-		setText(current.text.slice(0, start) + inserted + after, start + name.length + 1);
+		const inserted = kind === "name" || after.startsWith("(") ? text : `${text}(`;
+		const caret = start + text.length + (kind === "name" ? 0 : 1);
+		setText(current.text.slice(0, start) + inserted + after, caret);
 	}
 
 	const isPointing = (): boolean => {
@@ -461,6 +571,34 @@ export function createController(session: Session) {
 		if (current && current.sheet !== sheetNow()) setSheet(current.sheet);
 	}
 
+	/** Operations that type into cells. A new text has nothing to do with a link that was there. */
+	function typed(id: SheetId, cells: CellInput[], isNew = false): Op[] {
+		const [first] = cells;
+		if (!first) return [];
+		const area = isNew && {
+			row: Math.min(...cells.map(([row]) => row)),
+			col: Math.min(...cells.map(([, col]) => col)),
+		};
+		const links = area
+			? changedLinks(
+					session.book(),
+					id,
+					{
+						...area,
+						rows: Math.max(...cells.map(([row]) => row)) - area.row + 1,
+						cols: Math.max(...cells.map(([, col]) => col)) - area.col + 1,
+					},
+					cells,
+					false,
+					() => undefined,
+				)
+			: [];
+		return [
+			{ t: "input", sheet: id, cells },
+			...(links.length > 0 ? [{ t: "link" as const, sheet: id, cells: links }] : []),
+		];
+	}
+
 	function commit(): void {
 		const current = editing();
 		if (!current) return;
@@ -469,7 +607,8 @@ export function createController(session: Session) {
 		const text = closeBrackets(current.text);
 		if (session.book().sheetName(current.sheet) === undefined) return;
 		if (text !== session.book().editText(current.sheet, row, col)) {
-			session.edit([{ t: "input", sheet: current.sheet, cells: [[row, col, text]] }]);
+			const cell = localInput(row, col, text, session.book().locale);
+			session.edit(typed(current.sheet, [cell], current.isNew));
 		}
 		if (current.sheet !== sheetNow()) setSheet(current.sheet);
 	}
@@ -486,11 +625,13 @@ export function createController(session: Session) {
 		if (cells.length < 2) return false;
 		setEditing(undefined);
 		const { row, col } = current.cell;
-		const text = closeBrackets(current.text);
-		const typed = cells.map((cell): CellInput => {
-			return [cell.row, cell.col, offsetFormula(text, cell.row - row, cell.col - col)];
+		const { locale } = session.book();
+		const [, , text, ...format] = localInput(row, col, closeBrackets(current.text), locale);
+		const inputs = cells.map((cell): CellInput => {
+			const moved = offsetFormula(text, cell.row - row, cell.col - col);
+			return [cell.row, cell.col, moved, ...format];
 		});
-		session.edit([{ t: "input", sheet: current.sheet, cells: typed }]);
+		session.edit(typed(current.sheet, inputs, current.isNew));
 		return true;
 	}
 
@@ -510,14 +651,17 @@ export function createController(session: Session) {
 		const active = editing();
 		if (active) {
 			const { row, col } = active.cell;
-			const moved = follow({ t: "input", sheet: active.sheet, cells: [[row, col, active.text]] });
+			const { locale } = session.book();
+			const text = canonicalFormula(active.text, locale);
+			const moved = follow({ t: "input", sheet: active.sheet, cells: [[row, col, text]] });
 			const target = moved?.t === "input" ? moved.cells[0] : undefined;
 			if (!target) {
 				setEditing(undefined);
 				session.setNotice("The cell you were editing was deleted by someone else.");
-			} else if (target[0] !== row || target[1] !== col || target[2] !== active.text) {
+			} else if (target[0] !== row || target[1] !== col || target[2] !== text) {
 				const { pointing: _, ...rest } = active;
-				setEditing({ ...rest, cell: { row: target[0], col: target[1] }, text: target[2] });
+				const next = target[2] === text ? active.text : localizeFormula(target[2], locale);
+				setEditing({ ...rest, cell: { row: target[0], col: target[1] }, text: next });
 			}
 		}
 		const id = sheetNow();
@@ -527,6 +671,8 @@ export function createController(session: Session) {
 		};
 		const target = composing();
 		if (target?.sheet === id) setComposing({ sheet: id, cell: place(target.cell) });
+		const linked = linking();
+		if (linked?.sheet === id) setLinking({ sheet: id, cell: place(linked.cell) });
 		const { anchor, focus } = selection();
 		const next = { anchor: place(anchor), focus: place(focus) };
 		if (JSON.stringify(next) !== JSON.stringify({ anchor, focus })) setSelection(next);
@@ -615,8 +761,10 @@ export function createController(session: Session) {
 			console.warn("Pasting without the copied cells' own data:", read.error.message);
 		}
 		const table =
-			html && !valuesOnly ? readHtml(html, session.book().plainStyle(sheetNow())) : undefined;
-		return table ?? textBlock(text);
+			html && !valuesOnly
+				? readHtml(html, session.book().plainStyle(sheetNow()), session.book().locale)
+				: undefined;
+		return table ?? textBlock(text, session.book().locale);
 	}
 
 	function paste(pasted: PastedData, valuesOnly: boolean): void {
@@ -625,21 +773,19 @@ export function createController(session: Session) {
 		const block = own ? copiedBlock(own, valuesOnly) : readPasted(pasted, valuesOnly);
 		// An image, for example, comes without any text.
 		if (block.contents.length === 0) return;
-		const cut = own?.cut ? own : undefined;
-		const result = pasteCells(block, session.book(), sheetNow(), areaNow(), hiddenNow(), cut);
+		const result = pasteCells(block, session.book(), sheetNow(), areaNow(), hiddenNow(), own);
 		if (!result) {
 			session.setNotice("That is too much to paste at once.");
 			return;
 		}
 		if (!session.edit(result.ops)) return;
-		if (cut) setCopied(undefined);
+		if (own?.cut) setCopied(undefined);
 		selectArea(result.area);
 	}
 
 	/** Select cells just written, which may lie beyond the rows and columns shown so far. */
 	function selectArea({ row, col, rows: height, cols: width }: Area): void {
-		tabColumn = undefined;
-		setChosenChart(undefined);
+		leave();
 		const last = { row: row + height - 1, col: col + width - 1 };
 		setSelection({ anchor: { row, col }, focus: last });
 		session.setCursor(sheetNow(), areaNow());
@@ -680,7 +826,9 @@ export function createController(session: Session) {
 		const id = sheetNow();
 		const cell = { ...selection().anchor, rows: 1, cols: 1 };
 		const cells = copyCells(book, id, cell, false, new Set());
-		const result = cells && pasteCells(copiedBlock(cells, false), book, id, areaNow(), hiddenNow());
+		if (!cells) return;
+		const block = copiedBlock(cells, false);
+		const result = pasteCells(block, book, id, areaNow(), hiddenNow(), cells);
 		if (result) session.edit(result.ops);
 	}
 
@@ -694,7 +842,8 @@ export function createController(session: Session) {
 			return;
 		}
 		const { row, col } = selection().anchor;
-		session.edit([{ t: "input", sheet: sheetNow(), cells: [[row, col, text]] }]);
+		const cells = [localInput(row, col, text, session.book().locale)];
+		session.edit([{ t: "input", sheet: sheetNow(), cells }]);
 	}
 
 	// ── Rows, columns and sheets ───────────────────────────────────────────
@@ -743,11 +892,36 @@ export function createController(session: Session) {
 		for (let row = 1; row <= Math.min(book.used(id).rows, FIT_ROWS); row++) {
 			const text = book.displayText(id, row, at);
 			if (text === "") continue;
-			const { font } = book.style(id, row, at);
+			const { font } = book.shownStyle(id, row, at);
 			pen.font = `${font.b ? "700 " : ""}${Number(font.sz) || 12}px ${CELL_FONT}`;
 			for (const line of text.split("\n")) width = Math.max(width, pen.measureText(line).width);
 		}
 		if (width > 0) resize("col", at, Math.min(600, Math.max(30, Math.ceil(width) + 10)));
+	}
+	/** The selected rows or columns that somebody hid, in runs. */
+	function hiddenRuns(axis: Axis): { from: number; to: number }[] {
+		const { at, count } = span(axis);
+		const id = sheetNow();
+		const hidden = Array.from({ length: count }, (_, index) => at + index).filter((position) =>
+			session.book().isHidden(id, axis, position),
+		);
+		return runsOf(hidden).map((run) => ({ from: run.at, to: run.at + run.length - 1 }));
+	}
+	function hide(axis: Axis): void {
+		const { at, count } = span(axis);
+		const next = onScreen(axis, at + count, 1) ?? onScreen(axis, at - 1, -1);
+		if (next === undefined) {
+			session.setNotice(`At least one ${axis === "row" ? "row" : "column"} has to stay visible.`);
+			return;
+		}
+		const to = at + count - 1;
+		if (!session.edit([{ t: "hide", sheet: sheetNow(), axis, from: at, to, hidden: true }])) return;
+		select({ ...selection().anchor, [axis]: next });
+	}
+	/** Show the hidden rows or columns among the selected ones, or just these. */
+	function unhide(axis: Axis, runs = hiddenRuns(axis)): void {
+		const id = sheetNow();
+		session.edit(runs.map((run) => ({ t: "hide", sheet: id, axis, ...run, hidden: false })));
 	}
 	function freeze(axis: Axis, count: number): void {
 		session.edit([{ t: "freeze", sheet: sheetNow(), axis, count }]);
@@ -994,6 +1168,176 @@ export function createController(session: Session) {
 		session.role() === "owner" ||
 		(session.author.id !== undefined && messages[0]?.author.id === session.author.id);
 
+	// ── Links ──────────────────────────────────────────────────────────────
+
+	const linkAt = ({ row, col }: CellRef): Link | undefined => {
+		session.version();
+		return session.book().link(sheet(), row, col);
+	};
+	/** Whether the link belongs to the cell, and not to a formula that makes it. */
+	const isOwnLink = ({ row, col }: CellRef): boolean =>
+		session.book().links(sheetNow(), { row, col, rows: 1, cols: 1 }).length > 0;
+	function startLink(): void {
+		if (session.role() === "viewer") {
+			session.setNotice("You can view this spreadsheet but not edit it.");
+			return;
+		}
+		commit();
+		const { anchor } = selection();
+		select(anchor);
+		setLinking({ sheet: sheetNow(), cell: anchor });
+	}
+	/** Links the cell to an address, and says what is wrong with it otherwise. */
+	function saveLink(address: string, text: string | undefined): string | undefined {
+		const target = linking();
+		if (!target) return undefined;
+		const { sheet: id, cell } = target;
+		const book = session.book();
+		const known = findName(namesNow(), address.trim(), id);
+		const place = known && namedPlace(known, book.sheets());
+		const link: Link | undefined =
+			known && place ? { type: "Internal", location: known.formula } : readLink(address);
+		if (!link) return "Write a web address, an email address or cells such as Sheet2!B4.";
+		if (link.type === "Internal" && !readPlace(link.location, id, book.sheets())) {
+			return "There is no sheet of that name.";
+		}
+		const { row, col } = cell;
+		const written = text?.trim() === "" ? address.trim() : text;
+		const isSame = written === undefined || written === book.editText(id, row, col);
+		const isSaved = session.edit([
+			...(isSame ? [] : typed(id, [localInput(row, col, written, book.locale)])),
+			{ t: "link", sheet: id, cells: [[row, col, link]] },
+		]);
+		if (isSaved) setLinking(undefined);
+		return undefined;
+	}
+	function removeLink({ row, col }: CellRef): void {
+		session.edit([{ t: "link", sheet: sheetNow(), cells: [[row, col, null]] }]);
+	}
+	/** Goes to the place in this document that a link leads to. */
+	function followLink(location: string): void {
+		const place = findPlace(location);
+		if (place) goToPlace(place);
+		else session.setNotice("This link leads to cells that don't exist any more.");
+	}
+	/** Alt+Enter: open the link on the active cell. False if it has none. */
+	function openLink(): boolean {
+		const link = linkAt(selection().anchor);
+		if (!link) return false;
+		const target = safeTarget(link);
+		if (target) window.open(target, "_blank", "noopener,noreferrer");
+		else if (link.type === "Internal") followLink(link.location);
+		else session.setNotice("This kind of address can't be opened from here.");
+		return true;
+	}
+
+	// ── Named ranges ───────────────────────────────────────────────────────
+
+	/** The cells that an address or a name stands for. */
+	function findPlace(text: string): SheetArea | undefined {
+		const id = sheetNow();
+		const list = session.book().sheets();
+		const place = readPlace(text, id, list);
+		if (place) return place;
+		const area = parseArea(text);
+		if (area) return { sheet: id, area };
+		const known = findName(namesNow(), text, id);
+		return known && namedPlace(known, list);
+	}
+	const selectedReference = (): string =>
+		fixedReference(session.book().sheetName(sheetNow()) ?? "", wholeLines(areaNow()));
+	/** Goes where the name box says, or gives the selected cells the name in it. */
+	function useName(text: string): void {
+		const wanted = text.trim();
+		if (wanted === "" || wanted === addressLabel()) return;
+		const place = findPlace(wanted);
+		if (place) goToPlace(place);
+		else if (findName(namesNow(), wanted, sheetNow())) {
+			session.setNotice(`“${wanted}” stands for a value, not for cells.`);
+		} else if (session.role() === "viewer") {
+			session.setNotice(`There are no cells called “${wanted}”.`);
+		} else {
+			const problem = saveName({ name: wanted, meaning: `=${selectedReference()}` });
+			if (problem) session.setNotice(problem);
+		}
+	}
+	/** What a name stands for, as somebody would write it. */
+	function meaningOf(known: DefinedName): string {
+		const place = namedPlace(known, sheets());
+		if (!place) return localizeFormula(`=${known.formula}`, session.book().locale);
+		return sheetPrefix(session.book().sheetName(place.sheet) ?? "") + shortName(place.area);
+	}
+	/** Adds a name or changes the one that is `known`, and says what is wrong otherwise. */
+	function saveName(
+		wanted: { name: string; meaning: string },
+		known?: DefinedName,
+	): string | undefined {
+		const book = session.book();
+		const name = wanted.name.trim();
+		const isSame = (other: string) => other.toLowerCase() === name.toLowerCase();
+		if (!book.canBeName(name)) {
+			return "Names start with a letter, have no spaces and don't look like a cell.";
+		}
+		const isTaken = namesNow().some((other) => other.scope === known?.scope && isSame(other.name));
+		if (isTaken && !(known && isSame(known.name))) return `There is a “${name}” already.`;
+		const text = wanted.meaning.trim();
+		const place = readPlace(text.replace(/^=/, ""), sheetNow(), book.sheets());
+		if (!place && !/^=./.test(text)) return "Write the cells like this: A1:B9";
+		const formula = place
+			? fixedReference(book.sheetName(place.sheet) ?? "", place.area)
+			: canonicalFormula(text, book.locale).slice(1);
+		session.edit([
+			{
+				t: "name",
+				name: known?.name ?? name,
+				...(known?.scope === undefined ? {} : { scope: known.scope }),
+				formula,
+				...(known && known.name !== name ? { rename: name } : {}),
+			},
+		]);
+		return undefined;
+	}
+	const removeName = ({ name, scope }: DefinedName): boolean =>
+		session.edit([{ t: "name", name, ...(scope === undefined ? {} : { scope }), formula: null }]);
+
+	// ── Conditional formatting ─────────────────────────────────────────────
+
+	const rules = createMemo<readonly Rule[]>(() => {
+		session.version();
+		return session.book().extras(currentSheet(session.book().sheets())).rules;
+	});
+	/** The cells that a text such as "A1:B9, D:D" stands for. Undefined if it is something else. */
+	function areasIn(text: string): Area[] | undefined {
+		const id = sheetNow();
+		const parts = text.split(/[,;\s]+/).filter(Boolean);
+		const areas = parts.flatMap((part) => {
+			const place = readPlace(part, id, session.book().sheets());
+			return place?.sheet === id ? [place.area] : [];
+		});
+		return areas.length > 0 && areas.length === parts.length ? areas : undefined;
+	}
+	/** Adds a rule or changes the one with this id, and says what is wrong with it otherwise. */
+	function saveRule(id: string | undefined, range: string, rule: RuleInput): string | undefined {
+		const areas = areasIn(range);
+		if (!areas) return "Write the cells of this sheet like this: A1:B9";
+		const formulas = "formula" in rule ? [rule.formula, "formula2" in rule && rule.formula2] : [];
+		for (const formula of formulas) {
+			if (formula && !isFormula(formula)) return "This formula has a mistake.";
+		}
+		const saved = { id: id ?? createId(), areas, rule };
+		session.edit([{ t: "rule", sheet: sheetNow(), rule: saved }]);
+		return undefined;
+	}
+	function moveRule(id: string, step: 1 | -1): void {
+		const list = session.book().extras(sheetNow()).rules;
+		const at = list.findIndex((entry) => entry.id === id) + step;
+		const rule = list[at - step];
+		if (!rule || at < 0 || at >= list.length) return;
+		session.edit([{ t: "rule", sheet: sheetNow(), rule, at }]);
+	}
+	const removeRule = (id: string): boolean =>
+		session.edit([{ t: "removeRule", sheet: sheetNow(), id }]);
+
 	const selectionIsMerged = createMemo(() =>
 		merges().some((merge) => contains(area(), { row: merge.row, col: merge.col })),
 	);
@@ -1026,6 +1370,7 @@ export function createController(session: Session) {
 		session,
 		sheets,
 		sheet,
+		locale,
 		setSheet,
 		createSheet,
 		rows,
@@ -1072,10 +1417,35 @@ export function createController(session: Session) {
 		mayRemove,
 		columnTexts: (col: number) => columnTexts(session.book(), sheetNow(), col),
 		addressLabel,
+		names,
+		selectedName,
+		selectedReference,
+		useName,
+		meaningOf,
+		saveName,
+		removeName,
+		goToPlace,
+		placeOf: (known: DefinedName) => namedPlace(known, sheets()),
+		linking,
+		linkAt,
+		isOwnLink,
+		startLink,
+		stopLink: () => setLinking(undefined),
+		saveLink,
+		removeLink,
+		followLink,
+		openLink,
+		rules,
+		areasIn,
+		saveRule,
+		moveRule,
+		removeRule,
+		selectedArea: () => wholeLines(areaNow()),
 		activeContent,
 		activeStyle,
 		select,
 		move,
+		visit,
 		advance,
 		selectLines,
 		goTo,
@@ -1113,6 +1483,9 @@ export function createController(session: Session) {
 		remove,
 		resize,
 		fitSize,
+		hiddenRuns,
+		hide,
+		unhide,
 		freeze,
 		selectionIsMerged,
 		toggleMerge,

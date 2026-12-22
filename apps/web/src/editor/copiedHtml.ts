@@ -2,6 +2,7 @@ import {
 	type Area,
 	type CellStyle,
 	type CellValue,
+	safeTarget,
 	toRelative,
 	type Workbook,
 	wouldChange,
@@ -88,7 +89,7 @@ function valueData(value: CellValue): string {
  * was. Undefined if there are too many of them: other apps then get their text only.
  */
 export function writeHtml(copied: CopiedCells, book: Workbook): string | undefined {
-	const { id, sheet, area, rows, contents, results, shown, paint, merges } = copied;
+	const { id, sheet, area, rows, contents, results, shown, paint, merges, links } = copied;
 	if (!results) return undefined;
 	const block: Area = { row: 0, col: 0, rows: rows.length, cols: area.cols };
 	const isCovered = coveredCells(block, merges);
@@ -98,6 +99,7 @@ export function writeHtml(copied: CopiedCells, book: Workbook): string | undefin
 			`${rows > 1 ? ` rowspan="${rows}"` : ""}${cols > 1 ? ` colspan="${cols}"` : ""}`,
 		]),
 	);
+	const targets = new Map(links.map(([row, col, link]) => [`${row},${col}`, safeTarget(link)]));
 	/** Formulas can only come along if the rows between them do as well. */
 	const isWhole = rows.length === area.rows;
 
@@ -143,7 +145,12 @@ export function writeHtml(copied: CopiedCells, book: Workbook): string | undefin
 					if (formula !== undefined) data += attribute("data-sheets-formula", formula);
 				}
 			}
-			const text = escape(shown[r]?.[c] ?? "").replaceAll("\n", "<br>");
+			let text = escape(shown[r]?.[c] ?? "").replaceAll("\n", "<br>");
+			const target = targets.get(`${r},${c}`);
+			if (target) {
+				data += attribute("data-sheets-hyperlink", target);
+				text = `<a class="in-cell-link" target="_blank"${attribute("href", target)}>${text}</a>`;
+			}
 			return `<td${styleOf(entry, value)}${spans.get(`${r},${c}`) ?? ""}${data}>${text}</td>`;
 		});
 		return `<tr>${cells.join("")}</tr>`;

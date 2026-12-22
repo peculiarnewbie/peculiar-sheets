@@ -117,7 +117,7 @@ export function CellInput(props: CellInputProps) {
 			<Show when={inCell && c.suggestions().length > 0}>
 				<div class="suggestions" style={props.style} aria-hidden="true">
 					<For each={c.suggestions()}>
-						{(name, position) => (
+						{(suggestion, position) => (
 							<button
 								type="button"
 								tabindex="-1"
@@ -125,10 +125,13 @@ export function CellInput(props: CellInputProps) {
 								onPointerDown={(event) => {
 									event.preventDefault();
 									event.stopPropagation();
-									c.acceptSuggestion(name);
+									c.acceptSuggestion(suggestion);
 								}}
 							>
-								{name}
+								{suggestion.text}
+								<Show when={suggestion.kind === "name"}>
+									<small>Named range</small>
+								</Show>
 							</button>
 						)}
 					</For>

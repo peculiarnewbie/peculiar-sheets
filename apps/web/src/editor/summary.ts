@@ -1,4 +1,4 @@
-import type { Area, CellValue } from "@peculiarnewbie/sheet-core";
+import type { Area, CellValue, Locale } from "@peculiarnewbie/sheet-core";
 import { type Accessor, createEffect, createSignal } from "solid-js";
 import { usedPart } from "./clipboard";
 import type { Controller } from "./controller";
@@ -32,11 +32,13 @@ export class Summary {
 }
 
 /** Rounded so that 0.1 + 0.2 reads 0.3. */
-export function formatNumber(value: number): string {
+export function formatNumber(value: number, { id, decimal }: Locale): string {
 	const rounded = Number(value.toPrecision(12));
 	const size = Math.abs(rounded);
-	if (size !== 0 && (size < 1e-4 || size >= 1e15)) return String(Number(value.toPrecision(6)));
-	return rounded.toLocaleString("en-US", { maximumFractionDigits: size < 1 ? 6 : 4 });
+	if (size !== 0 && (size < 1e-4 || size >= 1e15)) {
+		return String(Number(value.toPrecision(6))).replace(".", decimal);
+	}
+	return rounded.toLocaleString(id, { maximumFractionDigits: size < 1 ? 6 : 4 });
 }
 
 /** What the selected cells add up to; undefined while a single cell is selected. */

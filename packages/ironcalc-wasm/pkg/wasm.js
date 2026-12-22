@@ -619,6 +619,21 @@ export class Model {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
+     * The style of a cell itself: without what conditional formatting makes of it, and
+     * without the borders of the cells around it.
+     * @param {number} sheet
+     * @param {number} row
+     * @param {number} column
+     * @returns {CellStyle}
+     */
+    getOwnCellStyle(sheet, row, column) {
+        const ret = wasm.model_getOwnCellStyle(this.__wbg_ptr, sheet, row, column);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
      * @param {number} sheet
      * @param {number} row
      * @returns {number}
@@ -1161,6 +1176,20 @@ export class Model {
         }
     }
     /**
+     * Sets the locale in which values are shown, and in which functions such as TEXT,
+     * VALUE and SUMIF write and read them. Input, and the contents of cells, stay in
+     * the locale of the model. This is not saved, sent or undone.
+     * @param {string} locale
+     */
+    setDisplayLocale(locale) {
+        const ptr0 = passStringToWasm0(locale, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.model_setDisplayLocale(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Tells which rows a filter of the application hides, so that SUBTOTAL leaves
      * them out. This replaces the rows given before. They are not saved, sent or
      * undone, and don't follow inserted, deleted or moved rows.
@@ -1520,6 +1549,21 @@ export function getAllTimezones() {
     var v1 = getArrayJsValueFromWasm0(ret[0], ret[1]);
     wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
     return v1;
+}
+
+/**
+ * How a locale writes numbers and dates
+ * @param {string} locale
+ * @returns {LocaleInfo}
+ */
+export function getLocaleInfo(locale) {
+    const ptr0 = passStringToWasm0(locale, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.getLocaleInfo(ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
 }
 
 /**

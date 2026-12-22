@@ -13,6 +13,7 @@ import { CommentCard } from "./Comments";
 import type { Controller } from "./controller";
 import { FilterMenu } from "./FilterMenu";
 import { areaRect, contains, type Rect } from "./geometry";
+import { LinkCard } from "./LinkCard";
 import { chartMenu, gridMenu } from "./menus";
 import { memoTrack, Pane, type Track } from "./Pane";
 
@@ -20,6 +21,9 @@ const HEADER_WIDTH = 48;
 const HEADER_HEIGHT = 24;
 const OVERSCAN = 4;
 const CARD_WIDTH = 290;
+const LINK_WIDTH = 300;
+/** The form is higher than a link that is only shown. */
+const LINK_HEIGHT = { form: 210, shown: 48 };
 const MIN_CHART = { width: 180, height: 130 };
 const MIN_SIZE: Record<Axis, number> = { row: 10, col: 20 };
 
@@ -441,6 +445,27 @@ export function Grid(props: {
 		return `left:${Math.max(4, x)}px;top:${Math.max(4, y)}px;width:${CARD_WIDTH}px;max-height:${view().height - Math.max(4, y) - 8}px`;
 	};
 
+	/** The link to show next to its cell: one being written, or that of the active cell. */
+	const linked = createMemo(() => {
+		const linking = c.linking();
+		if (linking?.sheet === c.sheet()) return linking.cell;
+		const { anchor, focus } = c.selection();
+		const isSingle = anchor.row === focus.row && anchor.col === focus.col;
+		return isSingle && !c.editing() && !c.chart() && c.linkAt(anchor) ? anchor : undefined;
+	});
+	/** Below the cell, where a comment on it leaves room, or else above. */
+	const linkStyle = (cell: CellRef) => {
+		const merge = c.merges().find((entry) => entry.row === cell.row && entry.col === cell.col);
+		const rect = areaRect(merge ?? { ...cell, rows: 1, cols: 1 }, c.rows(), c.cols());
+		const left = rect.left + HEADER_WIDTH - (cell.col <= c.frozen().cols ? 0 : scroll().left);
+		const top = rect.top + HEADER_HEIGHT - (cell.row <= c.frozen().rows ? 0 : scroll().top);
+		const height = c.linking() ? LINK_HEIGHT.form : LINK_HEIGHT.shown;
+		const below = top + rect.height + 4;
+		const y = below + height < view().height ? below : top - height - 4;
+		const x = Math.min(left, view().width - LINK_WIDTH - 8);
+		return `left:${Math.max(4, x)}px;top:${Math.max(4, y)}px;width:${LINK_WIDTH}px`;
+	};
+
 	const chartItems = (id: string | undefined) => (id ? chartMenu(c, id) : undefined);
 
 	return (
@@ -527,6 +552,9 @@ export function Grid(props: {
 					<Show when={commented()}>
 						{(cell) => <CommentCard controller={c} cell={cell()} style={cardStyle(cell())} />}
 					</Show>
+					<Show when={linked()}>
+						{(cell) => <LinkCard controller={c} cell={cell()} style={linkStyle(cell())} />}
+					</Show>
 				</div>
 			</div>
 			<Show when={menu()}>
@@ -585,6 +613,29 @@ function Header(props: HeaderProps) {
 			(at) => !layout().isHidden(at),
 		),
 	);
+	/** Runs of hidden rows or columns, and where between the headers they would be. */
+	const gaps = createMemo(() => {
+		c.session.version();
+		const book = c.session.book();
+		const { axis } = props;
+		if (c.session.role() === "viewer") return [];
+		const ends = to() === layout().count ? [...positions(), to() + 1] : positions();
+		return ends.flatMap((end) => {
+			let first = end;
+			while (first > 1 && layout().isHidden(first - 1)) first -= 1;
+			const run = Array.from({ length: end - first }, (_, index) => first + index);
+			// Rows that only a filter hides have its buttons to show them again.
+			if (!run.some((line) => book.isHidden(c.sheet(), axis, line))) return [];
+			return [{ from: first, to: end - 1, at: layout().start(end) }];
+		});
+	});
+	const gapLabel = ({ from: first, to: last }: { from: number; to: number }) => {
+		const name = (at: number) => (isRow() ? String(at) : columnName(at));
+		const noun = isRow() ? "row" : "column";
+		return first === last
+			? `Unhide ${noun} ${name(first)}`
+			: `Unhide ${noun}s ${name(first)}–${name(last)}`;
+	};
 	const isFiltered = (at: number) => {
 		const filter = isRow() ? c.filter() : undefined;
 		if (!filter || filter.columns.length === 0) return false;
@@ -627,6 +678,25 @@ function Header(props: HeaderProps) {
 								}}
 							/>
 						</div>
+					)}
+				</For>
+				<For each={gaps()} keyed={({ from: first }) => first}>
+					{(gap) => (
+						<button
+							type="button"
+							class="unhide"
+							style={`${isRow() ? "top" : "left"}:${gap().at}px`}
+							title={gapLabel(gap())}
+							aria-label={gapLabel(gap())}
+							onPointerDown={(event) => event.stopPropagation()}
+							onDblClick={(event) => event.stopPropagation()}
+							onClick={(event) => {
+								event.stopPropagation();
+								c.commit();
+								c.unhide(props.axis, [{ from: gap().from, to: gap().to }]);
+								c.focusGrid();
+							}}
+						/>
 					)}
 				</For>
 			</div>

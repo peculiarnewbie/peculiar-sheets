@@ -27,6 +27,24 @@ describe("filling", () => {
 		expect(column(book, 2, 3)).toEqual(["Jan 30, 2026", "Jan 31, 2026", "Feb 1, 2026"]);
 	});
 
+	it("repeats links and extends conditional formatting", () => {
+		const book = sheet([["Site"], ["2"]]);
+		const formula = {
+			type: "Formula",
+			formula: "=A2>1",
+			format: { fill: { color: "#00ff00" } },
+			stop_if_true: false,
+		} as const;
+		book.apply([
+			{ t: "link", sheet: S, cells: [[1, 1, { type: "Internal", location: "B2" }]] },
+			{ t: "rule", sheet: S, rule: { id: "big", areas: [area(2, 1, 1, 1)], rule: formula } },
+		]);
+		book.apply(spread(book, S, area(1, 1, 1, 1), area(1, 1, 1, 3), NONE, copyLine));
+		expect(book.links(S, area(1, 1, 1, 3)).map(([, col]) => col)).toEqual([1, 2, 3]);
+		book.apply(spread(book, S, area(2, 1, 1, 1), area(2, 1, 4, 1), NONE, fillLine));
+		expect(book.extras(S).rules.map(({ areas }) => areas)).toEqual([[area(2, 1, 4, 1)]]);
+	});
+
 	it("passes over rows a filter hides", () => {
 		const book = sheet([["1"], [""], ["kept"]]);
 		book.apply(spread(book, S, area(1, 1, 1, 1), area(1, 1, 4, 1), new Set([3]), copyLine));

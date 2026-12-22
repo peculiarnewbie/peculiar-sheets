@@ -1,5 +1,6 @@
 import { exports } from "cloudflare:workers";
 import {
+	type CurrentSnapshot,
 	decodeSnapshot,
 	encodeSnapshot,
 	type Op,
@@ -78,7 +79,7 @@ async function buildVersion(
 	env: Env,
 	id: string,
 	revision: number,
-): Promise<{ snapshot: StoredSnapshot; sheets: SheetId[] } | undefined> {
+): Promise<{ snapshot: CurrentSnapshot & StoredSnapshot; sheets: SheetId[] } | undefined> {
 	const room = exports.Room.getByName(id);
 	// A checkpoint can replace the snapshot between the two steps, so look again.
 	for (let attempt = 0; attempt < 3; attempt++) {

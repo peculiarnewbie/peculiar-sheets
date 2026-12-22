@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { CLOSE, OPENING_HEADER, Workbook } from "@peculiarnewbie/sheet-core";
+import { CLOSE, OPENING_HEADER, type Rule, Workbook } from "@peculiarnewbie/sheet-core";
 import { admin, open, Person, SETUP_CODE, setup, type, until } from "./testing";
 
 // Talks to the Worker over HTTP and WebSockets like a browser would.
@@ -230,16 +230,28 @@ describe("documents", () => {
 		expect(a.replica.view.extent(1)).toEqual({ rows: 3, cols: 2 });
 		const filter = { area: { row: 1, col: 1, rows: 3, cols: 2 }, columns: [] };
 		const message = { id: "m", author: { name: "?" }, at: 0, text: "secret" };
+		const rule: Rule = {
+			...{ id: "scale", areas: [{ row: 1, col: 1, rows: 3, cols: 1 }] },
+			rule: {
+				type: "ColorScale",
+				thresholds: [
+					{ cfvo: "Min", color: "#ffffff" },
+					{ cfvo: "Max", color: "#57bb8a" },
+				],
+			},
+		};
 		a.replica.edit([
 			type(1, 1, "newer"),
 			{ t: "filter", sheet: 1, filter },
+			{ t: "rule", sheet: 1, rule },
 			{ t: "comment", sheet: 1, thread: "t", cell: { row: 1, col: 1 }, message },
 		]);
 		await until(() => a.replica.revision === 1, "the edit");
 		const copy = await open(admin, (await admin.json("POST", `/api/documents/${id}/copy`)).id);
 		expect(copy.replica.view.content(1, 1, 1)).toBe("newer");
-		// Filters come along. Comments stay with the people who wrote them.
-		expect(copy.replica.view.extras(1)).toEqual({ filter, charts: [], threads: [] });
+		// Filters and rules come along. Comments stay with the people who wrote them.
+		const kept = { filter, charts: [], threads: [], rules: [rule] };
+		expect(copy.replica.view.extras(1)).toEqual(kept);
 		const damaged = await admin.call("POST", "/api/documents", new Uint8Array([1, 2, 3]));
 		expect(damaged.status).toBe(400);
 	});
