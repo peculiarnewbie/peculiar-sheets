@@ -426,3 +426,11 @@ it("invites people, who sign up and see what is shared with them", async () => {
 	await shot("14-home-bob", bob);
 	await context.close();
 }, 60_000);
+
+it("doesn't check the spelling of formulas", async () => {
+	await newSheet();
+	for (const name of ["Contents of the active cell", "Cell A1", "Go to cell"]) {
+		const field = page.getByRole("textbox", { name, exact: true });
+		expect(await field.evaluate((input: HTMLElement) => input.spellcheck)).toBe(false);
+	}
+});

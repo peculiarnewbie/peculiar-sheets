@@ -65,7 +65,7 @@ export function ChartPanel(props: {
 				<label class="chart-field">
 					Cells
 					<input
-						spellcheck={false}
+						spellcheck="false"
 						value={props.chart.area ? areaName(props.chart.area) : ""}
 						onChange={(event) => {
 							const area = parseArea(event.currentTarget.value);

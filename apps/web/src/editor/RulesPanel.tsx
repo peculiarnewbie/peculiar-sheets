@@ -263,7 +263,7 @@ function RuleForm(props: {
 	const valueField = (key: "first" | "second") => (
 		<input
 			aria-label={key === "first" ? "Value" : "Second value"}
-			spellcheck={false}
+			spellcheck="false"
 			value={draft().condition[key]}
 			placeholder={
 				{ formula: "=A1>B1", top: "10 or 10%", bottom: "10 or 10%" }[
@@ -287,7 +287,7 @@ function RuleForm(props: {
 			<label class="chart-field">
 				Cells
 				<input
-					spellcheck={false}
+					spellcheck="false"
 					value={draft().range}
 					onInput={(event) => change({ range: event.currentTarget.value })}
 				/>
@@ -441,7 +441,7 @@ function RuleForm(props: {
 									</select>
 									<input
 										aria-label={`${pointLabel(index)}: value`}
-										spellcheck={false}
+										spellcheck="false"
 										disabled={point().kind === "Min" || point().kind === "Max"}
 										value={point().value}
 										onInput={(event) => setPoint(index, { value: event.currentTarget.value })}

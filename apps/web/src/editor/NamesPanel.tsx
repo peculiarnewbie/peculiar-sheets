@@ -39,7 +39,7 @@ export function NameBox(props: { controller: Controller }) {
 		<div class="name-box">
 			<input
 				aria-label="Go to cell"
-				spellcheck={false}
+				spellcheck="false"
 				autocomplete="off"
 				value={label()}
 				onFocus={(event) => event.currentTarget.select()}
@@ -194,7 +194,7 @@ function NameForm(props: {
 				<input
 					ref={first}
 					maxlength="255"
-					spellcheck={false}
+					spellcheck="false"
 					value={name()}
 					onInput={(event) => setName(event.currentTarget.value)}
 				/>
@@ -202,7 +202,7 @@ function NameForm(props: {
 			<label class="chart-field">
 				Cells, or a formula
 				<input
-					spellcheck={false}
+					spellcheck="false"
 					value={meaning()}
 					onInput={(event) => setMeaning(event.currentTarget.value)}
 				/>

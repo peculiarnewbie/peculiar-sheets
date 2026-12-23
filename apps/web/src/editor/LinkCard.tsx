@@ -142,7 +142,7 @@ function LinkForm(props: { controller: Controller; cell: CellRef }) {
 				<label class="chart-field">
 					Text
 					<input
-						spellcheck={false}
+						spellcheck="false"
 						value={text()}
 						onInput={(event) => setText(event.currentTarget.value)}
 					/>
@@ -152,7 +152,7 @@ function LinkForm(props: { controller: Controller; cell: CellRef }) {
 				Link
 				<input
 					ref={first}
-					spellcheck={false}
+					spellcheck="false"
 					autocomplete="off"
 					placeholder="Web address, or cells such as Sheet2!B4"
 					value={address()}

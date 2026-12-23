@@ -68,7 +68,7 @@ export function CellInput(props: CellInputProps) {
 						if (inCell) c.setFocusTarget(element);
 					}}
 					rows="1"
-					spellcheck={false}
+					spellcheck="false"
 					autocomplete="off"
 					autocapitalize="off"
 					aria-label={props.label}
