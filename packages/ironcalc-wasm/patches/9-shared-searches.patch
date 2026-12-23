@@ -1,0 +1,1608 @@
+diff --git a/base/src/dependencies.rs b/base/src/dependencies.rs
+index b05246c5a26c242e68eae77551cf69462b46bfd3..5239b900762f50963c677f564f636a021a1a0302 100644
+--- a/base/src/dependencies.rs
++++ b/base/src/dependencies.rs
+@@ -342,6 +342,8 @@ impl Model<'_> {
+         }
+         let blocks = changed.iter().map(|&at| cell_of(at)).collect();
+         index.follow(blocks, index.always.clone(), &arrays.areas, &mut affected);
++        let searched = &mut self.evaluation.searched;
++        searched.forget(changed.iter().map(|&at| key(at)));
+ 
+         let mut before: ArraysBefore = Vec::new();
+         let result = self.run_affected(&index, &mut arrays, affected, &mut before);
+@@ -383,6 +385,13 @@ impl Model<'_> {
+             let mut formulas: Vec<CellReferenceIndex> =
+                 affected.iter().map(|at| place(*at)).collect();
+             formulas.sort_unstable_by_key(|at| key(*at));
++            if anchors.is_empty() {
++                let searched = &mut self.evaluation.searched;
++                searched.forget(affected.iter().copied());
++            } else {
++                // They can come to fill any cell.
++                self.evaluation.searched.clear();
++            }
+             if !self.run_formulas(anchors.iter().copied().chain(formulas)) {
+                 return Err(NeedsAll);
+             }
+diff --git a/base/src/evaluation.rs b/base/src/evaluation.rs
+index cea15d667eb063125630357cfdee350f2ec87ae9..83a4a3881312d737709dabafae1ab40c6f18d8e7 100644
+--- a/base/src/evaluation.rs
++++ b/base/src/evaluation.rs
+@@ -46,6 +46,7 @@ use crate::calc_result::CalcResult;
+ use crate::constants::{LAST_COLUMN, LAST_ROW};
+ use crate::expressions::token::Error;
+ use crate::expressions::types::CellReferenceIndex;
++use crate::functions::search::SearchedBlocks;
+ use crate::model::Model;
+ use crate::types::{ArrayKind, Cell, Worksheet};
+ 
+@@ -421,6 +422,11 @@ pub(crate) struct Evaluation {
+     /// restart, the cells stay on `stack`, still `Evaluating`, to be run again
+     /// from the top once the recursion has unwound.
+     pub(crate) unwinding: bool,
++    /// The blocks of cells that lookups search. See `functions/search.rs`.
++    pub(crate) searched: SearchedBlocks,
++    /// The last row and column in use of the sheets that were asked for in this
++    /// pass. Only an array that writes cells changes them: see `used_area`.
++    pub(crate) used_areas: HashMap<u32, (i32, i32)>,
+     /// What the formula that read last is said to read, to check it. See
+     /// `assert_expected_read`.
+     #[cfg(test)]
+@@ -477,6 +483,8 @@ impl Default for Evaluation {
+             max_stack: DEFAULT_MAX_STACK,
+             stack_base: 0,
+             unwinding: false,
++            searched: SearchedBlocks::default(),
++            used_areas: HashMap::new(),
+             #[cfg(test)]
+             expected_reads: Default::default(),
+         }
+@@ -562,6 +570,7 @@ impl<'a> Model<'a> {
+         state.unwinding = false;
+         state.circular.clear();
+         state.in_pass = true;
++        state.used_areas.clear();
+         self.clear_variable_stack();
+         self.clear_lambdas();
+         #[cfg(test)]
+@@ -741,6 +750,8 @@ impl<'a> Model<'a> {
+         state.unwinding = false;
+         state.circular = circular_anchors.iter().copied().collect();
+         state.in_pass = true;
++        self.evaluation.searched.clear();
++        self.evaluation.used_areas.clear();
+         // dynamic links (HYPERLINK) are rebuilt on every evaluation
+         self.links.clear();
+         self.clear_variable_stack();
+@@ -1100,6 +1111,28 @@ impl<'a> Model<'a> {
+         }
+     }
+ 
++    /// The last row and the last column of a sheet that hold a cell. Finding out
++    /// takes a walk over the sheet, so a pass remembers it until an array writes.
++    pub(crate) fn used_area(&mut self, sheet: u32) -> Result<(i32, i32), String> {
++        let known = self.evaluation.used_areas.get(&sheet).copied();
++        #[cfg(not(test))]
++        if let Some(area) = known {
++            return Ok(area);
++        }
++        let dimension = self
++            .workbook
++            .worksheet(sheet)
++            .map_err(|_| format!("Invalid worksheet index: '{sheet}'"))?
++            .dimension();
++        let area = (dimension.max_row, dimension.max_column);
++        #[cfg(test)]
++        assert_eq!(known.unwrap_or(area), area, "It should have been forgotten");
++        if self.evaluation.in_pass {
++            self.evaluation.used_areas.insert(sheet, area);
++        }
++        Ok(area)
++    }
++
+     /// Clips a whole-column or whole-row range to the sheet's used area, so
+     /// that a function walking it visits only the cells that can hold
+     /// something. Returns the bottom-right corner to walk to. The cells the
+@@ -1119,17 +1152,9 @@ impl<'a> Model<'a> {
+         if !whole_rows && !whole_columns {
+             return Ok((row2, column2));
+         }
+-        let dimension = self
+-            .workbook
+-            .worksheet(sheet)
+-            .map_err(|_| format!("Invalid worksheet index: '{sheet}'"))?
+-            .dimension();
+-        let last_row = if whole_rows { dimension.max_row } else { row2 };
+-        let last_column = if whole_columns {
+-            dimension.max_column
+-        } else {
+-            column2
+-        };
++        let (max_row, max_column) = self.used_area(sheet)?;
++        let last_row = if whole_rows { max_row } else { row2 };
++        let last_column = if whole_columns { max_column } else { column2 };
+         // The remainder: the rows below the used area over the whole width,
+         // and the columns beyond it within the rows that are walked.
+         self.record_seen_empty_range(sheet, last_row + 1, column1, row2, column2);
+diff --git a/base/src/functions/lookup_and_reference/mod.rs b/base/src/functions/lookup_and_reference/mod.rs
+index c3413b6ac24c96cd24753c897b2f5d09940d7a95..5a4f99c988f2a3646f367d56a6c4b44a2cfd8070 100644
+--- a/base/src/functions/lookup_and_reference/mod.rs
++++ b/base/src/functions/lookup_and_reference/mod.rs
+@@ -8,7 +8,8 @@ use crate::{
+ };
+ 
+ use super::binary_search::binary_search_on_array;
+-use super::util::{compare_values, from_wildcard_to_regex, result_matches_regex, values_are_equal};
++use super::search::{SearchVector, Wanted};
++use super::util::{compare_values, values_are_equal};
+ 
+ mod address_areas;
+ mod choosecols_chooserows;
+@@ -83,18 +84,51 @@ impl LookupTable {
+         }
+     }
+ 
+-    /// Materializes the first row of the table (the search vector for HLOOKUP).
+-    fn first_row(&self, model: &mut Model, cell: CellReferenceIndex) -> Vec<CalcResult> {
+-        (0..self.columns())
+-            .map(|column| self.get(model, 0, column, cell))
+-            .collect()
++    /// The first row of the table (the search vector for HLOOKUP). For an exact
++    /// match the empty end of a whole row can be left out.
++    fn first_row(
++        &self,
++        model: &mut Model,
++        is_exact: bool,
++        cell: CellReferenceIndex,
++    ) -> Result<SearchVector, CalcResult> {
++        match self {
++            LookupTable::Range { left, right } => {
++                let last = CellReferenceIndex {
++                    row: left.row,
++                    ..*right
++                };
++                model.lookup_vector(*left, last, is_exact, cell)
++            }
++            LookupTable::Array(_) => Ok(SearchVector::Own(
++                (0..self.columns())
++                    .map(|column| self.get(model, 0, column, cell))
++                    .collect(),
++            )),
++        }
+     }
+ 
+-    /// Materializes the first column of the table (the search vector for VLOOKUP).
+-    fn first_column(&self, model: &mut Model, cell: CellReferenceIndex) -> Vec<CalcResult> {
+-        (0..self.rows())
+-            .map(|row| self.get(model, row, 0, cell))
+-            .collect()
++    /// The first column of the table (the search vector for VLOOKUP).
++    fn first_column(
++        &self,
++        model: &mut Model,
++        is_exact: bool,
++        cell: CellReferenceIndex,
++    ) -> Result<SearchVector, CalcResult> {
++        match self {
++            LookupTable::Range { left, right } => {
++                let last = CellReferenceIndex {
++                    column: left.column,
++                    ..*right
++                };
++                model.lookup_vector(*left, last, is_exact, cell)
++            }
++            LookupTable::Array(_) => Ok(SearchVector::Own(
++                (0..self.rows())
++                    .map(|row| self.get(model, row, 0, cell))
++                    .collect(),
++            )),
++        }
+     }
+ }
+ 
+@@ -105,7 +139,7 @@ impl LookupTable {
+ /// Returns `None` when the value is not found.
+ fn lookup_index(
+     lookup_value: &CalcResult,
+-    search_vector: &[CalcResult],
++    search_vector: &SearchVector,
+     is_sorted: bool,
+ ) -> Option<usize> {
+     if is_sorted {
+@@ -114,18 +148,10 @@ fn lookup_index(
+             l => Some(l as usize),
+         }
+     } else {
+-        let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
+-            if let CalcResult::String(s) = lookup_value {
+-                if let Ok(reg) = from_wildcard_to_regex(&s.to_lowercase(), true) {
+-                    Box::new(move |x| result_matches_regex(x, &reg))
+-                } else {
+-                    Box::new(move |_| false)
+-                }
+-            } else {
+-                let lookup_value = lookup_value.clone();
+-                Box::new(move |x| compare_values(x, &lookup_value) == 0)
+-            };
+-        search_vector.iter().position(result_matches)
++        match lookup_value {
++            CalcResult::String(text) => search_vector.find_text(text, false),
++            value => search_vector.find_equal(value, false),
++        }
+     }
+ }
+ 
+@@ -204,22 +230,19 @@ impl<'a> Model<'a> {
+     fn as_vector(
+         &mut self,
+         value: CalcResult,
++        is_exact: bool,
+         cell: CellReferenceIndex,
+-    ) -> Result<Vec<CalcResult>, CalcResult> {
++    ) -> Result<SearchVector, CalcResult> {
+         match value {
+             CalcResult::Range { left, right } => {
+-                let is_row_vector = if left.row == right.row {
+-                    false
+-                } else if left.column == right.column {
+-                    true
+-                } else {
++                if left.row != right.row && left.column != right.column {
+                     return Err(CalcResult::Error {
+                         error: Error::ERROR,
+                         origin: cell,
+                         message: "Argument must be a vector".to_string(),
+                     });
+-                };
+-                Ok(self.prepare_array(&left, &right, is_row_vector))
++                }
++                self.lookup_vector(left, right, is_exact, cell)
+             }
+             CalcResult::Array(array) => {
+                 // An array is a vector if it is a single row or a single column.
+@@ -231,11 +254,13 @@ impl<'a> Model<'a> {
+                         message: "Argument must be a vector".to_string(),
+                     });
+                 }
+-                Ok(array
+-                    .iter()
+-                    .flatten()
+-                    .map(|node| array_node_to_calc_result(node, cell))
+-                    .collect())
++                Ok(SearchVector::Own(
++                    array
++                        .iter()
++                        .flatten()
++                        .map(|node| array_node_to_calc_result(node, cell))
++                        .collect(),
++                ))
+             }
+             error @ CalcResult::Error { .. } => Err(error),
+             _ => Err(CalcResult::Error {
+@@ -413,7 +438,7 @@ impl<'a> Model<'a> {
+         // MATCH operates on a vector (a single row or single column). We
+         // materialize the second argument, be it a range reference or an array
+         // literal, into a flat list of values and then run the search on it.
+-        let values = match self.as_vector(match_range, cell) {
++        let values = match self.as_vector(match_range, match_type == 0, cell) {
+             Ok(values) => values,
+             Err(error) => return error,
+         };
+@@ -444,21 +469,16 @@ impl<'a> Model<'a> {
+                 CalcResult::Number(l as f64)
+             }
+             0 => {
+-                // We apply linear search
+-                let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
+-                    if let CalcResult::String(s) = &target {
+-                        if let Ok(reg) = from_wildcard_to_regex(&s.to_lowercase(), true) {
+-                            Box::new(move |x| result_matches_regex(x, &reg))
+-                        } else {
+-                            Box::new(move |_| false)
+-                        }
+-                    } else {
+-                        Box::new(move |x| values_are_equal(x, &target))
+-                    };
+-                for (l, value) in values.iter().enumerate() {
+-                    if result_matches(value) {
+-                        return CalcResult::Number(l as f64 + 1.0);
++                let found = match &target {
++                    CalcResult::String(text) => values.find_text(text, false),
++                    CalcResult::Number(number) => {
++                        let wanted = Some(Wanted::Number(*number));
++                        values.find(wanted, false, |x| values_are_equal(x, &target))
+                     }
++                    _ => values.find(None, false, |x| values_are_equal(x, &target)),
++                };
++                if let Some(place) = found {
++                    return CalcResult::Number(place as f64 + 1.0);
+                 }
+                 CalcResult::Error {
+                     error: Error::NA,
+@@ -535,7 +555,10 @@ impl<'a> Model<'a> {
+             };
+         }
+         // We look for `lookup_value` in the first row of the table
+-        let search_vector = table.first_row(self, cell);
++        let search_vector = match table.first_row(self, !is_sorted, cell) {
++            Ok(values) => values,
++            Err(error) => return error,
++        };
+         match lookup_index(&lookup_value, &search_vector, is_sorted) {
+             Some(column) => table.get(self, row_index - 1, column as i32, cell),
+             None => CalcResult::Error {
+@@ -599,7 +622,10 @@ impl<'a> Model<'a> {
+             };
+         }
+         // We look for `lookup_value` in the first column of the table
+-        let search_vector = table.first_column(self, cell);
++        let search_vector = match table.first_column(self, !is_sorted, cell) {
++            Ok(values) => values,
++            Err(error) => return error,
++        };
+         match lookup_index(&lookup_value, &search_vector, is_sorted) {
+             Some(row) => table.get(self, row as i32, column_index - 1, cell),
+             None => CalcResult::Error {
+@@ -643,7 +669,7 @@ impl<'a> Model<'a> {
+             // Vector form: search the lookup vector, return from the result
+             // vector at the same position.
+             let value = self.evaluate_node_in_context(&args[1], cell);
+-            let lookup_vector = match self.as_vector(value, cell) {
++            let lookup_vector = match self.as_vector(value, false, cell) {
+                 Ok(values) => values,
+                 Err(error) => return error,
+             };
+@@ -652,11 +678,11 @@ impl<'a> Model<'a> {
+                 None => return not_found,
+             };
+             let result = self.evaluate_node_in_context(&args[2], cell);
+-            let result_vector = match self.as_vector(result, cell) {
++            let result_vector = match self.as_vector(result, false, cell) {
+                 Ok(values) => values,
+                 Err(error) => return error,
+             };
+-            return result_vector.into_iter().nth(l).unwrap_or(not_found);
++            return result_vector.get(l).cloned().unwrap_or(not_found);
+         }
+ 
+         // Array form (also covers a plain vector, where the first and last
+@@ -676,14 +702,20 @@ impl<'a> Model<'a> {
+         };
+         if table.columns() > table.rows() {
+             // Search the first row, return from the last row.
+-            let search_vector = table.first_row(self, cell);
++            let search_vector = match table.first_row(self, false, cell) {
++                Ok(values) => values,
++                Err(error) => return error,
++            };
+             match lookup_index(&target, &search_vector, true) {
+                 Some(column) => table.get(self, table.rows() - 1, column as i32, cell),
+                 None => not_found,
+             }
+         } else {
+             // Search the first column, return from the last column.
+-            let search_vector = table.first_column(self, cell);
++            let search_vector = match table.first_column(self, false, cell) {
++                Ok(values) => values,
++                Err(error) => return error,
++            };
+             match lookup_index(&target, &search_vector, true) {
+                 Some(row) => table.get(self, row as i32, table.columns() - 1, cell),
+                 None => not_found,
+diff --git a/base/src/functions/lookup_and_reference/xmatch.rs b/base/src/functions/lookup_and_reference/xmatch.rs
+index e5fe98082806d1e1c6017c2fa1c6acbcb8d402ad..648d60d29041ed6b0669dc56245da639239de80c 100644
+--- a/base/src/functions/lookup_and_reference/xmatch.rs
++++ b/base/src/functions/lookup_and_reference/xmatch.rs
+@@ -13,7 +13,8 @@ use crate::functions::{
+         binary_search_descending_or_greater, binary_search_descending_or_smaller,
+         binary_search_or_greater, binary_search_or_smaller,
+     },
+-    util::{compare_values, from_wildcard_to_regex, result_matches_regex},
++    search::SearchVector,
++    util::compare_values,
+ };
+ 
+ #[derive(PartialEq)]
+@@ -37,11 +38,12 @@ enum MatchMode {
+ /// or `None` if not found.
+ fn linear_search(
+     lookup_value: &CalcResult,
+-    array: &[CalcResult],
++    array: &SearchVector,
+     search_mode: &SearchMode,
+     match_mode: MatchMode,
+ ) -> Option<usize> {
+     let len = array.len();
++    let from_last = *search_mode == SearchMode::LastToFirst;
+ 
+     let item = |i: usize| -> usize {
+         if *search_mode == SearchMode::FirstToLast {
+@@ -52,16 +54,11 @@ fn linear_search(
+     };
+ 
+     match match_mode {
+-        MatchMode::Exact => {
+-            for i in 0..len {
+-                let idx = item(i);
+-                if compare_values(&array[idx], lookup_value) == 0 {
+-                    return Some(idx);
+-                }
+-            }
+-            None
+-        }
++        MatchMode::Exact => array.find_equal(lookup_value, from_last),
+         MatchMode::ExactMatchSmaller | MatchMode::ExactMatchLarger => {
++            if let Some(index) = array.find_equal(lookup_value, from_last) {
++                return Some(index);
++            }
+             let m = match_mode as i32;
+             let mut best_idx = None;
+             let mut best_val: Option<CalcResult> = None;
+@@ -88,25 +85,10 @@ fn linear_search(
+             }
+             best_idx
+         }
+-        MatchMode::Wildcard => {
+-            let matches: Box<dyn Fn(&CalcResult) -> bool> =
+-                if let CalcResult::String(s) = lookup_value {
+-                    if let Ok(reg) = from_wildcard_to_regex(&s.to_lowercase(), true) {
+-                        Box::new(move |x| result_matches_regex(x, &reg))
+-                    } else {
+-                        Box::new(|_| false)
+-                    }
+-                } else {
+-                    Box::new(move |x| compare_values(x, lookup_value) == 0)
+-                };
+-            for i in 0..len {
+-                let idx = item(i);
+-                if matches(&array[idx]) {
+-                    return Some(idx);
+-                }
+-            }
+-            None
+-        }
++        MatchMode::Wildcard => match lookup_value {
++            CalcResult::String(text) => array.find_text(text, from_last),
++            value => array.find_equal(value, from_last),
++        },
+         MatchMode::Regex => {
+             let pattern = match lookup_value {
+                 CalcResult::String(s) => s.as_str(),
+@@ -205,7 +187,7 @@ impl<'a> Model<'a> {
+         // Materialise `lookup_array` into a one-dimensional vector of values.
+         // It may be a range reference or an in-formula array constant `{…}`;
+         // either way it must be a single row or single column.
+-        let array: Vec<CalcResult> = match self.evaluate_node_in_context(&args[1], cell) {
++        let array: SearchVector = match self.evaluate_node_in_context(&args[1], cell) {
+             CalcResult::Range { left, right } => {
+                 let is_col_vec = left.column == right.column;
+                 let is_row_vec = left.row == right.row;
+@@ -232,7 +214,7 @@ impl<'a> Model<'a> {
+                     row: row2,
+                     column: col2,
+                 };
+-                self.prepare_array(&left, &right, is_col_vec)
++                self.search_vector(left, right)
+             }
+             CalcResult::Array(rows) => {
+                 // An array constant must be a single row or single column.
+@@ -247,10 +229,12 @@ impl<'a> Model<'a> {
+                         "lookup_array must be a single row or column".to_string(),
+                     );
+                 }
+-                rows.iter()
+-                    .flatten()
+-                    .map(|node| super::array_node_to_calc_result(node, cell))
+-                    .collect()
++                SearchVector::Own(
++                    rows.iter()
++                        .flatten()
++                        .map(|node| super::array_node_to_calc_result(node, cell))
++                        .collect(),
++                )
+             }
+             error @ CalcResult::Error { .. } => return error,
+             _ => {
+diff --git a/base/src/functions/mod.rs b/base/src/functions/mod.rs
+index 2864e7984eef3e301e4cf437d81519e8268c9e3f..dabcd12d1e86b0570521be248cd2630fdc005bbc 100644
+--- a/base/src/functions/mod.rs
++++ b/base/src/functions/mod.rs
+@@ -17,6 +17,7 @@ mod logical;
+ mod lookup_and_reference;
+ mod macros;
+ mod math_and_trigonometry;
++pub(crate) mod search;
+ mod spill_functions;
+ mod statistical;
+ mod subtotal;
+diff --git a/base/src/functions/search.rs b/base/src/functions/search.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..15bc1c948ff5937030a7d85f646930c1af602bf3
+--- /dev/null
++++ b/base/src/functions/search.rs
+@@ -0,0 +1,400 @@
++//! Finding equal values in a block of cells without going through all of it
++//! for every formula.
++//!
++//! A thousand lookups in the same column used to read that column a thousand
++//! times. From the second time on, the values of a block are kept, along with
++//! where each of them is. That only happens once all of its formulas have been
++//! evaluated, so that reading it has no effect but the values. It lasts until
++//! a cell in it is evaluated again or changes: see `SearchedBlocks::forget`.
++
++use std::collections::HashMap;
++use std::ops::Deref;
++use std::sync::{Arc, OnceLock};
++
++use crate::calc_result::CalcResult;
++use crate::evaluation::{CellKey, CellState};
++use crate::expressions::token::Error;
++use crate::expressions::types::CellReferenceIndex;
++use crate::functions::util::{compare_values, from_wildcard_to_regex, result_matches_regex};
++use crate::model::Model;
++use crate::number_format::{parse_finite_number, to_excel_precision};
++use crate::types::Cell;
++
++/// A block of cells: sheet, first row, first column, last row, last column.
++type Block = (u32, i32, i32, i32, i32);
++
++/// Smaller blocks are read as quickly as they are found.
++const MIN_CELLS: usize = 16;
++/// How many cells to keep in all.
++const MAX_CELLS: usize = 500_000;
++
++/// A value to look for. What is found may still differ: it is for the caller
++/// to compare in its own way.
++pub(crate) enum Wanted {
++    Number(f64),
++    /// A text that is the same in lower case, given in lower case.
++    Lower(String),
++    /// A text that is the same in upper case, given in upper case.
++    Upper(String),
++}
++
++type Places<K> = OnceLock<HashMap<K, Vec<u32>>>;
++
++/// The values of a block, row by row, and where each is.
++#[derive(Default)]
++pub(crate) struct SearchBlock {
++    values: Vec<CalcResult>,
++    numbers: Places<u64>,
++    lower: Places<String>,
++    upper: Places<String>,
++}
++
++/// Numbers are compared by their first 15 digits, or up to a tiny difference.
++/// Away from zero, equal numbers have the same key, except where
++/// `places_of` says otherwise.
++fn number_key(value: f64) -> u64 {
++    let rounded = if value.trunc() == value && value.abs() < 1e15 {
++        value
++    } else {
++        to_excel_precision(value, 15)
++    };
++    // There are two zeros.
++    (rounded + 0.0).to_bits()
++}
++
++impl SearchBlock {
++    fn new(values: Vec<CalcResult>) -> Self {
++        SearchBlock {
++            values,
++            ..Default::default()
++        }
++    }
++
++    fn places<K: std::hash::Hash + Eq>(
++        &self,
++        key: impl Fn(&CalcResult) -> Option<K>,
++    ) -> HashMap<K, Vec<u32>> {
++        let mut places: HashMap<K, Vec<u32>> = HashMap::new();
++        for (place, value) in self.values.iter().enumerate() {
++            if let Some(key) = key(value) {
++                places.entry(key).or_default().push(place as u32);
++            }
++        }
++        places
++    }
++
++    /// Where to look for a value: everything equal to it is there, in order.
++    /// `None` if that is anywhere.
++    pub(crate) fn places_of(&self, wanted: &Wanted) -> Option<&[u32]> {
++        let found = match wanted {
++            Wanted::Number(number) => {
++                // Close to zero numbers are equal although their digits differ,
++                // and an empty cell counts as zero.
++                if !number.is_finite() || number.abs() < 0.2 {
++                    return None;
++                }
++                let key = number_key(*number);
++                if number_key(number - f64::EPSILON) != key
++                    || number_key(number + f64::EPSILON) != key
++                {
++                    return None;
++                }
++                let numbers = self.numbers.get_or_init(|| {
++                    self.places(|value| match value {
++                        CalcResult::Number(number) => Some(number_key(*number)),
++                        // Criteria find the text "12" as well.
++                        CalcResult::String(text) => parse_finite_number(text).map(number_key),
++                        _ => None,
++                    })
++                });
++                numbers.get(&key)
++            }
++            // An empty cell counts as an empty text.
++            Wanted::Lower(text) | Wanted::Upper(text) if text.is_empty() => return None,
++            Wanted::Lower(text) => {
++                let lower = self.lower.get_or_init(|| {
++                    self.places(|value| match value {
++                        CalcResult::String(text) => Some(text.to_lowercase()),
++                        _ => None,
++                    })
++                });
++                lower.get(text)
++            }
++            Wanted::Upper(text) => {
++                let upper = self.upper.get_or_init(|| {
++                    self.places(|value| match value {
++                        CalcResult::String(text) => Some(text.to_uppercase()),
++                        _ => None,
++                    })
++                });
++                upper.get(text)
++            }
++        };
++        Some(found.map_or(&[], Vec::as_slice))
++    }
++
++    pub(crate) fn values(&self) -> &[CalcResult] {
++        &self.values
++    }
++}
++
++/// The values a lookup goes through: its own, or those of a block it shares
++/// with other formulas.
++pub(crate) enum SearchVector {
++    Own(Vec<CalcResult>),
++    Shared(Arc<SearchBlock>),
++}
++
++impl Deref for SearchVector {
++    type Target = [CalcResult];
++    fn deref(&self) -> &[CalcResult] {
++        match self {
++            SearchVector::Own(values) => values,
++            SearchVector::Shared(block) => &block.values,
++        }
++    }
++}
++
++impl SearchVector {
++    /// The first value that matches, or the last. All that match have to be
++    /// equal to `wanted`, if that is given.
++    pub(crate) fn find(
++        &self,
++        wanted: Option<Wanted>,
++        from_last: bool,
++        matches: impl Fn(&CalcResult) -> bool,
++    ) -> Option<usize> {
++        if let (SearchVector::Shared(block), Some(wanted)) = (self, wanted) {
++            if let Some(places) = block.places_of(&wanted) {
++                let is_match = |place: &&u32| matches(&block.values[**place as usize]);
++                let found = if from_last {
++                    places.iter().rev().find(is_match)
++                } else {
++                    places.iter().find(is_match)
++                };
++                return found.map(|place| *place as usize);
++            }
++        }
++        if from_last {
++            self.iter().rposition(matches)
++        } else {
++            self.iter().position(matches)
++        }
++    }
++
++    /// Finds a value that compares as equal.
++    pub(crate) fn find_equal(&self, value: &CalcResult, from_last: bool) -> Option<usize> {
++        let wanted = match value {
++            CalcResult::Number(number) => Some(Wanted::Number(*number)),
++            CalcResult::String(text) => Some(Wanted::Upper(text.to_uppercase())),
++            _ => None,
++        };
++        self.find(wanted, from_last, |x| compare_values(x, value) == 0)
++    }
++
++    /// Finds a text, in which `*`, `?` and `~` have their special meaning.
++    pub(crate) fn find_text(&self, text: &str, from_last: bool) -> Option<usize> {
++        let text = text.to_lowercase();
++        if text.contains(['*', '?', '~']) {
++            let pattern = from_wildcard_to_regex(&text, true).ok()?;
++            return self.find(None, from_last, |x| result_matches_regex(x, &pattern));
++        }
++        self.find(
++            Some(Wanted::Lower(text.clone())),
++            from_last,
++            |x| matches!(x, CalcResult::String(other) if other.to_lowercase() == text),
++        )
++    }
++}
++
++#[derive(Default)]
++struct Searched {
++    uses: u32,
++    block: Option<Arc<SearchBlock>>,
++    /// Whether this pass knows that the empty cells in it were read.
++    is_on_record: bool,
++}
++
++/// The blocks that formulas have searched.
++#[derive(Default)]
++pub(crate) struct SearchedBlocks {
++    blocks: HashMap<Block, Searched>,
++    cells: usize,
++    /// To compare with going through the cells.
++    #[cfg(test)]
++    pub(crate) is_off: bool,
++}
++
++impl SearchedBlocks {
++    /// How many blocks have been used more than once.
++    #[cfg(test)]
++    pub(crate) fn kept(&self) -> usize {
++        self.blocks.values().filter(|b| b.block.is_some()).count()
++    }
++
++    pub(crate) fn clear(&mut self) {
++        self.blocks.clear();
++        self.cells = 0;
++    }
++
++    /// Starts another pass that keeps the values of most cells, all but
++    /// these.
++    pub(crate) fn forget(&mut self, cells: impl Iterator<Item = CellKey>) {
++        if self.blocks.is_empty() {
++            return;
++        }
++        // From the first to the last of them in each column.
++        let mut rows: HashMap<(u32, i32), (i32, i32)> = HashMap::new();
++        for (sheet, row, column) in cells {
++            let (first, last) = rows.entry((sheet, column)).or_insert((row, row));
++            *first = row.min(*first);
++            *last = row.max(*last);
++        }
++        let mut kept = 0;
++        self.blocks.retain(|&(sheet, r1, c1, r2, c2), searched| {
++            let is_stale = (c1..=c2).any(|column| {
++                rows.get(&(sheet, column))
++                    .is_some_and(|(first, last)| *first <= r2 && *last >= r1)
++            });
++            searched.is_on_record = false;
++            if let (false, Some(block)) = (is_stale, &searched.block) {
++                kept += block.values.len();
++            }
++            !is_stale
++        });
++        self.cells = kept;
++    }
++}
++
++impl Model<'_> {
++    /// The values of a block that was searched before, if they are final.
++    pub(crate) fn search_block(
++        &mut self,
++        left: CellReferenceIndex,
++        height: i32,
++        width: i32,
++    ) -> Option<Arc<SearchBlock>> {
++        let state = &mut self.evaluation;
++        let cells = height.max(0) as usize * width.max(0) as usize;
++        if !state.in_pass
++            || state.restart.is_some()
++            || state.unwinding
++            || !(MIN_CELLS..=MAX_CELLS).contains(&cells)
++        {
++            return None;
++        }
++        #[cfg(test)]
++        if state.searched.is_off {
++            return None;
++        }
++        let (sheet, r1, c1) = (left.sheet, left.row, left.column);
++        let (r2, c2) = (r1 + height - 1, c1 + width - 1);
++        let searched = state
++            .searched
++            .blocks
++            .entry((sheet, r1, c1, r2, c2))
++            .or_default();
++        let is_on_record = std::mem::replace(&mut searched.is_on_record, true);
++        let block = match &searched.block {
++            Some(block) => block.clone(),
++            None => {
++                searched.is_on_record = false;
++                searched.uses += 1;
++                if searched.uses < 2 {
++                    return None;
++                }
++                let block = Arc::new(SearchBlock::new(self.final_values(left, r2, c2)?));
++                let state = &mut self.evaluation.searched;
++                if state.cells + cells > MAX_CELLS {
++                    state.clear();
++                }
++                state.cells += cells;
++                let searched = state.blocks.entry((sheet, r1, c1, r2, c2)).or_default();
++                searched.block = Some(block.clone());
++                searched.is_on_record = true;
++                block
++            }
++        };
++        #[cfg(test)]
++        self.assert_expected_read((sheet, r1, c1, r2, c2));
++        if !is_on_record {
++            // An array that comes to fill one of the empty cells has to run
++            // before this formula. Nothing can fill the others.
++            self.record_seen_empty_range(sheet, r1, c1, r2, c2);
++        }
++        Some(block)
++    }
++
++    /// The values of a block row by row, unless one of them is yet to be
++    /// evaluated.
++    fn final_values(
++        &self,
++        left: CellReferenceIndex,
++        last_row: i32,
++        last_column: i32,
++    ) -> Option<Vec<CalcResult>> {
++        let sheet = left.sheet;
++        let is_evaluated = |row: i32, column: i32| {
++            self.evaluation.cells.get(&(sheet, row, column)) == Some(&CellState::Evaluated)
++        };
++        let mut values = Vec::new();
++        for row in left.row..=last_row {
++            for column in left.column..=last_column {
++                let at = CellReferenceIndex { sheet, row, column };
++                values.push(match self.fetch_cell(at).as_deref() {
++                    None => CalcResult::EmptyCell,
++                    Some(cell) => {
++                        let is_final = match cell {
++                            Cell::CellFormula { .. } | Cell::ArrayFormula { .. } => {
++                                is_evaluated(row, column)
++                            }
++                            Cell::SpillCell { a, .. } => is_evaluated(a.0, a.1),
++                            _ => true,
++                        };
++                        if !is_final {
++                            return None;
++                        }
++                        self.get_cell_value(cell, at)
++                    }
++                });
++            }
++        }
++        Some(values)
++    }
++
++    /// The values of a row or a column, to search them.
++    pub(crate) fn search_vector(
++        &mut self,
++        left: CellReferenceIndex,
++        right: CellReferenceIndex,
++    ) -> SearchVector {
++        let height = right.row - left.row + 1;
++        let width = right.column - left.column + 1;
++        if let Some(block) = self.search_block(left, height, width) {
++            return SearchVector::Shared(block);
++        }
++        SearchVector::Own(self.prepare_array(&left, &right, left.column == right.column))
++    }
++
++    /// The values of a row or a column for a lookup. For an exact match the empty
++    /// end of a whole column or row is left out, but for its first cell: that is
++    /// enough to find the first of equal values.
++    pub(crate) fn lookup_vector(
++        &mut self,
++        left: CellReferenceIndex,
++        right: CellReferenceIndex,
++        is_exact: bool,
++        cell: CellReferenceIndex,
++    ) -> Result<SearchVector, CalcResult> {
++        let mut end = right;
++        if is_exact {
++            let used =
++                self.clip_to_used_area(left.sheet, left.row, left.column, right.row, right.column);
++            let (row, column) =
++                used.map_err(|message| CalcResult::new_error(Error::ERROR, cell, message))?;
++            end.row = right.row.min(row.max(left.row) + 1);
++            end.column = right.column.min(column.max(left.column) + 1);
++        }
++        Ok(self.search_vector(left, end))
++    }
++}
+diff --git a/base/src/functions/statistical/if_ifs.rs b/base/src/functions/statistical/if_ifs.rs
+index 6eb813f6029f9326dc25c1018eb3ddd22b7f4254..ea930a6679e0cbe6240e51a38d973c834b45fe13 100644
+--- a/base/src/functions/statistical/if_ifs.rs
++++ b/base/src/functions/statistical/if_ifs.rs
+@@ -1,6 +1,6 @@
+ use crate::constants::{LAST_COLUMN, LAST_ROW};
+ use crate::expressions::types::CellReferenceIndex;
+-use crate::functions::util::build_criteria;
++use crate::functions::util::{build_criteria, wanted_by_criterion};
+ use crate::{
+     calc_result::{CalcResult, Range},
+     expressions::parser::{ArrayNode, Node},
+@@ -99,18 +99,10 @@ impl<'a> Model<'a> {
+         let right_row = first_range.right.row;
+         let right_column = first_range.right.column;
+ 
+-        let dimension = match self.workbook.worksheet(first_range.left.sheet) {
+-            Ok(s) => s.dimension(),
+-            Err(_) => {
+-                return CalcResult::new_error(
+-                    Error::ERROR,
+-                    cell,
+-                    format!("Invalid worksheet index: '{}'", first_range.left.sheet),
+-                )
+-            }
++        let (max_row, max_column) = match self.used_area(first_range.left.sheet) {
++            Ok(area) => area,
++            Err(message) => return CalcResult::new_error(Error::ERROR, cell, message),
+         };
+-        let max_row = dimension.max_row;
+-        let max_column = dimension.max_column;
+ 
+         let open_row = left_row == 1 && right_row == LAST_ROW;
+         let open_column = left_column == 1 && right_column == LAST_COLUMN;
+@@ -136,6 +128,30 @@ impl<'a> Model<'a> {
+             }
+         }
+ 
++        let last_row = if open_row { max_row } else { right_row };
++        let last_column = if open_column {
++            max_column
++        } else {
++            right_column
++        };
++        let (height, width) = (last_row - left_row + 1, last_column - left_column + 1);
++        if let Some(places) = self.places_in_ranges(ranges, &criteria, &fn_criteria, height, width)
++        {
++            total += places.len() as f64;
++            if fn_criteria
++                .iter()
++                .all(|meets| meets(&CalcResult::EmptyCell))
++            {
++                if open_column {
++                    total += height as f64 * (LAST_COLUMN - max_column) as f64;
++                }
++                if open_row {
++                    total += ((LAST_ROW - max_row) * (right_column - left_column + 1)) as f64;
++                }
++            }
++            return CalcResult::Number(total);
++        }
++
+         for row in left_row..right_row + 1 {
+             if open_row && row > max_row {
+                 // If the row is larger than the max row in the sheet then all cells are empty.
+@@ -264,7 +280,49 @@ impl<'a> Model<'a> {
+             fn_criteria.push(build_criteria(criterion, self.display_locale));
+         }
+ 
+-        self.run_ifs(&sum_range, ranges.as_slice(), &fn_criteria, cell, apply)
++        self.run_ifs(
++            &sum_range,
++            ranges.as_slice(),
++            &criteria,
++            &fn_criteria,
++            cell,
++            apply,
++        )
++    }
++
++    /// Which cells of a block meet all criteria, each in a range of its own that
++    /// is read in the shape of the block. The cells are counted row by row.
++    /// `None` if the ranges have to be gone through cell by cell.
++    fn places_in_ranges(
++        &mut self,
++        ranges: &[Range],
++        criteria: &[CalcResult],
++        fn_criteria: &[Criterion<'_>],
++        height: i32,
++        width: i32,
++    ) -> Option<Vec<u32>> {
++        let mut blocks = Vec::with_capacity(ranges.len());
++        for range in ranges {
++            blocks.push(self.search_block(range.left, height, width)?);
++        }
++        let meets_all = |place: &u32| {
++            let mut pairs = blocks.iter().zip(fn_criteria);
++            pairs.all(|(block, meets)| meets(&block.values()[*place as usize]))
++        };
++        let wanted = criteria
++            .iter()
++            .map(|criterion| wanted_by_criterion(criterion, self.display_locale))
++            .collect::<Vec<_>>();
++        // Start from the criterion that leaves the fewest cells.
++        let fewest = blocks
++            .iter()
++            .zip(&wanted)
++            .filter_map(|(block, wanted)| block.places_of(wanted.as_ref()?))
++            .min_by_key(|places| places.len());
++        Some(match fewest {
++            Some(places) => places.iter().copied().filter(meets_all).collect(),
++            None => (0..(height * width) as u32).filter(meets_all).collect(),
++        })
+     }
+ 
+     /// Walks `sum_range` and applies `apply` to every numeric cell whose parallel
+@@ -276,6 +334,7 @@ impl<'a> Model<'a> {
+         &mut self,
+         sum_range: &Range,
+         ranges: &[Range],
++        criteria: &[CalcResult],
+         fn_criteria: &[Criterion<'_>],
+         cell: CellReferenceIndex,
+         mut apply: F,
+@@ -302,6 +361,23 @@ impl<'a> Model<'a> {
+             Err(message) => return Err(CalcResult::new_error(Error::ERROR, cell, message)),
+         }
+ 
++        let (height, width) = (right_row - left_row + 1, right_column - left_column + 1);
++        if let Some(places) = self.places_in_ranges(ranges, criteria, fn_criteria, height, width) {
++            for place in places {
++                let v = self.evaluate_cell(CellReferenceIndex {
++                    sheet: sum_range.left.sheet,
++                    row: left_row + place as i32 / width,
++                    column: left_column + place as i32 % width,
++                });
++                match v {
++                    CalcResult::Number(n) => apply(n),
++                    CalcResult::Error { .. } => return Err(v),
++                    _ => {}
++                }
++            }
++            return Ok(());
++        }
++
+         for row in left_row..right_row + 1 {
+             for column in left_column..right_column + 1 {
+                 let mut is_true = true;
+@@ -434,6 +510,7 @@ impl<'a> Model<'a> {
+                 let node = match self.run_ifs(
+                     &sum_range,
+                     std::slice::from_ref(&criteria_range),
++                    std::slice::from_ref(criterion),
+                     &fn_criteria,
+                     cell,
+                     |v| total += v,
+diff --git a/base/src/functions/util.rs b/base/src/functions/util.rs
+index 909b7f50d26f73299b52e2f035225b1c7f7417ad..8408a969ce3543cfb7f9f5e45ffad24eff620de8 100644
+--- a/base/src/functions/util.rs
++++ b/base/src/functions/util.rs
+@@ -6,6 +6,7 @@ use crate::{
+     calc_result::CalcResult,
+     expressions::token::{is_english_error_string, Error},
+     formatter::format::parse_date,
++    functions::search::Wanted,
+     locale::Locale,
+     number_format::to_excel_precision,
+ };
+@@ -75,6 +76,17 @@ pub(crate) fn values_are_equal(left: &CalcResult, right: &CalcResult) -> bool {
+ pub(crate) fn compare_values(left: &CalcResult, right: &CalcResult) -> i32 {
+     match (left, right) {
+         (CalcResult::Number(value1), CalcResult::Number(value2)) => {
++            // Rounding to 15 digits goes through text, which takes long. It
++            // only matters for numbers that are nearly the same.
++            if value1.is_finite() && value2.is_finite() {
++                let difference = (value1 - value2).abs();
++                if difference == 0.0 {
++                    return 0;
++                }
++                if difference > 1e-15 && difference > 1e-13 * value1.abs().max(value2.abs()) {
++                    return if value1 < value2 { -1 } else { 1 };
++                }
++            }
+             let value1 = to_excel_precision(*value1, 15);
+             let value2 = to_excel_precision(*value2, 15);
+             if (value2 - value1).abs() < f64::EPSILON {
+@@ -366,6 +378,30 @@ fn result_is_equal_to_empty(calc_result: &CalcResult) -> bool {
+     }
+ }
+ 
++/// What a cell has to equal to meet a criterion, if the criterion asks for one
++/// value. In step with `build_criteria`, which has the last word.
++pub(crate) fn wanted_by_criterion(criterion: &CalcResult, locale: &Locale) -> Option<Wanted> {
++    let text = match criterion {
++        CalcResult::Number(number) => return Some(Wanted::Number(*number)),
++        CalcResult::String(text) if !text.starts_with(['<', '>']) => {
++            text.strip_prefix('=').unwrap_or(text)
++        }
++        _ => return None,
++    };
++    if let Some(number) = parse_finite_number(text) {
++        return Some(Wanted::Number(number));
++    }
++    let lower = text.to_lowercase();
++    if lower.parse::<bool>().is_ok() || is_english_error_string(text) || lower.contains(['*', '?'])
++    {
++        return None;
++    }
++    if let Some(number) = parse_local_criterion(text, locale) {
++        return Some(Wanted::Number(number));
++    }
++    Some(Wanted::Lower(lower))
++}
++
+ /// This returns a function (closure) of signature fn(&CalcResult) -> bool
+ /// It is Boxed because it returns different closures, so the size cannot be known at compile time
+ /// The lifetime (a) of value has to be longer or equal to the lifetime of the returned closure
+diff --git a/base/src/functions/xlookup.rs b/base/src/functions/xlookup.rs
+index 394ff94cb7806c221ab443973ce4e26ad8eec847..ae9bac9cfbfd1891df228ae06b298f870a494a52 100644
+--- a/base/src/functions/xlookup.rs
++++ b/base/src/functions/xlookup.rs
+@@ -8,7 +8,8 @@ use super::{
+         binary_search_descending_or_greater, binary_search_descending_or_smaller,
+         binary_search_or_greater, binary_search_or_smaller,
+     },
+-    util::{compare_values, from_wildcard_to_regex, result_matches_regex},
++    search::SearchVector,
++    util::compare_values,
+ };
+ 
+ #[derive(PartialEq)]
+@@ -30,31 +31,20 @@ enum MatchMode {
+ // lookup_value in array, match_mode search_mode
+ fn linear_search(
+     lookup_value: &CalcResult,
+-    array: &[CalcResult],
++    array: &SearchVector,
+     search_mode: SearchMode,
+     match_mode: MatchMode,
+ ) -> Option<usize> {
+     let length = array.len();
++    let from_last = search_mode == SearchMode::StartAtLastItem;
+ 
+     match match_mode {
+-        MatchMode::ExactMatch => {
+-            // exact match
+-            for l in 0..length {
+-                let index = if search_mode == SearchMode::StartAtFirstItem {
+-                    l
+-                } else {
+-                    length - l - 1
+-                };
+-
+-                let value = &array[index];
+-                if compare_values(value, lookup_value) == 0 {
+-                    return Some(index);
+-                }
+-            }
+-            return None;
+-        }
++        MatchMode::ExactMatch => array.find_equal(lookup_value, from_last),
+         MatchMode::ExactMatchSmaller | MatchMode::ExactMatchLarger => {
+             // exact match, if none found return the next smaller/larger item
++            if let Some(index) = array.find_equal(lookup_value, from_last) {
++                return Some(index);
++            }
+             let mut found_index = 0;
+             let mut approx = None;
+             let m_mode = match_mode as i32;
+@@ -84,37 +74,13 @@ fn linear_search(
+                     }
+                 }
+             }
+-            if approx.is_none() {
+-                return None;
+-            } else {
+-                return Some(found_index);
+-            }
+-        }
+-        MatchMode::WildcardMatch => {
+-            let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
+-                if let CalcResult::String(s) = &lookup_value {
+-                    if let Ok(reg) = from_wildcard_to_regex(&s.to_lowercase(), true) {
+-                        Box::new(move |x| result_matches_regex(x, &reg))
+-                    } else {
+-                        Box::new(move |_| false)
+-                    }
+-                } else {
+-                    Box::new(move |x| compare_values(x, lookup_value) == 0)
+-                };
+-            for l in 0..length {
+-                let index = if search_mode == SearchMode::StartAtFirstItem {
+-                    l
+-                } else {
+-                    length - l - 1
+-                };
+-                let value = &array[index];
+-                if result_matches(value) {
+-                    return Some(index);
+-                }
+-            }
++            approx.map(|_| found_index)
+         }
++        MatchMode::WildcardMatch => match lookup_value {
++            CalcResult::String(text) => array.find_text(text, from_last),
++            value => array.find_equal(value, from_last),
++        },
+     }
+-    None
+ }
+ 
+ impl<'a> Model<'a> {
+@@ -269,8 +235,9 @@ impl<'a> Model<'a> {
+                         };
+                         match search_mode {
+                             SearchMode::StartAtFirstItem | SearchMode::StartAtLastItem => {
+-                                let array = &self.prepare_array(&left, &right, is_row_vector);
+-                                match linear_search(&lookup_value, array, search_mode, match_mode) {
++                                let array = self.search_vector(left, right);
++                                match linear_search(&lookup_value, &array, search_mode, match_mode)
++                                {
+                                     Some(index) => {
+                                         let row_index =
+                                             if is_row_vector { index as i32 } else { 0 };
+@@ -291,23 +258,23 @@ impl<'a> Model<'a> {
+                                     if search_mode == SearchMode::BinarySearchAscending {
+                                         binary_search_or_greater(
+                                             &lookup_value,
+-                                            &self.prepare_array(&left, &right, is_row_vector),
++                                            &self.search_vector(left, right),
+                                         )
+                                     } else {
+                                         binary_search_descending_or_greater(
+                                             &lookup_value,
+-                                            &self.prepare_array(&left, &right, is_row_vector),
++                                            &self.search_vector(left, right),
+                                         )
+                                     }
+                                 } else if search_mode == SearchMode::BinarySearchAscending {
+                                     binary_search_or_smaller(
+                                         &lookup_value,
+-                                        &self.prepare_array(&left, &right, is_row_vector),
++                                        &self.search_vector(left, right),
+                                     )
+                                 } else {
+                                     binary_search_descending_or_smaller(
+                                         &lookup_value,
+-                                        &self.prepare_array(&left, &right, is_row_vector),
++                                        &self.search_vector(left, right),
+                                     )
+                                 };
+                                 match index {
+diff --git a/base/src/model.rs b/base/src/model.rs
+index 3251522825f150eab0840ed18424a9722ac8749e..b72284935d1399ef258608c27bbed1ea3f1da28e 100644
+--- a/base/src/model.rs
++++ b/base/src/model.rs
+@@ -987,6 +987,10 @@ impl<'a> Model<'a> {
+         let original_range = cell.array;
+         let s = cell.s;
+         let formula = cell.f;
++        if original_range.is_some() {
++            // It may write cells beyond those in use, or remove the last ones.
++            self.evaluation.used_areas.clear();
++        }
+         // Handle array results separately: they always return early, writing all cells
+         // themselves. By dispatching here we avoid needing an unreachable arm in the
+         // `new_cell` match below.
+diff --git a/base/src/test/mod.rs b/base/src/test/mod.rs
+index 6cd0d0abf11159b4db4da6d560551871e67cd7d5..966d8de60bc645ed2cc34026e9cbfc3802e479e6 100644
+--- a/base/src/test/mod.rs
++++ b/base/src/test/mod.rs
+@@ -150,6 +150,7 @@ mod test_networkdays;
+ mod test_now;
+ mod test_percentage;
+ mod test_range_evaluation;
++mod test_search;
+ mod test_set_functions_error_handling;
+ mod test_sheet_names;
+ mod test_spill_functions;
+diff --git a/base/src/test/test_search.rs b/base/src/test/test_search.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..43a63719bc2a7a76dac080439cbeca95e0c515de
+--- /dev/null
++++ b/base/src/test/test_search.rs
+@@ -0,0 +1,299 @@
++#![allow(clippy::unwrap_used)]
++
++//! Lookups and functions with criteria share what they know about a block of
++//! cells. They must find what they would by going through the cells.
++
++use std::collections::BTreeMap;
++
++use crate::calc_result::CalcResult::Number;
++use crate::expressions::types::CellReferenceIndex;
++use crate::functions::util::compare_values;
++use crate::model::Model;
++use crate::number_format::to_excel_precision;
++use crate::test::util::new_empty_model;
++use crate::types::Cell;
++
++struct Random(u64);
++
++impl Random {
++    fn below(&mut self, n: u64) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        (self.0 >> 16) % n
++    }
++
++    fn one_of<'a>(&mut self, choices: &[&'a str]) -> &'a str {
++        choices[self.below(choices.len() as u64) as usize]
++    }
++}
++
++/// Numbers next to each other, texts that are equal in one case only, and
++/// everything that counts as something else.
++const VALUES: [&str; 44] = [
++    "",
++    "",
++    "0",
++    "1",
++    "1",
++    "2",
++    "7",
++    "-7",
++    "10",
++    "12",
++    "0.1",
++    "0.3",
++    "=0.1+0.2",
++    "=0.1+0.7",
++    "0.8",
++    "=1/3",
++    "=2/3",
++    "0.666666666666667",
++    "=1E-17",
++    "0.0000001",
++    "123456789012345",
++    "1234567890123456",
++    "1234567890123457",
++    "=0.2-1E-16",
++    "=1-1E-16",
++    "=1+3E-16",
++    "'1",
++    "'12",
++    "' 7",
++    "x",
++    "X",
++    "straße",
++    "STRASSE",
++    "İ",
++    "é",
++    "É",
++    "x*",
++    "x~*y",
++    "a?c",
++    "abc",
++    "TRUE",
++    "FALSE",
++    "2026-12-23",
++    "=1/0",
++];
++
++fn value(random: &mut Random) -> &'static str {
++    random.one_of(&VALUES)
++}
++
++/// Every cell that holds something.
++fn cells(model: &Model) -> BTreeMap<(u32, i32, i32), Cell> {
++    let mut found = BTreeMap::new();
++    for (sheet, worksheet) in model.workbook.worksheets.iter().enumerate() {
++        for (row, column, cell) in worksheet.sheet_data.cells() {
++            if !matches!(*cell, Cell::EmptyCell { .. }) {
++                found.insert((sheet as u32, row, column), cell.into_owned());
++            }
++        }
++    }
++    found
++}
++
++fn formula(random: &mut Random) -> String {
++    let wanted = format!("$D${}", 1 + random.below(30));
++    let sign = random.one_of(&["=", "<>", ">", "<=", ""]);
++    let mode = random.one_of(&["0", "0", "-1", "1", "2"]);
++    let order = random.one_of(&["1", "-1", "2", "-2"]);
++    let kind = random.below(18);
++    // These read all of a whole column, down to its last cell.
++    let is_slow = matches!(kind, 1 | 3 | 8) || (kind == 4 || kind == 5) && mode != "0";
++    let is_slow = is_slow || order != "1";
++    // A part, a block whose first column is searched, and whole columns.
++    let (a, b, both) = [
++        ("$A$1:$A$60", "$B$1:$B$60", "$A$1:$B$60"),
++        ("$A$5:$A$44", "$B$9:$B$48", "$A$5:$B$44"),
++        ("$A:$A", "$B:$B", "$A:$B"),
++    ][random.below(if is_slow { 2 } else { 3 }) as usize];
++    let c = if a == "$A:$A" { "$C:$C" } else { "$C$1:$C$60" };
++    match kind {
++        0 => format!("=VLOOKUP({wanted},{both},2,FALSE)"),
++        1 => format!("=VLOOKUP({wanted},{both},2,TRUE)"),
++        2 => format!("=MATCH({wanted},{a},0)"),
++        3 => format!("=MATCH({wanted},{a},1)"),
++        4 => format!("=XLOOKUP({wanted},{a},{b},\"none\",{mode},{order})"),
++        5 => format!("=XMATCH({wanted},{a},{mode},{order})"),
++        6 => format!("=HLOOKUP({wanted},$A$61:$Z$62,2,FALSE)"),
++        7 => format!("=HLOOKUP({wanted},$61:$62,2,FALSE)"),
++        8 => format!("=LOOKUP({wanted},{a})"),
++        9 => format!("=COUNTIF({a},{wanted})"),
++        10 => format!("=COUNTIF({a},\"{sign}\"&{wanted})"),
++        11 => format!("=COUNTIF({both},{wanted})"),
++        12 => format!("=SUMIFS({c},{a},{wanted})"),
++        13 => format!("=SUMIFS({c},{a},\"{sign}\"&{wanted},{b},\"<>\"&{wanted})"),
++        14 => format!("=COUNTIFS({a},{wanted},{b},\"{sign}\"&{wanted})"),
++        15 => format!("=MAXIFS({c},{a},\"{sign}\"&{wanted})"),
++        16 => format!("=AVERAGEIF({a},{wanted},{c})"),
++        _ => format!("=SUMIF({a},{wanted},{c})"),
++    }
++}
++
++/// The same edits with and without the shared blocks.
++#[test]
++fn the_same_as_going_through_the_cells() {
++    let number = |name: &str, usual: u64| {
++        let value = std::env::var(name).ok().and_then(|v| v.parse().ok());
++        value.unwrap_or(usual)
++    };
++    let (first, seeds) = (number("FIRST", 1), number("SEEDS", 6));
++    for seed in first..first + seeds {
++        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
++        let mut model = new_empty_model();
++        let mut plain = new_empty_model();
++        plain.evaluation.searched.is_off = true;
++        // Some runs are given up halfway and start again.
++        if seed % 3 > 0 {
++            model.set_max_evaluation_depth(seed as usize % 3);
++        }
++        let mut set = |row: i32, column: i32, value: &str| {
++            for model in [&mut model, &mut plain] {
++                model
++                    .set_user_input(0, row, column, value.to_string())
++                    .unwrap();
++            }
++        };
++        for row in 1..=60 {
++            for column in [1, 2, 4] {
++                let copy = format!("=D{}", 1 + random.below(60));
++                let is_copy = column < 4 && random.below(5) == 0;
++                let value = if is_copy { &copy } else { value(&mut random) };
++                set(row, column, value);
++            }
++            let amount = random.below(100).to_string();
++            set(row, 3, &amount);
++        }
++        for column in 1..=26 {
++            set(61, column, value(&mut random));
++            set(62, column, &column.to_string());
++        }
++        for row in 1..=150 {
++            let formula = formula(&mut random);
++            set(row, 40, &formula);
++        }
++        // What those find is searched in turn, before it was found.
++        for row in 1..=20 {
++            let wanted = 1 + random.below(30);
++            set(row, 30, &format!("=MATCH($D${wanted},$AN$1:$AN$60,0)"));
++            set(row, 31, &format!("=COUNTIF($AM$1:$AN$60,$D${wanted})"));
++        }
++        // Fills more and less of a searched column.
++        let count = "=SEQUENCE(1+3*COUNTIF($D$1:$D$60,\">0\"))";
++        set(120, 1, count);
++        let mut kept = 0;
++        for round in 0..25 {
++            let mut changed = Vec::new();
++            if round > 0 {
++                let row = 1 + random.below(64) as i32;
++                let column = 1 + random.below(4) as i32;
++                let value = value(&mut random);
++                for model in [&mut model, &mut plain] {
++                    model
++                        .set_user_input(0, row, column, value.to_string())
++                        .unwrap();
++                }
++                changed.push(CellReferenceIndex {
++                    sheet: 0,
++                    row,
++                    column,
++                });
++            }
++            model.evaluate_cells(&changed);
++            plain.evaluate();
++            let (ours, theirs) = (cells(&model), cells(&plain));
++            for (at, cell) in &ours {
++                assert_eq!(
++                    Some(cell),
++                    theirs.get(at),
++                    "seed {seed}, round {round}, {at:?}: {:?} wants {:?}",
++                    model.get_cell_formula(at.0, at.1, at.2),
++                    model.get_cell_formula(0, at.1, 4),
++                );
++            }
++            assert_eq!(ours.len(), theirs.len());
++            kept += model.evaluation.searched.kept();
++            assert_eq!(plain.evaluation.searched.kept(), 0);
++        }
++        assert!(kept > 0);
++    }
++}
++
++#[test]
++fn whole_columns_end_with_the_used_cells() {
++    let mut model = new_empty_model();
++    for row in 1..=20 {
++        model._set(&format!("A{row}"), &format!("{}", row * 10));
++        model._set(&format!("B{row}"), &format!("b{row}"));
++    }
++    model._set("D1", "=VLOOKUP(200,A:B,2,FALSE)");
++    model._set("D2", "=MATCH(210,A:A,0)");
++    // Zero equals an empty cell: the first is A21.
++    model._set("D3", "=VLOOKUP(0,A:B,2,FALSE)");
++    model.evaluate();
++    assert_eq!(model._get_text("D1"), "b20");
++    assert_eq!(model._get_text("D2"), "#N/A");
++    assert_eq!(model._get_text("D3"), "0");
++    model._set("A21", "210");
++    let changed = model._parse_reference("A21");
++    assert_eq!(model.evaluate_cells(&[changed]), Some(3));
++    assert_eq!(model._get_text("D2"), "21");
++}
++
++#[test]
++fn arrays_that_grow_into_a_searched_block() {
++    let mut model = new_empty_model();
++    model._set("A1", "2");
++    model._set("C1", "=SEQUENCE(A1)");
++    for row in 1..=5 {
++        model._set(&format!("E{row}"), "=COUNTIF(C1:C40,\">0\")");
++        model._set(&format!("F{row}"), "=MATCH(30,C1:C40,0)");
++    }
++    model.evaluate();
++    assert_eq!(model._get_text("E5"), "2");
++    model._set("A1", "30");
++    let changed = model._parse_reference("A1");
++    model.evaluate_cells(&[changed]);
++    assert_eq!(model._get_text("E1"), "30");
++    assert_eq!(model._get_text("E5"), "30");
++    assert_eq!(model._get_text("F5"), "30");
++}
++
++/// Two numbers are compared without rounding them first, unless they are
++/// nearly the same. That must not change the result.
++#[test]
++fn numbers_compare_as_if_rounded() {
++    let rounded = |a: f64, b: f64| {
++        let (a, b) = (to_excel_precision(a, 15), to_excel_precision(b, 15));
++        if (b - a).abs() < f64::EPSILON {
++            0
++        } else if a < b {
++            -1
++        } else {
++            1
++        }
++    };
++    let mut random = Random(0x1234_5678_9ABC_DEF1);
++    for i in 0..400_000u64 {
++        let scale = 10f64.powi(random.below(40) as i32 - 20);
++        let a = (random.below(2_000_001) as f64 - 1e6) / 7.0 * scale;
++        let step = 10f64.powi(-(random.below(19) as i32));
++        // From far apart down to the last digit, and equal numbers.
++        let b = match i % 4 {
++            0 => a * (1.0 + step * (random.below(21) as f64 - 10.0)),
++            1 => a + step * (random.below(21) as f64 - 10.0),
++            2 => f64::from_bits(
++                a.to_bits()
++                    .wrapping_add(random.below(200))
++                    .wrapping_sub(100),
++            ),
++            _ => (random.below(2001) as f64 - 1e3) * scale,
++        };
++        if b.is_finite() {
++            let found = compare_values(&Number(a), &Number(b));
++            assert_eq!(found, rounded(a, b), "{a:e} and {b:e}");
++        }
++    }
++}

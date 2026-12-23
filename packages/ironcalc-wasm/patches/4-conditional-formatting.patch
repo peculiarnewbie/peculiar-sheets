@@ -1,0 +1,440 @@
+diff --git a/base/src/conditional_formatting.rs b/base/src/conditional_formatting.rs
+index 921f8362b6a0b3913e2e6c4d3cfb4457fcc115c3..ff3c6b5b173a4fe76976cc9a8609abd229e060b1 100644
+--- a/base/src/conditional_formatting.rs
++++ b/base/src/conditional_formatting.rs
+@@ -11,8 +11,12 @@ use crate::{
+         ConditionalFormatting, ConditionalFormattingView, ExtendedStyle, Icon, IconThreshold,
+         PeriodType, TextOperator, ValueOperator,
+     },
+-    expressions::types::{CellReferenceIndex, CellReferenceRC},
+-    types::{Color, Dxf},
++    expressions::{
++        parser::Node,
++        types::{CellReferenceIndex, CellReferenceRC},
++    },
++    functions::util::compare_values,
++    types::{CellType, Color, Dxf},
+     Model,
+ };
+ 
+@@ -22,6 +26,13 @@ use chrono::{Datelike, Duration, Months, NaiveDate};
+ // Free helper functions for CF evaluation
+ // ---------------------------------------------------------------------------
+ 
++// Rules often cover whole columns or rows. Going through a million empty cells after every
++// change takes far too long, so rules apply this far into the empty part of a sheet.
++const CF_ROWS_BELOW: i32 = 1000;
++const CF_COLUMNS_BEHIND: i32 = 50;
++const CF_MIN_ROWS: i32 = 2000;
++const CF_MIN_COLUMNS: i32 = 100;
++
+ /// Parses a space-separated sqref like "A1:C3 E5" into a list of (row1,col1,row2,col2) tuples.
+ fn parse_sqref(sqref: &str) -> Vec<(i32, i32, i32, i32)> {
+     sqref
+@@ -119,6 +130,37 @@ fn parse_cf_date_bound(value: &str) -> Option<f64> {
+     parse_finite_number(trimmed).map(f64::floor)
+ }
+ 
++/// Whether a cell compares like this to one or two other values. Numbers, texts and booleans
++/// are never more or less than one another.
++fn cell_is(
++    value: &CalcResult,
++    operator: &ValueOperator,
++    first: &CalcResult,
++    second: &CalcResult,
++) -> bool {
++    let compare = |other: &CalcResult| match (value, other) {
++        (CalcResult::Number(_), CalcResult::Number(_) | CalcResult::EmptyCell)
++        | (CalcResult::String(_), CalcResult::String(_))
++        | (CalcResult::Boolean(_), CalcResult::Boolean(_)) => Some(compare_values(value, other)),
++        _ => None,
++    };
++    let (Some(to_first), Some(to_second)) = (compare(first), compare(second)) else {
++        // An error compares to nothing.
++        return *operator == ValueOperator::NotEqual && !first.is_error();
++    };
++    let is_between = to_first.min(to_second) <= 0 && to_first.max(to_second) >= 0;
++    match operator {
++        ValueOperator::Equal => to_first == 0,
++        ValueOperator::NotEqual => to_first != 0,
++        ValueOperator::GreaterThan => to_first > 0,
++        ValueOperator::GreaterThanOrEqual => to_first >= 0,
++        ValueOperator::LessThan => to_first < 0,
++        ValueOperator::LessThanOrEqual => to_first <= 0,
++        ValueOperator::Between => is_between,
++        ValueOperator::NotBetween => !is_between,
++    }
++}
++
+ /// Stable string key for a CellValue, used for duplicate detection.
+ fn cell_value_key(v: &crate::cell::CellValue) -> Option<String> {
+     use crate::cell::CellValue;
+@@ -146,11 +188,22 @@ impl<'a> Model<'a> {
+             // Lower priority number = higher priority; process high-priority first so that
+             // the first writer into cf_cache wins.
+             cfs.sort_by_key(|cf| cf.priority);
++            if cfs.is_empty() {
++                continue;
++            }
++            let used = self.workbook.worksheets[sheet_idx].dimension();
++            let last_row = (used.max_row + CF_ROWS_BELOW).max(CF_MIN_ROWS);
++            let last_column = (used.max_column + CF_COLUMNS_BEHIND).max(CF_MIN_COLUMNS);
+             for cf in cfs {
+-                let ranges = parse_sqref(&cf.range);
++                let mut ranges = parse_sqref(&cf.range);
+                 if ranges.is_empty() {
+                     continue;
+                 }
++                for (first_row, first_column, end_row, end_column) in &mut ranges {
++                    // The first cell stays in any case: formulas are relative to it.
++                    *end_row = (*end_row).min(last_row).max(*first_row);
++                    *end_column = (*end_column).min(last_column).max(*first_column);
++                }
+                 self.apply_cf_rule(sheet_idx as u32, &cf.cf_rule, &ranges);
+             }
+         }
+@@ -598,42 +651,36 @@ impl<'a> Model<'a> {
+         stop_if_true: bool,
+         ranges: &[(i32, i32, i32, i32)],
+     ) {
+-        let threshold = match self.evaluate_formula(formula, sheet) {
+-            Some(v) => v,
+-            None => return,
++        let Some(node) = self.parse_cf_formula(sheet, formula, ranges) else {
++            return;
+         };
+-        let threshold2 = formula2.and_then(|f| self.evaluate_formula(f, sheet));
++        let node2 = formula2.and_then(|f| self.parse_cf_formula(sheet, f, ranges));
+ 
+         for &(r1, c1, r2, c2) in ranges {
+             for row in r1..=r2 {
+-                for col in c1..=c2 {
+-                    if let Ok(CellValue::Number(v)) = self.get_cell_value_by_index(sheet, row, col)
+-                    {
+-                        let matches = match operator {
+-                            ValueOperator::Equal => (v - threshold).abs() < f64::EPSILON,
+-                            ValueOperator::GreaterThan => v > threshold,
+-                            ValueOperator::GreaterThanOrEqual => v >= threshold,
+-                            ValueOperator::LessThan => v < threshold,
+-                            ValueOperator::LessThanOrEqual => v <= threshold,
+-                            ValueOperator::NotEqual => (v - threshold).abs() >= f64::EPSILON,
+-                            ValueOperator::Between => {
+-                                let t2 = threshold2.unwrap_or(threshold);
+-                                v >= threshold.min(t2) && v <= threshold.max(t2)
+-                            }
+-                            ValueOperator::NotBetween => {
+-                                let t2 = threshold2.unwrap_or(threshold);
+-                                v < threshold.min(t2) || v > threshold.max(t2)
+-                            }
+-                        };
+-                        if matches {
+-                            self.update_cf_cache(
+-                                sheet,
+-                                row,
+-                                col,
+-                                CfCellResult::Dxf(dxf_id),
+-                                stop_if_true,
+-                            );
++                for column in c1..=c2 {
++                    let value = match self.get_cell_value_by_index(sheet, row, column) {
++                        Ok(CellValue::Number(v)) => CalcResult::Number(v),
++                        Ok(CellValue::String(v)) if !self.is_error_cell(sheet, row, column) => {
++                            CalcResult::String(v)
+                         }
++                        Ok(CellValue::Boolean(v)) => CalcResult::Boolean(v),
++                        _ => continue,
++                    };
++                    let ctx = CellReferenceIndex { sheet, row, column };
++                    let first = self.evaluate_node_in_context(&node, ctx);
++                    let second = match &node2 {
++                        Some(node2) => self.evaluate_node_in_context(node2, ctx),
++                        None => first.clone(),
++                    };
++                    if cell_is(&value, operator, &first, &second) {
++                        self.update_cf_cache(
++                            sheet,
++                            row,
++                            column,
++                            CfCellResult::Dxf(dxf_id),
++                            stop_if_true,
++                        );
+                     }
+                 }
+             }
+@@ -767,45 +814,50 @@ impl<'a> Model<'a> {
+         }
+     }
+ 
+-    /// Evaluates a boolean CF formula rule across the given ranges.
+-    ///
+-    /// The formula is parsed once using the top-left cell of the first range as the parse
+-    /// anchor.
+-    fn apply_cf_formula(
++    /// Parses a formula of a rule for the ranges the rule applies to.
++    fn parse_cf_formula(
+         &mut self,
+         sheet: u32,
+         formula: &str,
+-        dxf_id: u32,
+-        stop_if_true: bool,
+         ranges: &[(i32, i32, i32, i32)],
+-    ) {
++    ) -> Option<Node> {
+         // The parse anchor is the top-left of the bounding box of *all* areas:
+         // the minimum row and minimum column across every range. For a
+         // single-area rule this is just its top-left, but for a multiple-areas
+         // rule like "D4:D8 B10:D10" the anchor is B4 (min row 4, min col 2),
+         // not the first area's top-left (D4).
+-        let Some((anchor_row, anchor_col)) = ranges
++        let (anchor_row, anchor_col) = ranges
+             .iter()
+             .map(|&(r1, c1, _, _)| (r1, c1))
+-            .reduce(|(r, c), (r1, c1)| (r.min(r1), c.min(c1)))
+-        else {
+-            return;
+-        };
++            .reduce(|(r, c), (r1, c1)| (r.min(r1), c.min(c1)))?;
+         let body = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
+         if body.is_empty() {
+-            return;
++            return None;
+         }
+-        let sheet_name = match self.workbook.worksheets.get(sheet as usize) {
+-            Some(ws) => ws.get_name(),
+-            None => return,
+-        };
+         let context_rc = CellReferenceRC {
+-            sheet: sheet_name,
++            sheet: self.workbook.worksheets.get(sheet as usize)?.get_name(),
+             row: anchor_row,
+             column: anchor_col,
+         };
+         // CF formulas are stored internally in English.
+-        let node = self.parse_internal_formula(body, &context_rc);
++        Some(self.parse_internal_formula(body, &context_rc))
++    }
++
++    /// Evaluates a boolean CF formula rule across the given ranges.
++    ///
++    /// The formula is parsed once using the top-left cell of the first range as the parse
++    /// anchor.
++    fn apply_cf_formula(
++        &mut self,
++        sheet: u32,
++        formula: &str,
++        dxf_id: u32,
++        stop_if_true: bool,
++        ranges: &[(i32, i32, i32, i32)],
++    ) {
++        let Some(node) = self.parse_cf_formula(sheet, formula, ranges) else {
++            return;
++        };
+ 
+         for &(r1, c1, r2, c2) in ranges {
+             for row in r1..=r2 {
+@@ -1090,6 +1142,14 @@ impl<'a> Model<'a> {
+         }
+     }
+ 
++    fn is_error_cell(&self, sheet: u32, row: i32, column: i32) -> bool {
++        self.workbook
++            .worksheets
++            .get(sheet as usize)
++            .and_then(|ws| ws.cell(row, column))
++            .is_some_and(|c| c.get_type() == CellType::ErrorValue)
++    }
++
+     fn apply_cf_errors(
+         &mut self,
+         sheet: u32,
+@@ -1098,16 +1158,10 @@ impl<'a> Model<'a> {
+         stop_if_true: bool,
+         ranges: &[(i32, i32, i32, i32)],
+     ) {
+-        use crate::types::CellType;
+         for &(r1, c1, r2, c2) in ranges {
+             for row in r1..=r2 {
+                 for col in c1..=c2 {
+-                    let is_error = self
+-                        .workbook
+-                        .worksheet(sheet)
+-                        .ok()
+-                        .and_then(|ws| ws.cell(row, col))
+-                        .is_some_and(|c| c.get_type() == CellType::ErrorValue);
++                    let is_error = self.is_error_cell(sheet, row, col);
+                     if is_error != invert {
+                         self.update_cf_cache(
+                             sheet,
+@@ -1220,10 +1274,14 @@ impl<'a> Model<'a> {
+     // -----------------------------------------------------------------------
+ 
+     /// Appends `dxf` to the workbook's dxf table and returns its new index.
++    /// Rules that look the same share an entry, so that replacing a rule does not add one.
+     fn create_dxf(&mut self, dxf: Dxf) -> u32 {
+-        let id = self.workbook.styles.dxfs.len() as u32;
+-        self.workbook.styles.dxfs.push(dxf);
+-        id
++        let dxfs = &mut self.workbook.styles.dxfs;
++        let id = dxfs.iter().position(|known| *known == dxf);
++        id.unwrap_or_else(|| {
++            dxfs.push(dxf);
++            dxfs.len() - 1
++        }) as u32
+     }
+ 
+     /// Converts a `CfRuleInput` into a stored `CfRule`, creating a dxf entry when a format is provided.
+diff --git a/base/src/test/conditional_formatting/cell_is.rs b/base/src/test/conditional_formatting/cell_is.rs
+index 5c97b44f4e8db7ec31d03449737d300eaa6771ed..d3b8bc014c6bd5bb9a7adbdc99cfd89539fbcfe4 100644
+--- a/base/src/test/conditional_formatting/cell_is.rs
++++ b/base/src/test/conditional_formatting/cell_is.rs
+@@ -254,3 +254,59 @@ fn inverted_ranges() {
+         "row 4 (8 cores) should not match NotEqual 8"
+     );
+ }
++
++// ---------------------------------------------------------------------------
++// Other values than numbers, and references
++// ---------------------------------------------------------------------------
++
++/// Which rows of column A a rule on A1:A7 makes red.
++fn red_rows(contents: &[(&str, &str)], operator: ValueOperator, formula: &str) -> Vec<i32> {
++    let mut model = new_empty_model();
++    for (cell, value) in contents {
++        model._set(cell, value);
++    }
++    model
++        .add_conditional_formatting(0, "A1:A7", cell_is(operator, formula, None))
++        .unwrap();
++    model.evaluate();
++    (1..=7).filter(|&row| is_red(&model, row)).collect()
++}
++
++const MIXED: [(&str, &str); 6] = [
++    ("A1", "Done"),
++    ("A2", "done"),
++    ("A3", "Open"),
++    ("A4", "7"),
++    ("A5", "TRUE"),
++    ("A6", "=1/0"),
++];
++
++#[test]
++fn texts_and_booleans() {
++    let equal = |formula| red_rows(&MIXED, ValueOperator::Equal, formula);
++    assert_eq!(equal("=\"Done\""), [1, 2]);
++    assert_eq!(equal("=TRUE"), [5]);
++    assert_eq!(equal("=7"), [4]);
++    assert_eq!(red_rows(&MIXED, ValueOperator::GreaterThan, "=\"m\""), [3]);
++    // A text is not more than a number, but it is another value.
++    assert_eq!(red_rows(&MIXED, ValueOperator::GreaterThan, "=5"), [4]);
++    assert_eq!(
++        red_rows(&MIXED, ValueOperator::NotEqual, "=\"Done\""),
++        [3, 4, 5]
++    );
++    assert!(red_rows(&MIXED, ValueOperator::NotEqual, "=1/0").is_empty());
++}
++
++#[test]
++fn references_move_along_with_the_cells() {
++    let cells = [
++        ("A1", "1"),
++        ("B1", "2"),
++        ("A2", "5"),
++        ("B2", "4"),
++        ("A3", "3"),
++        ("B3", "2"),
++    ];
++    assert_eq!(red_rows(&cells, ValueOperator::GreaterThan, "=B1"), [2, 3]);
++    assert_eq!(red_rows(&cells, ValueOperator::GreaterThan, "=$B$2"), [2]);
++}
+diff --git a/base/src/test/conditional_formatting/priority.rs b/base/src/test/conditional_formatting/priority.rs
+index d5a766f743f40383313d16db28ae61a4f7c1e901..83d5d883ad4398a02682b51080149ede6be2ba3d 100644
+--- a/base/src/test/conditional_formatting/priority.rs
++++ b/base/src/test/conditional_formatting/priority.rs
+@@ -443,3 +443,57 @@ fn test_color_scale_vs_dxf_fill_priority() {
+         );
+     }
+ }
++
++#[test]
++fn rules_that_look_the_same_share_a_style() {
++    let mut model = new_empty_model();
++    let rule = |color: &str| CfRuleInput::Blanks {
++        format: Dxf {
++            fill: Some(Fill {
++                color: Color::Rgb(color.to_string()),
++            }),
++            ..Default::default()
++        },
++        stop_if_true: false,
++    };
++    for color in ["#FF0000", "#00FF00", "#FF0000"] {
++        model
++            .add_conditional_formatting(0, "A1:A5", rule(color))
++            .unwrap();
++        model.delete_conditional_formatting(0, 0).unwrap();
++    }
++    assert_eq!(model.workbook.styles.dxfs.len(), 2);
++}
++
++#[test]
++fn whole_columns_apply_some_way_past_the_last_cell() {
++    let mut model = new_empty_model();
++    let format = Dxf {
++        fill: Some(Fill {
++            color: Color::Rgb("#FF0000".to_string()),
++        }),
++        ..Default::default()
++    };
++    model._set("A5000", "1");
++    model
++        .add_conditional_formatting(
++            0,
++            "B7000:B1048576 A1:A1048576",
++            CfRuleInput::Formula {
++                formula: "=$A1=\"\"".to_string(),
++                format,
++                stop_if_true: false,
++            },
++        )
++        .unwrap();
++    model.evaluate();
++    let is_filled = |row: i32, column: i32| {
++        let style = model.get_extended_style_for_cell(0, row, column).unwrap();
++        style.style.fill.color.is_some()
++    };
++    assert!(is_filled(1, 1));
++    assert!(!is_filled(5000, 1));
++    assert!(is_filled(6000, 1));
++    assert!(!is_filled(6001, 1));
++    assert!(is_filled(7000, 2));
++}
+diff --git a/bindings/wasm/src/lib.rs b/bindings/wasm/src/lib.rs
+index a7cbce444c988970b7d2020c3932322f3e3a2dea..f0f1e336eca08579a51a86081d04cabe50f9bfa6 100644
+--- a/bindings/wasm/src/lib.rs
++++ b/bindings/wasm/src/lib.rs
+@@ -683,6 +683,24 @@ impl Model {
+         serde_wasm_bindgen::to_value(&style).map_err(|e| to_js_error(e.to_string()))
+     }
+ 
++    /// The style of a cell itself: without what conditional formatting makes of it, and
++    /// without the borders of the cells around it.
++    #[wasm_bindgen(js_name = "getOwnCellStyle", unchecked_return_type = "CellStyle")]
++    pub fn get_own_cell_style(
++        &self,
++        sheet: u32,
++        row: i32,
++        column: i32,
++    ) -> Result<JsValue, JsError> {
++        let style = self
++            .model
++            .get_model()
++            .get_style_for_cell(sheet, row, column)
++            .map_err(to_js_error)?;
++
++        serde_wasm_bindgen::to_value(&style).map_err(|e| to_js_error(e.to_string()))
++    }
++
+     #[wasm_bindgen(js_name = "onPasteStyles")]
+     pub fn on_paste_styles(
+         &mut self,

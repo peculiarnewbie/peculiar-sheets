@@ -1,0 +1,146 @@
+diff --git a/base/src/formatter/format.rs b/base/src/formatter/format.rs
+index 9da3a79..3524f00 100644
+--- a/base/src/formatter/format.rs
++++ b/base/src/formatter/format.rs
+@@ -59,6 +59,24 @@ fn use_group_separator(use_thousands: bool, digit_index: i32, group_sizes: &str)
+     false
+ }
+ 
++/// Whether this shows a part of the date, as opposed to the time of day
++fn is_date_token(token: &TextToken) -> bool {
++    matches!(
++        token,
++        TextToken::Day
++            | TextToken::DayPadded
++            | TextToken::DayNameShort
++            | TextToken::DayName
++            | TextToken::Month
++            | TextToken::MonthPadded
++            | TextToken::MonthNameShort
++            | TextToken::MonthName
++            | TextToken::MonthLetter
++            | TextToken::YearShort
++            | TextToken::Year
++    )
++}
++
+ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Formatted {
+     let mut parser = Parser::new(format);
+     parser.parse();
+@@ -170,11 +188,19 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
+         ParsePart::Date(p) => {
+             let tokens = &p.tokens;
+             let mut text = "".to_string();
+-            let time_fract = value.fract();
+-            let hours = (time_fract * 24.0).floor();
+-            let minutes = ((time_fract * 24.0 - hours) * 60.0).floor();
+-            let seconds = ((((time_fract * 24.0 - hours) * 60.0) - minutes) * 60.0).round();
+-            let date = from_excel_date(value as i64).ok();
++            // Most times are no exact fraction of a day: 13:00 - 6:00 is a tiny bit
++            // less than 7:00. So everything goes by the nearest second.
++            let mut total_seconds = (value * 86_400.0).round();
++            if total_seconds < 0.0 && !tokens.iter().any(is_date_token) {
++                text.push('-');
++                total_seconds = -total_seconds;
++            }
++            let days = (total_seconds / 86_400.0).floor();
++            let second_of_day = total_seconds - days * 86_400.0;
++            let hours = (second_of_day / 3600.0).floor();
++            let minutes = ((second_of_day - hours * 3600.0) / 60.0).floor();
++            let seconds = second_of_day - hours * 3600.0 - minutes * 60.0;
++            let date = from_excel_date(days as i64).ok();
+             for token in tokens {
+                 match token {
+                     TextToken::Literal(c) => {
+@@ -399,27 +425,27 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
+                         text = format!("{text}{minute:02}");
+                     }
+                     TextToken::ElapsedHour => {
+-                        let hour = (value * 24.0).floor() as i32;
++                        let hour = (total_seconds / 3600.0).floor() as i32;
+                         text = format!("{text}{hour}");
+                     }
+                     TextToken::ElapsedHourPadded => {
+-                        let hour = (value * 24.0).floor() as i32;
++                        let hour = (total_seconds / 3600.0).floor() as i32;
+                         text = format!("{text}{hour:02}");
+                     }
+                     TextToken::ElapsedMinute => {
+-                        let minute = (value * 24.0 * 60.0).floor() as i32;
++                        let minute = (total_seconds / 60.0).floor() as i32;
+                         text = format!("{text}{minute}");
+                     }
+                     TextToken::ElapsedMinutePadded => {
+-                        let minute = (value * 24.0 * 60.0).floor() as i32;
++                        let minute = (total_seconds / 60.0).floor() as i32;
+                         text = format!("{text}{minute:02}");
+                     }
+                     TextToken::ElapsedSecond => {
+-                        let second = (value * 24.0 * 60.0 * 60.0).floor() as i32;
++                        let second = total_seconds as i32;
+                         text = format!("{text}{second}");
+                     }
+                     TextToken::ElapsedSecondPadded => {
+-                        let second = (value * 24.0 * 60.0 * 60.0).floor() as i32;
++                        let second = total_seconds as i32;
+                         text = format!("{text}{second:02}");
+                     }
+                 }
+diff --git a/base/src/formatter/test/test_time.rs b/base/src/formatter/test/test_time.rs
+index 0f8578b..00b28a8 100644
+--- a/base/src/formatter/test/test_time.rs
++++ b/base/src/formatter/test/test_time.rs
+@@ -70,3 +70,53 @@ fn elapsed_hour_padded() {
+     let formatted = format_number(value, format, locale);
+     assert_eq!(formatted.text, "02:24:00");
+ }
++
++#[test]
++fn every_minute_of_the_day() {
++    // Most minutes are no exact fraction of a day, so they can be a tiny bit short
++    let locale = get_default_locale();
++    for minute in 0..1440 {
++        let (h, m) = (minute / 60, minute % 60);
++        for day in [0.0, 46053.0] {
++            let value = day + minute as f64 / 1440.0;
++            let text = format_number(value, "h:mm", locale).text;
++            assert_eq!(text, format!("{h}:{m:02}"));
++            let text = format_number(value, "hh:mm:ss", locale).text;
++            assert_eq!(text, format!("{h:02}:{m:02}:00"));
++        }
++        let value = minute as f64 / 1440.0;
++        let text = format_number(value, "[h]:mm", locale).text;
++        assert_eq!(text, format!("{h}:{m:02}"));
++        assert_eq!(format_number(value, "[m]", locale).text, minute.to_string());
++    }
++}
++
++#[test]
++fn difference_of_times() {
++    let locale = get_default_locale();
++    let value = 13.0 / 24.0 - 6.0 / 24.0;
++    assert_eq!(format_number(value, "h:mm", locale).text, "7:00");
++}
++
++#[test]
++fn rounds_up_to_the_next_day() {
++    let locale = get_default_locale();
++    let value = 46053.0 + 86_399.7 / 86_400.0;
++    let text = format_number(value, "yyyy-mm-dd hh:mm:ss", locale).text;
++    assert_eq!(text, "2026-02-01 00:00:00");
++}
++
++#[test]
++fn negative_times() {
++    let locale = get_default_locale();
++    let value = 9.0 / 24.0 - (17.0 * 60.0 + 31.0) / 1440.0;
++    assert_eq!(format_number(value, "h:mm", locale).text, "-8:31");
++    assert_eq!(format_number(value, "[h]:mm:ss", locale).text, "-8:31:00");
++    assert_eq!(format_number(-1.5, "[h]:mm", locale).text, "-36:00");
++    assert_eq!(format_number(-0.1 / 86_400.0, "h:mm", locale).text, "0:00");
++    // There are no dates before the first one
++    assert_eq!(
++        format_number(value, "yyyy-mm-dd h:mm", locale).text,
++        "#VALUE!"
++    );
++}
