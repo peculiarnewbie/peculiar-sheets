@@ -4,6 +4,7 @@ import { Result } from "better-result";
 import { ApiError, badRequest, notFound, unauthorized } from "./errors";
 import { listVersions, readVersion, restoreVersion } from "./history";
 import { binary, isSameOrigin, json, type Reply, respond, titleFrom } from "./http";
+import { runScript } from "./scripts";
 
 export { Directory } from "./directory";
 export { Room } from "./room";
@@ -34,6 +35,9 @@ export default {
 		}
 		if (resource === "documents" && id && action === "live" && method === "GET") {
 			return respond(() => connect(request, id));
+		}
+		if (resource === "documents" && id && action === "scripts" && method === "POST") {
+			return respond(() => runScript(request, env, id));
 		}
 		if (resource === "documents" && id && action === "versions") {
 			if (!item && method === "GET") return respond(() => listVersions(request, id));

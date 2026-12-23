@@ -15,6 +15,7 @@ import { HistoryView } from "./HistoryView";
 import { Icon } from "./Icon";
 import { NameBox, NamesPanel } from "./NamesPanel";
 import { RulesPanel } from "./RulesPanel";
+import { ScriptPanel } from "./ScriptPanel";
 import { SettingsDialog } from "./SettingsDialog";
 import { ShareDialog } from "./ShareDialog";
 import { SortDialog } from "./SortDialog";
@@ -83,6 +84,7 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 	const [setting, setSetting] = createSignal(false);
 	const [finding, setFinding] = createSignal<{ replace: boolean } | undefined>(undefined);
 	const showsComments = () => c.panel()?.kind === "comments";
+	const showsScript = () => c.panel()?.kind === "script";
 	/**
 	 * The chart being edited, unless somebody deleted it. The same until the chart changes, so
 	 * that other edits don't undo what is being typed about it.
@@ -211,6 +213,19 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 				</button>
 				<Show when={session.role() !== "viewer"}>
 					<button
+						class={{ tool: true, pressed: showsScript() }}
+						type="button"
+						title="Script"
+						aria-label="Script"
+						aria-pressed={showsScript() ? "true" : "false"}
+						onClick={() => {
+							c.commit();
+							c.setPanel(showsScript() ? undefined : { kind: "script" });
+						}}
+					>
+						<Icon name="script" />
+					</button>
+					<button
 						class="tool"
 						type="button"
 						title="Version history"
@@ -280,6 +295,9 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 				</Show>
 				<Show when={c.panel()?.kind === "rules"}>
 					<RulesPanel controller={c} close={closePanel} />
+				</Show>
+				<Show when={showsScript()}>
+					<ScriptPanel controller={c} id={props.id} close={closePanel} />
 				</Show>
 				<Show when={edited()}>
 					{(open) => (

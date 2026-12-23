@@ -10,6 +10,7 @@ import {
 	errorMessage,
 	HEARTBEAT,
 	keepThreads,
+	type Message,
 	type Op,
 	type Peer,
 	parseOps,
@@ -377,6 +378,22 @@ export class Room extends DurableObject<Env> {
 		return { key: snapshotKey(id, start), commits: this.#commits(start, revision) };
 	}
 
+	/** The newest version, for a copy to be made somewhere else. */
+	latest(): { key: string; commits: Commit[] } {
+		const { id, snapshotRevision } = this.#requireDocument();
+		return { key: snapshotKey(id, snapshotRevision), commits: this.#commits(snapshotRevision) };
+	}
+
+	/** An edit that somebody's script made of a copy. The Worker has checked that they may edit. */
+	async edit(
+		submission: Submission,
+		user: User | undefined,
+	): Promise<{ revision: number } | { error: string }> {
+		const author = { ...(user ? { id: user.id } : {}), name: user?.name ?? "Guest" };
+		const result = await this.#commit(submission, author, false);
+		return result.isOk() ? { revision: result.value.revision } : { error: result.error.message };
+	}
+
 	/**
 	 * Continue from an earlier version, which has these sheets. What came after it
 	 * stays in the history.
@@ -569,24 +586,35 @@ export class Room extends DurableObject<Env> {
 			send(socket, { t: "rejected", id, message: "You can view this document but not edit it." });
 			return;
 		}
-		const authority = await this.#open();
+		await this.#open();
 		// A resend after a dropped connection; the sender already caught up on it.
 		if (this.#hasCommit(id)) return;
 		const author = { ...(userId ? { id: userId } : {}), name: peer.name };
-		const result = parseOps(message.ops)
-			.andThen((ops) => signComments(ops, author, role === "owner", authority.workbook))
+		const result = await this.#commit({ id, base, ops: message.ops }, author, role === "owner");
+		if (result.isErr()) send(socket, { t: "rejected", id, message: result.error.message });
+	}
+
+	/** Puts an edit in order with the others, stores it and tells everyone. */
+	async #commit(
+		{ id, base, ops: sent }: { id: string; base: number; ops: unknown },
+		author: Message["author"],
+		isOwner: boolean,
+	) {
+		const authority = await this.#open();
+		const result = parseOps(sent)
+			.andThen((ops) => signComments(ops, author, isOwner, authority.workbook))
 			.andThen((ops) =>
-				authority.submit({ id, base, ops }, (commit) => this.#append(commit, userId)),
+				authority.submit({ id, base, ops }, (commit) => this.#append(commit, author.id)),
 			);
 		if (result.isErr()) {
 			console.warn(`Refused an edit: ${result.error.message}`);
-			send(socket, { t: "rejected", id, message: result.error.message });
-			return;
+			return result;
 		}
 		// The runtime holds this message back until the commit is on disk.
 		this.#broadcast({ t: "commit", commit: result.value });
 		this.#lastCommitAt = Date.now();
 		await this.#scheduleAlarm();
+		return result;
 	}
 
 	#cursor(
