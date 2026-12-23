@@ -83,15 +83,21 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 	const [setting, setSetting] = createSignal(false);
 	const [finding, setFinding] = createSignal<{ replace: boolean } | undefined>(undefined);
 	const showsComments = () => c.panel()?.kind === "comments";
-	/** The chart being edited, unless somebody deleted it. */
-	const edited = createMemo(() => {
-		session.version();
-		const panel = c.panel();
-		if (panel?.kind !== "chart" || !session.book().sheetName(panel.sheet)) return undefined;
-		const { charts } = session.book().extras(panel.sheet);
-		const chart = charts.find(({ id }) => id === panel.chart);
-		return chart && { sheet: panel.sheet, chart };
-	});
+	/**
+	 * The chart being edited, unless somebody deleted it. The same until the chart changes, so
+	 * that other edits don't undo what is being typed about it.
+	 */
+	const edited = createMemo(
+		() => {
+			session.version();
+			const panel = c.panel();
+			if (panel?.kind !== "chart" || !session.book().sheetName(panel.sheet)) return undefined;
+			const { charts } = session.book().extras(panel.sheet);
+			const chart = charts.find(({ id }) => id === panel.chart);
+			return chart && { sheet: panel.sheet, chart };
+		},
+		{ equals: (before, now) => before?.chart === now?.chart && before?.sheet === now?.sheet },
+	);
 	const closePanel = () => {
 		c.setPanel(undefined);
 		c.focusGrid();

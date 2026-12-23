@@ -5,6 +5,7 @@ import {
 	goTo,
 	newPerson,
 	newSheet,
+	owner,
 	page,
 	point,
 	press,
@@ -71,6 +72,26 @@ it("draws a table, follows its cells and changes kind", async () => {
 	await expectCell("B2", "5000");
 	await Bun.sleep(300);
 	expect(await chart().locator(".chart-plot svg").innerHTML()).not.toBe(before);
+}, 60_000);
+
+it("keeps what is being typed about a chart when somebody edits a cell", async () => {
+	await newSheet();
+	await type("Fruit\tKg\nPlum\t3\nFig\t10\n");
+	await goTo("A1");
+	await page.getByRole("button", { name: "Insert chart" }).click();
+	await chart("Column chart, of A1:B3").waitFor();
+	const colleague = await owner.newPage();
+	await colleague.goto(page.url());
+	await expectCell("B2", "3", colleague);
+	await panel().getByLabel("Title").fill("Half a ti");
+	await goTo("B2", colleague);
+	await colleague.keyboard.type("4");
+	await colleague.keyboard.press("Enter");
+	await expectCell("B2", "4");
+	expect(await panel().getByLabel("Title").inputValue()).toBe("Half a ti");
+	await press("t", "l", "e", "Enter");
+	await chart("Half a title, Column chart, of A1:B3").waitFor();
+	await colleague.close();
 }, 60_000);
 
 it("moves, resizes and deletes charts, for everyone", async () => {
