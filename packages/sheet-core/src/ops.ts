@@ -304,6 +304,21 @@ export function isExtraOp(op: Op): op is ExtraOp {
 	}
 }
 
+/** Whether an operation only changes how things look. Formulas give the same results after it. */
+export function isLookOp(op: Op): op is StyleOp | PaintOp | BorderOp | SizeOp | LinkOp | FreezeOp {
+	switch (op.t) {
+		case "style":
+		case "paint":
+		case "border":
+		case "size":
+		case "link":
+		case "freeze":
+			return true;
+		default:
+			return false;
+	}
+}
+
 export function axisLimit(axis: Axis): number {
 	return axis === "row" ? MAX_ROWS : MAX_COLS;
 }

@@ -639,6 +639,14 @@ export class Model {
     deleteRows(sheet: number, row: number, row_count: number): void;
     deleteSheet(sheet: number): void;
     duplicateSheet(sheet: number): void;
+    /**
+     * Evaluates only what depends on cells that got other contents. `cells` has
+     * the sheet, row and column of each, one after the other. Leave out none that
+     * changed since the last evaluation, and use `evaluate` after other changes:
+     * moved, inserted or hidden rows, sheets, names or the locale. Returns the
+     * number of formulas evaluated, or nothing if it came down to all of them.
+     */
+    evaluateCells(cells: Int32Array): number | undefined;
     evaluate(): void;
     flushSendQueue(): Uint8Array;
     static fromBytes(bytes: Uint8Array, language_id: string): Model;
@@ -887,6 +895,7 @@ export interface InitOutput {
     readonly model_deleteSheet: (a: number, b: number) => [number, number];
     readonly model_duplicateSheet: (a: number, b: number) => [number, number];
     readonly model_evaluate: (a: number) => void;
+    readonly model_evaluateCells: (a: number, b: number, c: number) => [number, number, number];
     readonly model_flushSendQueue: (a: number) => [number, number];
     readonly model_fromBytes: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly model_getBuiltinNamedStyles: (a: number) => [number, number, number];

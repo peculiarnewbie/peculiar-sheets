@@ -28,6 +28,7 @@ import {
 	type ExtraOp,
 	type InputOp,
 	isExtraOp,
+	isLookOp,
 	type LinkInput,
 	type LinkOp,
 	MAX_COLS,
@@ -649,18 +650,38 @@ export class Workbook {
 	/** Recalculate as far as these operations call for it. */
 	#update(ops: readonly Op[]): void {
 		const isRule = (op: Op) => op.t === "rule" || op.t === "removeRule";
-		if (!ops.every(isExtraOp) || ops.some(isRule)) this.#evaluate();
+		if (!ops.every(isExtraOp) || ops.some(isRule)) this.#evaluate(this.#typedCells(ops));
 		else if (ops.some((op) => op.t === "filter")) {
 			this.#hidden.clear();
 			this.#evaluateFilters();
 		}
 	}
 
-	#evaluate(): void {
+	/**
+	 * The cells that these operations typed in, as the engine takes them, if that is all that
+	 * matters to formulas.
+	 */
+	#typedCells(ops: readonly Op[]): Int32Array | undefined {
+		const cells: number[] = [];
+		for (const op of ops) {
+			if (op.t === "input") {
+				const index = this.#sheetList().findIndex(({ sheet_id }) => sheet_id === op.sheet);
+				if (index < 0) return undefined;
+				for (const [row, col] of op.cells) cells.push(index, row, col);
+			} else if (!isExtraOp(op) && !isLookOp(op)) return undefined;
+		}
+		return Int32Array.from(cells);
+	}
+
+	/** Calculates every formula, or those that depend on cells with other contents. */
+	#evaluate(changed?: Int32Array): void {
 		this.#used.clear();
 		this.#hidden.clear();
 		this.#links.clear();
-		if (this.#evaluates) this.#model.evaluate();
+		if (this.#evaluates) {
+			if (changed) this.#model.evaluateCells(changed);
+			else this.#model.evaluate();
+		}
 		this.#evaluateFilters();
 		// The engine queues diffs for its own sync protocol, which is not used here.
 		this.#model.flushSendQueue();

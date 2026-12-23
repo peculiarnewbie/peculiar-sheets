@@ -8,6 +8,20 @@ export function initTestEngine(): Promise<void> {
 	return initEngine(readFileSync(fileURLToPath(wasm)));
 }
 
+/** What the cells in the top-left corner of each sheet show, results of formulas included. */
+export function shownIn(book: Workbook): string[] {
+	const shown: string[] = [];
+	for (const { id, name } of book.sheets()) {
+		for (let row = 1; row <= 30; row++) {
+			for (let col = 1; col <= 14; col++) {
+				const text = book.displayText(id, row, col);
+				if (text !== "") shown.push(`${name}!${row},${col}: ${text}`);
+			}
+		}
+	}
+	return shown;
+}
+
 /** Everything a person could see in the top-left corner of each sheet, one line per fact. */
 export function describeWorkbook(book: Workbook): string[] {
 	const facts: string[] = [describe(book.settings)];

@@ -233,6 +233,24 @@ export class Model {
             throw takeFromExternrefTable0(ret[0]);
         }
     }
+    /**
+     * Evaluates only what depends on cells that got other contents. `cells` has
+     * the sheet, row and column of each, one after the other. Leave out none that
+     * changed since the last evaluation, and use `evaluate` after other changes:
+     * moved, inserted or hidden rows, sheets, names or the locale. Returns the
+     * number of formulas evaluated, or nothing if it came down to all of them.
+     * @param {Int32Array} cells
+     * @returns {number | undefined}
+     */
+    evaluateCells(cells) {
+        const ptr0 = passArray32ToWasm0(cells, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.model_evaluateCells(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] === Number.MAX_SAFE_INTEGER ? undefined : ret[0];
+    }
     evaluate() {
         wasm.model_evaluate(this.__wbg_ptr);
     }

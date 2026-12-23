@@ -2,7 +2,7 @@ import { beforeAll, describe, expect, it } from "bun:test";
 import { Authority, type Commit, type Submission } from "./authority";
 import { Replica } from "./client";
 import { type Link, type Op, parseOps } from "./ops";
-import { describeWorkbook, initTestEngine } from "./testing";
+import { describeWorkbook, initTestEngine, shownIn } from "./testing";
 import { Workbook } from "./workbook";
 
 beforeAll(initTestEngine);
@@ -441,6 +441,10 @@ describe("convergence under random interleaving", () => {
 		net.settle();
 		net.expectConverged();
 		let book = Workbook.load(net.authority.workbook.snapshot());
+		// However little was calculated after each change, nothing is out of date.
+		for (const index of [0, 1, 2]) {
+			expect(shownIn(net.replica(index).view)).toEqual(shownIn(book));
+		}
 		for (let step = 0; step < 10; step++) {
 			const op = randomOp();
 			// Comments are not for undoing.

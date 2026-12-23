@@ -1,0 +1,1537 @@
+diff --git a/base/src/dependencies.rs b/base/src/dependencies.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b05246c5a26c242e68eae77551cf69462b46bfd3
+--- /dev/null
++++ b/base/src/dependencies.rs
+@@ -0,0 +1,772 @@
++//! Evaluation of only the formulas that a change of cell contents can affect.
++//!
++//! A formula cell keeps the value of its last evaluation, and the state of
++//! that evaluation knows which cells were evaluated (`Evaluation::cells`). A
++//! read of one of them returns the stored value. So it is enough to take the
++//! affected formulas off that list and to run those.
++//!
++//! * Which formulas are affected follows from what every formula reads, as
++//!   far as its text says: the `DependencyIndex`. A formula that can read
++//!   other cells, or that changes by itself, counts as affected every time.
++//!   The index is built when it is first needed.
++//! * An affected dynamic array may come to fill more cells than before. What
++//!   reads those is evaluated in another round. Within a round the records of
++//!   what was seen (see `evaluation.rs`) guard the order, as they always do.
++//! * Whatever this cannot settle in one go is left to a full evaluation,
++//!   starting from the same sheet: loops, whose verdict depends on where they
++//!   are entered, arrays that find their way blocked, changes to an array
++//!   formula or its area, and orders that need a restart.
++
++use std::collections::{HashMap, HashSet};
++
++use crate::evaluation::{CellKey, FormulaCell, KeyBuild};
++use crate::expressions::parser::Node;
++use crate::expressions::token::Error;
++use crate::expressions::types::CellReferenceIndex;
++use crate::functions::Function;
++use crate::model::{Model, ParsedDefinedName};
++use crate::types::{Cell, FormulaValue};
++
++/// A block of cells: sheet, first row, first column, last row, last column.
++type Block = (u32, i32, i32, i32, i32);
++
++/// Blocks with more columns than this are kept in a plain list.
++const WIDE: i32 = 64;
++/// Formulas that may be added to an index before it is built again.
++const MAX_ADDED: usize = 512;
++/// How many comparisons of changed cells with arrays are worth making.
++const MAX_ARRAY_CHECKS: usize = 1_000_000;
++
++fn cell_of(at: CellReferenceIndex) -> Block {
++    (at.sheet, at.row, at.column, at.row, at.column)
++}
++
++fn key(at: CellReferenceIndex) -> CellKey {
++    (at.sheet, at.row, at.column)
++}
++
++fn place((sheet, row, column): CellKey) -> CellReferenceIndex {
++    CellReferenceIndex { sheet, row, column }
++}
++
++fn overlap(a: Block, b: Block) -> bool {
++    a.0 == b.0 && a.1 <= b.3 && b.1 <= a.3 && a.2 <= b.4 && b.2 <= a.4
++}
++
++/// The block an array of `(width, height)` fills.
++fn area_of((sheet, row, column): CellKey, (width, height): (i32, i32)) -> Block {
++    (sheet, row, column, row + height - 1, column + width - 1)
++}
++
++/// What a formula reads.
++#[derive(Default)]
++struct Reads {
++    blocks: Vec<Block>,
++    /// It can read cells its text does not name, or it changes by itself.
++    anything: bool,
++}
++
++impl Reads {
++    /// The functions with criteria go through all their ranges in the shape of
++    /// the first, whatever size the others are written in.
++    fn in_the_shape_of(&mut self, first: Option<Block>, others: &[Option<Block>]) {
++        for other in others {
++            match (first, *other) {
++                (Some((_, r1, c1, r2, c2)), Some((sheet, row, column, _, _))) => self
++                    .blocks
++                    .push((sheet, row, column, row + r2 - r1, column + c2 - c1)),
++                _ => self.anything = true,
++            }
++        }
++    }
++}
++
++/// Row intervals of one column by their first row, with the greatest last row
++/// of every subtree of the balanced tree they form.
++#[derive(Default)]
++struct Intervals {
++    items: Vec<(i32, i32, u32)>,
++    greatest: Vec<i32>,
++}
++
++impl Intervals {
++    fn build(&mut self) {
++        fn fill(items: &[(i32, i32, u32)], greatest: &mut [i32]) -> i32 {
++            if items.is_empty() {
++                return i32::MIN;
++            }
++            let middle = items.len() / 2;
++            let (before, rest) = greatest.split_at_mut(middle);
++            let left = fill(&items[..middle], before);
++            let right = fill(&items[middle + 1..], &mut rest[1..]);
++            rest[0] = left.max(right).max(items[middle].1);
++            rest[0]
++        }
++        self.items.sort_unstable();
++        self.greatest = vec![i32::MIN; self.items.len()];
++        fill(&self.items, &mut self.greatest);
++    }
++
++    fn overlapping(&self, first: i32, last: i32, found: &mut Vec<u32>) {
++        fn walk(
++            items: &[(i32, i32, u32)],
++            greatest: &[i32],
++            first: i32,
++            last: i32,
++            found: &mut Vec<u32>,
++        ) {
++            if items.is_empty() {
++                return;
++            }
++            let middle = items.len() / 2;
++            if greatest[middle] < first {
++                return;
++            }
++            walk(&items[..middle], &greatest[..middle], first, last, found);
++            let (from, to, id) = items[middle];
++            if from <= last {
++                if to >= first {
++                    found.push(id);
++                }
++                let (items, greatest) = (&items[middle + 1..], &greatest[middle + 1..]);
++                walk(items, greatest, first, last, found);
++            }
++        }
++        walk(&self.items, &self.greatest, first, last, found);
++    }
++}
++
++/// Which formulas read a cell.
++#[derive(Default)]
++struct DependencyIndex {
++    /// Every formula it was told of; `None` once it is gone from its cell.
++    formulas: Vec<Option<CellKey>>,
++    /// The number of a formula in `formulas`, and its index in the sheet.
++    by_cell: HashMap<CellKey, (u32, i32), KeyBuild>,
++    /// Single cells that are read.
++    points: HashMap<CellKey, Vec<u32>, KeyBuild>,
++    /// Blocks that are read, by sheet and column.
++    columns: HashMap<(u32, i32), Intervals>,
++    /// Wide blocks, and those of formulas added later.
++    others: Vec<(Block, u32)>,
++    /// Formulas that count as affected by anything.
++    always: Vec<u32>,
++    added: usize,
++}
++
++impl DependencyIndex {
++    fn insert(&mut self, at: CellKey, f: i32, reads: Reads, is_late: bool) {
++        let id = self.formulas.len() as u32;
++        self.formulas.push(Some(at));
++        self.by_cell.insert(at, (id, f));
++        if reads.anything {
++            // It runs every time, so what it reads does not matter.
++            self.always.push(id);
++            return;
++        }
++        for block in reads.blocks {
++            let (sheet, r1, c1, r2, c2) = block;
++            if r1 == r2 && c1 == c2 {
++                self.points.entry((sheet, r1, c1)).or_default().push(id);
++            } else if is_late || c2 - c1 >= WIDE {
++                self.others.push((block, id));
++            } else {
++                for column in c1..=c2 {
++                    let intervals = self.columns.entry((sheet, column)).or_default();
++                    intervals.items.push((r1, r2, id));
++                }
++            }
++        }
++    }
++
++    fn remove(&mut self, at: &CellKey) {
++        if let Some((id, _)) = self.by_cell.remove(at) {
++            self.formulas[id as usize] = None;
++        }
++    }
++
++    /// Adds the formulas that read any cell of a block. Can repeat some.
++    fn readers(&self, block: Block, found: &mut Vec<u32>) {
++        let (sheet, r1, c1, r2, c2) = block;
++        let size = (r2 - r1 + 1) as usize * (c2 - c1 + 1) as usize;
++        if size <= self.points.len() {
++            for row in r1..=r2 {
++                for column in c1..=c2 {
++                    if let Some(ids) = self.points.get(&(sheet, row, column)) {
++                        found.extend_from_slice(ids);
++                    }
++                }
++            }
++        } else {
++            for (&at, ids) in &self.points {
++                if overlap(cell_of(place(at)), block) {
++                    found.extend_from_slice(ids);
++                }
++            }
++        }
++        for column in c1..=c2 {
++            if let Some(intervals) = self.columns.get(&(sheet, column)) {
++                intervals.overlapping(r1, r2, found);
++            }
++        }
++        for (other, id) in &self.others {
++            if overlap(*other, block) {
++                found.push(*id);
++            }
++        }
++    }
++
++    /// Adds the formulas `found` to `affected`, and all that depends on them
++    /// and on `blocks`.
++    fn follow(
++        &self,
++        mut blocks: Vec<Block>,
++        mut found: Vec<u32>,
++        areas: &HashMap<CellKey, (i32, i32), KeyBuild>,
++        affected: &mut HashSet<CellKey, KeyBuild>,
++    ) {
++        loop {
++            for id in found.drain(..) {
++                if let Some(at) = self.formulas[id as usize] {
++                    if affected.insert(at) {
++                        // An array hands on every cell it fills.
++                        blocks.push(match areas.get(&at) {
++                            Some(area) => area_of(at, *area),
++                            None => cell_of(place(at)),
++                        });
++                    }
++                }
++            }
++            let Some(block) = blocks.pop() else { return };
++            self.readers(block, &mut found);
++        }
++    }
++}
++
++/// The array formulas as the last evaluation left them.
++#[derive(Default)]
++struct Arrays {
++    /// What each of them fills, `(width, height)`.
++    areas: HashMap<CellKey, (i32, i32), KeyBuild>,
++    /// One of them found its way blocked: any change could free it.
++    is_blocked: bool,
++}
++
++/// What `evaluate_cells` knows about the workbook.
++#[derive(Default)]
++pub(crate) struct Dependencies {
++    index: Option<DependencyIndex>,
++    /// `None` until everything was evaluated once.
++    arrays: Option<Arrays>,
++}
++
++/// Dynamic arrays as they were before they ran: the anchor, the area and
++/// the cells.
++type ArraysBefore = Vec<(CellKey, Vec<(CellReferenceIndex, Cell)>)>;
++
++/// The changes call for a full evaluation.
++struct NeedsAll;
++
++impl Model<'_> {
++    /// Evaluates what depends on the contents of `changed`, and nothing else.
++    /// Every cell that got other contents since the last evaluation has to be
++    /// among them. Anything but contents (rows that moved or were hidden,
++    /// sheets, names, the locale) calls for `evaluate`.
++    ///
++    /// Returns how many formulas ran, or `None` if it was all of them.
++    pub fn evaluate_cells(&mut self, changed: &[CellReferenceIndex]) -> Option<usize> {
++        match self.evaluate_dependents(changed) {
++            Ok(count) => {
++                self.evaluate_conditional_formatting();
++                Some(count)
++            }
++            Err(NeedsAll) => {
++                self.evaluate();
++                None
++            }
++        }
++    }
++
++    /// Remembers the arrays after a full evaluation. The index is out of date
++    /// then, as nobody said what has changed.
++    pub(crate) fn note_evaluation(&mut self) {
++        let mut arrays = Arrays::default();
++        for (sheet, worksheet) in self.sheets_with_formulas() {
++            for (row, column, cell) in worksheet.sheet_data.cells() {
++                if let Cell::ArrayFormula { r, v, .. } = &*cell {
++                    arrays.areas.insert((sheet, row, column), *r);
++                    arrays.is_blocked |= is_blocked(v);
++                }
++            }
++        }
++        self.dependencies = Dependencies {
++            index: None,
++            arrays: Some(arrays),
++        };
++    }
++
++    fn evaluate_dependents(&mut self, changed: &[CellReferenceIndex]) -> Result<usize, NeedsAll> {
++        let Dependencies { index, arrays } = std::mem::take(&mut self.dependencies);
++        let Some(mut arrays) = arrays else {
++            return Err(NeedsAll);
++        };
++        if arrays.is_blocked || changed.len() * arrays.areas.len() > MAX_ARRAY_CHECKS {
++            return Err(NeedsAll);
++        }
++        let mut formulas: Vec<(CellKey, Option<i32>)> = Vec::with_capacity(changed.len());
++        for &at in changed {
++            let formula = self.fetch_cell(at).as_deref().and_then(FormulaCell::of);
++            let is_in_array = arrays
++                .areas
++                .iter()
++                .any(|(&anchor, &area)| overlap(area_of(anchor, area), cell_of(at)));
++            if is_in_array || formula.is_some_and(|formula| formula.array.is_some()) {
++                return Err(NeedsAll);
++            }
++            formulas.push((key(at), formula.map(|formula| formula.f)));
++        }
++
++        let added = formulas.iter().filter(|(_, f)| f.is_some()).count();
++        let index = match index {
++            Some(index) if index.added + added <= MAX_ADDED => self.update_index(index, &formulas),
++            _ => self.build_index(),
++        };
++
++        let mut affected: HashSet<CellKey, KeyBuild> = HashSet::default();
++        for &(at, formula) in &formulas {
++            // It goes with its formula, which attaches it again.
++            self.links.remove(&at);
++            if formula.is_some() {
++                affected.insert(at);
++            }
++        }
++        let blocks = changed.iter().map(|&at| cell_of(at)).collect();
++        index.follow(blocks, index.always.clone(), &arrays.areas, &mut affected);
++
++        let mut before: ArraysBefore = Vec::new();
++        let result = self.run_affected(&index, &mut arrays, affected, &mut before);
++        if result.is_err() {
++            self.restore_arrays(before);
++        }
++        self.dependencies = Dependencies {
++            index: Some(index),
++            arrays: Some(arrays),
++        };
++        result
++    }
++
++    /// Runs the affected formulas, and those that turn out to be affected as
++    /// arrays grow.
++    fn run_affected(
++        &mut self,
++        index: &DependencyIndex,
++        arrays: &mut Arrays,
++        mut affected: HashSet<CellKey, KeyBuild>,
++        before: &mut ArraysBefore,
++    ) -> Result<usize, NeedsAll> {
++        let mut done: HashSet<CellKey, KeyBuild> = HashSet::default();
++        while !affected.is_empty() {
++            if affected.iter().any(|at| self.is_circular(*at)) {
++                return Err(NeedsAll);
++            }
++            let anchors: Vec<CellReferenceIndex> = self
++                .evaluation
++                .anchor_order
++                .iter()
++                .copied()
++                .filter(|anchor| affected.contains(&key(*anchor)))
++                .collect();
++            for &anchor in &anchors {
++                let area = arrays.areas.get(&key(anchor)).copied().unwrap_or((1, 1));
++                before.push((key(anchor), self.cells_of_array(key(anchor), area)));
++            }
++            let mut formulas: Vec<CellReferenceIndex> =
++                affected.iter().map(|at| place(*at)).collect();
++            formulas.sort_unstable_by_key(|at| key(*at));
++            if !self.run_formulas(anchors.iter().copied().chain(formulas)) {
++                return Err(NeedsAll);
++            }
++
++            // Who reads a cell that an array came to fill? If it ran in this
++            // round it has seen that. If it did not it has to run now. And if it
++            // ran before, or something that did depends on it, that was too early.
++            let mut readers = Vec::new();
++            for anchor in anchors {
++                let (r, blocked) = match self.fetch_cell(anchor).as_deref() {
++                    Some(Cell::ArrayFormula { r, v, .. }) => (*r, is_blocked(v)),
++                    _ => return Err(NeedsAll),
++                };
++                arrays.is_blocked |= blocked;
++                let old = arrays.areas.insert(key(anchor), r).unwrap_or((1, 1));
++                let (sheet, row, column, last_row, last_column) = area_of(key(anchor), r);
++                if r.0 > old.0 {
++                    let right = (sheet, row, column + old.0, last_row, last_column);
++                    index.readers(right, &mut readers);
++                }
++                if r.1 > old.1 {
++                    let below = (sheet, row + old.1, column, last_row, last_column);
++                    index.readers(below, &mut readers);
++                }
++            }
++            readers.retain(
++                |id| matches!(index.formulas[*id as usize], Some(at) if !affected.contains(&at)),
++            );
++            done.extend(affected.drain());
++            index.follow(Vec::new(), readers, &arrays.areas, &mut affected);
++            if !affected.is_disjoint(&done) {
++                return Err(NeedsAll);
++            }
++        }
++        Ok(done.len())
++    }
++
++    fn is_circular(&self, at: CellKey) -> bool {
++        matches!(
++            self.fetch_cell(place(at)).as_deref(),
++            Some(
++                Cell::CellFormula {
++                    v: FormulaValue::Error {
++                        ei: Error::CIRC,
++                        ..
++                    },
++                    ..
++                } | Cell::ArrayFormula {
++                    v: FormulaValue::Error {
++                        ei: Error::CIRC,
++                        ..
++                    },
++                    ..
++                }
++            )
++        )
++    }
++
++    /// The anchor of an array and the cells it fills.
++    fn cells_of_array(&self, anchor: CellKey, area: (i32, i32)) -> Vec<(CellReferenceIndex, Cell)> {
++        let (sheet, r1, c1, r2, c2) = area_of(anchor, area);
++        let mut cells = Vec::new();
++        for row in r1..=r2 {
++            for column in c1..=c2 {
++                let at = CellReferenceIndex { sheet, row, column };
++                match self.fetch_cell(at).as_deref() {
++                    Some(cell @ Cell::ArrayFormula { .. }) if (row, column) == (r1, c1) => {
++                        cells.push((at, cell.clone()));
++                    }
++                    Some(cell @ Cell::SpillCell { a, .. }) if *a == (r1, c1) => {
++                        cells.push((at, cell.clone()));
++                    }
++                    _ => {}
++                }
++            }
++        }
++        cells
++    }
++
++    /// Puts arrays back to what they were, so that a full evaluation starts
++    /// from the same sheet.
++    fn restore_arrays(&mut self, before: ArraysBefore) {
++        for (anchor, _) in &before {
++            let area = match self.fetch_cell(place(*anchor)).as_deref() {
++                Some(Cell::ArrayFormula { r, .. }) => *r,
++                _ => continue,
++            };
++            for (at, cell) in self.cells_of_array(*anchor, area) {
++                if let (Cell::SpillCell { .. }, Ok(worksheet)) =
++                    (cell, self.workbook.worksheet_mut(at.sheet))
++                {
++                    let _ = worksheet.cell_clear_contents(at.row, at.column);
++                }
++            }
++        }
++        for (at, cell) in before.into_iter().flat_map(|(_, cells)| cells) {
++            if let Ok(worksheet) = self.workbook.worksheet_mut(at.sheet) {
++                let _ = worksheet.update_cell(at.row, at.column, cell);
++            }
++        }
++    }
++
++    fn build_index(&self) -> DependencyIndex {
++        let mut index = DependencyIndex::default();
++        for (sheet, worksheet) in self.sheets_with_formulas() {
++            for (row, column, cell) in worksheet.sheet_data.cells() {
++                if let Some(FormulaCell { f, .. }) = FormulaCell::of(&cell) {
++                    let at = (sheet, row, column);
++                    index.insert(at, f, self.reads_of(at, f), false);
++                }
++            }
++        }
++        index.columns.values_mut().for_each(Intervals::build);
++        index
++    }
++
++    fn update_index(
++        &self,
++        mut index: DependencyIndex,
++        changed: &[(CellKey, Option<i32>)],
++    ) -> DependencyIndex {
++        for &(at, formula) in changed {
++            if index.by_cell.get(&at).map(|(_, f)| *f) == formula {
++                continue;
++            }
++            index.remove(&at);
++            if let Some(f) = formula {
++                index.insert(at, f, self.reads_of(at, f), true);
++                index.added += 1;
++            }
++        }
++        index
++    }
++
++    /// What the formula number `f` of a sheet reads in this cell.
++    fn reads_of(&self, at: CellKey, f: i32) -> Reads {
++        let mut reads = Reads::default();
++        let node = &self.parsed_formulas[at.0 as usize][f as usize].0;
++        self.collect_reads(node, place(at), &mut Vec::new(), &mut reads);
++        reads
++    }
++
++    /// The cells a node names, if that is all it does.
++    fn block_of(&self, node: &Node, at: CellReferenceIndex) -> Option<Block> {
++        let absolute = |value: i32, is_absolute: bool, from: i32| {
++            if is_absolute {
++                value
++            } else {
++                value + from
++            }
++        };
++        match node {
++            Node::ReferenceKind {
++                sheet_index,
++                absolute_row,
++                absolute_column,
++                row,
++                column,
++                ..
++            } => {
++                let row = absolute(*row, *absolute_row, at.row);
++                let column = absolute(*column, *absolute_column, at.column);
++                Some((*sheet_index, row, column, row, column))
++            }
++            Node::RangeKind {
++                sheet_index,
++                absolute_row1,
++                absolute_column1,
++                row1,
++                column1,
++                absolute_row2,
++                absolute_column2,
++                row2,
++                column2,
++                ..
++            } => {
++                let r1 = absolute(*row1, *absolute_row1, at.row);
++                let r2 = absolute(*row2, *absolute_row2, at.row);
++                let c1 = absolute(*column1, *absolute_column1, at.column);
++                let c2 = absolute(*column2, *absolute_column2, at.column);
++                Some((*sheet_index, r1.min(r2), c1.min(c2), r1.max(r2), c1.max(c2)))
++            }
++            Node::DefinedNameKind((name, scope, _)) => {
++                match self.get_parsed_defined_name(name, *scope) {
++                    Ok(Some(ParsedDefinedName::CellReference(cell))) => Some(cell_of(cell)),
++                    Ok(Some(ParsedDefinedName::RangeReference(range)))
++                        if range.left.sheet == range.right.sheet =>
++                    {
++                        let (left, right) = (range.left, range.right);
++                        Some((left.sheet, left.row, left.column, right.row, right.column))
++                    }
++                    _ => None,
++                }
++            }
++            _ => None,
++        }
++    }
++
++    /// Adds what a node reads. `inside` lists the names it was reached through.
++    fn collect_reads(
++        &self,
++        node: &Node,
++        at: CellReferenceIndex,
++        inside: &mut Vec<(Option<u32>, String)>,
++        reads: &mut Reads,
++    ) {
++        if let Some(block) = self.block_of(node, at) {
++            reads.blocks.push(block);
++            return;
++        }
++        match node {
++            Node::FunctionKind { kind, args } => {
++                let block = |i: usize| args.get(i).and_then(|arg| self.block_of(arg, at));
++                match kind {
++                    // They change by themselves, or find out at last what to read.
++                    Function::Rand
++                    | Function::Randbetween
++                    | Function::Randarray
++                    | Function::Now
++                    | Function::Today
++                    | Function::Offset
++                    | Function::Indirect
++                    | Function::Cell
++                    | Function::Info => reads.anything = true,
++                    Function::Sumif | Function::Averageif if args.len() == 3 => {
++                        reads.in_the_shape_of(block(2), &[block(0)]);
++                    }
++                    Function::Countifs => {
++                        let others: Vec<_> = (2..args.len()).step_by(2).map(block).collect();
++                        reads.in_the_shape_of(block(0), &others);
++                    }
++                    Function::Sumifs
++                    | Function::Averageifs
++                    | Function::Maxifs
++                    | Function::Minifs => {
++                        let others: Vec<_> = (1..args.len()).step_by(2).map(block).collect();
++                        reads.in_the_shape_of(block(0), &others);
++                    }
++                    _ => {}
++                }
++                for arg in args {
++                    self.collect_reads(arg, at, inside, reads);
++                }
++            }
++            Node::OpConcatenateKind { left, right }
++            | Node::OpSumKind { left, right, .. }
++            | Node::OpProductKind { left, right, .. }
++            | Node::OpPowerKind { left, right }
++            | Node::CompareKind { left, right, .. } => {
++                self.collect_reads(left, at, inside, reads);
++                self.collect_reads(right, at, inside, reads);
++            }
++            Node::UnaryKind { right, .. } => self.collect_reads(right, at, inside, reads),
++            // The array behind A1# hands on all of its cells when it runs.
++            Node::ImplicitIntersection { child, .. } | Node::SpillRangeOperator { child } => {
++                self.collect_reads(child, at, inside, reads);
++            }
++            Node::LambdaDefKind { body, .. } => self.collect_reads(body, at, inside, reads),
++            Node::LambdaCallKind { lambda, args } => {
++                self.collect_reads(lambda, at, inside, reads);
++                for arg in args {
++                    self.collect_reads(arg, at, inside, reads);
++                }
++            }
++            Node::NamedFunctionKind { id, name, args } => {
++                if id.is_none() {
++                    let name = name.to_lowercase();
++                    for scope in [Some(at.sheet), None] {
++                        self.collect_reads_of_name(&(scope, name.clone()), at, inside, reads);
++                    }
++                }
++                for arg in args {
++                    self.collect_reads(arg, at, inside, reads);
++                }
++            }
++            Node::DefinedNameKind((name, scope, _)) => {
++                self.collect_reads_of_name(&(*scope, name.to_lowercase()), at, inside, reads);
++            }
++            // From one place to another: only its evaluation tells what is between.
++            Node::OpRangeKind { .. } => reads.anything = true,
++            // These two are taken care of above.
++            Node::ReferenceKind { .. } | Node::RangeKind { .. } => {}
++            Node::BooleanKind(_)
++            | Node::NumberKind(_)
++            | Node::StringKind(_)
++            | Node::ArrayKind(_)
++            | Node::NamedVariableKind { .. }
++            | Node::TableNameKind(_)
++            | Node::WrongReferenceKind { .. }
++            | Node::WrongRangeKind { .. }
++            | Node::ErrorKind(_)
++            | Node::ParseErrorKind { .. }
++            | Node::EmptyArgKind => {}
++        }
++    }
++
++    fn collect_reads_of_name(
++        &self,
++        name: &(Option<u32>, String),
++        at: CellReferenceIndex,
++        inside: &mut Vec<(Option<u32>, String)>,
++        reads: &mut Reads,
++    ) {
++        // A function can call itself.
++        if inside.contains(name) {
++            return;
++        }
++        if let Some(ParsedDefinedName::LambdaDefinition(_, body)) =
++            self.parsed_defined_names.get(name)
++        {
++            inside.push(name.clone());
++            self.collect_reads(body, at, inside, reads);
++            inside.pop();
++        }
++    }
++}
++
++fn is_blocked(value: &FormulaValue) -> bool {
++    matches!(
++        value,
++        FormulaValue::Error {
++            ei: Error::SPILL,
++            ..
++        }
++    )
++}
++
++/// In tests, every read of a formula is held against what it is said to read.
++#[cfg(test)]
++impl Model<'_> {
++    /// Whether a change of these cells can affect a cell.
++    pub(crate) fn is_affected(&self, changed: &[CellReferenceIndex], at: CellKey) -> bool {
++        let index = self.build_index();
++        let areas = match &self.dependencies.arrays {
++            Some(arrays) => &arrays.areas,
++            None => return true,
++        };
++        let mut affected = HashSet::default();
++        let blocks = changed.iter().map(|&at| cell_of(at)).collect();
++        index.follow(blocks, index.always.clone(), areas, &mut affected);
++        let anchor = match self.fetch_cell(place(at)).as_deref() {
++            Some(Cell::SpillCell { a, .. }) => (at.0, a.0, a.1),
++            _ => at,
++        };
++        affected.contains(&anchor)
++    }
++
++    pub(crate) fn assert_expected_read(&self, read: Block) {
++        let state = &self.evaluation;
++        if !state.in_pass || state.unwinding || state.restart.is_some() {
++            // Whatever is read while a run is being given up is not used, and
++            // the cell on top of the stack is not the one that reads it.
++            return;
++        }
++        let Some(&reader) = self.evaluation.stack.last() else {
++            return;
++        };
++        let Some(formula) = self.fetch_cell(reader).as_deref().and_then(FormulaCell::of) else {
++            return;
++        };
++        let mut known = self.evaluation.expected_reads.borrow_mut();
++        let is_known =
++            matches!(&*known, Some((at, f, ..)) if (*at, *f) == (key(reader), formula.f));
++        if !is_known {
++            let reads = self.reads_of(key(reader), formula.f);
++            *known = Some((key(reader), formula.f, reads.blocks, reads.anything));
++        }
++        let Some((_, _, blocks, anything)) = &*known else {
++            return;
++        };
++        // A cell of an array stands for all of them.
++        let (sheet, row, column, _, _) = read;
++        let anchor = match self.fetch_cell(place((sheet, row, column))).as_deref() {
++            Some(Cell::SpillCell { a, .. }) => (sheet, a.0, a.1),
++            _ => (sheet, row, column),
++        };
++        let area = match self.fetch_cell(place(anchor)).as_deref() {
++            Some(Cell::ArrayFormula { r, .. }) => area_of(anchor, *r),
++            _ => read,
++        };
++        assert!(
++            *anything || blocks.iter().any(|block| overlap(*block, area)),
++            "{:?} in {reader:?} reads {read:?}, which its text does not say: {blocks:?}",
++            self.get_cell_formula(reader.sheet, reader.row, reader.column),
++        );
++    }
++}
+diff --git a/base/src/evaluation.rs b/base/src/evaluation.rs
+index 3ea99c9c9f9ff2a44bb776c144e6565bb20d1601..cea15d667eb063125630357cfdee350f2ec87ae9 100644
+--- a/base/src/evaluation.rs
++++ b/base/src/evaluation.rs
+@@ -421,6 +421,12 @@ pub(crate) struct Evaluation {
+     /// restart, the cells stay on `stack`, still `Evaluating`, to be run again
+     /// from the top once the recursion has unwound.
+     pub(crate) unwinding: bool,
++    /// What the formula that read last is said to read, to check it. See
++    /// `assert_expected_read`.
++    #[cfg(test)]
++    #[allow(clippy::type_complexity)]
++    pub(crate) expected_reads:
++        std::cell::RefCell<Option<(CellKey, i32, Vec<(u32, i32, i32, i32, i32)>, bool)>>,
+ }
+ 
+ /// How deep the recursion may go when nobody has said otherwise, in formulas
+@@ -471,6 +477,8 @@ impl Default for Evaluation {
+             max_stack: DEFAULT_MAX_STACK,
+             stack_base: 0,
+             unwinding: false,
++            #[cfg(test)]
++            expected_reads: Default::default(),
+         }
+     }
+ }
+@@ -530,9 +538,46 @@ impl<'a> Model<'a> {
+             self.restore_dynamic_spills(&spills_before);
+         }
+         self.evaluation.restarts_in_last_evaluation = log.restarts;
++        self.note_evaluation();
+         self.evaluate_conditional_formatting();
+     }
+ 
++    /// One pass over some formulas only, the affected ones, in this order. All
++    /// others keep the value they have. Returns whether it came to an end: it
++    /// does not if the order is wrong or if there is a loop. See
++    /// `dependencies.rs`.
++    pub(crate) fn run_formulas(
++        &mut self,
++        formulas: impl Iterator<Item = CellReferenceIndex> + Clone,
++    ) -> bool {
++        let state = &mut self.evaluation;
++        for cell in formulas.clone() {
++            state.cells.remove(&key(cell));
++        }
++        state.stack.clear();
++        state.seen.clear();
++        state.seen_ranges.clear();
++        state.restart = None;
++        state.depth = 0;
++        state.unwinding = false;
++        state.circular.clear();
++        state.in_pass = true;
++        self.clear_variable_stack();
++        self.clear_lambdas();
++        #[cfg(test)]
++        self.evaluation.expected_reads.take();
++        for cell in formulas {
++            self.evaluation.root = Some(cell);
++            self.evaluate_cell(cell);
++            if self.evaluation.restart.is_some() {
++                break;
++            }
++        }
++        self.evaluation.in_pass = false;
++        self.evaluation.root = None;
++        self.evaluation.restart.take().is_none() && self.evaluation.circular.is_empty()
++    }
++
+     /// Sets how many formulas deep the evaluation may recurse. A formula that
+     /// reads a formula that reads a formula, and so on, uses the stack of the
+     /// thread for every step. Beyond this limit the evaluation unwinds and
+@@ -567,7 +612,7 @@ impl<'a> Model<'a> {
+     /// holds only constants: no formula, no anchor, and no spill cell that
+     /// still has one. Such a sheet is not walked at all. In a workbook that is
+     /// mostly data, walking the constants cost more than running the formulas.
+-    fn sheets_with_formulas(&self) -> impl Iterator<Item = (u32, &Worksheet)> {
++    pub(crate) fn sheets_with_formulas(&self) -> impl Iterator<Item = (u32, &Worksheet)> {
+         self.workbook
+             .worksheets
+             .iter()
+@@ -700,6 +745,8 @@ impl<'a> Model<'a> {
+         self.links.clear();
+         self.clear_variable_stack();
+         self.clear_lambdas();
++        #[cfg(test)]
++        self.evaluation.expected_reads.take();
+ 
+         let anchors = self.evaluation.anchor_order.clone();
+         let formulas = self.formula_positions();
+@@ -727,6 +774,14 @@ impl<'a> Model<'a> {
+             // on record: a read that was not made is nobody's dependency.
+             return CalcResult::EmptyCell;
+         }
++        #[cfg(test)]
++        self.assert_expected_read((
++            cell_reference.sheet,
++            cell_reference.row,
++            cell_reference.column,
++            cell_reference.row,
++            cell_reference.column,
++        ));
+         // The cell is looked at, not cloned: what is needed of it is copied
+         // out, and the sheet is free again before anything else is evaluated.
+         enum Found {
+diff --git a/base/src/lib.rs b/base/src/lib.rs
+index 3db1277a3835960d355b4a8e434e9df8146dce18..f34ad8431e5be910f68b51df6ef06725677cb673 100644
+--- a/base/src/lib.rs
++++ b/base/src/lib.rs
+@@ -52,6 +52,7 @@ mod cast;
+ mod conditional_formatting;
+ mod constants;
+ mod cut_paste;
++mod dependencies;
+ mod evaluation;
+ mod functions;
+ mod implicit_intersection;
+diff --git a/base/src/model.rs b/base/src/model.rs
+index 43a1672a461cdf3c8443b1be306e87c26ee4bd55..3251522825f150eab0840ed18424a9722ac8749e 100644
+--- a/base/src/model.rs
++++ b/base/src/model.rs
+@@ -37,6 +37,7 @@ use crate::{
+     utils as common,
+ };
+ 
++use crate::dependencies::Dependencies;
+ use crate::evaluation::{CellKey, Evaluation, FormulaCell, Seen};
+ use crate::{cf_types::CfCellResult, tz::Tz};
+ 
+@@ -223,6 +224,8 @@ pub struct Model<'a> {
+     pub(crate) last_lambda_id: usize,
+     /// Everything the evaluation algorithm needs besides the workbook. See `evaluation.rs`.
+     pub(crate) evaluation: Evaluation,
++    /// What reads what, for `evaluate_cells`. See `dependencies.rs`.
++    pub(crate) dependencies: Dependencies,
+     /// Evaluated CF results per cell, keyed by (sheet_index, row, column).
+     /// Rebuilt from scratch on every call to evaluate_conditional_formatting().
+     pub(crate) cf_cache: HashMap<(u32, i32, i32), Vec<CfCellResult>>,
+@@ -1613,6 +1616,8 @@ impl<'a> Model<'a> {
+                 if let Some(row_numbers) =
+                     sheet_data.numbers_in_row_between(row, left.column, right.column)
+                 {
++                    #[cfg(test)]
++                    self.assert_expected_read((left.sheet, row, left.column, row, right.column));
+                     numbers.extend_from_slice(row_numbers);
+                     continue;
+                 }
+@@ -1644,6 +1649,10 @@ impl<'a> Model<'a> {
+         last_column: i32,
+         push: &mut impl FnMut(ArrayNode),
+     ) {
++        #[cfg(test)]
++        if first_column <= last_column {
++            self.assert_expected_read((sheet, row, first_column, row, last_column));
++        }
+         let mut column = first_column;
+         while column <= last_column {
+             // Constants are read straight from the sheet; what is left,
+@@ -1867,6 +1876,7 @@ impl<'a> Model<'a> {
+             lambdas: HashMap::new(),
+             last_lambda_id: 0,
+             evaluation: Evaluation::default(),
++            dependencies: Dependencies::default(),
+             cf_cache: HashMap::new(),
+             links: HashMap::new(),
+             filtered_rows: HashMap::new(),
+@@ -2931,7 +2941,7 @@ impl<'a> Model<'a> {
+     }
+ 
+     // Helper function that returns a defined name given the name and scope
+-    fn get_parsed_defined_name(
++    pub(crate) fn get_parsed_defined_name(
+         &self,
+         name: &str,
+         scope: Option<u32>,
+diff --git a/base/src/new_empty.rs b/base/src/new_empty.rs
+index 6de67b59304996281b715dd38ab792f71aac322b..321b48833fb33f6a6828bce06ebee7b602983d7b 100644
+--- a/base/src/new_empty.rs
++++ b/base/src/new_empty.rs
+@@ -669,6 +669,7 @@ impl<'a> Model<'a> {
+             lambdas: HashMap::new(),
+             last_lambda_id: 0,
+             evaluation: crate::evaluation::Evaluation::default(),
++            dependencies: crate::dependencies::Dependencies::default(),
+             cf_cache: HashMap::new(),
+             links: HashMap::new(),
+             filtered_rows: HashMap::new(),
+diff --git a/base/src/test/mod.rs b/base/src/test/mod.rs
+index b0f38d380145b9d8fe11fb66627965e4cb43abfa..6cd0d0abf11159b4db4da6d560551871e67cd7d5 100644
+--- a/base/src/test/mod.rs
++++ b/base/src/test/mod.rs
+@@ -110,6 +110,7 @@ mod test_datetime_format;
+ mod test_datevalue_rollover;
+ mod test_datevalue_timevalue_spaces;
+ mod test_escape_quotes;
++mod test_evaluate_cells;
+ mod test_even_odd;
+ mod test_exp_sign;
+ mod test_extend;
+diff --git a/base/src/test/test_evaluate_cells.rs b/base/src/test/test_evaluate_cells.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b814299f84d27c76e62be26013903c78cc800921
+--- /dev/null
++++ b/base/src/test/test_evaluate_cells.rs
+@@ -0,0 +1,458 @@
++#![allow(clippy::unwrap_used, clippy::print_stdout)]
++
++//! `evaluate_cells` must leave exactly what `evaluate` would, and run less.
++
++use std::collections::BTreeMap;
++
++use crate::expressions::types::CellReferenceIndex;
++use crate::model::Model;
++use crate::test::util::new_empty_model;
++use crate::types::Cell;
++
++fn filled(cells: &[(&str, &str)]) -> Model<'static> {
++    let mut model = new_empty_model();
++    for (cell, value) in cells {
++        model._set(cell, value);
++    }
++    model.evaluate();
++    model
++}
++
++/// Types into a cell and evaluates what depends on it.
++fn edit(model: &mut Model, cell: &str, value: &str) -> Option<usize> {
++    model._set(cell, value);
++    let changed = model._parse_reference(cell);
++    model.evaluate_cells(&[changed])
++}
++
++#[test]
++fn runs_only_what_depends_on_the_change() {
++    let mut model = filled(&[
++        ("A1", "1"),
++        ("A2", "2"),
++        ("B1", "=A1*10"),
++        ("B2", "=A2*10"),
++        ("C1", "=B1+1"),
++        ("D1", "=SUM(A1:A5)"),
++    ]);
++    assert_eq!(edit(&mut model, "A2", "5"), Some(2));
++    assert_eq!(model._get_text("B2"), "50");
++    assert_eq!(model._get_text("D1"), "6");
++    assert_eq!(edit(&mut model, "A1", "3"), Some(3));
++    assert_eq!(model._get_text("C1"), "31");
++    assert_eq!(edit(&mut model, "Z9", "3"), Some(0));
++}
++
++#[test]
++fn follows_formulas_that_come_and_go() {
++    let mut model = filled(&[("A1", "1"), ("A2", "2"), ("B1", "=A1")]);
++    assert_eq!(edit(&mut model, "B1", "=A2"), Some(1));
++    assert_eq!(model._get_text("B1"), "2");
++    assert_eq!(edit(&mut model, "A1", "7"), Some(0));
++    assert_eq!(edit(&mut model, "A2", "8"), Some(1));
++    assert_eq!(model._get_text("B1"), "8");
++    assert_eq!(edit(&mut model, "C1", "=B1+1"), Some(1));
++    assert_eq!(edit(&mut model, "A2", "9"), Some(2));
++    assert_eq!(model._get_text("C1"), "10");
++    assert_eq!(edit(&mut model, "B1", ""), Some(1));
++    assert_eq!(model._get_text("C1"), "1");
++}
++
++#[test]
++fn everything_runs_the_first_time() {
++    let mut model = new_empty_model();
++    model._set("A1", "1");
++    model._set("B1", "=A1");
++    let changed = [model._parse_reference("A1")];
++    assert_eq!(model.evaluate_cells(&changed), None);
++    assert_eq!(model._get_text("B1"), "1");
++    assert_eq!(edit(&mut model, "A1", "2"), Some(1));
++}
++
++#[test]
++fn after_rows_moved() {
++    let mut model = filled(&[("A3", "1"), ("B1", "=A3")]);
++    model.insert_rows(0, 2, 1).unwrap();
++    model.evaluate();
++    assert_eq!(edit(&mut model, "A3", "5"), Some(0));
++    assert_eq!(edit(&mut model, "A4", "6"), Some(1));
++    assert_eq!(model._get_text("B1"), "6");
++}
++
++#[test]
++fn names() {
++    let mut model = filled(&[("A1", "1"), ("A2", "2"), ("A3", "3")]);
++    let define = |model: &mut Model, name: &str, formula: &str| {
++        model.new_defined_name(name, None, formula).unwrap();
++    };
++    define(&mut model, "rate", "Sheet1!$A$1");
++    define(&mut model, "rates", "Sheet1!$A$1:$A$2");
++    define(&mut model, "with_rate", "=LAMBDA(x,x*Sheet1!$A$3)");
++    model._set("B1", "=rate+1");
++    model._set("B2", "=SUM(rates)");
++    model._set("B3", "=with_rate(10)");
++    model.evaluate();
++    assert_eq!(edit(&mut model, "A1", "5"), Some(2));
++    assert_eq!(model._get_text("B1"), "6");
++    assert_eq!(model._get_text("B2"), "7");
++    assert_eq!(edit(&mut model, "A2", "6"), Some(1));
++    assert_eq!(edit(&mut model, "A3", "4"), Some(1));
++    assert_eq!(model._get_text("B3"), "40");
++}
++
++#[test]
++fn ranges_that_are_read_in_another_shape_than_written() {
++    let mut model = filled(&[
++        ("A1", "1"),
++        ("A2", "2"),
++        ("A3", "3"),
++        ("B1", "x"),
++        ("B2", "x"),
++        ("C1", "=SUMIFS(A1:A3,B1:B1,\"x\")"),
++        ("C2", "=COUNTIFS(A1:A3,\">0\",B1:B2,\"x\")"),
++        ("C3", "=SUMIF(B1:B1,\"x\",A1:A3)"),
++        ("C4", "=AVERAGEIF(B1:B1,\"x\",A1:A3)"),
++    ]);
++    assert_eq!(edit(&mut model, "B3", "x"), Some(4));
++    assert_eq!(model._get_text("C1"), "6");
++    assert_eq!(model._get_text("C2"), "3");
++    assert_eq!(model._get_text("C3"), "6");
++    assert_eq!(model._get_text("C4"), "2");
++}
++
++#[test]
++fn what_finds_out_late_what_it_reads_runs_every_time() {
++    let mut model = filled(&[
++        ("A1", "1"),
++        ("A2", "2"),
++        ("B1", "=INDIRECT(\"A\"&2)"),
++        ("B2", "=SUM(A1:OFFSET(A1,1,0))"),
++        ("B3", "=SUM(OFFSET(A1,1,0))"),
++        ("C1", "=B1+1"),
++        ("C2", "=A9"),
++    ]);
++    assert_eq!(edit(&mut model, "A2", "5"), Some(4));
++    assert_eq!(model._get_text("B1"), "5");
++    assert_eq!(model._get_text("B2"), "6");
++    assert_eq!(model._get_text("B3"), "5");
++    assert_eq!(model._get_text("C1"), "6");
++}
++
++#[test]
++fn arrays_that_keep_their_size() {
++    let mut model = filled(&[
++        ("A1", "3"),
++        ("A2", "1"),
++        ("A3", "2"),
++        ("C1", "=SORT(A1:A3)"),
++        ("D1", "=C3"),
++        ("D2", "=SUM(C1#)"),
++        ("E1", "=A9"),
++    ]);
++    assert_eq!(model._get_text("D1"), "3");
++    assert_eq!(edit(&mut model, "A1", "9"), Some(3));
++    assert_eq!(model._get_text("C1"), "1");
++    assert_eq!(model._get_text("C3"), "9");
++    assert_eq!(model._get_text("D1"), "9");
++    assert_eq!(model._get_text("D2"), "12");
++}
++
++#[test]
++fn arrays_that_grow_and_shrink() {
++    let mut model = filled(&[
++        ("A1", "2"),
++        ("C1", "=SEQUENCE(A1)"),
++        ("D1", "=C3+100"),
++        ("D2", "=SUM(C1:C9)"),
++        ("D3", "=D1*2"),
++        ("E1", "=A9"),
++    ]);
++    assert_eq!(model._get_text("D1"), "100");
++    // C3 comes to be filled, which nobody could know before.
++    assert_eq!(edit(&mut model, "A1", "4"), Some(4));
++    assert_eq!(model._get_text("C4"), "4");
++    assert_eq!(model._get_text("D1"), "103");
++    assert_eq!(model._get_text("D2"), "10");
++    assert_eq!(model._get_text("D3"), "206");
++    assert_eq!(edit(&mut model, "A1", "1"), Some(4));
++    assert_eq!(model._get_text("C2"), "");
++    assert_eq!(model._get_text("D1"), "100");
++    assert_eq!(model._get_text("D3"), "200");
++}
++
++#[test]
++fn arrays_in_each_others_way() {
++    let mut model = filled(&[("A1", "2"), ("C1", "=SEQUENCE(A1)"), ("C4", "7")]);
++    assert_eq!(edit(&mut model, "A1", "4"), Some(1));
++    assert_eq!(model._get_text("C1"), "#SPILL!");
++    assert_eq!(model._get_text("C2"), "");
++    // Only a full evaluation knows that this frees it.
++    assert_eq!(edit(&mut model, "C4", ""), None);
++    assert_eq!(model._get_text("C4"), "4");
++    // A value in the way of an array, and an array instead of a value.
++    assert_eq!(edit(&mut model, "C2", "7"), None);
++    assert_eq!(model._get_text("C1"), "#SPILL!");
++    assert_eq!(edit(&mut model, "C2", ""), None);
++    assert_eq!(edit(&mut model, "E1", "=SEQUENCE(2)"), None);
++    assert_eq!(model._get_text("E2"), "2");
++}
++
++#[test]
++fn loops() {
++    let mut model = filled(&[("A1", "1"), ("B1", "=A1"), ("C1", "=B1")]);
++    assert_eq!(edit(&mut model, "A1", "=C1"), None);
++    for cell in ["A1", "B1", "C1"] {
++        assert_eq!(model._get_text(cell), "#CIRC!");
++    }
++    assert_eq!(edit(&mut model, "A1", "2"), None);
++    assert_eq!(model._get_text("C1"), "2");
++    assert_eq!(edit(&mut model, "A1", "3"), Some(2));
++}
++
++#[test]
++fn links_of_formulas() {
++    let mut model = filled(&[
++        ("A1", "https://example.com/1"),
++        ("B1", "=HYPERLINK(A1)"),
++        ("B2", "=HYPERLINK(\"https://example.com/2\")"),
++    ]);
++    assert_eq!(model.links.len(), 2);
++    edit(&mut model, "A1", "https://example.com/3");
++    let link = |model: &Model, row: i32| format!("{:?}", model.links.get(&(0, row, 2)));
++    assert!(link(&model, 1).contains("example.com/3"));
++    assert!(link(&model, 2).contains("example.com/2"));
++    edit(&mut model, "B1", "no link");
++    assert_eq!(model.links.len(), 1);
++}
++
++/// Pseudorandom numbers, the same in every run.
++struct Random(u64);
++
++impl Random {
++    fn below(&mut self, n: u64) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        (self.0 >> 16) % n
++    }
++
++    fn one_of<'a>(&mut self, choices: &[&'a str]) -> &'a str {
++        choices[self.below(choices.len() as u64) as usize]
++    }
++}
++
++const ROWS: u64 = 12;
++const COLUMNS: u64 = 6;
++
++/// Writes contents of cells. Formulas name rows up to `rows`: with those above
++/// their own only, there are no loops.
++struct Writer<'r> {
++    random: &'r mut Random,
++    rows: u64,
++}
++
++impl Writer<'_> {
++    fn sheet(&mut self) -> &'static str {
++        self.random.one_of(&["", "", "", "", "", "Sheet2!"])
++    }
++
++    fn cell(&mut self) -> String {
++        let column = (b'A' + self.random.below(COLUMNS) as u8) as char;
++        let (sheet, a, b) = (
++            self.sheet(),
++            self.random.one_of(&["", "$"]),
++            self.random.one_of(&["", "$"]),
++        );
++        format!("{sheet}{a}{column}{b}{}", 1 + self.random.below(self.rows))
++    }
++
++    fn range(&mut self) -> String {
++        let (c1, c2) = (self.random.below(COLUMNS), self.random.below(COLUMNS));
++        let (r1, r2) = (self.random.below(self.rows), self.random.below(self.rows));
++        let sheet = self.sheet();
++        let (left, right) = (b'A' + c1.min(c2) as u8, b'A' + c1.max(c2) as u8);
++        let (left, right) = (left as char, right as char);
++        format!("{sheet}{left}{}:{right}{}", 1 + r1.min(r2), 1 + r1.max(r2))
++    }
++
++    fn constant(&mut self) -> String {
++        match self.random.below(12) {
++            0 => String::new(),
++            1 => "x".to_string(),
++            2 => "X".to_string(),
++            3 => "TRUE".to_string(),
++            4 => "2026-12-23".to_string(),
++            _ => self.random.below(9).to_string(),
++        }
++    }
++
++    fn formula(&mut self, arrays: bool) -> String {
++        let (a, b, c) = (self.cell(), self.cell(), self.cell());
++        let (r, q) = (self.range(), self.range());
++        let n = self.random.below(9);
++        if arrays {
++            // One column and the last rows, to be in the way less often.
++            let column = self.random.one_of(&["A", "B", "C"]);
++            let few = format!("{column}1:{column}{}", 1 + self.rows % 5);
++            return match self.random.below(8) {
++                0 => format!("=SEQUENCE(MOD(N({a}),4)+1)"),
++                1 => format!("=SORT({few})"),
++                2 => format!("=UNIQUE({few})"),
++                3 => format!("=FILTER({few},{few}>{n},{a})"),
++                4 => format!("=TRANSPOSE({few})"),
++                5 => format!("={few}&{a}"),
++                6 => format!("=SUM({a}#)"),
++                _ => format!("=COUNTIF({r},{few})"),
++            };
++        }
++        match self.random.below(30) {
++            0..=3 => format!("={a}+{b}*2"),
++            4 | 5 => format!("=SUM({r})"),
++            6 => format!("=IF({a}>{b},{c},SUM({r}))"),
++            7 => format!("=COUNTIF({r},{a})"),
++            8 => format!("=SUMIF({r},{a},{q})"),
++            9 => format!("=IFERROR({a}/{b},\"none\")"),
++            10 => format!("=SUM(OFFSET({a},0,0,1,2))"),
++            11 => format!("=INDEX({r},1,1)&{a}"),
++            12 => format!("=SUM(INDEX({r},1,1),MAX({q}))"),
++            13 => format!("=VLOOKUP({a},{r},1,FALSE)"),
++            14 => format!("=LET(x,{a},x&{b})"),
++            15 => format!("=MATCH({a},{r},0)"),
++            16 => format!("=SUM(one_name,{a})"),
++            17 => format!("=LAMBDA(x,x+{a})({b})"),
++            18 => format!("=SUMPRODUCT(({r}={n})*1)"),
++            19 => format!("=ISFORMULA({a})"),
++            20 => format!("=SUMIFS({r},{q},{n})"),
++            21 => format!("=COUNTIFS({r},\">\"&{a},{q},\"<>x\")"),
++            22 => format!("=MAXIFS({r},{q},{a})"),
++            23 => format!("=XLOOKUP({a},{r},{r},\"no\")"),
++            24 => format!("=SUM(some_names)+{a}"),
++            25 => format!("=add_name({a})"),
++            26 => format!("=HYPERLINK(\"https://example.com/\"&{a})"),
++            27 => format!("=SUBTOTAL(9,{r})"),
++            28 => format!("=AVERAGEIF({r},{a},{q})"),
++            _ => format!("=LOOKUP({a},{r})"),
++        }
++    }
++}
++
++/// Every cell that holds something, on every sheet.
++fn cells(model: &Model) -> BTreeMap<(u32, i32, i32), Cell> {
++    let mut found = BTreeMap::new();
++    for (sheet, worksheet) in model.workbook.worksheets.iter().enumerate() {
++        for (row, column, cell) in worksheet.sheet_data.cells() {
++            if !matches!(*cell, Cell::EmptyCell { .. }) {
++                found.insert((sheet as u32, row, column), cell.into_owned());
++            }
++        }
++    }
++    found
++}
++
++/// Random edits, each followed by `evaluate_cells` on one workbook and by
++/// `evaluate` on its twin. `FIRST` and `SEEDS` choose others than usual.
++#[test]
++fn the_same_as_a_full_evaluation() {
++    let number = |name: &str, usual: u64| {
++        let value = std::env::var(name).ok().and_then(|v| v.parse().ok());
++        value.unwrap_or(usual)
++    };
++    let (first, seeds) = (number("FIRST", 1), number("SEEDS", 24));
++    let (mut edits, mut ran, mut formulas, mut full) = (0u64, 0u64, 0u64, 0u64);
++    let mut entered_elsewhere = 0u64;
++    'seeds: for seed in first..first + seeds {
++        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
++        // Some workbooks have loops, and some have arrays.
++        let (loops, arrays) = (seed % 6 == 5, seed % 3 != 0);
++        let mut pair = [new_empty_model(), new_empty_model()];
++        for model in &mut pair {
++            model.new_sheet();
++            for (name, formula) in [
++                ("one_name", "Sheet1!$B$1"),
++                ("some_names", "Sheet2!$A$1:$B$1"),
++                ("add_name", "=LAMBDA(x,x+Sheet1!$C$1)"),
++            ] {
++                model.new_defined_name(name, None, formula).unwrap();
++            }
++        }
++        let [mut model, mut twin] = pair;
++        let mut history = Vec::new();
++        for _ in 0..100 {
++            let mut changed = Vec::new();
++            for _ in 0..1 + random.below(4) / 3 * 2 {
++                let sheet = random.below(2) as u32;
++                let row = 1 + random.below(ROWS) as i32;
++                let column = 1 + random.below(COLUMNS) as i32;
++                let is_formula = (loops || row > 1) && random.below(5) < 3;
++                let is_array = is_formula && arrays && random.below(5) == 0;
++                let mut writer = Writer {
++                    rows: if loops { ROWS } else { (row as u64 - 1).max(1) },
++                    random: &mut random,
++                };
++                let input = if is_formula {
++                    writer.formula(is_array)
++                } else {
++                    writer.constant()
++                };
++                history.push(format!("{sheet} R{row}C{column} {input}"));
++                let refused = model
++                    .set_user_input(sheet, row, column, input.clone())
++                    .is_err();
++                let also = twin.set_user_input(sheet, row, column, input).is_err();
++                assert_eq!(refused, also);
++                changed.push(CellReferenceIndex { sheet, row, column });
++            }
++            match model.evaluate_cells(&changed) {
++                Some(count) => ran += count as u64,
++                None => full += 1,
++            }
++            twin.evaluate();
++            edits += 1;
++
++            let (ours, theirs) = (cells(&model), cells(&twin));
++            formulas += ours
++                .values()
++                .filter(|cell| cell.get_formula().is_some())
++                .count() as u64;
++            let different: Vec<_> = ours
++                .keys()
++                .chain(theirs.keys())
++                .filter(|at| ours.get(at) != theirs.get(at))
++                .collect();
++            // Where a full evaluation enters a loop can change with an edit far
++            // from it, and with that the verdict on its cells. They then differ
++            // without being affected.
++            let is_loop = |cell: Option<&Cell>| format!("{cell:?}").contains("CIRC");
++            if different.iter().any(|at| {
++                (is_loop(ours.get(at)) || is_loop(theirs.get(at)))
++                    && !model.is_affected(&changed, **at)
++            }) {
++                entered_elsewhere += 1;
++                continue 'seeds;
++            }
++            let shown: Vec<_> = different
++                .iter()
++                .map(|at| {
++                    let formula = model.get_cell_formula(at.0, at.1, at.2);
++                    (at, formula, ours.get(at), theirs.get(at))
++                })
++                .collect();
++            assert!(
++                shown.is_empty(),
++                "seed {seed}: {shown:#?} after\n{}",
++                history.join("\n")
++            );
++            assert_eq!(
++                format!("{:?}", model.links.iter().collect::<BTreeMap<_, _>>()),
++                format!("{:?}", twin.links.iter().collect::<BTreeMap<_, _>>()),
++                "seed {seed}: links after\n{}",
++                history.join("\n")
++            );
++        }
++    }
++    println!(
++        "{edits} edits, {full} of them evaluated in full; {ran} of {formulas} formulas ran; \
++         {entered_elsewhere} workbooks left at a loop"
++    );
++    assert!(entered_elsewhere * 4 < seeds, "too few workbooks compared");
++}
+diff --git a/base/src/user_model/common.rs b/base/src/user_model/common.rs
+index 36aa360ab73d62f0fb6ea4fb70fc9e744f831b09..df026cd2f418aa60ed616b08b9b1d4bd485279f3 100644
+--- a/base/src/user_model/common.rs
++++ b/base/src/user_model/common.rs
+@@ -5,6 +5,7 @@ use std::{collections::HashMap, fmt::Debug};
+ 
+ use serde::{Deserialize, Serialize};
+ 
++use crate::expressions::types::CellReferenceIndex;
+ use crate::{
+     cf_types::ExtendedStyle,
+     constants::{LAST_COLUMN, LAST_ROW},
+@@ -394,6 +395,12 @@ impl<'a> UserModel<'a> {
+         self.model.evaluate()
+     }
+ 
++    /// Evaluates what depends on cells that got other contents. See
++    /// [`Model::evaluate_cells`].
++    pub fn evaluate_cells(&mut self, changed: &[CellReferenceIndex]) -> Option<usize> {
++        self.model.evaluate_cells(changed)
++    }
++
+     /// Returns the list of pending diffs and removes them from the queue
+     ///
+     /// This is used together with [apply_external_diffs](UserModel::apply_external_diffs) to keep two remote models
+diff --git a/bindings/wasm/src/lib.rs b/bindings/wasm/src/lib.rs
+index f0f1e336eca08579a51a86081d04cabe50f9bfa6..a5af5ed6507c486e600c1c9a6e697537c1606926 100644
+--- a/bindings/wasm/src/lib.rs
++++ b/bindings/wasm/src/lib.rs
+@@ -9,7 +9,7 @@ use ironcalc_base::{
+     colors,
+     expressions::{
+         lexer::util::get_tokens as tokenizer,
+-        types::Area,
++        types::{Area, CellReferenceIndex},
+         utils::{column_to_number, number_to_column, quote_name as quote_name_ic},
+     },
+     types::{CellType, Color, Link, Style, StyleIncludes},
+@@ -203,6 +203,29 @@ impl Model {
+         self.model.evaluate();
+     }
+ 
++    /// Evaluates only what depends on cells that got other contents. `cells` has
++    /// the sheet, row and column of each, one after the other. Leave out none that
++    /// changed since the last evaluation, and use `evaluate` after other changes:
++    /// moved, inserted or hidden rows, sheets, names or the locale. Returns the
++    /// number of formulas evaluated, or nothing if it came down to all of them.
++    #[wasm_bindgen(js_name = "evaluateCells")]
++    pub fn evaluate_cells(&mut self, cells: Vec<i32>) -> Result<Option<usize>, JsError> {
++        if cells.len() % 3 != 0 {
++            return Err(JsError::new(
++                "Expected a sheet, row and column for each cell",
++            ));
++        }
++        let mut changed = Vec::with_capacity(cells.len() / 3);
++        for cell in cells.chunks_exact(3) {
++            changed.push(CellReferenceIndex {
++                sheet: u32::try_from(cell[0]).map_err(|error| to_js_error(error.to_string()))?,
++                row: cell[1],
++                column: cell[2],
++            });
++        }
++        Ok(self.model.evaluate_cells(&changed))
++    }
++
+     #[wasm_bindgen(js_name = "flushSendQueue")]
+     pub fn flush_send_queue(&mut self) -> Vec<u8> {
+         self.model.flush_send_queue()
+diff --git a/bindings/wasm/tests/test.mjs b/bindings/wasm/tests/test.mjs
+index 51affcbb0a71bb18899fa2281bcf68c21e1308d2..919b7ec226c0dae1fa143512ea8181582d14681f 100644
+--- a/bindings/wasm/tests/test.mjs
++++ b/bindings/wasm/tests/test.mjs
+@@ -160,6 +160,22 @@ test('deleteColumns removes cells', () => {
+     assert.strictEqual(model.getCellContent(0, 1, 2), '');
+ });
+ 
++test("evaluate only what depends on a cell", () => {
++    const model = new Model('Workbook1', 'en', 'UTC', 'en');
++    model.pauseEvaluation();
++    model.setUserInput(0, 1, 1, "2");
++    model.setUserInput(0, 1, 2, "=A1*10");
++    model.setUserInput(0, 2, 2, "=B1+1");
++    model.setUserInput(0, 3, 2, "=C1");
++    model.evaluate();
++
++    model.setUserInput(0, 1, 1, "3");
++    assert.strictEqual(model.evaluateCells(Int32Array.of(0, 1, 1)), 2);
++    assert.strictEqual(model.getFormattedCellValue(0, 2, 2), "31");
++    assert.strictEqual(model.evaluateCells(new Int32Array()), 0);
++    assert.throws(() => model.evaluateCells(Int32Array.of(0, 1)));
++});
++
+ test("move rows", () => {
+     const model = new Model('Workbook1', 'en', 'UTC', 'en');
+     model.setUserInput(0, 3, 5, "=G3");

@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import { Model } from "@peculiarnewbie/ironcalc-wasm";
 import { keepThreads } from "./extras";
 import { type Chart, type Op, parseOps } from "./ops";
@@ -775,5 +775,89 @@ describe("filters and SUBTOTAL", () => {
 		const book = Workbook.create("t");
 		book.apply([input([1, 1, "0:13"], [1, 2, '=TEXT(A1,"h:mm")'])]);
 		expect(book.displayText(S, 1, 2)).toBe("0:13");
+	});
+});
+
+describe("recalculating", () => {
+	/** The kinds of change that calculate every formula again. */
+	const calculatesAll = (book: Workbook, changes: Record<string, Op>) => {
+		const everything = spyOn(Model.prototype, "evaluate");
+		try {
+			return Object.keys(changes).filter((kind) => {
+				const op = changes[kind];
+				everything.mockClear();
+				if (op) book.apply([op]);
+				return everything.mock.calls.length > 0;
+			});
+		} finally {
+			everything.mockRestore();
+		}
+	};
+
+	it("leaves formulas alone that a change cannot affect", () => {
+		const book = Workbook.create("t");
+		book.apply([input([1, 1, "1"], [1, 2, "=A1*2"], [2, 2, "=B1+1"], [5, 1, "=SUM(B1:B4)"])]);
+		const style = book.plainStyle(S);
+		const link = { type: "External", target: "https://example.org" } as const;
+		const rule = { type: "Formula", formula: "=$A1>3", format: {}, stop_if_true: false } as const;
+		const changes: Record<string, Op> = {
+			typing: input([1, 1, "4"]),
+			"a new formula": input([3, 2, "=B2*2"]),
+			clearing: input([4, 1, ""]),
+			style: { t: "style", sheet: S, area: area(1, 1), path: "font.b", value: "true" },
+			paint: { t: "paint", sheet: S, row: 1, col: 1, palette: [style], grid: [[0]] },
+			border: { t: "border", sheet: S, area: area(1, 1), kind: "All", color: "#000000" },
+			size: { t: "size", sheet: S, axis: "row", from: 1, to: 2, px: 50 },
+			freeze: { t: "freeze", sheet: S, axis: "row", count: 1 },
+			link: { t: "link", sheet: S, cells: [[7, 1, link]] },
+			rule: { t: "rule", sheet: S, rule: { id: "r", areas: [area(1, 1, 3, 2)], rule } },
+		};
+		expect(calculatesAll(book, changes)).toEqual([]);
+		const shown = [1, 2, 3].map((row) => book.displayText(S, row, 2));
+		expect([...shown, book.displayText(S, 5, 1)]).toEqual(["8", "9", "18", "35"]);
+	});
+
+	it("calculates everything after a change that can affect anything", () => {
+		const book = Workbook.create("t");
+		book.apply([input([1, 1, "1"], [2, 1, "2"], [4, 1, "=SUBTOTAL(109,A1:A3)"])]);
+		const changes: Record<string, Op> = {
+			insert: { t: "insert", sheet: S, axis: "row", at: 1, count: 1 },
+			remove: { t: "remove", sheet: S, axis: "row", at: 1, count: 1 },
+			hide: { t: "hide", sheet: S, axis: "row", from: 1, to: 1, hidden: true },
+			merge: { t: "merge", sheet: S, area: area(1, 3, 2, 2) },
+			sort: { t: "sort", sheet: S, area: area(1, 1, 2), order: [1, 0] },
+			name: { t: "name", name: "price", formula: "Sheet1!$A$1" },
+			settings: { t: "settings", settings: { locale: "de" } },
+			addSheet: { t: "addSheet" },
+		};
+		expect(calculatesAll(book, changes)).toEqual(Object.keys(changes));
+	});
+
+	it("updates what rules color", () => {
+		const book = Workbook.create("t");
+		const format = { fill: { color: "#ff0000" } };
+		const rule = { type: "Formula", formula: "=$B1>3", format, stop_if_true: false } as const;
+		book.apply([
+			input([1, 1, "1"], [1, 2, "=A1*2"]),
+			{ t: "rule", sheet: S, rule: { id: "r", areas: [area(1, 3)], rule } },
+		]);
+		const color = () => book.cell(S, 1, 3).style.style.fill?.color;
+		const before = color();
+		book.apply([input([1, 1, "2"])]);
+		expect(color()).not.toEqual(before);
+		book.apply([input([1, 1, "1"])]);
+		expect(color()).toEqual(before);
+	});
+
+	it("notices the cells that a formula comes to fill", () => {
+		const book = Workbook.create("t");
+		book.apply([input([1, 1, "2"], [1, 2, "=SEQUENCE(A1)"], [1, 3, "=SUM(B1:B9)"])]);
+		expect(book.used(S)).toEqual({ rows: 2, cols: 3 });
+		book.apply([input([1, 1, "4"])]);
+		expect(book.displayText(S, 1, 3)).toBe("10");
+		expect(book.used(S)).toEqual({ rows: 4, cols: 3 });
+		book.apply([input([1, 1, "1"])]);
+		expect(book.displayText(S, 1, 3)).toBe("1");
+		expect(book.used(S)).toEqual({ rows: 1, cols: 3 });
 	});
 });

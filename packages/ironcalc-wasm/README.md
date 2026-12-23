@@ -12,6 +12,8 @@ The formula engine of the spreadsheet app: [`@ironcalc/wasm`](https://github.com
 | `5-number-formats`         | Shows `-1` as `-1` in the format `0`, where the sign was lost, and rounds halves away from zero (`0.125` as `0.13`). Understands currency symbols of several letters, as in `[$CHF-807]`. Groups of two digits, as in 12,34,567 in India. Spaces that do not break are fine in a format. |
 | `6-moved-cells`            | Inserting or removing rows and columns typed the cells after them again. That made a number of the text `'007`, a formula of `'=A1` and links of plain addresses, and lost links next to each other. |
 | `7-hiding-next-to-merged-cells` | Hiding rows or columns failed halfway if a merged cell reached into the next one, or if the last one of the sheet was among them. |
+| `8-only-what-changed`      | Adds `evaluateCells(cells)`, which evaluates only what depends on cells with other contents. Before, every edit evaluated all formulas. It falls back to that for loops, for arrays that find their way blocked and for edits to an array. |
+| `9-shared-searches`        | Lookups and functions with criteria (`VLOOKUP`, `XLOOKUP`, `MATCH`, `SUMIFS` and the like) that search the same cells share an index of them. Comparing two numbers no longer turns both into text, and whole columns such as `A:A` are only read as far as they are used. |
 
 None changes how documents are stored, so both engines read each other's files.
 
