@@ -11,7 +11,7 @@ export { Room } from "./room";
 const MAX_UPLOAD = 25 * 1024 * 1024;
 
 /**
- * Everything under /api; other paths are static files served without this code.
+ * Everything under /api, and paths without a file; files are served without this code.
  * Accounts and sharing go to the Directory, contents to the document's Room.
  */
 export default {
@@ -20,7 +20,8 @@ export default {
 		if ((request.method !== "GET" || isLive) && !isSameOrigin(request)) {
 			return Promise.resolve(json({ error: "Cross-site request refused." }, { status: 403 }));
 		}
-		const [, , resource, id, action, item, verb] = new URL(request.url).pathname.split("/");
+		const [, area, resource, id, action, item, verb] = new URL(request.url).pathname.split("/");
+		if (area !== "api") return page(request, env, area === "assets");
 		const { method } = request;
 		if (resource === "documents" && !id && method === "POST") {
 			return respond(() => createDocument(request));
@@ -45,6 +46,16 @@ export default {
 		return exports.Directory.getByName("main").fetch(request);
 	},
 } satisfies ExportedHandler<Env>;
+
+/**
+ * The app itself, which knows its own addresses. A missing script must not get it: while an
+ * update spreads, browsers would keep the page in place of the script for a year.
+ */
+function page(request: Request, env: Env, isAsset: boolean): Promise<Response> {
+	if (!isAsset) return env.ASSETS.fetch(new Request(new URL("/", request.url), request));
+	const headers = { "cache-control": "no-store" };
+	return Promise.resolve(new Response("Not found", { status: 404, headers }));
+}
 
 /** An empty body makes an empty document; otherwise it holds engine bytes, from an import. */
 async function createDocument(request: Request): Promise<Reply> {

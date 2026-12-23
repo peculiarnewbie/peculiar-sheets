@@ -73,6 +73,24 @@ describe("accounts", () => {
 	});
 });
 
+describe("the app's files", () => {
+	it("are kept by browsers, but never a page in place of a missing one", async () => {
+		const guest = new Person();
+		const page = await guest.call("GET", "/d/some-document");
+		expect(page.status).toBe(200);
+		expect(page.headers.get("content-security-policy")).toContain("default-src 'self'");
+		expect(page.headers.get("cache-control")).not.toContain("immutable");
+		const [script] = /\/assets\/index-[^"]+\.js/.exec(await page.text()) ?? [];
+		const found = await guest.call("GET", script ?? "");
+		expect(found.headers.get("content-type")).toContain("javascript");
+		expect(found.headers.get("cache-control")).toContain("immutable");
+		// As during an update, when the page is already new and the server still old.
+		const missing = await guest.call("GET", "/assets/index-newer.js");
+		expect(missing.status).toBe(404);
+		expect(missing.headers.get("cache-control")).toBe("no-store");
+	});
+});
+
 describe("documents", () => {
 	it("says when a snapshot is all there is, so that it can be shown at once", async () => {
 		const id = await admin.create("Plan%20%C3%A9");

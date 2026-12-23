@@ -8,7 +8,8 @@ export default defineConfig({
 		compatibilityDate: "2026-12-15",
 		compatibilityFlags: ["nodejs_compat"],
 		assets: {
-			notFoundHandling: "single-page-application",
+			// The Worker answers for paths without a file, see src/index.ts.
+			notFoundHandling: "none",
 			runWorkerFirst: ["/api/*"],
 		},
 		exports: {
@@ -16,6 +17,7 @@ export default defineConfig({
 			Room: exports.durableObject({ storage: "sqlite" }),
 		},
 		env: {
+			ASSETS: bindings.assets(),
 			SNAPSHOTS: bindings.r2({ name: "peculiar-sheets" }),
 			// "invite": people need an invite link. "open": anyone can create an account.
 			SIGNUPS: bindings.text("invite"),
