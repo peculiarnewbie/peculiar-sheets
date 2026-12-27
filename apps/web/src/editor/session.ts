@@ -11,6 +11,7 @@ import {
 	type Peer,
 	Replica,
 	type Role,
+	type ScriptInfo,
 	type ServerMessage,
 	type SheetId,
 	type Workbook,
@@ -34,6 +35,8 @@ export interface Session {
 	title: Accessor<string>;
 	role: Accessor<Role>;
 	peers: Accessor<Peer[]>;
+	/** Undefined for people who may not edit, and until the server has said. */
+	scripts: Accessor<ScriptInfo[] | undefined>;
 	saving: Accessor<boolean>;
 	notice: Accessor<string>;
 	setNotice(text: string): void;
@@ -63,6 +66,7 @@ export function createSession(id: string, user: Accessor<User | null>): Session 
 	const [title, setTitle] = createSignal("");
 	const [role, setRole] = createSignal<Role>("viewer");
 	const [peers, setPeers] = createSignal<Peer[]>([]);
+	const [scripts, setScripts] = createSignal<ScriptInfo[] | undefined>(undefined);
 	const [saving, setSaving] = createSignal(false);
 	const [notice, setNotice] = createSignal(takeNews());
 	const [version, setVersion] = createState<number>(0);
@@ -98,6 +102,7 @@ export function createSession(id: string, user: Accessor<User | null>): Session 
 				setRole(message.role);
 				setTitle(message.title);
 				setPeers(message.peers);
+				setScripts(message.scripts);
 				return;
 			case "ready":
 				attempts = 0;
@@ -121,6 +126,9 @@ export function createSession(id: string, user: Accessor<User | null>): Session 
 				return;
 			case "document":
 				setTitle(message.title);
+				return;
+			case "scripts":
+				setScripts(message.scripts);
 				return;
 		}
 	}
@@ -324,6 +332,7 @@ export function createSession(id: string, user: Accessor<User | null>): Session 
 		title,
 		role,
 		peers,
+		scripts,
 		saving,
 		notice,
 		setNotice: (text) => {

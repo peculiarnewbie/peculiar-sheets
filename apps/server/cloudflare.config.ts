@@ -19,6 +19,8 @@ export default defineConfig({
 		env: {
 			ASSETS: bindings.assets(),
 			SNAPSHOTS: bindings.r2({ name: "peculiar-sheets" }),
+			// Runs people's scripts, each in a Worker of its own.
+			SCRIPTS: bindings.workerLoader(),
 			// "invite": people need an invite link. "open": anyone can create an account.
 			SIGNUPS: bindings.text("invite"),
 			// Proves that whoever creates the first account runs this deployment.

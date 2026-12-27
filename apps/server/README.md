@@ -5,6 +5,8 @@ A spreadsheet people edit together, running on Workers, Durable Objects and R2. 
 - **Worker** (`src/index.ts`): routes `/api`; everything else is the static web app from `apps/web`.
 - **Directory** (`src/directory.ts`): one Durable Object with accounts, sessions, sharing and the document list.
 - **Room** (`src/room.ts`): one Durable Object per spreadsheet. Orders edits and keeps every commit in SQLite.
+- **Scripts** (`src/scripts.ts`): each run gets a copy of the spreadsheet in a Dynamic Worker of its own,
+  without network or storage, and hands back one edit. So however heavy, it doesn't slow down editing.
 - **R2**: the latest snapshot of each spreadsheet, so opening one does not replay its history, and an
   older one for every 500 or so edits, so that earlier versions are quick to put together.
 
@@ -24,6 +26,9 @@ Formulas are calculated in the browser. The server applies edits without recalcu
 - `TODAY()` and `NOW()` follow the time zone in the spreadsheet's settings. Without one they follow whoever
   is looking, so two people can see different days.
 - Copying a spreadsheet copies its filters and charts. Comments stay behind.
+- Scripts are kept with the spreadsheet, and only people who may edit it can see or run them. Undo and
+  earlier versions leave them alone, `.xlsx` files don't carry them, and copies do if the person copying
+  may edit the original. A run is stopped after 30 seconds of computing.
 - Every edit is kept for good, and anyone who may edit can look at earlier versions and restore them.
   To get rid of something that must not be found in the history, copy the spreadsheet and delete the
   original from the trash.

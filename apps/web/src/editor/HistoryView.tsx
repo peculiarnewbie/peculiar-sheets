@@ -192,6 +192,7 @@ function Preview(props: { book: Workbook }) {
 		title: () => "",
 		role: () => "viewer",
 		peers: () => [],
+		scripts: () => undefined,
 		saving: () => false,
 		notice: () => "",
 		setNotice: nothing,

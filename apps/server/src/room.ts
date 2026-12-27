@@ -10,10 +10,13 @@ import {
 	errorMessage,
 	HEARTBEAT,
 	keepThreads,
+	type Message,
 	type Op,
 	type Peer,
 	parseOps,
 	type Role,
+	type Script,
+	type ScriptInfo,
 	type ServerMessage,
 	type SheetId,
 	type StoredSnapshot,
@@ -24,6 +27,7 @@ import {
 import { signComments } from "./comments";
 import { loadEngine } from "./engine";
 import { migrate } from "./migrate";
+import { ScriptStore } from "./script-store";
 import type { User } from "./store";
 import { type CommitInfo, groupVersions, type VersionPage } from "./versions";
 
@@ -81,6 +85,14 @@ const MIGRATIONS = [
 	) STRICT;
 	INSERT INTO snapshots SELECT snapshot_revision, NULL FROM document;
 	ALTER TABLE document ADD COLUMN base_revision INTEGER NOT NULL DEFAULT 0;`,
+	`CREATE TABLE scripts (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		version INTEGER NOT NULL,
+		edited_by TEXT,
+		edited_at INTEGER NOT NULL,
+		code TEXT NOT NULL
+	) STRICT;`,
 ];
 
 interface DocumentState {
@@ -88,6 +100,8 @@ interface DocumentState {
 	snapshotRevision: number;
 	baseRevision: number;
 }
+
+const mayEdit = (role: Role | undefined) => role === "owner" || role === "editor";
 
 const snapshotKey = (id: string, revision: number) => `documents/${id}/${revision}`;
 
@@ -105,10 +119,12 @@ export class Room extends DurableObject<Env> {
 	#authority: Promise<Authority> | undefined;
 	#checkpointing: Promise<void> = Promise.resolve();
 	#lastCommitAt = 0;
+	readonly #scripts: ScriptStore;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
 		migrate(ctx.storage, MIGRATIONS);
+		this.#scripts = new ScriptStore(ctx.storage.sql);
 		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(HEARTBEAT.ask, HEARTBEAT.answer));
 	}
 
@@ -377,6 +393,22 @@ export class Room extends DurableObject<Env> {
 		return { key: snapshotKey(id, start), commits: this.#commits(start, revision) };
 	}
 
+	/** The newest version, for a copy to be made somewhere else. */
+	latest(): { key: string; commits: Commit[] } {
+		const { id, snapshotRevision } = this.#requireDocument();
+		return { key: snapshotKey(id, snapshotRevision), commits: this.#commits(snapshotRevision) };
+	}
+
+	/** An edit that somebody's script made of a copy. The Worker has checked that they may edit. */
+	async edit(
+		submission: Submission,
+		user: User | undefined,
+	): Promise<{ revision: number } | { error: string }> {
+		const author = { ...(user ? { id: user.id } : {}), name: user?.name ?? "Guest" };
+		const result = await this.#commit(submission, author, false);
+		return result.isOk() ? { revision: result.value.revision } : { error: result.error.message };
+	}
+
 	/**
 	 * Continue from an earlier version, which has these sheets. What came after it
 	 * stays in the history.
@@ -451,20 +483,47 @@ export class Room extends DurableObject<Env> {
 		this.#broadcast({ t: "document", title });
 	}
 
+	// ── Scripts ────────────────────────────────────────────────────────────
+
+	scripts(): ScriptInfo[] {
+		return this.#scripts.list();
+	}
+
+	script(id: string): Script | undefined {
+		return this.#scripts.read(id);
+	}
+
+	saveScript(id: string, script: Script, userId: string | undefined) {
+		const saved = this.#scripts.save(id, script, userId);
+		if (!("refused" in saved)) this.#scriptsChanged();
+		return saved;
+	}
+
+	removeScript(id: string): Script | undefined {
+		const removed = this.#scripts.remove(id);
+		if (removed) this.#scriptsChanged();
+		return removed;
+	}
+
+	#scriptsChanged(): void {
+		this.#broadcast({ t: "scripts", scripts: this.#scripts.list() }, ({ role }) => mayEdit(role));
+	}
+
 	// ── People editing together ────────────────────────────────────────────
 
 	#connection(socket: WebSocket): Connection {
 		return socket.deserializeAttachment() as Connection;
 	}
 
-	#broadcast(message: ServerMessage, except?: WebSocket): void {
+	/** To everyone who has said hello, or those of them for whom it is. */
+	#broadcast(
+		message: ServerMessage,
+		isFor: (connection: Connection, socket: WebSocket) => boolean = () => true,
+	): void {
 		const text = JSON.stringify(message);
 		for (const socket of this.ctx.getWebSockets()) {
-			if (
-				socket !== except &&
-				socket.readyState === WebSocket.OPEN &&
-				this.#connection(socket).role
-			) {
+			const connection = this.#connection(socket);
+			if (socket.readyState === WebSocket.OPEN && connection.role && isFor(connection, socket)) {
 				socket.send(text);
 			}
 		}
@@ -520,7 +579,7 @@ export class Room extends DurableObject<Env> {
 
 	#left(socket: WebSocket): void {
 		const { role, peer } = this.#connection(socket);
-		if (role) this.#broadcast({ t: "left", id: peer.id }, socket);
+		if (role) this.#broadcast({ t: "left", id: peer.id }, (_, other) => other !== socket);
 	}
 
 	async #hello(socket: WebSocket, connection: Connection, since: unknown): Promise<void> {
@@ -548,11 +607,12 @@ export class Room extends DurableObject<Env> {
 			.map((other) => this.#connection(other))
 			.filter((other) => other.role)
 			.map((other) => other.peer);
-		send(socket, { t: "welcome", self: peer.id, role, title, peers });
+		const scripts = mayEdit(role) ? { scripts: this.#scripts.list() } : {};
+		send(socket, { t: "welcome", self: peer.id, role, title, peers, ...scripts });
 		for (const commit of this.#commits(since)) send(socket, { t: "commit", commit });
 		send(socket, { t: "ready" });
 		socket.serializeAttachment({ ...connection, role } satisfies Connection);
-		this.#broadcast({ t: "peer", peer }, socket);
+		this.#broadcast({ t: "peer", peer }, (_, other) => other !== socket);
 	}
 
 	async #submit(
@@ -569,24 +629,35 @@ export class Room extends DurableObject<Env> {
 			send(socket, { t: "rejected", id, message: "You can view this document but not edit it." });
 			return;
 		}
-		const authority = await this.#open();
+		await this.#open();
 		// A resend after a dropped connection; the sender already caught up on it.
 		if (this.#hasCommit(id)) return;
 		const author = { ...(userId ? { id: userId } : {}), name: peer.name };
-		const result = parseOps(message.ops)
-			.andThen((ops) => signComments(ops, author, role === "owner", authority.workbook))
+		const result = await this.#commit({ id, base, ops: message.ops }, author, role === "owner");
+		if (result.isErr()) send(socket, { t: "rejected", id, message: result.error.message });
+	}
+
+	/** Puts an edit in order with the others, stores it and tells everyone. */
+	async #commit(
+		{ id, base, ops: sent }: { id: string; base: number; ops: unknown },
+		author: Message["author"],
+		isOwner: boolean,
+	) {
+		const authority = await this.#open();
+		const result = parseOps(sent)
+			.andThen((ops) => signComments(ops, author, isOwner, authority.workbook))
 			.andThen((ops) =>
-				authority.submit({ id, base, ops }, (commit) => this.#append(commit, userId)),
+				authority.submit({ id, base, ops }, (commit) => this.#append(commit, author.id)),
 			);
 		if (result.isErr()) {
 			console.warn(`Refused an edit: ${result.error.message}`);
-			send(socket, { t: "rejected", id, message: result.error.message });
-			return;
+			return result;
 		}
 		// The runtime holds this message back until the commit is on disk.
 		this.#broadcast({ t: "commit", commit: result.value });
 		this.#lastCommitAt = Date.now();
 		await this.#scheduleAlarm();
+		return result;
 	}
 
 	#cursor(
@@ -601,6 +672,6 @@ export class Room extends DurableObject<Env> {
 		if (!valid(sheet) || !valid(row) || !valid(col) || !valid(rows) || !valid(cols)) return;
 		const peer = { ...connection.peer, cursor: { sheet, area: { row, col, rows, cols } } };
 		socket.serializeAttachment({ ...connection, peer } satisfies Connection);
-		this.#broadcast({ t: "peer", peer }, socket);
+		this.#broadcast({ t: "peer", peer }, (_, other) => other !== socket);
 	}
 }

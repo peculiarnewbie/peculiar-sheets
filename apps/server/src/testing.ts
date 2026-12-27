@@ -159,6 +159,8 @@ export async function open(person: Person, id: string, hello?: number) {
 		socket,
 		loadedAt: snapshot.revision,
 		role: "",
+		/** The names of the scripts, or undefined if this person may not know. */
+		scripts: undefined as string[] | undefined,
 		ready: false,
 		rejected: [] as string[],
 		peers: new Map<string, string>(),
@@ -173,6 +175,7 @@ export async function open(person: Person, id: string, hello?: number) {
 		const message: ServerMessage = JSON.parse(String(event.data));
 		if (message.t === "welcome") {
 			state.role = message.role;
+			state.scripts = message.scripts?.map(({ name }) => name);
 			for (const peer of message.peers) state.peers.set(peer.id, peer.name);
 		} else if (message.t === "ready") {
 			replica.reconnected();
@@ -183,6 +186,7 @@ export async function open(person: Person, id: string, hello?: number) {
 			replica.reject(message.id);
 		} else if (message.t === "peer") state.peers.set(message.peer.id, message.peer.name);
 		else if (message.t === "left") state.peers.delete(message.id);
+		else if (message.t === "scripts") state.scripts = message.scripts.map(({ name }) => name);
 	};
 	await until(() => state.ready || state.closed > 0, "the document to open");
 	return state;

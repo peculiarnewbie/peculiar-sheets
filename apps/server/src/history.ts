@@ -17,8 +17,8 @@ import type { User } from "./store";
 // Versions are put together here rather than in the Room, so that looking at a
 // large one doesn't take memory from the people who are editing.
 
-/** History shows what was deleted, too, so it is only for people who may edit. */
-async function authorize(
+/** For what only people who may edit can do. History counts: it shows what was deleted, too. */
+export async function authorizeEditor(
 	request: Request,
 	id: string,
 ): Promise<ResultType<{ user: User | undefined }, ApiError>> {
@@ -30,7 +30,7 @@ async function authorize(
 }
 
 export async function listVersions(request: Request, id: string): Promise<Reply> {
-	const allowed = await authorize(request, id);
+	const allowed = await authorizeEditor(request, id);
 	if (allowed.isErr()) return allowed;
 	const before = Number(new URL(request.url).searchParams.get("before") ?? Number.NaN);
 	const page = await exports.Room.getByName(id).versions(
@@ -54,7 +54,7 @@ export async function readVersion(
 	id: string,
 	revision: number,
 ): Promise<Reply> {
-	const allowed = await authorize(request, id);
+	const allowed = await authorizeEditor(request, id);
 	if (allowed.isErr()) return allowed;
 	const version = await buildVersion(env, id, revision);
 	return version ? Result.ok(binary(encodeSnapshot(version.snapshot))) : Result.err(notFound());
@@ -66,7 +66,7 @@ export async function restoreVersion(
 	id: string,
 	revision: number,
 ): Promise<Reply> {
-	const allowed = await authorize(request, id);
+	const allowed = await authorizeEditor(request, id);
 	if (allowed.isErr()) return allowed;
 	const version = await buildVersion(env, id, revision);
 	if (!version) return Result.err(notFound());
