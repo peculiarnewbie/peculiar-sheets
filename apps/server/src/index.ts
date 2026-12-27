@@ -4,7 +4,7 @@ import { Result } from "better-result";
 import { ApiError, badRequest, notFound, unauthorized } from "./errors";
 import { listVersions, readVersion, restoreVersion } from "./history";
 import { binary, isSameOrigin, json, type Reply, respond, titleFrom } from "./http";
-import { runScript } from "./scripts";
+import { runScript, savedScripts } from "./scripts";
 
 export { Directory } from "./directory";
 export { Room } from "./room";
@@ -36,8 +36,11 @@ export default {
 		if (resource === "documents" && id && action === "live" && method === "GET") {
 			return respond(() => connect(request, id));
 		}
-		if (resource === "documents" && id && action === "scripts" && method === "POST") {
+		if (resource === "documents" && id && action === "run" && method === "POST") {
 			return respond(() => runScript(request, env, id));
+		}
+		if (resource === "documents" && id && action === "scripts") {
+			return respond(() => savedScripts(request, id, item));
 		}
 		if (resource === "documents" && id && action === "versions") {
 			if (!item && method === "GET") return respond(() => listVersions(request, id));
@@ -78,8 +81,8 @@ async function store(
 	title: string,
 	ownerId: string,
 	contents?: Uint8Array | WorkbookSnapshot,
+	id: string = crypto.randomUUID(),
 ): Promise<Reply> {
-	const id = crypto.randomUUID();
 	if (!(await exports.Room.getByName(id).create(id, contents))) {
 		return Result.err(badRequest("This spreadsheet is damaged or too large to edit here."));
 	}
@@ -93,9 +96,21 @@ async function copyDocument(request: Request, id: string): Promise<Reply> {
 	if (!user) return Result.err(unauthorized());
 	const access = await directory.access(id, user.id);
 	if (!access) return Result.err(notFound());
-	const contents = await exports.Room.getByName(id).contents();
+	const room = exports.Room.getByName(id);
+	const contents = await room.contents();
+	const copy = crypto.randomUUID();
+	// Scripts are only for people who may edit the original.
+	for (const script of access.role === "viewer" ? [] : await room.scripts()) {
+		const { name, code } = (await room.script(script.id)) ?? {};
+		if (name === undefined || code === undefined) continue; // Deleted just now.
+		await exports.Room.getByName(copy).saveScript(
+			crypto.randomUUID(),
+			{ name, code, version: 0 },
+			user.id,
+		);
+	}
 	// Tuples get lost in the RPC types.
-	return store(titleFrom(`Copy of ${access.title}`), user.id, contents as WorkbookSnapshot);
+	return store(titleFrom(`Copy of ${access.title}`), user.id, contents as WorkbookSnapshot, copy);
 }
 
 async function readSnapshot(request: Request, env: Env, id: string): Promise<Reply> {

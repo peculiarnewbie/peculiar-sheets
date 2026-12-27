@@ -4,7 +4,7 @@ import { type Commit, decodeSnapshot } from "@peculiarnewbie/sheet-core";
 import type { Source } from "@peculiarnewbie/sheet-script";
 import { Result } from "better-result";
 import host from "../dist/script-worker.txt";
-import { badRequest } from "./errors";
+import { ApiError, badRequest, notFound } from "./errors";
 import { authorizeEditor } from "./history";
 import { body, field, type Reply } from "./http";
 import type ScriptWorker from "./script-worker";
@@ -22,6 +22,61 @@ async function hash(text: string): Promise<string> {
 	return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+/** `scripts` of a document, or `scripts/:script`. */
+export async function savedScripts(
+	request: Request,
+	id: string,
+	script: string | undefined,
+): Promise<Reply> {
+	const allowed = await authorizeEditor(request, id);
+	if (allowed.isErr()) return allowed;
+	const room = exports.Room.getByName(id);
+	const answer = (found: unknown): Reply => (found ? Result.ok(found) : Result.err(notFound()));
+	if (!script) return answer(request.method === "GET" && (await room.scripts()));
+	switch (request.method) {
+		case "GET":
+			return answer(await room.script(script));
+		case "DELETE":
+			return answer(await room.removeScript(script));
+		case "PUT":
+			return saveScript(request, id, script, allowed.value.user?.id);
+		default:
+			return Result.err(notFound());
+	}
+}
+
+async function saveScript(
+	request: Request,
+	id: string,
+	script: string,
+	userId: string | undefined,
+): Promise<Reply> {
+	const input = await body(request);
+	const code = input.andThen((held) => field(held, "code"));
+	const name = input.andThen((held) => field(held, "name"));
+	if (input.isErr() || code.isErr() || name.isErr() || !/^[\w-]{1,64}$/.test(script)) {
+		return Result.err(badRequest("Expected a script with a name."));
+	}
+	const { version } = input.value;
+	if (typeof version !== "number" || !Number.isInteger(version) || version < 0) {
+		return Result.err(badRequest("Expected the version that this was made from."));
+	}
+	if (code.value.length > MAX_CODE) return Result.err(tooLong());
+	const saved = await exports.Room.getByName(id).saveScript(
+		script,
+		{ name: name.value.trim().slice(0, 100) || "Untitled script", code: code.value, version },
+		userId,
+	);
+	if (!("refused" in saved)) return Result.ok(saved);
+	return Result.err(
+		saved.refused === "changed"
+			? new ApiError({ status: 409, message: "Somebody else changed this script." })
+			: badRequest("This spreadsheet can't hold more scripts."),
+	);
+}
+
+const tooLong = () => badRequest("This script is too long.");
+
 /** Runs `code`, the body of a function that gets `book`, and makes its edit unless `dryRun`. */
 export async function runScript(request: Request, env: Env, id: string): Promise<Reply> {
 	const allowed = await authorizeEditor(request, id);
@@ -29,7 +84,7 @@ export async function runScript(request: Request, env: Env, id: string): Promise
 	const input = await body(request);
 	const code = input.andThen((held) => field(held, "code"));
 	if (input.isErr() || code.isErr()) return Result.err(badRequest("Expected a script."));
-	if (code.value.length > MAX_CODE) return Result.err(badRequest("This script is too long."));
+	if (code.value.length > MAX_CODE) return Result.err(tooLong());
 
 	const { timeZone } = input.value;
 	const source = {

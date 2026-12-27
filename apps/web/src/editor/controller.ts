@@ -99,7 +99,7 @@ export type Panel =
 	| { kind: "comments" }
 	| { kind: "names" }
 	| { kind: "rules" }
-	| { kind: "script" }
+	| { kind: "scripts" }
 	| { kind: "chart"; sheet: SheetId; chart: string };
 
 export type Controller = ReturnType<typeof createController>;

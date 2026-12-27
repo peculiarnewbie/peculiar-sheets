@@ -19,6 +19,7 @@ import { ScriptPanel } from "./ScriptPanel";
 import { SettingsDialog } from "./SettingsDialog";
 import { ShareDialog } from "./ShareDialog";
 import { SortDialog } from "./SortDialog";
+import { createScripts, type Scripts } from "./scripts";
 import { createSession, type Session } from "./session";
 import { SheetTabs, Toolbar } from "./Toolbar";
 
@@ -30,6 +31,7 @@ export function Editor(props: { id: string; me: Me | undefined }) {
 	createEffect(session.title, (title) => {
 		document.title = title || "Peculiar Sheets";
 	});
+	const scripts = createScripts(props.id, session);
 	const [showsHistory, setShowsHistory] = createSignal(false);
 	const isLoading = () => !props.me || session.status() === "loading";
 	const isOpen = () => ["connecting", "online", "offline"].includes(session.status());
@@ -55,6 +57,7 @@ export function Editor(props: { id: string; me: Me | undefined }) {
 						id={props.id}
 						me={me()}
 						session={session}
+						scripts={scripts}
 						showHistory={() => setShowsHistory(true)}
 					/>
 				)}
@@ -76,7 +79,13 @@ export function Editor(props: { id: string; me: Me | undefined }) {
 	);
 }
 
-function Workspace(props: { id: string; me: Me; session: Session; showHistory: () => void }) {
+function Workspace(props: {
+	id: string;
+	me: Me;
+	session: Session;
+	scripts: Scripts;
+	showHistory: () => void;
+}) {
 	const { session } = props;
 	const c = createController(session);
 	const [sharing, setSharing] = createSignal(false);
@@ -84,7 +93,7 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 	const [setting, setSetting] = createSignal(false);
 	const [finding, setFinding] = createSignal<{ replace: boolean } | undefined>(undefined);
 	const showsComments = () => c.panel()?.kind === "comments";
-	const showsScript = () => c.panel()?.kind === "script";
+	const showsScripts = () => c.panel()?.kind === "scripts" && session.role() !== "viewer";
 	/**
 	 * The chart being edited, unless somebody deleted it. The same until the chart changes, so
 	 * that other edits don't undo what is being typed about it.
@@ -213,14 +222,14 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 				</button>
 				<Show when={session.role() !== "viewer"}>
 					<button
-						class={{ tool: true, pressed: showsScript() }}
+						class={{ tool: true, pressed: showsScripts() }}
 						type="button"
-						title="Script"
-						aria-label="Script"
-						aria-pressed={showsScript() ? "true" : "false"}
+						title="Scripts"
+						aria-label="Scripts"
+						aria-pressed={showsScripts() ? "true" : "false"}
 						onClick={() => {
 							c.commit();
-							c.setPanel(showsScript() ? undefined : { kind: "script" });
+							c.setPanel(showsScripts() ? undefined : { kind: "scripts" });
 						}}
 					>
 						<Icon name="script" />
@@ -296,8 +305,8 @@ function Workspace(props: { id: string; me: Me; session: Session; showHistory: (
 				<Show when={c.panel()?.kind === "rules"}>
 					<RulesPanel controller={c} close={closePanel} />
 				</Show>
-				<Show when={showsScript()}>
-					<ScriptPanel controller={c} id={props.id} close={closePanel} />
+				<Show when={showsScripts()}>
+					<ScriptPanel controller={c} id={props.id} scripts={props.scripts} close={closePanel} />
 				</Show>
 				<Show when={edited()}>
 					{(open) => (

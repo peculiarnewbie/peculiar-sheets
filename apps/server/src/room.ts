@@ -15,6 +15,8 @@ import {
 	type Peer,
 	parseOps,
 	type Role,
+	type Script,
+	type ScriptInfo,
 	type ServerMessage,
 	type SheetId,
 	type StoredSnapshot,
@@ -25,6 +27,7 @@ import {
 import { signComments } from "./comments";
 import { loadEngine } from "./engine";
 import { migrate } from "./migrate";
+import { ScriptStore } from "./script-store";
 import type { User } from "./store";
 import { type CommitInfo, groupVersions, type VersionPage } from "./versions";
 
@@ -82,6 +85,14 @@ const MIGRATIONS = [
 	) STRICT;
 	INSERT INTO snapshots SELECT snapshot_revision, NULL FROM document;
 	ALTER TABLE document ADD COLUMN base_revision INTEGER NOT NULL DEFAULT 0;`,
+	`CREATE TABLE scripts (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		version INTEGER NOT NULL,
+		edited_by TEXT,
+		edited_at INTEGER NOT NULL,
+		code TEXT NOT NULL
+	) STRICT;`,
 ];
 
 interface DocumentState {
@@ -89,6 +100,8 @@ interface DocumentState {
 	snapshotRevision: number;
 	baseRevision: number;
 }
+
+const mayEdit = (role: Role | undefined) => role === "owner" || role === "editor";
 
 const snapshotKey = (id: string, revision: number) => `documents/${id}/${revision}`;
 
@@ -106,10 +119,12 @@ export class Room extends DurableObject<Env> {
 	#authority: Promise<Authority> | undefined;
 	#checkpointing: Promise<void> = Promise.resolve();
 	#lastCommitAt = 0;
+	readonly #scripts: ScriptStore;
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
 		migrate(ctx.storage, MIGRATIONS);
+		this.#scripts = new ScriptStore(ctx.storage.sql);
 		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair(HEARTBEAT.ask, HEARTBEAT.answer));
 	}
 
@@ -468,20 +483,47 @@ export class Room extends DurableObject<Env> {
 		this.#broadcast({ t: "document", title });
 	}
 
+	// ── Scripts ────────────────────────────────────────────────────────────
+
+	scripts(): ScriptInfo[] {
+		return this.#scripts.list();
+	}
+
+	script(id: string): Script | undefined {
+		return this.#scripts.read(id);
+	}
+
+	saveScript(id: string, script: Script, userId: string | undefined) {
+		const saved = this.#scripts.save(id, script, userId);
+		if (!("refused" in saved)) this.#scriptsChanged();
+		return saved;
+	}
+
+	removeScript(id: string): Script | undefined {
+		const removed = this.#scripts.remove(id);
+		if (removed) this.#scriptsChanged();
+		return removed;
+	}
+
+	#scriptsChanged(): void {
+		this.#broadcast({ t: "scripts", scripts: this.#scripts.list() }, ({ role }) => mayEdit(role));
+	}
+
 	// ── People editing together ────────────────────────────────────────────
 
 	#connection(socket: WebSocket): Connection {
 		return socket.deserializeAttachment() as Connection;
 	}
 
-	#broadcast(message: ServerMessage, except?: WebSocket): void {
+	/** To everyone who has said hello, or those of them for whom it is. */
+	#broadcast(
+		message: ServerMessage,
+		isFor: (connection: Connection, socket: WebSocket) => boolean = () => true,
+	): void {
 		const text = JSON.stringify(message);
 		for (const socket of this.ctx.getWebSockets()) {
-			if (
-				socket !== except &&
-				socket.readyState === WebSocket.OPEN &&
-				this.#connection(socket).role
-			) {
+			const connection = this.#connection(socket);
+			if (socket.readyState === WebSocket.OPEN && connection.role && isFor(connection, socket)) {
 				socket.send(text);
 			}
 		}
@@ -537,7 +579,7 @@ export class Room extends DurableObject<Env> {
 
 	#left(socket: WebSocket): void {
 		const { role, peer } = this.#connection(socket);
-		if (role) this.#broadcast({ t: "left", id: peer.id }, socket);
+		if (role) this.#broadcast({ t: "left", id: peer.id }, (_, other) => other !== socket);
 	}
 
 	async #hello(socket: WebSocket, connection: Connection, since: unknown): Promise<void> {
@@ -565,11 +607,12 @@ export class Room extends DurableObject<Env> {
 			.map((other) => this.#connection(other))
 			.filter((other) => other.role)
 			.map((other) => other.peer);
-		send(socket, { t: "welcome", self: peer.id, role, title, peers });
+		const scripts = mayEdit(role) ? { scripts: this.#scripts.list() } : {};
+		send(socket, { t: "welcome", self: peer.id, role, title, peers, ...scripts });
 		for (const commit of this.#commits(since)) send(socket, { t: "commit", commit });
 		send(socket, { t: "ready" });
 		socket.serializeAttachment({ ...connection, role } satisfies Connection);
-		this.#broadcast({ t: "peer", peer }, socket);
+		this.#broadcast({ t: "peer", peer }, (_, other) => other !== socket);
 	}
 
 	async #submit(
@@ -629,6 +672,6 @@ export class Room extends DurableObject<Env> {
 		if (!valid(sheet) || !valid(row) || !valid(col) || !valid(rows) || !valid(cols)) return;
 		const peer = { ...connection.peer, cursor: { sheet, area: { row, col, rows, cols } } };
 		socket.serializeAttachment({ ...connection, peer } satisfies Connection);
-		this.#broadcast({ t: "peer", peer }, socket);
+		this.#broadcast({ t: "peer", peer }, (_, other) => other !== socket);
 	}
 }

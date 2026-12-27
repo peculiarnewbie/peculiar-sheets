@@ -34,6 +34,21 @@ export interface Peer {
 	cursor?: { sheet: SheetId; area: Area };
 }
 
+/** A script that is kept with a document. */
+export interface Script {
+	name: string;
+	code: string;
+	/** Goes up by one with every change. */
+	version: number;
+}
+/** A script in a list, without its code. */
+export interface ScriptInfo {
+	id: string;
+	name: string;
+	version: number;
+	editedAt: number;
+}
+
 export type ClientMessage =
 	/** `since` is the revision this copy has: from a snapshot, or from before a dropped connection. */
 	| { t: "hello"; since: number }
@@ -47,6 +62,8 @@ export type ServerMessage =
 			role: Role;
 			title: string;
 			peers: Peer[];
+			/** Only for people who may edit. */
+			scripts?: ScriptInfo[];
 	  }
 	/** All missed commits were sent; the client may submit again. */
 	| { t: "ready" }
@@ -54,4 +71,6 @@ export type ServerMessage =
 	| { t: "rejected"; id: string; message: string }
 	| { t: "peer"; peer: Peer }
 	| { t: "left"; id: string }
-	| { t: "document"; title: string };
+	| { t: "document"; title: string }
+	/** All scripts there are now. Only for people who may edit. */
+	| { t: "scripts"; scripts: ScriptInfo[] };
