@@ -14,6 +14,7 @@ import type {
 	RowReorderMutation,
 	Selection,
 } from "../types";
+import type { SheetBackend } from "./backend";
 import {
 	autoRowId,
 	type ColumnIndex,
@@ -80,6 +81,9 @@ export interface HistoryTransitionTransaction {
 }
 
 export interface SheetStore {
+	/** Set when an external backend owns the cells, structure, sizes and history. */
+	readonly backend?: SheetBackend;
+
 	// Reactive state accessors
 	cells: CellValue[][];
 	/** Internal render reads may use compact views or implicit blank tails. */
@@ -211,6 +215,10 @@ export function createSheetStore(
 		? [...hostRowIds]
 		: Array.from({ length: rowCount }, (_, index) => autoRowId(index));
 	const [rowIds, setRowIds] = createCommandSignal<RowId[]>(initialRowIds);
+	// Every structural change replaces the row-ID array, so its identity tells
+	// whether the index is current. Built on the first lookup after a change.
+	let indexedRowIds: readonly RowId[] | undefined;
+	let physicalRowById = new Map<RowId, PhysicalRowIndex>();
 
 	const hostProvidesRowIds = () => hostRowIds !== undefined;
 	const [nextAutoRowId, setNextAutoRowId] = createCommandSignal(rowCount);
@@ -437,8 +445,17 @@ export function createSheetStore(
 	}
 
 	function getPhysicalRowForRowId(id: RowId): PhysicalRowIndex | null {
-		const index = rowIds().indexOf(id);
-		return index >= 0 ? physicalRow(index) : null;
+		const ids = rowIds();
+		if (ids !== indexedRowIds) {
+			physicalRowById = new Map();
+			// Backwards, so that the first of any duplicates wins, as with `indexOf`.
+			for (let row = ids.length - 1; row >= 0; row--) {
+				const rowIdAtRow = ids[row];
+				if (rowIdAtRow !== undefined) physicalRowById.set(rowIdAtRow, physicalRow(row));
+			}
+			indexedRowIds = ids;
+		}
+		return physicalRowById.get(id) ?? null;
 	}
 
 	function reorderRows(nextOrder: RowId[]) {

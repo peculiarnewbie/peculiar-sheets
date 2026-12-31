@@ -1,11 +1,11 @@
 import HyperFormula from "hyperformula";
-import { Sheet } from "peculiar-sheets";
+import { Sheet, formulaSheetId } from "peculiar-sheets";
 import type { ColumnDef, CellValue } from "peculiar-sheets";
 import { ReplayHost, type ReplayHostHandle } from "../player/ReplayHost";
 
 const hf = HyperFormula.buildEmpty({ licenseKey: "gpl-v3" });
 const sheetName = hf.addSheet("formulas");
-const sheetId = hf.getSheetId(sheetName)!;
+const sheetId = formulaSheetId(hf.getSheetId(sheetName)!);
 
 const columns: ColumnDef[] = [
   { id: "a", header: "A", width: 100, editable: true },

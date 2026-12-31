@@ -1,0 +1,906 @@
+namespace engine
+
+// Tier-1 Excel functions. Each function returns its value or `fail`s with the CellError that
+// becomes the cell's result; `eval_ext_function` is the only place that converts between the two.
+
+/// Longest text a cell may hold in Excel; caps REPT.
+priv const MAX_TEXT_CHARS: u64 = 32767
+
+/// Quotients at or beyond 2^53 no longer have a meaningful fraction.
+priv const MAX_EXACT_INT: f64 = 9007199254740992.0
+
+/// A call's evaluation context and its argument window in `arena.call_args`.
+priv struct FnCall {
+    wb: view Workbook
+    sheet: SheetId
+    arena: view ExprArena
+    start: u64
+    count: u64
+}
+
+/// Extension point for Tier-1 Excel functions implemented in `functions.blood`.
+pub fn eval_ext_function(
+    wb: Workbook,
+    owner_sheet: SheetId,
+    arena: ExprArena,
+    name: str,
+    arg_start: u32,
+    arg_count: u32,
+) -> CellValue {
+    let c = FnCall { wb, sheet: owner_sheet, arena, start: arg_start.to_u64(), count: arg_count.to_u64() }
+    let res = try dispatch_function(c, name)
+    match move res {
+        .Ok(v) => move v,
+        .Err(err) => CellValue.Err { err },
+    }
+}
+
+priv fn dispatch_function(c: FnCall, name: str) -> CellValue fails { CellError } {
+    match name {
+        // Logic
+        "IFERROR" => fn_iferror(c, false)?,
+        "IFNA" => fn_iferror(c, true)?,
+        "IFS" => fn_ifs(c)?,
+        "XOR" => fn_xor(c)?,
+        "TRUE" => {
+            need_args(c, 0, 0)?
+            CellValue.Bool { val: true }
+        },
+        "FALSE" => {
+            need_args(c, 0, 0)?
+            CellValue.Bool { val: false }
+        },
+        // Conditional aggregates
+        "COUNTIF" => {
+            need_args(c, 2, 2)?
+            fn_countifs(c)?
+        },
+        "COUNTIFS" => fn_countifs(c)?,
+        "SUMIF" => fn_aggregate_if(c, false)?,
+        "AVERAGEIF" => fn_aggregate_if(c, true)?,
+        "SUMIFS" => fn_aggregate_ifs(c, false)?,
+        "AVERAGEIFS" => fn_aggregate_ifs(c, true)?,
+        // Lookup
+        "INDEX" => fn_index(c)?,
+        "MATCH" => fn_match(c)?,
+        "VLOOKUP" => fn_table_lookup(c, true)?,
+        "HLOOKUP" => fn_table_lookup(c, false)?,
+        "XLOOKUP" => fn_xlookup(c)?,
+        // Math
+        "SUMPRODUCT" => fn_sumproduct(c)?,
+        "INT" => {
+            need_args(c, 1, 1)?
+            workbook_normalize_num(std.f64.floor(num_arg(c, 0)?))
+        },
+        "TRUNC" => {
+            need_args(c, 1, 2)?
+            fn_round_directed(c, false)?
+        },
+        "ROUNDDOWN" => {
+            need_args(c, 2, 2)?
+            fn_round_directed(c, false)?
+        },
+        "ROUNDUP" => {
+            need_args(c, 2, 2)?
+            fn_round_directed(c, true)?
+        },
+        "MOD" => fn_mod(c)?,
+        "FLOOR" => fn_floor_ceiling(c, false)?,
+        "CEILING" => fn_floor_ceiling(c, true)?,
+        "SQRT" => {
+            need_args(c, 1, 1)?
+            let x = num_arg(c, 0)?
+            if x < 0.0 { fail CellError.Num }
+            workbook_normalize_num(std.f64.sqrt(x))
+        },
+        "POWER" => fn_power(c)?,
+        "SIGN" => {
+            need_args(c, 1, 1)?
+            let x = num_arg(c, 0)?
+            CellValue.Int { val: if x > 0.0 { 1 } else if x < 0.0 { -1 } else { 0 } }
+        },
+        "PI" => {
+            need_args(c, 0, 0)?
+            CellValue.Float { val: std.f64.PI }
+        },
+        // Text
+        "LEFT" => fn_left_right(c, true)?,
+        "RIGHT" => fn_left_right(c, false)?,
+        "MID" => fn_mid(c)?,
+        "TRIM" => fn_trim(c)?,
+        "LOWER" => {
+            need_args(c, 1, 1)?
+            CellValue.Text { val: std.text.lower(text_arg(c, 0)?) }
+        },
+        "UPPER" => {
+            need_args(c, 1, 1)?
+            CellValue.Text { val: std.text.upper(text_arg(c, 0)?) }
+        },
+        "SUBSTITUTE" => fn_substitute(c)?,
+        "REPLACE" => fn_replace(c)?,
+        "FIND" => fn_find(c, false)?,
+        "SEARCH" => fn_find(c, true)?,
+        "REPT" => fn_rept(c)?,
+        "EXACT" => {
+            need_args(c, 2, 2)?
+            let a = text_arg(c, 0)?
+            let b = text_arg(c, 1)?
+            CellValue.Bool { val: a == b }
+        },
+        // Dates
+        "DATE" => fn_date(c)?,
+        "YEAR" => CellValue.Int { val: date_part_arg(c)?.year },
+        "MONTH" => CellValue.Int { val: date_part_arg(c)?.month },
+        "DAY" => CellValue.Int { val: date_part_arg(c)?.day },
+        "WEEKDAY" => fn_weekday(c)?,
+        "DATEDIF" => fn_datedif(c)?,
+        "EDATE" => fn_add_months(c, false)?,
+        "EOMONTH" => fn_add_months(c, true)?,
+        "DATEVALUE" => fn_datevalue(c)?,
+        // Type & info: these inspect errors instead of propagating them
+        "ISBLANK" => CellValue.Bool { val: only_arg(c)? is CellValue.Empty },
+        "ISERROR" => CellValue.Bool { val: only_arg(c)? is CellValue.Err { .. } },
+        "ISERR" => match only_arg(c)? {
+            CellValue.Err { err } => CellValue.Bool { val: err != CellError.Na },
+            _ => CellValue.Bool { val: false },
+        },
+        "ISNA" => match only_arg(c)? {
+            CellValue.Err { err } => CellValue.Bool { val: err == CellError.Na },
+            _ => CellValue.Bool { val: false },
+        },
+        "ISNUMBER" => CellValue.Bool { val: cell_value_is_numeric(only_arg(c)?) },
+        "ISTEXT" => CellValue.Bool { val: only_arg(c)? is CellValue.Text { .. } },
+        "ISLOGICAL" => CellValue.Bool { val: only_arg(c)? is CellValue.Bool { .. } },
+        "N" => match only_arg(c)? {
+            CellValue.Int { val } => CellValue.Int { val },
+            CellValue.Float { val } => CellValue.Float { val },
+            CellValue.Bool { val } => CellValue.Int { val: if val { 1 } else { 0 } },
+            CellValue.Err { err } => CellValue.Err { err },
+            _ => CellValue.Int { val: 0 },
+        },
+        "T" => match only_arg(c)? {
+            CellValue.Text { val } => CellValue.Text { val: val.clone() },
+            CellValue.Err { err } => CellValue.Err { err },
+            _ => CellValue.Text { val: "" },
+        },
+        _ => fail CellError.Name,
+    }
+}
+
+// ── Argument Helpers ────────────────────────────────────────────────────────
+
+priv fn need_args(c: FnCall, lo: u64, hi: u64) fails { CellError } {
+    if c.count < lo || c.count > hi { fail CellError.Value }
+}
+
+priv fn arg_node(c: FnCall, k: u64) -> u32 {
+    c.arena.call_args[c.start + k]
+}
+
+/// Evaluate argument `k`, returning an error result as an ordinary value.
+priv fn raw_arg(c: FnCall, k: u64) -> CellValue {
+    workbook_eval_node(c.wb, c.sheet, c.arena, arg_node(c, k))
+}
+
+priv fn only_arg(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 1, 1)?
+    raw_arg(c, 0)
+}
+
+/// Evaluate argument `k`, propagating an error result.
+priv fn value_arg(c: FnCall, k: u64) -> CellValue fails { CellError } {
+    let v = raw_arg(c, k)
+    if v is CellValue.Err { err } { fail err }
+    v
+}
+
+priv fn num_arg(c: FnCall, k: u64) -> f64 fails { CellError } {
+    let n = cell_value_as_f64(value_arg(c, k)?) ?? fail CellError.Value
+    if !std.f64.is_finite(n) { fail CellError.Value }
+    n
+}
+
+/// Whole-number argument, truncated toward zero as Excel does.
+priv fn int_arg(c: FnCall, k: u64) -> f64 fails { CellError } {
+    std.f64.trunc(num_arg(c, k)?)
+}
+
+priv fn bool_arg(c: FnCall, k: u64) -> bool fails { CellError } {
+    cell_value_as_bool(value_arg(c, k)?) ?? fail CellError.Value
+}
+
+priv fn text_arg(c: FnCall, k: u64) -> str fails { CellError } {
+    cell_value_to_display(value_arg(c, k)?)
+}
+
+// ── Grids ───────────────────────────────────────────────────────────────────
+
+/// A rectangular argument: a range, a single cell, or (when `scalar` is set) one computed value.
+/// `used_rows` x `used_cols` is the part inside the sheet; every cell beyond it is empty, so
+/// scans stay proportional to the data even for `A1:A1000000`.
+priv struct Grid {
+    sheet: SheetId
+    row0: u32
+    col0: u32
+    rows: u64
+    cols: u64
+    used_rows: u64
+    used_cols: u64
+    scalar: Option<CellValue>
+    /// Whole-column (`open_rows`) or whole-row (`open_cols`) range: the size along that axis is
+    /// only the sheet's current one, so such ranges line up even across sheets.
+    open_rows: bool = false
+    open_cols: bool = false
+}
+
+priv fn grid_new(wb: Workbook, sheet: SheetId, row0: u32, col0: u32, rows: u64, cols: u64) -> Grid {
+    let sheet_rows = workbook_sheet_row_count(wb, sheet).to_u64()
+    let sheet_cols = workbook_sheet_col_count(wb, sheet).to_u64()
+    let avail_rows = if sheet_rows > row0.to_u64() { sheet_rows - row0.to_u64() } else { 0 }
+    let avail_cols = if sheet_cols > col0.to_u64() { sheet_cols - col0.to_u64() } else { 0 }
+    Grid {
+        sheet,
+        row0,
+        col0,
+        rows,
+        cols,
+        used_rows: std.num.min(rows, avail_rows),
+        used_cols: std.num.min(cols, avail_cols),
+        scalar: .None,
+    }
+}
+
+/// Argument `k` as a reference, or `.None` when it is a computed value.
+priv fn ref_grid(c: FnCall, k: u64) -> Option<Grid> fails { CellError } {
+    let node = arg_node(c, k)
+    if workbook_resolve_range_arg(c.wb, c.sheet, c.arena, node) is .Some(r) {
+        let rows = (r.end_row - r.start_row).to_u64() + 1
+        let cols = (r.end_col - r.start_col).to_u64() + 1
+        let g = grid_new(c.wb, r.sheet, r.start_row, r.start_col, rows, cols)
+        if c.arena.nodes[node.to_u64()] is ExprNode.RangeRef { r: range } {
+            g.open_rows = range.kind == RangeKind.WholeCols
+            g.open_cols = range.kind == RangeKind.WholeRows
+        }
+        return .Some(move g)
+    }
+    if workbook_is_missing_sheet_range(c.wb, c.sheet, c.arena, node) { fail CellError.Ref }
+    if node.to_u64() >= c.arena.nodes.len() { fail CellError.Parse }
+    match c.arena.nodes[node.to_u64()] {
+        ExprNode.CellRef { r } => {
+            let sid = resolve_ref_sheet(r.sheet_name, r.target_sheet, c.sheet, c.wb) ?? fail CellError.Ref
+            .Some(grid_new(c.wb, sid, r.row, r.col, 1, 1))
+        },
+        _ => .None,
+    }
+}
+
+/// Argument `k` as a grid; a computed value becomes a 1x1 grid and its error propagates.
+priv fn grid_arg(c: FnCall, k: u64) -> Grid fails { CellError } {
+    if ref_grid(c, k)? is .Some(g) { return move g }
+    let v = value_arg(c, k)?
+    Grid {
+        sheet: c.sheet,
+        row0: 0,
+        col0: 0,
+        rows: 1,
+        cols: 1,
+        used_rows: 1,
+        used_cols: 1,
+        scalar: .Some(move v),
+    }
+}
+
+/// Argument `k` where only a reference is allowed (the ranges of the *IF functions).
+priv fn range_arg(c: FnCall, k: u64) -> Grid fails { CellError } {
+    if ref_grid(c, k)? is .Some(g) { return move g }
+    let _ = value_arg(c, k)?
+    fail CellError.Value
+}
+
+/// Value at a 0-based offset inside the grid.
+priv fn grid_get(c: FnCall, g: Grid, row: u64, col: u64) -> CellValue {
+    if g.scalar is .Some(v) { return cell_value_clone(v) }
+    if row >= g.used_rows || col >= g.used_cols { return CellValue.Empty }
+    workbook_get_value(c.wb, g.sheet, g.row0 + row.to_u32(), g.col0 + col.to_u32())
+}
+
+priv fn same_shape(a: Grid, b: Grid) -> bool {
+    (a.rows == b.rows || (a.open_rows && b.open_rows)) && (a.cols == b.cols || (a.open_cols && b.open_cols))
+}
+
+/// One row or column of a grid, scanned by position.
+priv struct Lane {
+    grid: view Grid
+    vertical: bool
+    len: u64
+    used: u64
+}
+
+priv fn first_lane(g: Grid, vertical: bool) -> Lane {
+    Lane {
+        grid: g,
+        vertical,
+        len: if vertical { g.rows } else { g.cols },
+        used: if vertical { g.used_rows } else { g.used_cols },
+    }
+}
+
+/// The value at position `i`, `across` lanes over from the first one.
+priv fn lane_get(c: FnCall, lane: Lane, i: u64, across: u64) -> CellValue {
+    if lane.vertical { grid_get(c, lane.grid, i, across) } else { grid_get(c, lane.grid, across, i) }
+}
+
+// ── Logic ───────────────────────────────────────────────────────────────────
+
+priv fn fn_iferror(c: FnCall, only_na: bool) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let v = raw_arg(c, 0)
+    let caught = match v {
+        CellValue.Err { err } => !only_na || err == CellError.Na,
+        _ => false,
+    }
+    if caught { raw_arg(c, 1) } else { move v }
+}
+
+priv fn fn_ifs(c: FnCall) -> CellValue fails { CellError } {
+    if c.count == 0 || c.count % 2 != 0 { fail CellError.Value }
+    for pair in 0..c.count / 2 {
+        if bool_arg(c, pair * 2)? {
+            return raw_arg(c, pair * 2 + 1)
+        }
+    }
+    fail CellError.Na
+}
+
+priv fn fn_xor(c: FnCall) -> CellValue fails { CellError } {
+    if c.count == 0 { fail CellError.Value }
+    let vals: Vec<CellValue> = Vec.new()
+    for k in 0..c.count {
+        workbook_collect_arg_values(c.wb, c.sheet, c.arena, arg_node(c, k), mut vals)
+    }
+    let odd = false
+    for i in 0..vals.len() {
+        if vals[i] is CellValue.Err { err } { fail err }
+        if !(vals[i] is CellValue.Empty) {
+            let b = cell_value_as_bool(vals[i]) ?? fail CellError.Value
+            if b { odd = !odd }
+        }
+    }
+    CellValue.Bool { val: odd }
+}
+
+// ── Conditional Aggregates ──────────────────────────────────────────────────
+
+priv struct CriteriaRange {
+    grid: Grid
+    criteria: Criteria
+}
+
+priv fn criteria_range_arg(c: FnCall, range_k: u64, criteria_k: u64) -> CriteriaRange fails { CellError } {
+    let grid = range_arg(c, range_k)?
+    // An array of criteria would need an array result.
+    if c.arena.nodes[arg_node(c, criteria_k).to_u64()] is ExprNode.RangeRef { .. } { fail CellError.Value }
+    CriteriaRange { grid: move grid, criteria: criteria_from_value(raw_arg(c, criteria_k)) }
+}
+
+/// Parse the (range, criteria) pairs from argument `first` on; all ranges must share one shape.
+priv fn criteria_pairs(c: FnCall, first: u64) -> Vec<CriteriaRange> fails { CellError } {
+    if c.count < first + 2 || (c.count - first) % 2 != 0 { fail CellError.Value }
+    let out: Vec<CriteriaRange> = Vec.new()
+    for pair in 0..(c.count - first) / 2 {
+        let cr = criteria_range_arg(c, first + pair * 2, first + pair * 2 + 1)?
+        if pair > 0 && !same_shape(out[0].grid, cr.grid) { fail CellError.Value }
+        out.push(move cr)
+    }
+    out
+}
+
+priv fn pairs_match(c: FnCall, pairs: [CriteriaRange], row: u64, col: u64) -> bool {
+    for i in 0..pairs.len() {
+        if !criteria_matches(pairs[i].criteria, grid_get(c, pairs[i].grid, row, col)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fn_countifs(c: FnCall) -> CellValue fails { CellError } {
+    let pairs = criteria_pairs(c, 0)?
+    let scan_rows: u64 = 0
+    let scan_cols: u64 = 0
+    // Open ranges on sheets of different size: the largest one decides
+    let rows: u64 = 0
+    let cols: u64 = 0
+    let blank_matches = true
+    for i in 0..pairs.len() {
+        scan_rows = std.num.max(scan_rows, pairs[i].grid.used_rows)
+        scan_cols = std.num.max(scan_cols, pairs[i].grid.used_cols)
+        rows = std.num.max(rows, pairs[i].grid.rows)
+        cols = std.num.max(cols, pairs[i].grid.cols)
+        blank_matches = blank_matches && criteria_matches(pairs[i].criteria, CellValue.Empty)
+    }
+    let n: u64 = 0
+    for row in 0..scan_rows {
+        for col in 0..scan_cols {
+            if pairs_match(c, pairs.view_of(), row, col) { n = n + 1 }
+        }
+    }
+    if blank_matches {
+        n = n + rows * cols - scan_rows * scan_cols
+    }
+    CellValue.Int { val: n.to_i64() }
+}
+
+/// Sum or average the numeric cells of `values` where every pair matches.
+priv fn aggregate_matching(
+    c: FnCall,
+    values: Grid,
+    pairs: [CriteriaRange],
+    average: bool,
+) -> CellValue fails { CellError } {
+    let sum: f64 = 0.0
+    let n: u64 = 0
+    // Cells of `values` beyond its used part are empty and contribute nothing.
+    for row in 0..values.used_rows {
+        for col in 0..values.used_cols {
+            let v = grid_get(c, values, row, col)
+            let x: f64 = match v {
+                CellValue.Int { val } => val.to_f64(),
+                CellValue.Float { val } => val,
+                CellValue.Err { .. } => 0.0,
+                _ => continue,
+            }
+            if !pairs_match(c, pairs, row, col) { continue }
+            if v is CellValue.Err { err } { fail err }
+            sum = sum + x
+            n = n + 1
+        }
+    }
+    if !average { return workbook_normalize_num(sum) }
+    if n == 0 { fail CellError.DivZero }
+    workbook_normalize_num(sum / n.to_f64())
+}
+
+priv fn fn_aggregate_if(c: FnCall, average: bool) -> CellValue fails { CellError } {
+    need_args(c, 2, 3)?
+    let pair = criteria_range_arg(c, 0, 1)?
+    let anchor = range_arg(c, if c.count == 3 { 2 } else { 0 })?
+    // Excel takes only the top-left corner of the third argument; the shape comes from the first.
+    let rows = pair.grid.rows
+    let cols = pair.grid.cols
+    if pair.grid.open_rows { rows = std.num.max(rows, workbook_sheet_row_count(c.wb, anchor.sheet).to_u64()) }
+    if pair.grid.open_cols { cols = std.num.max(cols, workbook_sheet_col_count(c.wb, anchor.sheet).to_u64()) }
+    let values = grid_new(c.wb, anchor.sheet, anchor.row0, anchor.col0, rows, cols)
+    let pairs: Vec<CriteriaRange> = Vec.new()
+    pairs.push(move pair)
+    aggregate_matching(c, values, pairs.view_of(), average)?
+}
+
+priv fn fn_aggregate_ifs(c: FnCall, average: bool) -> CellValue fails { CellError } {
+    if c.count < 3 { fail CellError.Value }
+    let values = range_arg(c, 0)?
+    let pairs = criteria_pairs(c, 1)?
+    if !same_shape(values, pairs[0].grid) { fail CellError.Value }
+    aggregate_matching(c, values, pairs.view_of(), average)?
+}
+
+// ── Lookup & Reference ──────────────────────────────────────────────────────
+
+/// Lookups never match across types: the number 1, the text "1" and TRUE are all different.
+priv fn same_lookup_type(a: CellValue, b: CellValue) -> bool {
+    match a {
+        CellValue.Empty => b is CellValue.Empty,
+        CellValue.Int { .. } | CellValue.Float { .. } => cell_value_is_numeric(b),
+        CellValue.Bool { .. } => b is CellValue.Bool { .. },
+        CellValue.Text { .. } => b is CellValue.Text { .. },
+        CellValue.Err { .. } => false,
+    }
+}
+
+/// Lookup value for MATCH/VLOOKUP/HLOOKUP, where an empty cell counts as 0.
+priv fn lookup_arg(c: FnCall) -> CellValue fails { CellError } {
+    let v = value_arg(c, 0)?
+    if v is CellValue.Empty { CellValue.Int { val: 0 } } else { move v }
+}
+
+priv fn lookup_equals(want: CellValue, pattern: Option<WildcardPattern>, v: CellValue) -> bool {
+    match want {
+        CellValue.Text { val: w } => match v {
+            CellValue.Text { val } => match pattern {
+                .Some(p) => wildcard_matches(p, val),
+                .None => std.text.eq_fold(w, val),
+            },
+            _ => false,
+        },
+        _ => same_lookup_type(want, v) && workbook_compare_values(want, v) == 0,
+    }
+}
+
+/// First (or, with `reverse`, last) position equal to `want`. Text honours wildcards on request.
+priv fn find_exact(c: FnCall, lane: Lane, want: CellValue, wildcards: bool, reverse: bool) -> Option<u64> {
+    let pattern: Option<WildcardPattern> = .None
+    if wildcards && want is CellValue.Text { val } {
+        pattern = .Some(wildcard_compile(val))
+    }
+    // Past the used part every cell is empty, which only an empty lookup value can match.
+    let n = if want is CellValue.Empty { lane.len } else { lane.used }
+    for k in 0..n {
+        let i = if reverse { n - 1 - k } else { k }
+        if lookup_equals(want, pattern, lane_get(c, lane, i, 0)) { return .Some(i) }
+    }
+    .None
+}
+
+/// Last position holding a value <= `want` in ascending data, by binary search like Excel.
+/// Cells of another type (blanks, headers) are skipped.
+priv fn find_ascending(c: FnCall, lane: Lane, want: CellValue) -> Option<u64> {
+    let best: Option<u64> = .None
+    let lo: u64 = 0
+    let hi = lane.used
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let probe = mid
+        let order: Option<i32> = .None
+        while probe < hi {
+            let v = lane_get(c, lane, probe, 0)
+            if same_lookup_type(want, v) {
+                order = .Some(workbook_compare_values(v, want))
+                break
+            }
+            probe = probe + 1
+        }
+        match order {
+            .Some(o) => {
+                if o <= 0 {
+                    best = .Some(probe)
+                    lo = probe + 1
+                } else {
+                    hi = mid
+                }
+            },
+            .None => { hi = mid },
+        }
+    }
+    best
+}
+
+/// Position of the smallest value >= `want` in descending data; the first one when values repeat.
+priv fn find_descending(c: FnCall, lane: Lane, want: CellValue) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..lane.used {
+        let v = lane_get(c, lane, i, 0)
+        if !same_lookup_type(want, v) { continue }
+        let o = workbook_compare_values(v, want)
+        if o < 0 { break }
+        best = .Some(i)
+        if o == 0 { break }
+    }
+    best
+}
+
+/// Exact match, else the closest smaller (`below`) or larger value. The data need not be sorted.
+priv fn find_nearest(c: FnCall, lane: Lane, want: CellValue, below: bool, reverse: bool) -> Option<u64> {
+    if find_exact(c, lane, want, false, reverse) is .Some(i) { return .Some(i) }
+    let best: Option<u64> = .None
+    let best_val = CellValue.Empty
+    for k in 0..lane.used {
+        let i = if reverse { lane.used - 1 - k } else { k }
+        let v = lane_get(c, lane, i, 0)
+        if !same_lookup_type(want, v) { continue }
+        let o = workbook_compare_values(v, want)
+        if (below && o > 0) || (!below && o < 0) { continue }
+        let closer = if best.is_none() {
+            true
+        } else {
+            let against_best = workbook_compare_values(v, best_val)
+            if below { against_best > 0 } else { against_best < 0 }
+        }
+        if closer {
+            best = .Some(i)
+            best_val = move v
+        }
+    }
+    best
+}
+
+priv fn fn_index(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 3)?
+    let g = grid_arg(c, 0)?
+    let row = int_arg(c, 1)?
+    let col: f64 = 1.0
+    if c.count == 3 {
+        col = int_arg(c, 2)?
+    } else if g.rows == 1 {
+        col = row
+        row = 1.0
+    } else if g.cols != 1 {
+        // INDEX(table, n) is a whole row, which a single cell cannot hold.
+        if row <= 0.0 { fail CellError.Value }
+        fail CellError.Ref
+    }
+    if row <= 0.0 || col <= 0.0 { fail CellError.Value }
+    if row > g.rows.to_f64() || col > g.cols.to_f64() { fail CellError.Ref }
+    grid_get(c, g, row.to_u64() - 1, col.to_u64() - 1)
+}
+
+priv fn fn_match(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 3)?
+    let want = lookup_arg(c)?
+    let g = grid_arg(c, 1)?
+    let mode = if c.count == 3 { num_arg(c, 2)? } else { 1.0 }
+    if g.rows != 1 && g.cols != 1 { fail CellError.Na }
+    let lane = first_lane(g, g.cols == 1)
+    let found = if mode == 0.0 {
+        find_exact(c, lane, want, true, false)
+    } else if mode > 0.0 {
+        find_ascending(c, lane, want)
+    } else {
+        find_descending(c, lane, want)
+    }
+    let i = found ?? fail CellError.Na
+    CellValue.Int { val: i.to_i64() + 1 }
+}
+
+/// VLOOKUP (`vertical`) searches the first column; HLOOKUP searches the first row.
+priv fn fn_table_lookup(c: FnCall, vertical: bool) -> CellValue fails { CellError } {
+    need_args(c, 3, 4)?
+    let want = lookup_arg(c)?
+    let g = grid_arg(c, 1)?
+    let across = int_arg(c, 2)?
+    let approximate = if c.count == 4 { bool_arg(c, 3)? } else { true }
+    let depth = if vertical { g.cols } else { g.rows }
+    if across < 1.0 { fail CellError.Value }
+    if across > depth.to_f64() { fail CellError.Ref }
+    let lane = first_lane(g, vertical)
+    let found = if approximate {
+        find_ascending(c, lane, want)
+    } else {
+        find_exact(c, lane, want, true, false)
+    }
+    lane_get(c, lane, found ?? fail CellError.Na, across.to_u64() - 1)
+}
+
+priv fn fn_xlookup(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 3, 6)?
+    let want = value_arg(c, 0)?
+    let keys = grid_arg(c, 1)?
+    let results = grid_arg(c, 2)?
+    let mode = if c.count >= 5 { int_arg(c, 4)? } else { 0.0 }
+    let search = if c.count == 6 { int_arg(c, 5)? } else { 1.0 }
+    if keys.rows != 1 && keys.cols != 1 { fail CellError.Value }
+    if !same_shape(keys, results) { fail CellError.Value }
+    // 2 and -2 only promise sorted data; a linear scan finds the same match.
+    let reverse = search == -1.0
+    if !reverse && search != 1.0 && search != 2.0 && search != -2.0 { fail CellError.Value }
+
+    let lane = first_lane(keys, keys.cols == 1)
+    let found = if mode == 0.0 {
+        find_exact(c, lane, want, false, reverse)
+    } else if mode == 2.0 {
+        find_exact(c, lane, want, true, reverse)
+    } else if mode == -1.0 || mode == 1.0 {
+        find_nearest(c, lane, want, mode < 0.0, reverse)
+    } else {
+        fail CellError.Value
+    }
+    if found is .Some(i) {
+        return lane_get(c, first_lane(results, keys.cols == 1), i, 0)
+    }
+    if c.count >= 4 { raw_arg(c, 3) } else { fail CellError.Na }
+}
+
+// ── Math ────────────────────────────────────────────────────────────────────
+
+priv fn fn_sumproduct(c: FnCall) -> CellValue fails { CellError } {
+    if c.count == 0 { fail CellError.Value }
+    let grids: Vec<Grid> = Vec.new()
+    let scan_rows: u64 = 0
+    let scan_cols: u64 = 0
+    for k in 0..c.count {
+        let g = grid_arg(c, k)?
+        if k > 0 && !same_shape(grids[0], g) { fail CellError.Value }
+        scan_rows = std.num.max(scan_rows, g.used_rows)
+        scan_cols = std.num.max(scan_cols, g.used_cols)
+        grids.push(move g)
+    }
+    let sum: f64 = 0.0
+    for row in 0..scan_rows {
+        for col in 0..scan_cols {
+            let product: f64 = 1.0
+            for k in 0..grids.len() {
+                // Visit every factor even after a zero: an error anywhere must propagate.
+                let factor: f64 = match grid_get(c, grids[k], row, col) {
+                    CellValue.Int { val } => val.to_f64(),
+                    CellValue.Float { val } => val,
+                    CellValue.Err { err } => fail err,
+                    _ => 0.0,
+                }
+                product = product * factor
+            }
+            sum = sum + product
+        }
+    }
+    workbook_normalize_num(sum)
+}
+
+/// `x`, or the integer next to it when they differ only by binary rounding noise, so that
+/// 0.07 * 100 = 7.000000000000001 is treated as 7.
+priv fn snap_to_integer(x: f64) -> f64 {
+    let r = std.f64.round(x)
+    if std.f64.abs(x - r) <= std.f64.abs(x) * 0.000000000000001 { r } else { x }
+}
+
+/// Round to `digits` decimals away from zero (`up`) or toward zero.
+priv fn fn_round_directed(c: FnCall, up: bool) -> CellValue fails { CellError } {
+    let x = num_arg(c, 0)?
+    let digits = if c.count == 2 { int_arg(c, 1)? } else { 0.0 }
+    // Scale by a whole power of ten in both directions; 10^-n itself is not exact.
+    let factor = std.f64.pow(10.0, std.f64.abs(digits))
+    let scaled = snap_to_integer(if digits >= 0.0 { x * factor } else { x / factor })
+    // Too many digits to change a double.
+    if digits >= 0.0 && !std.f64.is_finite(scaled) { return workbook_normalize_num(x) }
+    let whole = std.f64.trunc(scaled)
+    if up && whole != scaled {
+        whole = if x < 0.0 { whole - 1.0 } else { whole + 1.0 }
+    }
+    if whole == 0.0 { return CellValue.Int { val: 0 } }
+    workbook_normalize_num(if digits >= 0.0 { whole / factor } else { whole * factor })
+}
+
+priv fn fn_mod(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let n = num_arg(c, 0)?
+    let d = num_arg(c, 1)?
+    if d == 0.0 { fail CellError.DivZero }
+    let q = n / d
+    if std.f64.abs(q) >= MAX_EXACT_INT { fail CellError.Num }
+    let r = n - d * std.f64.floor(q)
+    // Rounding can leave a tiny remainder of the wrong sign.
+    if (r < 0.0) != (d < 0.0) { return CellValue.Int { val: 0 } }
+    workbook_normalize_num(r)
+}
+
+priv fn fn_floor_ceiling(c: FnCall, up: bool) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let x = num_arg(c, 0)?
+    let step = num_arg(c, 1)?
+    if x == 0.0 { return CellValue.Int { val: 0 } }
+    if step == 0.0 {
+        if up { return CellValue.Int { val: 0 } }
+        fail CellError.DivZero
+    }
+    if x > 0.0 && step < 0.0 { fail CellError.Num }
+    let q = x / step
+    let snapped = snap_to_integer(q)
+    // Already a multiple: keep `x` exactly.
+    if snapped == std.f64.trunc(snapped) { return workbook_normalize_num(x) }
+    workbook_normalize_num((if up { std.f64.ceil(q) } else { std.f64.floor(q) }) * step)
+}
+
+priv fn fn_power(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let base = num_arg(c, 0)?
+    let exp = num_arg(c, 1)?
+    if base == 0.0 && exp == 0.0 { fail CellError.Num }
+    if base == 0.0 && exp < 0.0 { fail CellError.DivZero }
+    workbook_normalize_num(std.f64.pow(base, exp))
+}
+
+// ── Text ────────────────────────────────────────────────────────────────────
+// Positions and counts are in characters (Unicode scalars), never bytes.
+
+/// Byte offset `chars` characters after byte `from`, stopping at the end of the text.
+priv fn advance_chars(s: str, from: u64, chars: u64) -> u64 {
+    let at = from
+    let left = chars
+    while left > 0 && at < s.len() {
+        at = at + std.text.decode_char(s, at).len
+        left = left - 1
+    }
+    at
+}
+
+/// Count argument: truncated, `#VALUE!` below `min`.
+priv fn count_arg(c: FnCall, k: u64, min: f64) -> u64 fails { CellError } {
+    let n = int_arg(c, k)?
+    if n < min { fail CellError.Value }
+    n.to_u64()
+}
+
+priv fn fn_left_right(c: FnCall, left: bool) -> CellValue fails { CellError } {
+    need_args(c, 1, 2)?
+    let s = text_arg(c, 0)?
+    let n: u64 = if c.count == 2 { count_arg(c, 1, 0.0)? } else { 1 }
+    if left {
+        let end = advance_chars(s, 0, n)
+        return CellValue.Text { val: s[0..end].clone() }
+    }
+    let total = std.text.char_count(s)
+    let start = advance_chars(s, 0, if n < total { total - n } else { 0 })
+    CellValue.Text { val: s[start..s.len()].clone() }
+}
+
+priv fn fn_mid(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 3, 3)?
+    let s = text_arg(c, 0)?
+    let first = count_arg(c, 1, 1.0)?
+    let n = count_arg(c, 2, 0.0)?
+    let start = advance_chars(s, 0, first - 1)
+    let end = advance_chars(s, start, n)
+    CellValue.Text { val: s[start..end].clone() }
+}
+
+/// Excel's TRIM touches only the ASCII space, not tabs, newlines or no-break spaces.
+priv fn fn_trim(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 1, 1)?
+    let words = [w.clone() for w in text_arg(c, 0)?.split(" ") if !w.is_empty()]
+    CellValue.Text { val: std.text.join(words, " ") }
+}
+
+priv fn fn_substitute(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 3, 4)?
+    let s = text_arg(c, 0)?
+    let old = text_arg(c, 1)?
+    let new = text_arg(c, 2)?
+    if c.count == 3 { return CellValue.Text { val: s.replace(old, new) } }
+    let left = count_arg(c, 3, 1.0)?
+    if old.is_empty() { return CellValue.Text { val: move s } }
+    let from: u64 = 0
+    while true {
+        let at = s.find_from(old, from) ?? s.len()
+        if at == s.len() { break }
+        left = left - 1
+        if left == 0 {
+            return CellValue.Text { val: splice_text(s, at, at + old.len(), new) }
+        }
+        from = at + old.len()
+    }
+    CellValue.Text { val: move s }
+}
+
+/// `s` with bytes `start..end` (character boundaries) replaced by `insert`.
+priv fn splice_text(s: str, start: u64, end: u64, insert: str) -> str {
+    let out = s[0..start].clone()
+    out.push(insert)
+    out.push(s[end..s.len()])
+    out
+}
+
+priv fn fn_replace(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 4, 4)?
+    let s = text_arg(c, 0)?
+    let first = count_arg(c, 1, 1.0)?
+    let n = count_arg(c, 2, 0.0)?
+    let insert = text_arg(c, 3)?
+    let start = advance_chars(s, 0, first - 1)
+    let end = advance_chars(s, start, n)
+    CellValue.Text { val: splice_text(s, start, end, insert) }
+}
+
+/// FIND, or SEARCH when `fuzzy` (ignores case and honours wildcards).
+priv fn fn_find(c: FnCall, fuzzy: bool) -> CellValue fails { CellError } {
+    need_args(c, 2, 3)?
+    let needle = text_arg(c, 0)?
+    let s = text_arg(c, 1)?
+    let first: u64 = if c.count == 3 { count_arg(c, 2, 1.0)? } else { 1 }
+    if first - 1 > std.text.char_count(s) { fail CellError.Value }
+    let from = advance_chars(s, 0, first - 1)
+    let at = if fuzzy {
+        wildcard_find(wildcard_compile(needle), s, from) ?? fail CellError.Value
+    } else if needle.is_empty() {
+        from
+    } else {
+        s.find_from(needle, from) ?? fail CellError.Value
+    }
+    CellValue.Int { val: std.text.char_count(s[0..at]).to_i64() + 1 }
+}
+
+priv fn fn_rept(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let s = text_arg(c, 0)?
+    let n = count_arg(c, 1, 0.0)?
+    let chars = std.text.char_count(s)
+    if chars == 0 || n == 0 { return CellValue.Text { val: "" } }
+    if n > MAX_TEXT_CHARS / chars { fail CellError.Value }
+    CellValue.Text { val: std.text.repeat(s, n) }
+}

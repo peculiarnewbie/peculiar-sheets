@@ -1,4 +1,5 @@
 import { onCleanup, onSettled, untrack } from "solid-js";
+import { createBackendStore } from "./core/backend-store";
 import { createReconciler, createSheetStore } from "./core/state";
 import { SheetCustomizationContext } from "./customization";
 import { createFormulaBridge } from "./formula/bridge";
@@ -11,6 +12,10 @@ import { getWorkbookCoordinatorInternals } from "./workbook/coordinator";
 export function Sheet(props: SheetProps) {
 	if (untrack(() => props.formulaEngine && props.workbook)) {
 		throw new Error("Sheet props `formulaEngine` and `workbook` are mutually exclusive.");
+	}
+	const backend = untrack(() => props.backend);
+	if (backend && untrack(() => props.formulaEngine ?? props.workbook)) {
+		throw new Error("Sheet prop `backend` cannot be combined with `formulaEngine` or `workbook`.");
 	}
 
 	const rowHeight = () => props.rowHeight ?? DEFAULT_ROW_HEIGHT;
@@ -35,9 +40,9 @@ export function Sheet(props: SheetProps) {
 	}
 	const formulaBridge = formulaBridgeResult.value;
 	const showFormulaBar = () =>
-		props.showFormulaBar ?? Boolean(props.formulaEngine || props.workbook);
+		props.showFormulaBar ?? Boolean(props.formulaEngine || props.workbook || backend);
 	const showReferenceHeaders = () =>
-		props.showReferenceHeaders ?? Boolean(props.formulaEngine || props.workbook);
+		props.showReferenceHeaders ?? Boolean(props.formulaEngine || props.workbook || backend);
 	let attachedController: SheetController | null = null;
 
 	function syncFormulaBridge() {
@@ -60,20 +65,27 @@ export function Sheet(props: SheetProps) {
 
 	// ── Create Store ───────────────────────────────────────────────────────
 
-	const store = untrack(() => createSheetStore(props.data, props.columns, props.rowIds));
+	const store = untrack(() =>
+		backend
+			? createBackendStore(backend, { columns, defaultRowHeight: rowHeight })
+			: createSheetStore(props.data, props.columns, props.rowIds),
+	);
 	const workbookDataGetter = () => store.copyCells();
 
 	// ── Data Reconciliation ────────────────────────────────────────────────
 
-	createReconciler(
-		store,
-		() => props.data,
-		() => props.columns,
-		() => props.rowIds,
-		() => {
-			syncFormulaBridge();
-		},
-	);
+	// A backend is the source of truth, so there is no host copy to reconcile.
+	if (!backend) {
+		createReconciler(
+			store,
+			() => props.data,
+			() => props.columns,
+			() => props.rowIds,
+			() => {
+				syncFormulaBridge();
+			},
+		);
+	}
 
 	onSettled(() => {
 		if (props.workbook) {

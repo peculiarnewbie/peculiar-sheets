@@ -1,0 +1,273 @@
+namespace engine
+
+// ── Wildcard Patterns ───────────────────────────────────────────────────────
+
+/// Pattern tokens above the Unicode range; every other token is one case-folded scalar.
+priv const WILD_STAR: u32 = 0xFFFFFFFF
+priv const WILD_ANY: u32 = 0xFFFFFFFE
+
+/// Compiled Excel wildcard pattern: `*` is any run, `?` is one character, and `~` escapes
+/// `*`, `?` and `~`. Matching ignores case.
+pub struct WildcardPattern {
+    priv tokens: Vec<u32>
+}
+
+pub fn wildcard_compile(source: str) -> WildcardPattern {
+    let tokens: Vec<u32> = Vec.with_capacity(source.len())
+    let pos: u64 = 0
+    while pos < source.len() {
+        let b = source.byte(pos)
+        if b == 126 && pos + 1 < source.len() { // ~
+            let next = source.byte(pos + 1)
+            if next == 42 || next == 63 || next == 126 {
+                tokens.push(next.to_u32())
+                pos = pos + 2
+                continue
+            }
+        }
+        if b == 42 { // *
+            tokens.push(WILD_STAR)
+            pos = pos + 1
+        } else if b == 63 { // ?
+            tokens.push(WILD_ANY)
+            pos = pos + 1
+        } else {
+            let d = std.text.decode_char(source, pos)
+            let folded: u32 = std.text.fold_char(d.c)
+            tokens.push(folded)
+            pos = pos + d.len
+        }
+    }
+    WildcardPattern { tokens: move tokens }
+}
+
+/// Match `p` against `text` from byte `from`, which must be a character boundary.
+/// With `whole` the pattern must consume the rest of the text; otherwise a prefix is enough.
+priv fn wildcard_match_from(p: WildcardPattern, text: str, from: u64, whole: bool) -> bool {
+    let plen = p.tokens.len()
+    let tlen = text.len()
+    let pi: u64 = 0
+    let ti = from
+    // Where to resume after the latest `*` when a later token fails.
+    let has_star = false
+    let star_pi: u64 = 0
+    let star_ti: u64 = 0
+    while true {
+        if pi == plen && (!whole || ti == tlen) {
+            return true
+        }
+        if pi < plen && p.tokens[pi] == WILD_STAR {
+            has_star = true
+            pi = pi + 1
+            star_pi = pi
+            star_ti = ti
+            continue
+        }
+        if ti >= tlen {
+            return false
+        }
+        if pi < plen {
+            let d = std.text.decode_char(text, ti)
+            let folded: u32 = std.text.fold_char(d.c)
+            if p.tokens[pi] == WILD_ANY || p.tokens[pi] == folded {
+                pi = pi + 1
+                ti = ti + d.len
+                continue
+            }
+        }
+        if !has_star {
+            return false
+        }
+        star_ti = star_ti + std.text.decode_char(text, star_ti).len
+        pi = star_pi
+        ti = star_ti
+    }
+    false
+}
+
+/// True when the pattern matches all of `text`.
+pub fn wildcard_matches(p: WildcardPattern, text: str) -> bool {
+    wildcard_match_from(p, text, 0, true)
+}
+
+/// Byte offset of the first match starting at or after byte `from` (a character boundary).
+pub fn wildcard_find(p: WildcardPattern, text: str, from: u64) -> Option<u64> {
+    let at = from
+    while at <= text.len() {
+        if wildcard_match_from(p, text, at, false) {
+            return .Some(at)
+        }
+        if at == text.len() {
+            break
+        }
+        at = at + std.text.decode_char(text, at).len
+    }
+    .None
+}
+
+// ── Criteria (COUNTIF / SUMIF / AVERAGEIF families) ─────────────────────────
+
+@derive(Copy, Eq)
+pub enum CriteriaOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+pub enum CriteriaOperand {
+    /// `"="` and `"<>"`: truly empty cells only.
+    Blank
+    /// `""`: empty cells and empty strings.
+    BlankOrEmptyText
+    Num { val: f64 }
+    Bool { val: bool }
+    Err { err: CellError }
+    Text { val: str, pattern: WildcardPattern }
+}
+
+pub struct Criteria {
+    pub op: CriteriaOp
+    pub operand: CriteriaOperand
+}
+
+/// Finite number written in `text`, or `.None`. Words such as "inf" and "nan" are not numbers.
+pub fn criteria_parse_number(text: str) -> Option<f64> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let b = trimmed.byte(0)
+    let sign = b == 43 || b == 45
+    if sign && trimmed.len() == 1 {
+        return .None
+    }
+    let lead = if sign { trimmed.byte(1) } else { b }
+    if lead != 46 && !(lead >= 48 && lead <= 57) {
+        return .None
+    }
+    match try std.num.parse_f64(trimmed) {
+        .Ok(n) => if std.f64.is_finite(n) { .Some(n) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+pub fn criteria_from_value(v: CellValue) -> Criteria {
+    match v {
+        // Excel reads a reference to an empty cell as the number 0 here.
+        CellValue.Empty => Criteria { op: CriteriaOp.Eq, operand: CriteriaOperand.Num { val: 0.0 } },
+        CellValue.Int { val } => Criteria { op: CriteriaOp.Eq, operand: CriteriaOperand.Num { val: val.to_f64() } },
+        CellValue.Float { val } => Criteria { op: CriteriaOp.Eq, operand: CriteriaOperand.Num { val } },
+        CellValue.Bool { val } => Criteria { op: CriteriaOp.Eq, operand: CriteriaOperand.Bool { val } },
+        CellValue.Err { err } => Criteria { op: CriteriaOp.Eq, operand: CriteriaOperand.Err { err } },
+        CellValue.Text { val } => criteria_parse(val),
+    }
+}
+
+pub fn criteria_parse(source: str) -> Criteria {
+    let op = CriteriaOp.Eq
+    let skip: u64 = 0
+    if source.starts_with("<>") {
+        op = CriteriaOp.Ne
+        skip = 2
+    } else if source.starts_with(">=") {
+        op = CriteriaOp.Ge
+        skip = 2
+    } else if source.starts_with("<=") {
+        op = CriteriaOp.Le
+        skip = 2
+    } else if source.starts_with(">") {
+        op = CriteriaOp.Gt
+        skip = 1
+    } else if source.starts_with("<") {
+        op = CriteriaOp.Lt
+        skip = 1
+    } else if source.starts_with("=") {
+        skip = 1
+    }
+    let rest = source[skip..source.len()].clone()
+    if rest.is_empty() {
+        let operand = if skip == 0 { CriteriaOperand.BlankOrEmptyText } else { CriteriaOperand.Blank }
+        return Criteria { op, operand: move operand }
+    }
+    if criteria_parse_number(rest) is .Some(n) {
+        return Criteria { op, operand: CriteriaOperand.Num { val: n } }
+    }
+    if std.text.eq_ignore_ascii_case(rest, "TRUE") {
+        return Criteria { op, operand: CriteriaOperand.Bool { val: true } }
+    }
+    if std.text.eq_ignore_ascii_case(rest, "FALSE") {
+        return Criteria { op, operand: CriteriaOperand.Bool { val: false } }
+    }
+    if parse_cell_error(std.text.ascii_upper_str(rest)) is .Some(err) {
+        return Criteria { op, operand: CriteriaOperand.Err { err } }
+    }
+    let pattern = wildcard_compile(rest)
+    Criteria { op, operand: CriteriaOperand.Text { val: move rest, pattern: move pattern } }
+}
+
+priv fn criteria_equals(operand: CriteriaOperand, v: CellValue) -> bool {
+    match operand {
+        CriteriaOperand.Blank => v is CellValue.Empty,
+        CriteriaOperand.BlankOrEmptyText => match v {
+            CellValue.Empty => true,
+            CellValue.Text { val } => val.is_empty(),
+            _ => false,
+        },
+        CriteriaOperand.Num { val: want } => match v {
+            CellValue.Int { val } => val.to_f64() == want,
+            CellValue.Float { val } => val == want,
+            // Excel also counts numbers stored as text as equal.
+            CellValue.Text { val } => match criteria_parse_number(val) {
+                .Some(n) => n == want,
+                .None => false,
+            },
+            _ => false,
+        },
+        CriteriaOperand.Bool { val: want } => match v {
+            CellValue.Bool { val } => val == want,
+            _ => false,
+        },
+        CriteriaOperand.Err { err: want } => match v {
+            CellValue.Err { err } => err == want,
+            _ => false,
+        },
+        CriteriaOperand.Text { pattern, .. } => match v {
+            CellValue.Text { val } => wildcard_matches(pattern, val),
+            _ => false,
+        },
+    }
+}
+
+/// Ordering of a cell against the operand, or `.None` when their types differ:
+/// `">5"` never matches text and `">a"` never matches numbers.
+priv fn criteria_order(operand: CriteriaOperand, v: CellValue) -> Option<i32> {
+    match operand {
+        CriteriaOperand.Num { val: want } => {
+            if !cell_value_is_numeric(v) { return .None }
+            .Some(workbook_compare_values(v, CellValue.Float { val: want }))
+        },
+        CriteriaOperand.Bool { val: want } => {
+            if !(v is CellValue.Bool { .. }) { return .None }
+            .Some(workbook_compare_values(v, CellValue.Bool { val: want }))
+        },
+        CriteriaOperand.Text { val: want, .. } => {
+            if !(v is CellValue.Text { .. }) { return .None }
+            .Some(workbook_compare_values(v, CellValue.Text { val: want.clone() }))
+        },
+        _ => .None,
+    }
+}
+
+pub fn criteria_matches(c: Criteria, v: CellValue) -> bool {
+    match c.op {
+        CriteriaOp.Eq => criteria_equals(c.operand, v),
+        CriteriaOp.Ne => !criteria_equals(c.operand, v),
+        CriteriaOp.Lt => match criteria_order(c.operand, v) { .Some(o) => o < 0, .None => false },
+        CriteriaOp.Le => match criteria_order(c.operand, v) { .Some(o) => o <= 0, .None => false },
+        CriteriaOp.Gt => match criteria_order(c.operand, v) { .Some(o) => o > 0, .None => false },
+        CriteriaOp.Ge => match criteria_order(c.operand, v) { .Some(o) => o >= 0, .None => false },
+    }
+}

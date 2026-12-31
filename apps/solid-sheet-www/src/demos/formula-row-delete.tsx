@@ -1,5 +1,5 @@
 import HyperFormula from "hyperformula";
-import { Sheet } from "peculiar-sheets";
+import { Sheet, formulaSheetId } from "peculiar-sheets";
 import type { ColumnDef, CellValue } from "peculiar-sheets";
 
 // When a referenced row is deleted:
@@ -9,7 +9,7 @@ import type { ColumnDef, CellValue } from "peculiar-sheets";
 
 const hf = HyperFormula.buildEmpty({ licenseKey: "gpl-v3" });
 const sheetName = hf.addSheet("formula-row-delete");
-const sheetId = hf.getSheetId(sheetName)!;
+const sheetId = formulaSheetId(hf.getSheetId(sheetName)!);
 
 const columns: ColumnDef[] = [
   { id: "team",  header: "Team",  width: 120, editable: true },

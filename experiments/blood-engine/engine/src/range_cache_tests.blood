@@ -1,0 +1,143 @@
+namespace engine
+
+const RC_ROWS: u32 = 400
+
+/// `Data` column A holds 1..400; `Summary` aggregates it, one function per row.
+priv fn rc_book() -> Workbook {
+    let wb = workbook_new()
+    let data = workbook_create_sheet(mut wb, "Data", RC_ROWS, 3)
+    let sum = workbook_create_sheet(mut wb, "Summary", 6, 2)
+    let rows: Vec<Vec<i64>> = Vec.new()
+    for r in 0..RC_ROWS { rows.push([r.to_i64() + 1]) }
+    workbook_bulk_load_i64(mut wb, data, move rows)
+    let names: Vec<str> = ["SUM", "AVERAGE", "MIN", "MAX", "COUNT", "COUNTA"]
+    for i in 0..names.len() {
+        let _ = workbook_set_cell_str(mut wb, sum, i.to_u32(), 0, "=${names[i]}(Data!A1:A400)")
+    }
+    wb
+}
+
+priv fn rc_results(wb: Workbook) -> str {
+    let shown: Vec<str> = Vec.new()
+    for r in 0..6 { shown.push(cell_value_to_display(workbook_get_value(wb, SheetId { raw: 1 }, r.to_u32(), 0))) }
+    std.text.join(shown, " ")
+}
+
+priv fn rc_set(mut wb: Workbook, row: u32, move input: CellInput) {
+    let _ = workbook_set_cell(mut wb, SheetId { raw: 0 }, row, 0, move input)
+}
+
+/// The cached aggregate of `Data!A1:A400`.
+priv fn rc_entry(wb: Workbook) -> Option<CachedRangeAgg> {
+    let t = RangeTarget { sheet: SheetId { raw: 0 }, start_row: 0, end_row: 399, start_col: 0, end_col: 0 }
+    range_cache_find(wb.range_agg_cache, t, AggNeed.Counts)
+}
+
+test "range_cache_follows_integer_edits_without_a_rescan" {
+    let wb = rc_book()
+    assert rc_results(wb) == "80200 200.5 1 400 400 400"
+    // Mark the entry: the marker survives updates in place, a rescan would clear it
+    let _ = wb.range_agg_cache.sheets.modify(SheetId { raw: 0 }) { mut e => e.aggs[0].abs_sum = 1000000.0 }
+    rc_set(mut wb, 10, CellInput.Int { val: 1011 })
+    assert rc_results(wb) == "81200 203 1 1011 400 400"
+    rc_set(mut wb, 20, CellInput.Int { val: -9 })
+    assert rc_results(wb) == "81170 202.925 -9 1011 400 400"
+    rc_set(mut wb, 30, CellInput.Text { val: "x" })
+    assert rc_results(wb) == "81139 203.35588972431077 -9 1011 399 400"
+    rc_set(mut wb, 30, CellInput.Empty)
+    assert rc_results(wb) == "81139 203.35588972431077 -9 1011 399 399"
+    rc_set(mut wb, 30, CellInput.Bool { val: true })
+    assert rc_results(wb) == "81139 203.35588972431077 -9 1011 399 400"
+    let .Some(agg) = rc_entry(wb) else {
+        assert false
+        return
+    }
+    assert agg.abs_sum > 1000000.0 && agg.exact
+
+    for _ in 0..5 { assert workbook_undo(mut wb).is_some() }
+    assert rc_results(wb) == "80200 200.5 1 400 400 400"
+}
+
+test "range_cache_rescans_when_the_extreme_value_leaves" {
+    let wb = rc_book()
+    rc_set(mut wb, 0, CellInput.Int { val: 50 })
+    assert rc_results(wb) == "80249 200.6225 2 400 400 400"
+    rc_set(mut wb, 399, CellInput.Empty)
+    assert rc_results(wb) == "79849 200.12280701754386 2 399 399 399"
+}
+
+test "range_cache_handles_errors_and_floats" {
+    let wb = rc_book()
+    rc_set(mut wb, 200, CellInput.Formula { source: "=1/0" })
+    assert rc_results(wb) == "#DIV/0! #DIV/0! #DIV/0! #DIV/0! #DIV/0! #DIV/0!"
+    // An earlier error takes over, although the range already failed
+    rc_set(mut wb, 100, CellInput.Formula { source: "=#N/A" })
+    assert rc_results(wb) == "#N/A #N/A #N/A #N/A #N/A #N/A"
+    rc_set(mut wb, 100, CellInput.Int { val: 101 })
+    rc_set(mut wb, 200, CellInput.Int { val: 201 })
+    assert rc_results(wb) == "80200 200.5 1 400 400 400"
+
+    // Adding and removing 0.1 leaves no rounding error behind
+    rc_set(mut wb, 5, CellInput.Float { val: 0.1 })
+    rc_set(mut wb, 6, CellInput.Float { val: 1e17 })
+    rc_set(mut wb, 5, CellInput.Int { val: 6 })
+    rc_set(mut wb, 6, CellInput.Int { val: 7 })
+    assert rc_results(wb) == "80200 200.5 1 400 400 400"
+}
+
+test "range_cache_follows_formulas_inside_the_range" {
+    let wb = rc_book()
+    let data = SheetId { raw: 0 }
+    let _ = workbook_set_cell(mut wb, data, 0, 1, CellInput.Int { val: 5 })
+    rc_set(mut wb, 50, CellInput.Formula { source: "=B1*100" })
+    assert rc_results(wb) == "80649 201.6225 1 500 400 400"
+    let _ = workbook_set_cell(mut wb, data, 0, 1, CellInput.Int { val: 6 })
+    assert rc_results(wb) == "80749 201.8725 1 600 400 400"
+}
+
+test "range_cache_survives_structural_changes" {
+    let wb = rc_book()
+    let data = SheetId { raw: 0 }
+    let before = rc_results(wb)
+    let _ = workbook_delete_rows(mut wb, data, 0, 2)
+    assert rc_results(wb) == "80197 201.5 3 400 398 398"
+    assert workbook_undo(mut wb).is_some()
+    assert rc_results(wb) == before
+    let _ = workbook_insert_cols(mut wb, data, 0, 1)
+    assert rc_results(wb) == before
+    let _ = workbook_set_cell(mut wb, data, 0, 1, CellInput.Int { val: 2 })
+    assert rc_results(wb) == "80201 200.5025 2 400 400 400"
+    let rows: Vec<Vec<i64>> = [[0, 1000]]
+    workbook_bulk_load_i64(mut wb, data, move rows)
+    assert rc_results(wb) == "81199 202.9975 2 1000 400 400"
+    assert fz_check_range_cache(wb) == ""
+    let _ = workbook_delete_sheet(mut wb, data)
+    assert rc_results(wb) == "#REF! #REF! #REF! #REF! #REF! #REF!"
+    assert wb.range_agg_cache.sheets.len() == 0
+}
+
+test "range_cache_keeps_whole_column_totals_while_rows_are_appended" {
+    let wb = rc_book()
+    let sum = SheetId { raw: 1 }
+    let _ = workbook_set_cell_str(mut wb, sum, 0, 1, "=SUM(Data!A:A)")
+    rc_set(mut wb, 449, CellInput.Int { val: 1000 })
+    assert cell_value_to_display(workbook_get_value(wb, sum, 0, 1)) == "81200"
+    assert fz_check_range_cache(wb) == ""
+    assert workbook_undo(mut wb).is_some()
+    assert cell_value_to_display(workbook_get_value(wb, sum, 0, 1)) == "80200"
+}
+
+test "range_cache_ignores_small_ranges_and_forgets_unused_ones" {
+    let wb = rc_book()
+    let sum = SheetId { raw: 1 }
+    let _ = workbook_set_cell_str(mut wb, sum, 0, 1, "=SUM(Data!A1:A255)")
+    let count = match wb.range_agg_cache.sheets.get_view(SheetId { raw: 0 }) { .Some(e) => e.targets.len(), .None => 0 }
+    assert count == 1
+    for r in 256..400 {
+        let _ = workbook_set_cell_str(mut wb, sum, 0, 1, "=SUM(Data!A1:A${r})")
+        let n = match wb.range_agg_cache.sheets.get_view(SheetId { raw: 0 }) { .Some(e) => e.targets.len(), .None => 0 }
+        // 7 live range references
+        assert n <= 2 * 7 + 16
+    }
+    assert fz_check_range_cache(wb) == ""
+}

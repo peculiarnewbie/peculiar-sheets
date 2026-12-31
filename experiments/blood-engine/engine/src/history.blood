@@ -1,0 +1,179 @@
+namespace engine
+
+pub const MAX_HISTORY_ENTRIES: u64 = 200
+
+/// Compact AST patch for a single formula modified by a structural op.
+pub struct FormulaPatch {
+    pub key: StableCellKey
+    pub old_ast: ExprArena
+    pub new_ast: ExprArena
+}
+
+/// Snapshot of a formula that resided inside a deleted row.
+pub struct DeletedFormulaSnapshot {
+    pub key: StableCellKey
+    pub ast: ExprArena
+    pub raw_source: Option<str>
+}
+
+/// Compact per-cell undo item (stores only changed cells, never whole sheets).
+pub struct CellUndoItem {
+    pub sheet: SheetId
+    pub row_id: RowId
+    pub col: u32
+    pub old_raw: RawCell
+    pub old_ast: Option<ExprArena>
+    pub old_raw_source: Option<str>
+    pub new_raw: RawCell
+    pub new_ast: Option<ExprArena>
+    pub new_raw_source: Option<str>
+}
+
+/// Rows a cell batch appended to the end of one sheet because it wrote below the last row.
+pub struct AppendedRowsInfo {
+    pub sheet: SheetId
+    pub count: u32
+    pub row_ids: Vec<RowId>
+}
+
+pub enum HistoryEntry {
+    CellBatch {
+        items: Vec<CellUndoItem>
+        appended_rows: Vec<AppendedRowsInfo>
+    }
+    InsertRows {
+        sheet: SheetId
+        at_row: u32
+        count: u32
+        inserted_ids: Vec<RowId>
+        formula_patches: Vec<FormulaPatch>
+    }
+    DeleteRows {
+        sheet: SheetId
+        at_row: u32
+        deleted_rows: Vec<DeletedRowData>
+        deleted_formulas: Vec<DeletedFormulaSnapshot>
+        formula_patches: Vec<FormulaPatch>
+    }
+    /// Formula patches of column ops use the keys formulas have after the op.
+    InsertCols {
+        sheet: SheetId
+        at_col: u32
+        count: u32
+        formula_patches: Vec<FormulaPatch>
+    }
+    DeleteCols {
+        sheet: SheetId
+        deleted_cols: DeletedColsData
+        deleted_formulas: Vec<DeletedFormulaSnapshot>
+        formula_patches: Vec<FormulaPatch>
+    }
+    ReorderRows {
+        sheet: SheetId
+        old_order: Vec<RowId>
+        new_order: Vec<RowId>
+        formula_patches: Vec<FormulaPatch>
+    }
+    RowHeight {
+        sheet: SheetId
+        row_id: RowId
+        old_height: Option<f64>
+        new_height: Option<f64>
+    }
+    ColWidth {
+        sheet: SheetId
+        col: u32
+        old_width: Option<f64>
+        new_width: Option<f64>
+    }
+    RenameSheet {
+        sheet: SheetId
+        old_name: str
+        new_name: str
+        /// Formulas that were waiting for a sheet called `new_name`
+        formula_patches: Vec<FormulaPatch>
+    }
+    /// Several entries recorded by one command batch, in the order they were applied.
+    /// Undone (in reverse) and redone (in order) as a single step.
+    Compound {
+        entries: Vec<HistoryEntry>
+    }
+}
+
+pub struct HistoryLog {
+    pub undo_stack: Vec<HistoryEntry>
+    pub redo_stack: Vec<HistoryEntry>
+    pub max_entries: u64
+    priv grouping: bool
+    priv group: Vec<HistoryEntry>
+}
+
+pub fn history_log_new() -> HistoryLog {
+    HistoryLog {
+        undo_stack: Vec.new(),
+        redo_stack: Vec.new(),
+        max_entries: MAX_HISTORY_ENTRIES,
+        grouping: false,
+        group: Vec.new(),
+    }
+}
+
+/// Collect subsequent `history_push` entries into one group until `history_end_group`.
+/// Grouped entries stay off `undo_stack`, so `max_entries` counts the group as one step
+/// and can never evict part of it. Groups do not nest.
+pub fn history_begin_group(mut h: HistoryLog) {
+    h.grouping = true
+}
+
+/// Close the group: nothing recorded pushes nothing, one entry is pushed as is,
+/// several are pushed as one `Compound`.
+pub fn history_end_group(mut h: HistoryLog) {
+    h.grouping = false
+    let entries = std.mem.replace(mut h.group, Vec.new())
+    if entries.len() > 1 {
+        history_push(mut h, HistoryEntry.Compound { entries: move entries })
+        return
+    }
+    for entry in move entries {
+        history_push(mut h, move entry)
+    }
+}
+
+pub fn history_push(mut h: HistoryLog, move entry: HistoryEntry) {
+    if h.grouping {
+        h.group.push(move entry)
+        return
+    }
+    h.redo_stack.clear()
+    h.undo_stack.push(move entry)
+    if h.undo_stack.len() > h.max_entries {
+        // Drop oldest entry by shifting
+        let trimmed: Vec<HistoryEntry> = Vec.with_capacity(h.max_entries)
+        let old = std.mem.replace(mut h.undo_stack, Vec.new())
+        let start = old.len() - h.max_entries
+        // Move elements [start..len) into trimmed
+        let idx: u64 = 0
+        for item in move old {
+            if idx >= start {
+                trimmed.push(move item)
+            }
+            idx = idx + 1
+        }
+        h.undo_stack = move trimmed
+    }
+}
+
+/// Forget everything: used after a change that cannot be undone.
+pub fn history_clear(mut h: HistoryLog) {
+    h.undo_stack.clear()
+    h.redo_stack.clear()
+    h.group.clear()
+}
+
+pub fn history_can_undo(h: HistoryLog) -> bool {
+    !h.undo_stack.is_empty()
+}
+
+pub fn history_can_redo(h: HistoryLog) -> bool {
+    !h.redo_stack.is_empty()
+}

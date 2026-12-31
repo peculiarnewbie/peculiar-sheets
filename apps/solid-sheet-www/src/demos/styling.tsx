@@ -1,4 +1,4 @@
-import { Sheet, createRangeStyles } from "peculiar-sheets";
+import { Sheet, columnIdx, createRangeStyles, visualRow } from "peculiar-sheets";
 import type { ColumnDef, CellValue } from "peculiar-sheets";
 
 // ── Columns ──────────────────────────────────────────────────
@@ -27,10 +27,12 @@ const data: CellValue[][] = [
 // efficient per-cell lookup. Rules evaluate in order; later rules
 // shallow-merge over earlier (CSS-cascade semantics).
 
+const cell = (row: number, col: number) => ({ row: visualRow(row), col: columnIdx(col) });
+
 const getCellStyle = createRangeStyles([
   // Winner row spotlight — East (row 2) across every column.
   {
-    range: { start: { row: 2, col: 0 }, end: { row: 2, col: 5 } },
+    range: { start: cell(2, 0), end: cell(2, 5) },
     style: {
       "background-color": "rgba(80, 200, 120, 0.12)",
       color: "#a0e5b8",
@@ -41,7 +43,7 @@ const getCellStyle = createRangeStyles([
   // background with a brighter green and adds weight. `color` from
   // the row rule above still cascades through.
   {
-    range: { row: 2, col: 4 },
+    range: cell(2, 4),
     style: {
       "background-color": "rgba(80, 200, 120, 0.28)",
       "font-weight": 700,
@@ -51,7 +53,7 @@ const getCellStyle = createRangeStyles([
   // Alert cell — South Q3 missed target (row 1, col 3).
   // Single CellAddress target, no start/end.
   {
-    range: { row: 1, col: 3 },
+    range: cell(1, 3),
     style: {
       "background-color": "rgba(220, 80, 80, 0.18)",
       color: "#f0a0a0",
@@ -61,7 +63,7 @@ const getCellStyle = createRangeStyles([
 
   // Totals row — visual divider + emphasis across the whole row.
   {
-    range: { start: { row: 4, col: 0 }, end: { row: 4, col: 5 } },
+    range: { start: cell(4, 0), end: cell(4, 5) },
     style: {
       "border-top": "2px solid rgba(255, 255, 255, 0.18)",
       "font-weight": 600,
@@ -72,11 +74,11 @@ const getCellStyle = createRangeStyles([
   // Array of targets: each entry gets the same style.
   {
     range: [
-      { row: 0, col: 5 },
-      { row: 1, col: 5 },
-      { row: 2, col: 5 },
-      { row: 3, col: 5 },
-      { row: 4, col: 5 },
+      cell(0, 5),
+      cell(1, 5),
+      cell(2, 5),
+      cell(3, 5),
+      cell(4, 5),
     ],
     style: { "border-left": "1px solid rgba(255, 255, 255, 0.08)" },
   },

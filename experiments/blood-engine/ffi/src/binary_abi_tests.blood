@@ -1,0 +1,471 @@
+namespace ffi
+
+// These tests go through the exported functions and read raw offsets, so they pin the wire layout
+// itself instead of round-tripping through the encoder's own helpers.
+
+priv fn u32_at(b: std.bytes.Bytes, at: u64) -> u32 {
+    std.bytes.load_u32_le(b.view_of(), at)
+}
+
+priv fn u64_at(b: std.bytes.Bytes, at: u64) -> u64 {
+    std.bytes.load_u64_le(b.view_of(), at)
+}
+
+priv fn f64_at(b: std.bytes.Bytes, at: u64) -> f64 {
+    std.f64.from_bits(u64_at(b, at))
+}
+
+priv fn whole(mut b: std.bytes.Bytes) -> [u8] {
+    let n = b.len()
+    b.slice_mut(0, n)
+}
+
+priv fn put_cell_head(mut b: std.bytes.Bytes, opcode: u8, sheet: u32, row: u32, col: u32) {
+    b.push_byte(opcode)
+    b.push_u32_le(sheet)
+    b.push_u32_le(row)
+    b.push_u32_le(col)
+}
+
+priv fn put_str_cell(mut b: std.bytes.Bytes, sheet: u32, row: u32, col: u32, s: str) {
+    put_cell_head(mut b, 5, sheet, row, col)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+priv fn batch(count: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(count)
+    b
+}
+
+test "abi_version_is_2" {
+    assert ps_abi_version() == 2
+}
+
+test "find_sheet_id_and_name" {
+    let h = ps_workbook_new()
+    assert ps_create_sheet(h, std.bytes.of_str("Data").view_of(), 2, 2) == 0
+    assert ps_find_sheet_id(h, std.bytes.of_str("dATa").view_of()) == 0
+    assert ps_find_sheet_id(h, std.bytes.of_str("Nope").view_of()) == -1
+    assert ps_find_sheet_id(0, std.bytes.of_str("Data").view_of()) == -1
+
+    let out = std.bytes.Bytes.zeroed(8)
+    assert ps_find_sheet_name(h, 0, mut out.slice_mut(0, 8)) == 4
+    assert out.byte(0) == 68
+    assert out.byte(3) == 97
+    assert ps_find_sheet_name(h, 0, mut out.slice_mut(0, 3)) == -4
+    assert ps_find_sheet_name(h, 9, mut out.slice_mut(0, 8)) == -1
+    assert ps_find_sheet_name(0, 0, mut out.slice_mut(0, 8)) == -1
+    assert ps_workbook_free(h) == 1
+}
+
+test "batch_change_set_and_viewport_bytes" {
+    let h = ps_workbook_new()
+    assert ps_create_sheet(h, std.bytes.of_str("Data").view_of(), 2, 6) == 0
+    let out = std.bytes.Bytes.zeroed(4096)
+
+    let b = batch(8)
+    put_cell_head(mut b, 2, 0, 0, 0)
+    b.push_u64_le((-7i64).cast_unsigned())
+    put_cell_head(mut b, 3, 0, 0, 1)
+    b.push_u64_le(std.f64.to_bits(2.5))
+    put_cell_head(mut b, 4, 0, 0, 2)
+    b.push_byte(1)
+    put_str_cell(mut b, 0, 0, 3, "héy")
+    put_str_cell(mut b, 0, 0, 4, "=A1*2")
+    put_str_cell(mut b, 0, 1, 0, "=1/0")
+    put_cell_head(mut b, 1, 0, 1, 1)
+    put_cell_head(mut b, 4, 0, 1, 2)
+    b.push_byte(0)
+
+    let n = ps_apply_batch_bin(h, b.view_of(), mut whole(mut out))
+    assert n == 20 + 8 * 20 + 2 * 16
+    assert u64_at(out, 0) == 1
+    assert u32_at(out, 8) == 0
+    assert u32_at(out, 12) == 8
+    assert u32_at(out, 16) == 2
+    // Second dirty cell: sheet 0, row 0, col 1, row id.
+    assert u32_at(out, 40) == 0
+    assert u32_at(out, 44) == 0
+    assert u32_at(out, 48) == 1
+    assert u64_at(out, 52) == ps_get_row_id(h, 0, 0)
+    // Second dirty row follows the cells.
+    assert u32_at(out, 196) == 0
+    assert u32_at(out, 200) == 1
+    assert u64_at(out, 204) == ps_get_row_id(h, 0, 1)
+
+    let v = ps_read_viewport_bin(h, 0, 0, 100, 0, 6, mut whole(mut out))
+    // Row 0 cells: 9 + 9 + 2 + (5 + 4) + 9 + 1. Row 1 cells: 2 + 1 + 2 + 1 + 1 + 1.
+    assert v == 40 + 28 + 39 + 28 + 8
+    assert u64_at(out, 0) == 1
+    assert u32_at(out, 8) == 2
+    assert u32_at(out, 12) == 6
+    assert f64_at(out, 16) == 56.0
+    assert u32_at(out, 24) == 0
+    assert u32_at(out, 28) == 2
+    assert u32_at(out, 32) == 0
+    assert u32_at(out, 36) == 6
+    assert u32_at(out, 40) == 0
+    assert u64_at(out, 44) == ps_get_row_id(h, 0, 0)
+    assert f64_at(out, 52) == 0.0
+    assert f64_at(out, 60) == 28.0
+    assert out.byte(68) == 1
+    assert u64_at(out, 69) == (-7i64).cast_unsigned()
+    assert out.byte(77) == 2
+    assert f64_at(out, 78) == 2.5
+    assert out.byte(86) == 3
+    assert out.byte(87) == 1
+    assert out.byte(88) == 4
+    assert u32_at(out, 89) == 4
+    assert out.byte(93) == 104
+    assert out.byte(96) == 121
+    assert out.byte(97) == 129
+    assert u64_at(out, 98) == (-14i64).cast_unsigned()
+    assert out.byte(106) == 0
+    // Row 1.
+    assert u32_at(out, 107) == 1
+    assert f64_at(out, 119) == 28.0
+    assert out.byte(135) == 133
+    assert out.byte(136) == 2
+    assert out.byte(137) == 0
+    assert out.byte(138) == 3
+    assert out.byte(139) == 0
+    let _ = ps_workbook_free(h)
+}
+
+test "malformed_batches_change_nothing" {
+    let h = ps_workbook_new()
+    assert ps_create_sheet(h, std.bytes.of_str("Data").view_of(), 2, 2) == 0
+    let out = std.bytes.Bytes.zeroed(256)
+
+    // A valid first command must not be applied when a later one is bad.
+    let unknown = batch(2)
+    put_cell_head(mut unknown, 2, 0, 0, 0)
+    unknown.push_u64_le(5)
+    unknown.push_byte(99)
+    assert ps_apply_batch_bin(h, unknown.view_of(), mut whole(mut out)) == -2
+
+    let full = batch(2)
+    put_cell_head(mut full, 2, 0, 0, 0)
+    full.push_u64_le(5)
+    put_str_cell(mut full, 0, 0, 1, "abc")
+    // Every strict prefix is truncated.
+    for cut in 0..full.len() {
+        assert ps_apply_batch_bin(h, full.view_range(0, cut), mut whole(mut out)) == -2
+    }
+
+    let huge = batch(1)
+    huge.push_byte(8)
+    huge.push_u32_le(0)
+    huge.push_u32_le(4294967295)
+    assert ps_apply_batch_bin(h, huge.view_of(), mut whole(mut out)) == -2
+
+    let bad_utf8 = batch(1)
+    put_cell_head(mut bad_utf8, 5, 0, 0, 0)
+    bad_utf8.push_u32_le(1)
+    bad_utf8.push_byte(255)
+    assert ps_apply_batch_bin(h, bad_utf8.view_of(), mut whole(mut out)) == -2
+
+    assert ps_get_revision(h) == 0
+    assert ps_undo_bin(h, mut whole(mut out)) == 0
+    assert ps_apply_batch_bin(h, full.view_of(), mut whole(mut out)) == 20 + 2 * 20 + 16
+    assert ps_get_revision(h) == 1
+    let _ = ps_workbook_free(h)
+}
+
+test "structural_and_size_commands" {
+    let h = ps_workbook_new()
+    assert ps_create_sheet(h, std.bytes.of_str("Data").view_of(), 3, 2) == 0
+    let out = std.bytes.Bytes.zeroed(1024)
+    let r0 = ps_get_row_id(h, 0, 0)
+    let r1 = ps_get_row_id(h, 0, 1)
+    let r2 = ps_get_row_id(h, 0, 2)
+
+    let b = batch(3)
+    b.push_byte(8)
+    b.push_u32_le(0)
+    b.push_u32_le(3)
+    b.push_u64_le(r2)
+    b.push_u64_le(r0)
+    b.push_u64_le(r1)
+    b.push_byte(9)
+    b.push_u32_le(0)
+    b.push_u64_le(r2)
+    b.push_u64_le(std.f64.to_bits(50.0))
+    b.push_byte(10)
+    b.push_u32_le(0)
+    b.push_u32_le(1)
+    b.push_u64_le(std.f64.to_bits(200.0))
+    assert ps_apply_batch_bin(h, b.view_of(), mut whole(mut out)) >= 20
+    assert out.byte(8) == 1
+    assert u32_at(out, 8) == 1
+    assert ps_get_physical_row(h, 0, r2) == 0
+    assert ps_read_viewport_bin(h, 0, 1, 1, 0, 1, mut whole(mut out)) == 69
+    assert f64_at(out, 16) == 106.0
+    assert u32_at(out, 24) == 1
+    assert f64_at(out, 52) == 50.0
+
+    // A height of 0 clears the override; insert two rows, then delete "everything from row 1".
+    let c = batch(3)
+    c.push_byte(9)
+    c.push_u32_le(0)
+    c.push_u64_le(r2)
+    c.push_u64_le(std.f64.to_bits(0.0))
+    c.push_byte(6)
+    c.push_u32_le(0)
+    c.push_u32_le(1)
+    c.push_u32_le(2)
+    c.push_byte(7)
+    c.push_u32_le(0)
+    c.push_u32_le(1)
+    c.push_u32_le(4294967295)
+    assert ps_apply_batch_bin(h, c.view_of(), mut whole(mut out)) >= 20
+    assert ps_sheet_row_count(h, 0) == 1
+    assert ps_read_viewport_bin(h, 0, 0, 1, 0, 1, mut whole(mut out)) == 69
+    assert f64_at(out, 16) == 28.0
+    let _ = ps_workbook_free(h)
+}
+
+test "undo_redo_bytes_and_small_buffers" {
+    let h = ps_workbook_new()
+    assert ps_create_sheet(h, std.bytes.of_str("Data").view_of(), 2, 2) == 0
+    let out = std.bytes.Bytes.zeroed(256)
+    let tiny = std.bytes.Bytes.zeroed(4)
+    assert ps_undo_bin(h, mut whole(mut out)) == 0
+    assert ps_redo_bin(h, mut whole(mut out)) == 0
+
+    let b = batch(1)
+    put_cell_head(mut b, 2, 0, 1, 1)
+    b.push_u64_le(42)
+    // Too small: the batch is applied anyway, and the buffer is left alone.
+    assert ps_apply_batch_bin(h, b.view_of(), mut whole(mut tiny)) == -56
+    assert u32_at(tiny, 0) == 0
+    assert ps_get_revision(h) == 1
+
+    assert ps_undo_bin(h, mut whole(mut out)) == 56
+    assert u64_at(out, 0) == 2
+    assert u32_at(out, 12) == 1
+    assert u32_at(out, 16) == 1
+    assert u32_at(out, 24) == 1
+    assert u32_at(out, 28) == 1
+    assert ps_read_viewport_bin(h, 0, 1, 1, 1, 1, mut whole(mut out)) == 69
+    assert out.byte(68) == 0
+
+    assert ps_redo_bin(h, mut whole(mut tiny)) == -56
+    assert ps_get_revision(h) == 3
+    assert ps_redo_bin(h, mut whole(mut out)) == 0
+    assert ps_undo_bin(h, mut whole(mut tiny)) == -56
+    assert ps_redo_bin(h, mut whole(mut out)) == 56
+
+    // Viewport reads can be retried.
+    assert ps_read_viewport_bin(h, 0, 1, 1, 1, 1, mut whole(mut tiny)) == -77
+    assert ps_read_viewport_bin(h, 0, 1, 1, 1, 1, mut whole(mut out)) == 77
+    assert u64_at(out, 69) == 42
+    let _ = ps_workbook_free(h)
+}
+
+test "viewport_edges_and_bad_handles" {
+    let h = ps_workbook_new()
+    assert ps_create_sheet(h, std.bytes.of_str("Data").view_of(), 2, 2) == 0
+    let out = std.bytes.Bytes.zeroed(256)
+    assert ps_read_viewport_bin(h, 7, 0, 1, 0, 1, mut whole(mut out)) == -2
+    // Past the end, with a count that would overflow u32: header only.
+    assert ps_read_viewport_bin(h, 0, 5, 4294967295, 0, 3, mut whole(mut out)) == 40
+    assert u32_at(out, 28) == 0
+    assert u32_at(out, 36) == 3
+    let _ = ps_workbook_free(h)
+
+    assert ps_read_viewport_bin(h, 0, 0, 1, 0, 1, mut whole(mut out)) == -1
+    assert ps_undo_bin(h, mut whole(mut out)) == -1
+    assert ps_redo_bin(h, mut whole(mut out)) == -1
+    assert ps_apply_batch_bin(h, batch(0).view_of(), mut whole(mut out)) == -1
+}
+
+priv fn put_u32s(mut b: std.bytes.Bytes, opcode: u8, x: u32, y: u32, z: u32) {
+    b.push_byte(opcode)
+    b.push_u32_le(x)
+    b.push_u32_le(y)
+    b.push_u32_le(z)
+}
+
+priv fn put_rename(mut b: std.bytes.Bytes, sheet: u32, name: str) {
+    b.push_byte(13)
+    b.push_u32_le(sheet)
+    b.push_u32_le(name.len().to_u32())
+    b.push_str(name)
+}
+
+/// True when the first `n` bytes of `b` are exactly `want`.
+priv fn text_is(n: i32, b: std.bytes.Bytes, want: str) -> bool {
+    if n != want.len().to_i32() { return false }
+    for i in 0..want.len() {
+        if b.byte(i) != want.byte(i) { return false }
+    }
+    true
+}
+
+test "insert_and_delete_cols_opcodes" {
+    let h = ps_workbook_new()
+    assert ps_create_sheet(h, std.bytes.of_str("Data").view_of(), 1, 3) == 0
+    let out = std.bytes.Bytes.zeroed(1024)
+    let b = batch(2)
+    put_cell_head(mut b, 2, 0, 0, 0)
+    b.push_u64_le(21)
+    put_str_cell(mut b, 0, 0, 1, "=A1*2")
+    assert ps_apply_batch_bin(h, b.view_of(), mut whole(mut out)) >= 20
+
+    // Two columns before A: the value moves to C, the formula to D.
+    let ins = batch(1)
+    put_u32s(mut ins, 11, 0, 0, 2)
+    assert ps_apply_batch_bin(h, ins.view_of(), mut whole(mut out)) >= 20
+    assert u64_at(out, 0) == 2
+    assert out.byte(8) == 1
+    assert ps_read_viewport_bin(h, 0, 0, 1, 0, 1, mut whole(mut out)) == 69
+    assert u32_at(out, 12) == 5
+    assert text_is(ps_get_cell_display(h, 0, 0, 2, mut whole(mut out)), out, "21")
+    assert text_is(ps_get_formula_text(h, 0, 0, 3, mut whole(mut out)), out, "=C1*2")
+
+    // at_col is not the count: delete one column at 1.
+    let del = batch(1)
+    put_u32s(mut del, 12, 0, 1, 1)
+    assert ps_apply_batch_bin(h, del.view_of(), mut whole(mut out)) >= 20
+    assert out.byte(8) == 1
+    assert text_is(ps_get_formula_text(h, 0, 0, 2, mut whole(mut out)), out, "=B1*2")
+    assert text_is(ps_get_cell_display(h, 0, 0, 2, mut whole(mut out)), out, "42")
+
+    assert ps_undo_bin(h, mut whole(mut out)) >= 20
+    assert text_is(ps_get_formula_text(h, 0, 0, 3, mut whole(mut out)), out, "=C1*2")
+
+    // Deleting "everything from column 1" is clipped to the sheet.
+    let rest = batch(1)
+    put_u32s(mut rest, 12, 0, 1, 4294967295)
+    assert ps_apply_batch_bin(h, rest.view_of(), mut whole(mut out)) >= 20
+    assert ps_read_viewport_bin(h, 0, 0, 1, 0, 1, mut whole(mut out)) == 69
+    assert u32_at(out, 12) == 1
+
+    // An insert past the last addressable column does nothing.
+    let huge = batch(1)
+    put_u32s(mut huge, 11, 0, 4294967295, 4294967295)
+    assert ps_apply_batch_bin(h, huge.view_of(), mut whole(mut out)) >= 20
+    assert ps_read_viewport_bin(h, 0, 0, 1, 0, 1, mut whole(mut out)) == 69
+    assert u32_at(out, 12) == 1
+    let _ = ps_workbook_free(h)
+}
+
+test "rename_sheet_opcode" {
+    let h = ps_workbook_new()
+    assert ps_create_sheet(h, std.bytes.of_str("Data").view_of(), 1, 2) == 0
+    assert ps_create_sheet(h, std.bytes.of_str("Calc").view_of(), 1, 2) == 1
+    assert ps_set_cell_i64(h, 0, 0, 0, 5) >= 0
+    assert ps_set_cell_str(h, 1, 0, 0, std.bytes.of_str("=Data!A1").view_of()) >= 0
+    let out = std.bytes.Bytes.zeroed(1024)
+
+    let b = batch(1)
+    put_rename(mut b, 0, "Café")
+    assert ps_apply_batch_bin(h, b.view_of(), mut whole(mut out)) >= 20
+    assert out.byte(8) == 1
+    let n = ps_find_sheet_name(h, 0, mut whole(mut out))
+    assert text_is(n, out, "Café")
+    assert ps_find_sheet_id(h, std.bytes.of_str("Data").view_of()) == -1
+    assert text_is(ps_get_cell_display(h, 1, 0, 0, mut whole(mut out)), out, "5")
+
+    // Another sheet has this name, so it is refused and the sheet keeps its own.
+    let taken = batch(1)
+    put_rename(mut taken, 0, "CALC")
+    assert ps_apply_batch_bin(h, taken.view_of(), mut whole(mut out)) >= 20
+    assert ps_find_sheet_id(h, std.bytes.of_str("calc").view_of()) == 1
+
+    // Invalid UTF-8 rejects the whole batch, including the valid command before it.
+    let rev = ps_get_revision(h)
+    let bad = batch(2)
+    put_rename(mut bad, 0, "Other")
+    bad.push_byte(13)
+    bad.push_u32_le(0)
+    bad.push_u32_le(1)
+    bad.push_byte(255)
+    assert ps_apply_batch_bin(h, bad.view_of(), mut whole(mut out)) == -2
+    assert ps_get_revision(h) == rev
+    assert ps_find_sheet_id(h, std.bytes.of_str("Other").view_of()) == -1
+    let _ = ps_workbook_free(h)
+}
+
+test "truncated_col_and_rename_commands_are_malformed" {
+    let h = ps_workbook_new()
+    assert ps_create_sheet(h, std.bytes.of_str("Data").view_of(), 1, 2) == 0
+    let out = std.bytes.Bytes.zeroed(256)
+    let full = batch(3)
+    put_u32s(mut full, 11, 0, 0, 1)
+    put_u32s(mut full, 12, 0, 0, 1)
+    put_rename(mut full, 0, "New")
+    for cut in 0..full.len() {
+        assert ps_apply_batch_bin(h, full.view_range(0, cut), mut whole(mut out)) == -2
+    }
+    assert ps_get_revision(h) == 0
+    assert ps_apply_batch_bin(h, full.view_of(), mut whole(mut out)) >= 20
+    assert ps_find_sheet_id(h, std.bytes.of_str("New").view_of()) == 0
+    let _ = ps_workbook_free(h)
+}
+
+test "delete_sheet_bytes_and_small_buffer" {
+    let h = ps_workbook_new()
+    assert ps_create_sheet(h, std.bytes.of_str("Data").view_of(), 1, 1) == 0
+    assert ps_create_sheet(h, std.bytes.of_str("Calc").view_of(), 1, 1) == 1
+    assert ps_create_sheet(h, std.bytes.of_str("Spare").view_of(), 1, 1) == 2
+    assert ps_set_cell_i64(h, 0, 0, 0, 5) >= 0
+    assert ps_set_cell_str(h, 1, 0, 0, std.bytes.of_str("=Data!A1").view_of()) >= 0
+    let out = std.bytes.Bytes.zeroed(256)
+    let tiny = std.bytes.Bytes.zeroed(4)
+    let rev = ps_get_revision(h)
+
+    // The one dependent formula turns into #REF!.
+    assert ps_delete_sheet_bin(h, 0, mut whole(mut out)) == 56
+    assert u64_at(out, 0) == rev + 1
+    assert u32_at(out, 8) == 1
+    assert u32_at(out, 12) == 1
+    assert u32_at(out, 16) == 1
+    assert u32_at(out, 20) == 1
+    assert text_is(ps_get_cell_display(h, 1, 0, 0, mut whole(mut out)), out, "#REF!")
+    assert ps_find_sheet_id(h, std.bytes.of_str("Data").view_of()) == -1
+    assert ps_find_sheet_id(h, std.bytes.of_str("Calc").view_of()) == 1
+    assert ps_undo_bin(h, mut whole(mut out)) == 0
+
+    // Unknown sheet: an empty change set, same revision.
+    assert ps_delete_sheet_bin(h, 0, mut whole(mut out)) == 20
+    assert u64_at(out, 0) == rev + 1
+    assert u32_at(out, 8) == 0
+
+    // Too small: the sheet is deleted anyway, and the buffer is left alone.
+    assert ps_delete_sheet_bin(h, 2, mut whole(mut tiny)) == -20
+    assert u32_at(tiny, 0) == 0
+    assert ps_find_sheet_id(h, std.bytes.of_str("Spare").view_of()) == -1
+    let _ = ps_workbook_free(h)
+    assert ps_delete_sheet_bin(h, 1, mut whole(mut out)) == -1
+}
+
+test "shift_formula_delta" {
+    let h = ps_workbook_new()
+    assert ps_create_sheet(h, std.bytes.of_str("Data").view_of(), 2, 2) == 0
+    let text = std.bytes.Bytes.zeroed(64)
+    assert text_is(ps_shift_formula_delta(h, std.bytes.of_str("=A1+$$B$$2").view_of(), 2, 1, mut whole(mut text)), text, "=B3+$$B$$2")
+    assert text_is(ps_shift_formula_delta(h, std.bytes.of_str("=C5").view_of(), -1, -2, mut whole(mut text)), text, "=A4")
+    assert text_is(ps_shift_formula_delta(h, std.bytes.of_str("=A1").view_of(), -1, 0, mut whole(mut text)), text, "=#REF!")
+    assert text_is(ps_shift_formula_delta(h, std.bytes.of_str("=A1").view_of(), 2147483647, -2147483648, mut whole(mut text)), text, "=#REF!")
+    assert text_is(ps_shift_formula_delta(h, std.bytes.of_str("héllo").view_of(), 1, 1, mut whole(mut text)), text, "héllo")
+    assert text_is(ps_shift_formula_delta(h, std.bytes.of_str("").view_of(), 1, 1, mut whole(mut text)), text, "")
+
+    // Too small: nothing is written, and it can be retried. An exact fit works.
+    let out = std.bytes.Bytes.zeroed(8)
+    let src = std.bytes.of_str("=A9")
+    assert ps_shift_formula_delta(h, src.view_of(), 1, 0, mut out.slice_mut(0, 3)) == -4
+    assert u64_at(out, 0) == 0
+    let n = ps_shift_formula_delta(h, src.view_of(), 1, 0, mut out.slice_mut(0, 4))
+    assert text_is(n, out, "=A10")
+
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(255)
+    assert ps_shift_formula_delta(h, bad.view_of(), 1, 0, mut whole(mut out)) == -2
+    assert ps_get_revision(h) == 0
+    let _ = ps_workbook_free(h)
+    assert ps_shift_formula_delta(h, src.view_of(), 1, 0, mut whole(mut out)) == -1
+}

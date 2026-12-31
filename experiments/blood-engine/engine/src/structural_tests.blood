@@ -1,0 +1,489 @@
+namespace engine
+
+// Whole-column/row ranges, column insert/delete, sheet rename/delete and formula copying.
+
+const ST_COLS: u32 = 14
+
+priv fn st_text(wb: Workbook, s: SheetId, row: u32, col: u32) -> str {
+    workbook_get_formula_text(wb, s, row, col) ?? "-"
+}
+
+priv fn st_show(wb: Workbook, s: SheetId, row: u32, col: u32) -> str {
+    cell_value_to_display(workbook_get_value(wb, s, row, col))
+}
+
+priv fn st_int(mut wb: Workbook, s: SheetId, row: u32, col: u32, val: i64) {
+    let _ = workbook_set_cell(mut wb, s, row, col, CellInput.Int { val })
+}
+
+priv fn st_set(mut wb: Workbook, s: SheetId, row: u32, col: u32, text: str) {
+    let _ = workbook_set_cell_str(mut wb, s, row, col, text)
+}
+
+/// Format of `source` after parsing, or "invalid".
+priv fn st_canon(source: str) -> str {
+    let ids: Map<str, SheetId> = Map.new()
+    let names: Map<SheetId, str> = Map.new()
+    let (ast, parsed) = parse_formula_checked(source, ids)
+    if parsed { format_formula(ast, names) } else { "invalid" }
+}
+
+// ── Engine Fixes ────────────────────────────────────────────────────────────
+
+test "undo_of_appended_rows_recalculates_readers_and_redo_keeps_row_ids" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "S", 2, 4)
+    st_set(mut wb, s, 0, 1, "=A6+1")
+    st_set(mut wb, s, 1, 1, "=SUM(A:A)")
+    st_set(mut wb, s, 1, 2, "=COUNTIF(A:A, \"\")")
+    st_int(mut wb, s, 5, 0, 9)
+    let rid = workbook_get_row_id(wb, s, 5) ?? RowId { raw: 0 }
+    assert workbook_sheet_row_count(wb, s) == 6
+    assert st_show(wb, s, 0, 1) == "10"
+    assert st_show(wb, s, 1, 2) == "5"
+
+    let cs = workbook_undo(mut wb) ?? empty_change_set(0)
+    assert cs.structural_changed
+    assert workbook_sheet_row_count(wb, s) == 2
+    assert st_show(wb, s, 0, 1) == "1"
+    assert st_show(wb, s, 1, 1) == "0"
+    assert st_show(wb, s, 1, 2) == "2"
+
+    assert workbook_redo(mut wb).is_some()
+    assert workbook_get_row_id(wb, s, 5) == .Some(rid)
+    assert st_show(wb, s, 0, 1) == "10"
+    assert st_show(wb, s, 1, 1) == "9"
+    assert st_show(wb, s, 1, 2) == "5"
+}
+
+test "formatter_keeps_parentheses_and_quotes_that_matter" {
+    assert st_canon("=2^(3^2)") == "=2^(3^2)"
+    assert st_canon("=(2^3)^2") == "=2^3^2"
+    assert st_canon("=0<(0=0)") == "=0<(0=0)"
+    assert st_canon("=1-(2-3)") == "=1-(2-3)"
+    assert st_canon("='1st'!A1") == "='1st'!A1"
+    assert st_canon("='true'!A1") == "='true'!A1"
+    assert st_canon("='AB12'!A1") == "='AB12'!A1"
+    assert st_canon("='Plain_1'!A1") == "=Plain_1!A1"
+}
+
+test "sumif_depends_on_the_whole_anchored_sum_range" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "S", 5, 6)
+    for r in 0..4 { st_int(mut wb, s, r.to_u32(), 0, 1) }
+    st_set(mut wb, s, 0, 4, "=SUMIF(A1:A4, 1, B1)")
+    st_set(mut wb, s, 1, 4, "=AVERAGEIF(A1:A4, 1, B1:B2)")
+    st_int(mut wb, s, 3, 1, 40)
+    assert st_show(wb, s, 0, 4) == "40"
+    assert st_show(wb, s, 1, 4) == "40"
+}
+
+test "len_counts_characters" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "S", 1, 1)
+    st_set(mut wb, s, 0, 0, "=LEN(\"né€😀\")")
+    assert st_show(wb, s, 0, 0) == "4"
+}
+
+// ── Whole-Column and Whole-Row Ranges ───────────────────────────────────────
+
+test "whole_ranges_parse_and_format" {
+    assert st_canon(r"=SUM(A:A)") == r"=SUM(A:A)"
+    assert st_canon(r"=SUM($a:C, x!$B:$C)") == r"=SUM($A:C, x!$B:$C)"
+    assert st_canon(r"=SUM(1:5, $2:7, 3:$4, $1:$1)") == r"=SUM(1:5, $2:7, 3:$4, $1:$1)"
+    assert st_canon(r"=SUM('Sales Data'!1:5, Sheet2!2:4)") == r"=SUM('Sales Data'!1:5, Sheet2!2:4)"
+    let bad: Vec<str> = ["=SUM(A:5)", "=SUM(1:B)", "=SUM(0:3)", "=SUM(1.5:3)", "=SUM(1e2:3)", "=SUM(A1:B)", "=SUM(A:)", r"=SUM($:A)"]
+    for i in 0..bad.len() {
+        assert "${bad[i]} ${st_canon(bad[i])}" == "${bad[i]} invalid"
+    }
+}
+
+test "whole_ranges_evaluate_and_track_new_cells" {
+    let wb = workbook_new()
+    let data = workbook_create_sheet(mut wb, "Data", 3, 3)
+    let out = workbook_create_sheet(mut wb, "Out", 6, 2)
+    let empty = workbook_create_sheet(mut wb, "Empty", 0, 0)
+    assert workbook_sheet_row_count(wb, empty) == 0
+    for r in 0..3 {
+        for c in 0..3 { st_int(mut wb, data, r.to_u32(), c.to_u32(), r.to_i64() * 10 + c.to_i64()) }
+    }
+    st_set(mut wb, out, 0, 0, "=SUM(Data!A:B)")
+    st_set(mut wb, out, 1, 0, "=SUM(Data!2:3)")
+    st_set(mut wb, out, 2, 0, "=COUNT(Empty!A:A, Empty!1:1)")
+    st_set(mut wb, out, 3, 0, "=VLOOKUP(20, Data!A:C, 3, FALSE)")
+    st_set(mut wb, out, 4, 0, "=SUMIF(Data!A:A, \">5\", Data!C:C)")
+    st_set(mut wb, out, 5, 0, "=CONCAT(Data!1:1, Empty!A:B)")
+    assert st_show(wb, out, 0, 0) == "63"
+    assert st_show(wb, out, 1, 0) == "96"
+    assert st_show(wb, out, 2, 0) == "0"
+    assert st_show(wb, out, 3, 0) == "22"
+    assert st_show(wb, out, 4, 0) == "34"
+    assert st_show(wb, out, 5, 0) == "012"
+
+    st_int(mut wb, data, 7, 0, 1000)
+    st_int(mut wb, data, 1, 6, 5000)
+    assert st_show(wb, out, 0, 0) == "1063"
+    assert st_show(wb, out, 1, 0) == "5096"
+
+    // A formula inside its own column is a cycle
+    st_set(mut wb, data, 0, 0, "=SUM(A:A)")
+    assert st_show(wb, data, 0, 0) == "#CYCLE!"
+}
+
+test "whole_column_ranges_line_up_across_sheets_of_different_height" {
+    let wb = workbook_new()
+    let a = workbook_create_sheet(mut wb, "A", 2, 2)
+    let b = workbook_create_sheet(mut wb, "B", 5, 2)
+    let o = workbook_create_sheet(mut wb, "O", 4, 1)
+    st_int(mut wb, a, 0, 0, 1)
+    st_int(mut wb, a, 1, 0, 1)
+    for r in 0..5 { st_int(mut wb, b, r.to_u32(), 0, 10) }
+    st_set(mut wb, o, 0, 0, "=SUMIFS(B!A:A, A!A:A, 1)")
+    st_set(mut wb, o, 1, 0, "=SUMIF(A!A:A, \"\", B!A:A)")
+    st_set(mut wb, o, 2, 0, "=COUNTIFS(A!A:A, \"\", B!A:A, 10)")
+    st_set(mut wb, o, 3, 0, "=COUNTIFS(A!A:A, \"\", B!B:B, \"\")")
+    assert st_show(wb, o, 0, 0) == "20"
+    assert st_show(wb, o, 1, 0) == "30"
+    assert st_show(wb, o, 2, 0) == "3"
+    assert st_show(wb, o, 3, 0) == "3"
+}
+
+test "whole_ranges_shift_only_along_their_own_axis" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "S", 6, 6)
+    let o = workbook_create_sheet(mut wb, "O", 2, 1)
+    st_set(mut wb, o, 0, 0, "=SUM(S!B:D)")
+    st_set(mut wb, o, 1, 0, "=SUM(S!2:4)")
+    let _ = workbook_insert_rows(mut wb, s, 2, 1)
+    let _ = workbook_insert_cols(mut wb, s, 0, 1)
+    assert st_text(wb, o, 0, 0) == "=SUM(S!C:E)"
+    assert st_text(wb, o, 1, 0) == "=SUM(S!2:5)"
+    let _ = workbook_delete_rows(mut wb, s, 0, 2)
+    let _ = workbook_delete_cols(mut wb, s, 4, 3)
+    assert st_text(wb, o, 0, 0) == "=SUM(S!C:D)"
+    assert st_text(wb, o, 1, 0) == "=SUM(S!1:3)"
+    let _ = workbook_delete_cols(mut wb, s, 2, 2)
+    assert st_text(wb, o, 0, 0) == "=SUM(#REF!)"
+    for _ in 0..5 { assert workbook_undo(mut wb).is_some() }
+    assert st_text(wb, o, 0, 0) == "=SUM(S!B:D)"
+    assert st_text(wb, o, 1, 0) == "=SUM(S!2:4)"
+}
+
+// ── Column Insert and Delete ────────────────────────────────────────────────
+
+test "insert_cols_moves_cells_formulas_and_widths" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "S", 3, 4)
+    let o = workbook_create_sheet(mut wb, "O", 1, 1)
+    st_int(mut wb, s, 0, 0, 1)
+    st_int(mut wb, s, 0, 1, 2)
+    st_set(mut wb, s, 0, 2, r"=A1+$B$1")
+    st_set(mut wb, s, 0, 3, "=1+")
+    st_set(mut wb, o, 0, 0, "=SUM(S!A1:C1)")
+    let _ = workbook_set_col_width(mut wb, s, 1, .Some(300.0))
+
+    let cs = workbook_insert_cols(mut wb, s, 1, 2)
+    assert cs.structural_changed
+    assert workbook_sheet_col_count(wb, s) == 6
+    assert st_text(wb, s, 0, 4) == r"=A1+$D$1"
+    assert st_text(wb, s, 0, 5) == "=1+"
+    assert !workbook_is_formula(wb, s, 0, 2)
+    assert st_text(wb, o, 0, 0) == "=SUM(S!A1:E1)"
+    assert wb.sheets[0].col_widths.lookup(3) == .Some(300.0)
+    assert wb.sheets[0].col_widths.len() == 1
+
+    // The moved formulas are live at their new address
+    st_int(mut wb, s, 0, 3, 20)
+    assert st_show(wb, s, 0, 4) == "21"
+    st_int(mut wb, s, 0, 1, 100)
+    assert st_show(wb, o, 0, 0) == "142"
+
+    for _ in 0..3 { assert workbook_undo(mut wb).is_some() }
+    assert workbook_sheet_col_count(wb, s) == 4
+    assert st_text(wb, s, 0, 2) == r"=A1+$B$1"
+    assert st_show(wb, s, 0, 2) == "3"
+    assert st_show(wb, o, 0, 0) == "6"
+    assert wb.sheets[0].col_widths.lookup(1) == .Some(300.0)
+    for _ in 0..3 { assert workbook_redo(mut wb).is_some() }
+    assert st_show(wb, o, 0, 0) == "142"
+}
+
+test "delete_cols_invalidates_refs_and_undo_restores_everything" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "S", 2, 5)
+    for c in 0..3 { st_int(mut wb, s, 0, c.to_u32(), c.to_i64() + 1) }
+    st_set(mut wb, s, 1, 1, "=A1*10")
+    st_set(mut wb, s, 1, 3, "=B2+C1")
+    st_set(mut wb, s, 1, 4, "=SUM(A1:C1)")
+    let _ = workbook_set_col_width(mut wb, s, 1, .Some(50.0))
+
+    let _ = workbook_delete_cols(mut wb, s, 1, 1)
+    assert workbook_sheet_col_count(wb, s) == 4
+    assert st_text(wb, s, 1, 2) == "=#REF!+B1"
+    assert st_show(wb, s, 1, 2) == "#REF!"
+    assert st_text(wb, s, 1, 3) == "=SUM(A1:B1)"
+    assert st_show(wb, s, 1, 3) == "4"
+    assert wb.formulas.len() == 2
+    assert wb.sheets[0].col_widths.is_empty()
+
+    assert workbook_undo(mut wb).is_some()
+    assert workbook_sheet_col_count(wb, s) == 5
+    assert st_show(wb, s, 1, 1) == "10"
+    assert st_text(wb, s, 1, 3) == "=B2+C1"
+    assert st_show(wb, s, 1, 3) == "13"
+    assert st_show(wb, s, 1, 4) == "6"
+    assert wb.sheets[0].col_widths.lookup(1) == .Some(50.0)
+
+    assert workbook_redo(mut wb).is_some()
+    assert st_show(wb, s, 1, 2) == "#REF!"
+    assert st_show(wb, s, 1, 3) == "4"
+
+    // Out-of-range requests change nothing and record nothing
+    let steps = wb.history.undo_stack.len()
+    let _ = workbook_delete_cols(mut wb, s, 4, 1)
+    let _ = workbook_insert_cols(mut wb, s, 0, 0)
+    let _ = workbook_insert_cols(mut wb, s, 0, 4000000000)
+    assert wb.history.undo_stack.len() == steps
+}
+
+test "column_ops_keep_integer_rows_packed" {
+    let s = sheet_new(SheetId { raw: 0 }, "S", 1, 4)
+    let ints: Vec<i64> = [1, 2, 3, 4]
+    sheet_set_packed_i64_row(mut s, 0, move ints)
+    let gone = sheet_delete_cols(mut s, 1, 2)
+    assert gone.cells.len() == 2
+    assert s.row_slots[0] is RowCells.PackedI64 { .. }
+    sheet_restore_deleted_cols(mut s, gone)
+    assert s.row_slots[0] is RowCells.PackedI64 { .. }
+    assert cell_value_to_display(raw_cell_to_value(sheet_get_raw(s, 0, 2))) == "3"
+    sheet_insert_cols(mut s, 2, 1)
+    assert sheet_get_raw(s, 0, 2) is RawCell.Empty
+    let _ = sheet_delete_cols(mut s, 2, 1)
+    assert s.row_slots[0] is RowCells.PackedI64 { .. }
+}
+
+test "batch_of_edits_around_column_ops_is_one_step" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "S", 2, 3)
+    st_int(mut wb, s, 0, 2, 7)
+    st_set(mut wb, s, 1, 2, "=C1*2")
+    let cmds: Vec<Command> = [
+        Command.SetCell { sheet: s, row: 0, col: 2, input: CellInput.Int { val: 8 } },
+        Command.InsertCols { sheet: s, at_col: 0, count: 2 },
+        Command.SetCell { sheet: s, row: 0, col: 4, input: CellInput.Int { val: 9 } },
+        Command.DeleteCols { sheet: s, at_col: 1, count: 1 },
+        Command.RenameSheet { sheet: s, new_name: "T" },
+    ]
+    let _ = workbook_apply_batch(mut wb, move cmds)
+    assert st_text(wb, s, 1, 3) == "=D1*2"
+    assert st_show(wb, s, 1, 3) == "18"
+    assert workbook_undo(mut wb).is_some()
+    assert (workbook_find_sheet_name(wb, s) ?? "") == "S"
+    assert st_text(wb, s, 1, 2) == "=C1*2"
+    assert st_show(wb, s, 1, 2) == "14"
+    assert workbook_redo(mut wb).is_some()
+    assert st_show(wb, s, 1, 3) == "18"
+}
+
+// ── Sheet Rename and Delete ─────────────────────────────────────────────────
+
+test "rename_sheet_updates_refs_binds_waiting_formulas_and_undoes" {
+    let wb = workbook_new()
+    let a = workbook_create_sheet(mut wb, "Alpha", 2, 2)
+    let b = workbook_create_sheet(mut wb, "Beta", 2, 2)
+    st_int(mut wb, a, 0, 0, 5)
+    st_set(mut wb, b, 0, 0, "=Alpha!A1")
+    st_set(mut wb, b, 1, 0, "='New Name'!A1+1")
+    assert st_show(wb, b, 1, 0) == "#REF!"
+
+    assert !workbook_rename_sheet(mut wb, a, "")
+    assert !workbook_rename_sheet(mut wb, a, "BETA")
+    assert !workbook_rename_sheet(mut wb, SheetId { raw: 9 }, "X")
+    assert workbook_rename_sheet(mut wb, a, "New Name")
+    assert workbook_find_sheet_id(wb, "alpha").is_none()
+    assert workbook_find_sheet_id(wb, "new name") == .Some(a)
+    assert st_text(wb, b, 0, 0) == "='New Name'!A1"
+    assert st_show(wb, b, 1, 0) == "6"
+
+    assert workbook_undo(mut wb).is_some()
+    assert workbook_find_sheet_id(wb, "ALPHA") == .Some(a)
+    assert st_text(wb, b, 0, 0) == "=Alpha!A1"
+    assert st_text(wb, b, 1, 0) == "='New Name'!A1+1"
+    assert st_show(wb, b, 1, 0) == "#REF!"
+    assert workbook_redo(mut wb).is_some()
+    assert st_show(wb, b, 1, 0) == "6"
+
+    // Changing only the case is allowed
+    assert workbook_rename_sheet(mut wb, a, "NEW name")
+    assert st_text(wb, b, 0, 0) == "='NEW name'!A1"
+
+    // A new sheet took the old name: undo must not produce two sheets with one name
+    let c = workbook_create_sheet(mut wb, "Alpha", 1, 1)
+    while workbook_can_undo(wb) { let _ = workbook_undo(mut wb) }
+    assert workbook_find_sheet_id(wb, "Alpha") == .Some(c)
+    assert workbook_find_sheet_id(wb, "New Name") == .Some(a)
+}
+
+test "delete_sheet_invalidates_refs" {
+    let wb = workbook_new()
+    let a = workbook_create_sheet(mut wb, "A", 2, 2)
+    let b = workbook_create_sheet(mut wb, "B", 2, 2)
+    let c = workbook_create_sheet(mut wb, "C", 2, 3)
+    st_int(mut wb, a, 0, 0, 5)
+    st_set(mut wb, a, 1, 0, "=C!A1")
+    st_int(mut wb, b, 0, 0, 3)
+    st_set(mut wb, c, 0, 0, "=A!A1+B!A1")
+    st_set(mut wb, c, 0, 1, "=MAX(A!A1:B1)")
+    st_set(mut wb, c, 0, 2, "=A1")
+
+    let cs = workbook_delete_sheet(mut wb, a)
+    assert cs.structural_changed
+    assert cs.dirty_cells.len() == 3
+    assert wb.sheets.len() == 2
+    assert st_text(wb, c, 0, 0) == "=#REF!+B!A1"
+    assert st_text(wb, c, 0, 1) == "=MAX(#REF!)"
+    assert st_show(wb, c, 0, 2) == "#REF!"
+    assert wb.formulas.len() == 3
+    assert !workbook_can_undo(wb)
+    assert workbook_find_sheet_id(wb, "A").is_none()
+
+    // The remaining sheets are still addressed correctly
+    st_set(mut wb, c, 0, 0, "=B!A1")
+    assert st_show(wb, c, 0, 2) == "3"
+    // A new sheet of the same name does not revive the old references
+    let a2 = workbook_create_sheet(mut wb, "A", 1, 1)
+    assert a2 != a
+    assert st_text(wb, c, 0, 1) == "=MAX(#REF!)"
+    assert !workbook_delete_sheet(mut wb, a).structural_changed
+}
+
+// ── Autofill ────────────────────────────────────────────────────────────────
+
+test "shift_formula_text_for_autofill" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "Data", 1, 1)
+    assert workbook_shift_formula_text(wb, r"=A1+$A1+A$1+$A$1", 2, 1) == r"=B3+$A3+B$1+$A$1"
+    assert workbook_shift_formula_text(wb, r"=SUM(Data!A1:$B$2, No!C3)", 1, 1) == r"=SUM(Data!B2:$B$2, No!D4)"
+    assert workbook_shift_formula_text(wb, r"=SUM(A:$C, 1:$5)", 2, 1) == r"=SUM(B:$C, 3:$5)"
+    assert workbook_shift_formula_text(wb, "=A1+B2", -1, 0) == "=#REF!+B1"
+    assert workbook_shift_formula_text(wb, "=SUM(A:A)", -5, -1) == "=SUM(#REF!)"
+    assert workbook_shift_formula_text(wb, "=ZZZ1+A10000000", 1, 1) == "=#REF!+#REF!"
+    assert workbook_shift_formula_text(wb, "=A1+", 1, 1) == "=A1+"
+    assert workbook_shift_formula_text(wb, "A1", 1, 1) == "A1"
+}
+
+// ── Property Test ───────────────────────────────────────────────────────────
+
+priv fn st_snapshot(wb: Workbook) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("formulas ${wb.formulas.len()} unresolved ${wb.unresolved_sheet_formulas.len()}")
+    for i in 0..wb.sheets.len() {
+        let sid = wb.sheets[i].id
+        let rows = workbook_sheet_row_count(wb, sid)
+        out.push("sheet ${i} ${wb.sheets[i].name} rows ${rows}")
+        for c in 0..ST_COLS {
+            if wb.sheets[i].col_widths.lookup(c) is .Some(width) {
+                out.push("sheet ${i} col ${c} width ${width}")
+            }
+        }
+        for r in 0..rows {
+            let rid = workbook_get_row_id(wb, sid, r) ?? RowId { raw: 0 }
+            out.push("sheet ${i} row ${r} id ${rid.raw}")
+            for c in 0..ST_COLS {
+                if sheet_get_raw(wb.sheets[i], r, c) is RawCell.Empty { continue }
+                let val = fz_value(workbook_get_value(wb, sid, r, c))
+                let text = workbook_get_formula_text(wb, sid, r, c) ?? "-"
+                let is_f = workbook_is_formula(wb, sid, r, c)
+                out.push("sheet ${i} ${fz_a1(c, r, 0)} ${is_f} ${text} -> ${val}")
+            }
+        }
+    }
+    out
+}
+
+priv fn st_input(mut t: std.Tape, rows: u32) -> CellInput {
+    let span = rows.to_u64() + 2
+    let a = fz_a1(fz_u32(mut t, 7), fz_u32(mut t, span), t.pick(4))
+    let b = fz_a1(fz_u32(mut t, 7), fz_u32(mut t, span), 0)
+    let c1 = col_index_to_letters(fz_u32(mut t, 7))
+    let c2 = col_index_to_letters(fz_u32(mut t, 7))
+    let r1 = 1 + t.pick(span)
+    let source = match t.pick(10) {
+        0 => return CellInput.Int { val: t.int_span(0, 9) },
+        1 => return CellInput.Empty,
+        2 => "=${a}+Data!${b}",
+        3 => "=SUM(${a}:${b})",
+        4 => "=SUM(Data!${c1}:${c2})",
+        5 => "=SUM(Summary!${r1}:$$${r1})",
+        6 => "=SUMIF(${a}:${b}, \">2\", Data!${c1}1)",
+        7 => "=COUNTIF(Data!${c1}:${c2}, \"\")",
+        8 => "=SUMIFS(Data!${c1}:${c1}, Summary!${c2}:${c2}, \"<5\")",
+        _ => "=Third!${a}",
+    }
+    CellInput.Formula { source: move source }
+}
+
+priv fn st_command(mut t: std.Tape, wb: Workbook) -> Command {
+    let sheet = SheetId { raw: fz_u32(mut t, 2) }
+    let rows = workbook_sheet_row_count(wb, sheet)
+    match t.pick(12) {
+        0 => Command.InsertCols { sheet, at_col: fz_u32(mut t, 8), count: 1 + fz_u32(mut t, 2) },
+        1 | 2 => Command.DeleteCols { sheet, at_col: fz_u32(mut t, 7), count: 1 + fz_u32(mut t, 2) },
+        3 => Command.SetColWidth { sheet, col: fz_u32(mut t, 7), width: .Some(200.0) },
+        4 => Command.InsertRows { sheet, at_row: fz_u32(mut t, rows.to_u64() + 1), count: 1 },
+        5 => Command.DeleteRows { sheet, at_row: fz_u32(mut t, rows.to_u64() + 1), count: 1 },
+        6 => {
+            let name = match t.pick(3) { 0 => "Third", 1 => "Data", _ => "R2" }
+            Command.RenameSheet { sheet, new_name: name }
+        },
+        // May land below the last row
+        _ => {
+            let row = fz_u32(mut t, rows.to_u64() + 2)
+            let col = fz_u32(mut t, 7)
+            Command.SetCell { sheet, row, col, input: st_input(mut t, rows) }
+        },
+    }
+}
+
+/// Every step undoes and redoes exactly, and recalculating everything from scratch never
+/// changes a value (so no dependency was missed).
+test "fuzz_column_and_sheet_ops_roundtrip" (seed: u64, mut random: std.Tape) {
+    let wb = fz_two_sheets(3)
+    for r in 0..3 {
+        for c in 0..4 { st_int(mut wb, SheetId { raw: 0 }, r.to_u32(), c.to_u32(), r.to_i64() + c.to_i64()) }
+    }
+    let states: Vec<Vec<str>> = Vec.new()
+    states.push(st_snapshot(wb))
+    let ops = 6 + random.pick(10)
+    for _ in 0..ops {
+        let before = wb.history.undo_stack.len()
+        let cmds: Vec<Command> = Vec.new()
+        let n = 1 + random.pick(4)
+        for _ in 0..n { cmds.push(st_command(mut random, wb)) }
+        let _ = workbook_apply_batch(mut wb, move cmds)
+        let now = st_snapshot(wb)
+        assert fz_check_range_cache(wb) == ""
+        if wb.history.undo_stack.len() == before {
+            assert fz_diff(states[states.len() - 1], now) == ""
+        } else {
+            states.push(move now)
+        }
+        let all = wb.formulas.keys_view().to_vec()
+        recalc_formulas(mut wb, all.view_of())
+        assert fz_diff(states[states.len() - 1], st_snapshot(wb)) == ""
+    }
+    let k = states.len() - 1
+    while k > 0 {
+        k = k - 1
+        assert workbook_undo(mut wb).is_some()
+        assert fz_check_rows(mut wb) == ""
+        assert fz_check_range_cache(wb) == ""
+        assert fz_diff(states[k], st_snapshot(wb)) == ""
+    }
+    while k + 1 < states.len() {
+        k = k + 1
+        assert workbook_redo(mut wb).is_some()
+        assert fz_check_range_cache(wb) == ""
+        assert fz_diff(states[k], st_snapshot(wb)) == ""
+    }
+}

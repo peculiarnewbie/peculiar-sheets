@@ -1,0 +1,383 @@
+/// Native desktop spreadsheet: `pkg/ui` drawing directly over the `engine` package, no FFI.
+///
+/// `on` is the only place that touches the workbook. Every message ends in `refresh`, which caches
+/// the visible slice and the summary bar, so `draw` never reads or mutates the engine.
+namespace desktop
+
+pub const DATA_ROWS: u32 = 50000
+pub const FORMULA_ROWS: u32 = 1000
+pub const VISIBLE_ROWS: u32 = 20
+pub const VISIBLE_COLS: u32 = 5
+/// Rows still shown at the very end. Fewer than `VISIBLE_ROWS`, so the last row stays on screen
+/// when the window is short or some rows are taller than the default.
+pub const TAIL_ROWS: u32 = 15
+pub const TALL_ROW: f64 = 56.0
+
+@derive(Eq)
+pub enum Msg {
+    InsertRow
+    DeleteRow
+    Reverse
+    ResizeRow
+    Undo
+    Redo
+    PageUp
+    PageDown
+    JumpTo { row: u32 }
+    Wheel { dy: f32 }
+    MoveSelection { down: bool }
+    Select { row: u32, col: u32 }
+    EditFormula { text: str }
+    Commit
+}
+
+pub struct SheetApp {
+    pub wb: engine.Workbook
+    pub data_sheet: engine.SheetId
+    pub summary_sheet: engine.SheetId
+    pub scroll_row: u32
+    pub selected_row: u32
+    pub selected_col: u32
+    pub formula_input: str
+    pub status_msg: str
+    /// Caches written by `refresh`, read by `draw`.
+    pub rows: Vec<engine.ViewportRow>
+    pub total_rows: u32
+    pub summary: Vec<str>
+    /// Wheel distance not yet worth a whole row, in points.
+    pub wheel_rest: f32
+}
+
+// ── Workbook setup ──────────────────────────────────────────────────────────
+
+pub fn boot() -> SheetApp {
+    let wb = engine.workbook_new()
+    let data = engine.workbook_create_sheet(mut wb, "Data", DATA_ROWS, 6)
+    let summary = engine.workbook_create_sheet(mut wb, "Summary", 10, 4)
+
+    let raw: Vec<Vec<i64>> = Vec.with_capacity(DATA_ROWS.to_u64())
+    for r in 0..DATA_ROWS.to_u64() {
+        let row: Vec<i64> = Vec.with_capacity(4)
+        row.push((r + 1).to_i64())
+        row.push((r % 100 + 1).to_i64())
+        row.push((r * 3 % 997).to_i64())
+        row.push(10)
+        raw.push(move row)
+    }
+    engine.workbook_bulk_load_i64(mut wb, data, move raw)
+
+    let writes: Vec<engine.CellWriteOp> = Vec.with_capacity(FORMULA_ROWS.to_u64() + 5)
+    for r in 0..FORMULA_ROWS {
+        let n = r + 1
+        writes.push(engine.CellWriteOp {
+            sheet: data, row: r, col: 4, input: engine.CellInput.Formula { source: "=A${n}+B${n}*2" },
+        })
+    }
+    let aggregates: Vec<str> = Vec.new()
+    aggregates.push("=SUM(Data!A1:A${DATA_ROWS})")
+    aggregates.push("=AVERAGE(Data!A1:A${DATA_ROWS})")
+    aggregates.push("=MIN(Data!A1:A${DATA_ROWS})")
+    aggregates.push("=MAX(Data!A1:A${DATA_ROWS})")
+    aggregates.push("=SUM(Data!E1:E${FORMULA_ROWS})")
+    for i in 0..aggregates.len() {
+        writes.push(engine.CellWriteOp {
+            sheet: summary, row: i.to_u32(), col: 0, input: engine.CellInput.Formula { source: aggregates[i].clone() },
+        })
+    }
+    let _ = engine.workbook_set_cells(mut wb, move writes)
+    // Loading is not an edit: the first Undo must not remove the formulas.
+    engine.history_clear(mut wb.history)
+
+    let app = SheetApp {
+        wb: move wb,
+        data_sheet: data,
+        summary_sheet: summary,
+        scroll_row: 0,
+        selected_row: 0,
+        selected_col: 0,
+        formula_input: "",
+        status_msg: "Loaded ${DATA_ROWS} rows",
+        rows: Vec.new(),
+        total_rows: DATA_ROWS,
+        summary: Vec.new(),
+        wheel_rest: 0.0,
+    }
+    refresh(mut app)
+    seed_formula_bar(mut app)
+    app
+}
+
+// ── State helpers ───────────────────────────────────────────────────────────
+
+pub fn cell_label(row: u32, col: u32) -> str {
+    "${engine.col_index_to_letters(col)}${row + 1}"
+}
+
+priv fn max_scroll(total: u32) -> u32 {
+    std.u32.saturating_sub(total, TAIL_ROWS)
+}
+
+/// Clamp positions to the sheet, then cache what `draw` shows.
+priv fn refresh(mut s: SheetApp) {
+    s.total_rows = engine.workbook_sheet_row_count(s.wb, s.data_sheet)
+    s.scroll_row = std.num.min<u32>(s.scroll_row, max_scroll(s.total_rows))
+    s.selected_row = std.num.min<u32>(s.selected_row, std.u32.saturating_sub(s.total_rows, 1))
+    match engine.workbook_read_viewport(mut s.wb, s.data_sheet, s.scroll_row, VISIBLE_ROWS, 0, VISIBLE_COLS) {
+        .Some(slice) => { s.rows = move slice.rows }
+        .None => { s.rows = Vec.new() }
+    }
+    let shown: Vec<str> = Vec.with_capacity(5)
+    for r in 0..5u32 {
+        shown.push(engine.cell_value_to_display(engine.workbook_get_value(s.wb, s.summary_sheet, r, 0)))
+    }
+    s.summary = move shown
+}
+
+priv fn seed_formula_bar(mut s: SheetApp) {
+    s.formula_input = match engine.workbook_get_formula_text(s.wb, s.data_sheet, s.selected_row, s.selected_col) {
+        .Some(source) => source
+        .None => engine.cell_value_to_display(
+            engine.workbook_get_value(s.wb, s.data_sheet, s.selected_row, s.selected_col)
+        )
+    }
+}
+
+/// What typing `text` into a cell means. `engine.cell_input_from_str` keeps numbers as text.
+pub fn parse_input(text: str) -> engine.CellInput {
+    if text.starts_with("=") { return engine.CellInput.Formula { source: text.clone() } }
+    if text.trim().is_empty() { return engine.CellInput.Empty }
+    if std.text.eq_ignore_ascii_case(text, "TRUE") { return engine.CellInput.Bool { val: true } }
+    if std.text.eq_ignore_ascii_case(text, "FALSE") { return engine.CellInput.Bool { val: false } }
+    match engine.criteria_parse_number(text) {
+        .Some(n) => match engine.workbook_normalize_num(n) {
+            .Int { val } => engine.CellInput.Int { val }
+            _ => engine.CellInput.Float { val: n }
+        }
+        .None => engine.CellInput.Text { val: text.clone() }
+    }
+}
+
+priv fn commit(mut s: SheetApp) {
+    let input = parse_input(s.formula_input)
+    let changes = engine.workbook_set_cell(mut s.wb, s.data_sheet, s.selected_row, s.selected_col, move input)
+    s.status_msg = "Set ${cell_label(s.selected_row, s.selected_col)}: ${changes.dirty_cells.len()} cells updated"
+}
+
+priv fn reverse_rows(mut s: SheetApp) {
+    let total = engine.workbook_sheet_row_count(s.wb, s.data_sheet)
+    let order: Vec<engine.RowId> = Vec.with_capacity(total.to_u64())
+    for i in 0..total {
+        if engine.workbook_get_row_id(s.wb, s.data_sheet, total - 1 - i) is .Some(id) { order.push(id) }
+    }
+    let _ = engine.workbook_reorder_rows(mut s.wb, s.data_sheet, move order)
+    s.status_msg = "Reversed ${total} rows"
+}
+
+/// Switch the selected row between its default height and `TALL_ROW`.
+priv fn toggle_row_height(mut s: SheetApp) {
+    let .Some(id) = engine.workbook_get_row_id(s.wb, s.data_sheet, s.selected_row) else { return }
+    let tall = false
+    if engine.workbook_read_viewport(mut s.wb, s.data_sheet, s.selected_row, 1, 0, 1) is .Some(slice) {
+        for r in slice.rows { tall = r.height == TALL_ROW }
+    }
+    let height: Option<f64> = if tall { .None } else { .Some(TALL_ROW) }
+    let _ = engine.workbook_set_row_height(mut s.wb, s.data_sheet, id, height)
+    s.status_msg = "Resized row ${s.selected_row + 1}"
+}
+
+/// Turn wheel distance into whole rows, keeping the rest so slow trackpad scrolling still moves.
+priv fn scroll_by(mut s: SheetApp, dy: f32) {
+    let row_pt = engine.DEFAULT_ROW_HEIGHT.to_f32()
+    let distance = s.wheel_rest + dy
+    let steps = (distance / row_pt).to_i64()
+    s.wheel_rest = distance - steps.to_f32() * row_pt
+    let target = s.scroll_row.to_i64() + steps
+    let limit = max_scroll(s.total_rows).to_i64()
+    s.scroll_row = std.num.max<i64>(0, std.num.min<i64>(target, limit)).to_u32()
+}
+
+priv fn keep_selection_visible(mut s: SheetApp) {
+    if s.selected_row < s.scroll_row {
+        s.scroll_row = s.selected_row
+    } else if s.selected_row >= s.scroll_row + TAIL_ROWS {
+        s.scroll_row = s.selected_row + 1 - TAIL_ROWS
+    }
+}
+
+// ── Update ──────────────────────────────────────────────────────────────────
+
+pub fn formula_field_id() -> ui.Id {
+    ui.key("app").child("formula").child("input")
+}
+
+pub fn on(mut s: SheetApp, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    // Scrolling must not discard a half-typed formula; everything else reloads the bar.
+    let reseed = true
+    match move msg {
+        .InsertRow => {
+            let _ = engine.workbook_insert_rows(mut s.wb, s.data_sheet, s.selected_row, 1)
+            s.status_msg = "Inserted row ${s.selected_row + 1}"
+        }
+        .DeleteRow => {
+            if s.total_rows > 1 {
+                let _ = engine.workbook_delete_rows(mut s.wb, s.data_sheet, s.selected_row, 1)
+                s.status_msg = "Deleted row ${s.selected_row + 1}"
+            } else {
+                s.status_msg = "A sheet keeps at least one row"
+            }
+        }
+        .Reverse => reverse_rows(mut s)
+        .ResizeRow => toggle_row_height(mut s)
+        .Undo => { s.status_msg = if engine.workbook_undo(mut s.wb) is .Some(_) { "Undone" } else { "Nothing to undo" } }
+        .Redo => { s.status_msg = if engine.workbook_redo(mut s.wb) is .Some(_) { "Redone" } else { "Nothing to redo" } }
+        .PageUp => {
+            s.scroll_row = std.u32.saturating_sub(s.scroll_row, VISIBLE_ROWS)
+            reseed = false
+        }
+        .PageDown => {
+            s.scroll_row = s.scroll_row + VISIBLE_ROWS
+            reseed = false
+        }
+        .JumpTo { row } => {
+            s.scroll_row = row
+            reseed = false
+        }
+        .Wheel { dy } => {
+            scroll_by(mut s, dy)
+            reseed = false
+        }
+        .MoveSelection { down } => {
+            s.selected_row = if down { s.selected_row + 1 } else { std.u32.saturating_sub(s.selected_row, 1) }
+            s.selected_row = std.num.min<u32>(s.selected_row, std.u32.saturating_sub(s.total_rows, 1))
+            keep_selection_visible(mut s)
+        }
+        .Select { row, col } => {
+            s.selected_row = row
+            s.selected_col = col
+            cmds.focus(formula_field_id())
+        }
+        .EditFormula { text } => {
+            s.formula_input = move text
+            return
+        }
+        .Commit => commit(mut s)
+    }
+    refresh(mut s)
+    if reseed { seed_formula_bar(mut s) }
+}
+
+// ── Draw ────────────────────────────────────────────────────────────────────
+
+const GUTTER_W: f32 = 72.0
+const COL_W: f32 = 180.0
+
+priv fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
+
+priv fn edit_formula(move text: str) -> Msg { .EditFormula { text: move text } }
+
+priv fn wheel_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Wheel { dy, .. } => .Send(.Wheel { dy })
+        _ => .Pass
+    }
+}
+
+priv fn draw_toolbar(s: SheetApp, mut v: ui.View<Msg>) {
+    v.row("toolbar", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.button("insert", "Insert Row", .InsertRow)
+        v.button("delete", "Delete Row", .DeleteRow)
+        v.button("reverse", "Reverse 50k", .Reverse)
+        v.button("resize", "Resize Row", .ResizeRow)
+        v.button("undo", "Undo", .Undo)
+        v.button("redo", "Redo", .Redo)
+        v.button("page_up", "Page Up", .PageUp)
+        v.button("page_down", "Page Down", .PageDown)
+        v.button("jump_25k", "Jump 25k", .JumpTo { row: 24999 })
+        v.button("jump_50k", "Jump 50k", .JumpTo { row: s.total_rows })
+    }
+}
+
+priv fn draw_summary(s: SheetApp, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(rgb(32, 38, 50)), radius: 6.0, pad: ui.Insets.xy(12.0, 7.0) })
+    let name = v.style(ui.Style { color: .Some(rgb(140, 150, 168)) })
+    let value = v.style(ui.Style { color: .Some(rgb(130, 210, 170)) })
+    let names: [str; 5] = ["SUM", "AVG", "MIN", "MAX", "Formula SUM"]
+    v.row("summary", ui.Box { style: bar, gap: 24.0, align: .Center }) { mut v =>
+        for i in 0..s.summary.len() {
+            v.row_ix(i, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.text("name", names[i], name)
+                v.text("value", s.summary[i], value)
+            }
+        }
+    }
+}
+
+priv fn draw_formula_bar(s: SheetApp, mut v: ui.View<Msg>) {
+    let address = v.style(ui.Style { color: .Some(rgb(120, 170, 255)) })
+    v.row("formula", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("address", cell_label(s.selected_row, s.selected_col), .Fixed(GUTTER_W), .Hug, address)
+        v.field("input", "Value or formula", s.formula_input, ui.FieldSpec {}, edit_formula)
+        v.button("commit", "Commit", .Commit)
+    }
+}
+
+priv fn draw_grid(s: SheetApp, mut v: ui.View<Msg>) {
+    let line = rgb(48, 54, 66)
+    let clip = v.style(ui.Style { clip_children: true, border_w: 1.0, border: .Some(line), snap_children: true })
+    let head = v.style(ui.Style { bg: .Some(rgb(38, 43, 54)), color: .Some(rgb(160, 168, 184)), pad: ui.Insets.xy(8.0, 5.0) })
+    let cell = v.style(ui.Style { border_w: 0.5, border: .Some(line), hover_bg: .Some(rgb(40, 46, 60)), pad: ui.Insets.xy(8.0, 5.0) })
+    let picked = v.style(ui.Style { border_w: 2.0, border: .Some(rgb(90, 150, 255)), bg: .Some(rgb(34, 52, 86)), pad: ui.Insets.xy(8.0, 5.0) })
+    let plain = v.style(ui.Style { color: .Some(rgb(225, 229, 238)) })
+    let computed = v.style(ui.Style { color: .Some(rgb(130, 210, 170)) })
+
+    v.col("grid", ui.Box { h: .Fill, style: clip }) { mut v =>
+        v.row("header", ui.Box { h: .Fixed(28.0) }) { mut v =>
+            v.text_box("corner", "", .Fixed(GUTTER_W), .Fixed(28.0), head)
+            for c in 0..VISIBLE_COLS {
+                v.col_ix(c.to_u64(), ui.Box { w: .Fixed(COL_W), h: .Fixed(28.0), style: head }) { mut v =>
+                    v.text("letter", engine.col_index_to_letters(c), ui.StyleId.none())
+                }
+            }
+        }
+        v.col("rows", ui.Box {}) { mut v =>
+            for r in s.rows {
+                let h = r.height.to_f32()
+                v.row_ix(r.row.to_u64(), ui.Box { h: .Fixed(h) }) { mut v =>
+                    v.text_box("number", "${r.row + 1}", .Fixed(GUTTER_W), .Fixed(h), head)
+                    for c in r.cells {
+                        let here = r.row == s.selected_row && c.col == s.selected_col
+                        v.col_ix(c.col.to_u64(), ui.Box { w: .Fixed(COL_W), h: .Fixed(h), style: if here { picked } else { cell } }) { mut v =>
+                            v.on_click(.Select { row: r.row, col: c.col })
+                            v.text("value", engine.cell_value_to_display(c.value), if c.is_formula { computed } else { plain })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel), wheel_reply)
+}
+
+pub fn draw(s: SheetApp, mut v: ui.View<Msg>) {
+    let page = v.style(ui.Style { bg: .Some(rgb(22, 25, 32)), pad: ui.Insets.all(10.0) })
+    let muted = v.style(ui.Style { color: .Some(rgb(140, 150, 168)) })
+    v.col("app", ui.Box { h: .Fill, gap: 8.0, style: page }) { mut v =>
+        draw_toolbar(s, mut v)
+        draw_summary(s, mut v)
+        draw_formula_bar(s, mut v)
+        draw_grid(s, mut v)
+        v.text("status", "${s.status_msg}  |  rows ${s.scroll_row + 1}-${s.scroll_row.to_u64() + s.rows.len()} of ${s.total_rows}", muted)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Commit)
+        v.key(ui.KeyIn.Up, ui.Mods {}, .MoveSelection { down: false })
+        v.key(ui.KeyIn.Down, ui.Mods {}, .MoveSelection { down: true })
+        v.key(ui.KeyIn.PageUp, ui.Mods {}, .PageUp)
+        v.key(ui.KeyIn.PageDown, ui.Mods {}, .PageDown)
+    }
+}
+
+pub fn main() -> u8 {
+    let state = boot()
+    provide { ui.WindowHost } {
+        ui.app.run("Blood Sheets (50k)", 1100.0, 720.0, move state, draw, on)
+    }
+}

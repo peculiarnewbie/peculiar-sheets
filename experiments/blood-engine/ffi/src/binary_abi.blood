@@ -1,0 +1,430 @@
+namespace ffi
+
+// Binary ABI v2: little-endian batch-command ingress plus ChangeSet / ViewportSlice egress.
+//
+// Result codes shared by the `*_bin` exports:
+//   > 0        bytes written to the output buffer
+//   0          nothing to undo / redo (ps_undo_bin / ps_redo_bin only)
+//   -1         invalid handle
+//   -2         malformed command buffer (ps_apply_batch_bin), or unknown sheet (ps_read_viewport_bin)
+//   -needed    output buffer too small; nothing was written. `needed` is always >= 20, so it never
+//              collides with -1 / -2.
+//
+// ps_find_sheet_name and ps_shift_formula_delta return text, not records, so their `needed` can be
+// any length; see their own comments.
+//
+// RETRY CONTRACT
+//   ps_read_viewport_bin does not change the document, so after -needed the caller can grow the
+//   buffer and call again.
+//   ps_apply_batch_bin / ps_undo_bin / ps_redo_bin / ps_delete_sheet_bin have ALREADY changed the
+//   workbook when they return -needed. Do NOT call them again: that would apply the batch twice,
+//   undo / redo a second step, or report the deleted sheet as unknown. Pass a generous buffer (256 KB holds about 13,000 dirty cells), and on -needed
+//   treat the whole workbook as dirty: re-read the revision and the visible viewport.
+
+const ERR_BAD_HANDLE: i32 = -1
+const ERR_MALFORMED: i32 = -2
+const ERR_NO_SHEET: i32 = -2
+
+const CHANGE_SET_HEADER_BYTES: u64 = 20
+const DIRTY_CELL_BYTES: u64 = 20
+const DIRTY_ROW_BYTES: u64 = 16
+const VIEWPORT_HEADER_BYTES: u64 = 40
+const VIEWPORT_ROW_HEADER_BYTES: u64 = 28
+
+const FORMULA_FLAG: u8 = 128
+const MAX_I32_BYTES: u64 = 2147483647
+const MAX_U32: u32 = 4294967295
+
+// ── Batch decoding ──────────────────────────────────────────────────────────
+
+/// Largest count that keeps `start + count` inside u32. No sheet reaches that far, so the clamp
+/// never changes which rows or columns are addressed; it only avoids an overflow trap in the engine.
+priv fn clamp_count(start: u32, count: u32) -> u32 {
+    let room = MAX_U32 - start
+    if count > room { room } else { count }
+}
+
+/// `<= 0.0` (and NaN) clears the override.
+priv fn size_override(v: f64) -> Option<f64> {
+    if v > 0.0 { .Some(v) } else { .None }
+}
+
+priv fn read_sheet(mut r: std.bytes.Reader) -> Option<engine.SheetId> {
+    .Some(engine.SheetId { raw: r.u32_le()? })
+}
+
+priv fn read_f64(mut r: std.bytes.Reader) -> Option<f64> {
+    .Some(std.f64.from_bits(r.u64_le()?))
+}
+
+/// `len: u32, utf8[len]`. Invalid UTF-8 rejects the batch; reading it as "" would silently clear a
+/// cell.
+priv fn read_text(mut r: std.bytes.Reader) -> Option<str> {
+    let len = r.u32_le()?
+    let bytes = r.take(len.to_u64())?
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else {
+        return .None
+    }
+    .Some(move text)
+}
+
+priv fn read_set_cell(mut r: std.bytes.Reader, opcode: u8) -> Option<engine.Command> {
+    let sheet = read_sheet(mut r)?
+    let row = r.u32_le()?
+    let col = r.u32_le()?
+    let input: engine.CellInput = match opcode {
+        1 => engine.CellInput.Empty,
+        2 => engine.CellInput.Int { val: r.i64_le()? },
+        3 => engine.CellInput.Float { val: read_f64(mut r)? },
+        4 => engine.CellInput.Bool { val: r.u8()? != 0 },
+        5 => {
+            let text = read_text(mut r)?
+            engine.cell_input_from_str(text)
+        },
+        _ => return .None,
+    }
+    .Some(engine.Command.SetCell { sheet, row, col, input: move input })
+}
+
+priv fn read_command(mut r: std.bytes.Reader) -> Option<engine.Command> {
+    let opcode = r.u8()?
+    match opcode {
+        6 => {
+            let sheet = read_sheet(mut r)?
+            let at_row = r.u32_le()?
+            let count = r.u32_le()?
+            .Some(engine.Command.InsertRows { sheet, at_row, count })
+        },
+        7 => {
+            let sheet = read_sheet(mut r)?
+            let at_row = r.u32_le()?
+            let count = r.u32_le()?
+            .Some(engine.Command.DeleteRows { sheet, at_row, count: clamp_count(at_row, count) })
+        },
+        8 => {
+            let sheet = read_sheet(mut r)?
+            let count = r.u32_le()?.to_u64()
+            // Check the length before allocating so a corrupt count cannot request gigabytes.
+            if count * 8 > r.remaining() {
+                return .None
+            }
+            let new_order: Vec<engine.RowId> = Vec.with_capacity(count)
+            for _ in 0..count {
+                new_order.push(engine.RowId { raw: r.u64_le()? })
+            }
+            .Some(engine.Command.ReorderRows { sheet, new_order: move new_order })
+        },
+        9 => {
+            let sheet = read_sheet(mut r)?
+            let row_id = engine.RowId { raw: r.u64_le()? }
+            let height = size_override(read_f64(mut r)?)
+            .Some(engine.Command.SetRowHeight { sheet, row_id, height })
+        },
+        10 => {
+            let sheet = read_sheet(mut r)?
+            let col = r.u32_le()?
+            let width = size_override(read_f64(mut r)?)
+            .Some(engine.Command.SetColWidth { sheet, col, width })
+        },
+        11 => {
+            let sheet = read_sheet(mut r)?
+            let at_col = r.u32_le()?
+            let count = r.u32_le()?
+            .Some(engine.Command.InsertCols { sheet, at_col, count })
+        },
+        12 => {
+            let sheet = read_sheet(mut r)?
+            let at_col = r.u32_le()?
+            let count = r.u32_le()?
+            .Some(engine.Command.DeleteCols { sheet, at_col, count })
+        },
+        13 => {
+            let sheet = read_sheet(mut r)?
+            let new_name = read_text(mut r)?
+            .Some(engine.Command.RenameSheet { sheet, new_name: move new_name })
+        },
+        _ => read_set_cell(mut r, opcode),
+    }
+}
+
+/// Decodes a whole batch, or `.None` when it is truncated, has an unknown opcode, or has invalid
+/// UTF-8. Bytes after the last command are ignored, so callers may pass an oversized scratch buffer.
+priv fn decode_commands(cmds: [u8]) -> Option<Vec<engine.Command>> {
+    let r = std.bytes.Reader.new(cmds)
+    let count = r.u32_le()?
+    let out: Vec<engine.Command> = Vec.new()
+    for _ in 0..count {
+        out.push(read_command(mut r)?)
+    }
+    .Some(move out)
+}
+
+// ── Encoding ────────────────────────────────────────────────────────────────
+
+priv fn too_small(needed: u64) -> i32 {
+    let n = if needed > MAX_I32_BYTES { MAX_I32_BYTES } else { needed }
+    -(n.to_i32())
+}
+
+priv fn fits(needed: u64, out_len: u64) -> bool {
+    needed <= out_len && needed <= MAX_I32_BYTES
+}
+
+priv fn push_f64(mut buf: std.bytes.Bytes, v: f64) {
+    buf.push_u64_le(std.f64.to_bits(v))
+}
+
+priv fn change_set_size(cs: engine.ChangeSet) -> u64 {
+    CHANGE_SET_HEADER_BYTES
+        + cs.dirty_cells.len() * DIRTY_CELL_BYTES
+        + cs.dirty_rows.len() * DIRTY_ROW_BYTES
+}
+
+priv fn write_change_set(cs: engine.ChangeSet, mut out: [u8]) -> i32 {
+    let needed = change_set_size(cs)
+    if !fits(needed, out.len()) {
+        return too_small(needed)
+    }
+    let buf = std.bytes.Bytes.with_capacity(needed)
+    buf.push_u64_le(cs.revision)
+    buf.push_byte(if cs.structural_changed { 1 } else { 0 })
+    buf.push_u24_le(0)
+    buf.push_u32_le(cs.dirty_cells.len().to_u32())
+    buf.push_u32_le(cs.dirty_rows.len().to_u32())
+    for i in 0..cs.dirty_cells.len() {
+        let c = cs.dirty_cells[i]
+        buf.push_u32_le(c.sheet.raw)
+        buf.push_u32_le(c.row)
+        buf.push_u32_le(c.col)
+        buf.push_u64_le(c.row_id.raw)
+    }
+    for i in 0..cs.dirty_rows.len() {
+        let d = cs.dirty_rows[i]
+        buf.push_u32_le(d.sheet.raw)
+        buf.push_u32_le(d.row)
+        buf.push_u64_le(d.row_id.raw)
+    }
+    std.slice.copy_bytes(mut out, buf.view_of()).to_i32()
+}
+
+priv fn cell_error_wire_code(err: engine.CellError) -> u8 {
+    match err {
+        engine.CellError.Ref => 0,
+        engine.CellError.Cycle => 1,
+        engine.CellError.DivZero => 2,
+        engine.CellError.Value => 3,
+        engine.CellError.Name => 4,
+        engine.CellError.Na => 5,
+        engine.CellError.Parse => 6,
+        engine.CellError.Num => 7,
+    }
+}
+
+/// Encoded size of a cell, including its tag byte.
+priv fn cell_size(v: engine.CellValue) -> u64 {
+    match v {
+        engine.CellValue.Empty => 1,
+        engine.CellValue.Int { .. } => 9,
+        engine.CellValue.Float { .. } => 9,
+        engine.CellValue.Bool { .. } => 2,
+        engine.CellValue.Text { val } => 5 + val.len(),
+        engine.CellValue.Err { .. } => 2,
+    }
+}
+
+priv fn push_cell(mut buf: std.bytes.Bytes, v: engine.CellValue, is_formula: bool) {
+    let flag: u8 = if is_formula { FORMULA_FLAG } else { 0 }
+    match v {
+        engine.CellValue.Empty => buf.push_byte(flag),
+        engine.CellValue.Int { val } => {
+            buf.push_byte(flag + 1)
+            buf.push_u64_le(val.cast_unsigned())
+        },
+        engine.CellValue.Float { val } => {
+            buf.push_byte(flag + 2)
+            push_f64(mut buf, val)
+        },
+        engine.CellValue.Bool { val } => {
+            buf.push_byte(flag + 3)
+            buf.push_byte(if val { 1 } else { 0 })
+        },
+        engine.CellValue.Text { val } => {
+            buf.push_byte(flag + 4)
+            buf.push_u32_le(val.len().to_u32())
+            buf.push_str(val)
+        },
+        engine.CellValue.Err { err } => {
+            buf.push_byte(flag + 5)
+            buf.push_byte(cell_error_wire_code(err))
+        },
+    }
+}
+
+priv fn viewport_size(vp: engine.ViewportSlice) -> u64 {
+    let total = VIEWPORT_HEADER_BYTES
+    for r in 0..vp.rows.len() {
+        total = total + VIEWPORT_ROW_HEADER_BYTES
+        for c in 0..vp.rows[r].cells.len() {
+            total = total + cell_size(vp.rows[r].cells[c].value)
+        }
+    }
+    total
+}
+
+priv fn write_viewport(vp: engine.ViewportSlice, returned_cols: u32, mut out: [u8]) -> i32 {
+    let needed = viewport_size(vp)
+    if !fits(needed, out.len()) {
+        return too_small(needed)
+    }
+    let buf = std.bytes.Bytes.with_capacity(needed)
+    buf.push_u64_le(vp.revision)
+    buf.push_u32_le(vp.total_rows)
+    buf.push_u32_le(vp.total_cols)
+    push_f64(mut buf, vp.total_height)
+    buf.push_u32_le(vp.start_row)
+    buf.push_u32_le(vp.rows.len().to_u32())
+    buf.push_u32_le(vp.start_col)
+    buf.push_u32_le(returned_cols)
+    for r in 0..vp.rows.len() {
+        let row = vp.rows[r]
+        buf.push_u32_le(row.row)
+        buf.push_u64_le(row.row_id.raw)
+        push_f64(mut buf, row.top)
+        push_f64(mut buf, row.height)
+        for c in 0..row.cells.len() {
+            push_cell(mut buf, row.cells[c].value, row.cells[c].is_formula)
+        }
+    }
+    std.slice.copy_bytes(mut out, buf.view_of()).to_i32()
+}
+
+// ── Exports ─────────────────────────────────────────────────────────────────
+
+/// Sheet id for `name` (ASCII case-insensitive), or -1 if there is none or the handle is invalid.
+@export("ps_find_sheet_id")
+pub fn ps_find_sheet_id(handle: u64, name: [u8]) -> i32 {
+    let .Ok(sname) = try std.text.from_utf8_slice(name) else {
+        return -1
+    }
+    let res = std.hot.try_with_box<engine.Workbook, i32>(handle) { wb =>
+        match engine.workbook_find_sheet_id(wb, sname) {
+            .Some(sid) => sid.raw.to_i32(),
+            .None => -1,
+        }
+    }
+    res ?? ERR_BAD_HANDLE
+}
+
+/// Writes the sheet's UTF-8 name and returns its length, -needed if `out` is too small, or -1 if the
+/// sheet or handle is invalid. A one-byte name with an empty `out` also yields -1, so callers should
+/// always pass at least one byte.
+@export("ps_find_sheet_name")
+pub fn ps_find_sheet_name(handle: u64, sheet: u32, mut out: [u8]) -> i32 {
+    let name_opt = std.hot.try_with_box<engine.Workbook, Option<str>>(handle) { wb =>
+        engine.workbook_find_sheet_name(wb, engine.SheetId { raw: sheet })
+    }
+    match name_opt {
+        .Some(.Some(s)) => copy_str_to_out(s, mut out),
+        _ => -1,
+    }
+}
+
+/// Decodes the whole batch, then applies it. A malformed batch returns -2 and changes nothing.
+/// On -needed the batch HAS been applied; see RETRY CONTRACT above.
+@export("ps_apply_batch_bin")
+pub fn ps_apply_batch_bin(handle: u64, cmds: [u8], mut out_changes: [u8]) -> i32 {
+    let .Some(batch) = decode_commands(cmds) else {
+        return ERR_MALFORMED
+    }
+    let res = std.hot.try_with_box_mut<engine.Workbook, engine.ChangeSet>(handle) { mut wb =>
+        engine.workbook_apply_batch(mut wb, move batch)
+    }
+    match res {
+        .Some(cs) => write_change_set(cs, mut out_changes),
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+/// Returns 0 if there is nothing to undo. On -needed the undo HAS happened; see RETRY CONTRACT.
+@export("ps_undo_bin")
+pub fn ps_undo_bin(handle: u64, mut out_changes: [u8]) -> i32 {
+    let res = std.hot.try_with_box_mut<engine.Workbook, Option<engine.ChangeSet>>(handle) { mut wb =>
+        engine.workbook_undo(mut wb)
+    }
+    match res {
+        .Some(.Some(cs)) => write_change_set(cs, mut out_changes),
+        .Some(.None) => 0,
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+/// Returns 0 if there is nothing to redo. On -needed the redo HAS happened; see RETRY CONTRACT.
+@export("ps_redo_bin")
+pub fn ps_redo_bin(handle: u64, mut out_changes: [u8]) -> i32 {
+    let res = std.hot.try_with_box_mut<engine.Workbook, Option<engine.ChangeSet>>(handle) { mut wb =>
+        engine.workbook_redo(mut wb)
+    }
+    match res {
+        .Some(.Some(cs)) => write_change_set(cs, mut out_changes),
+        .Some(.None) => 0,
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+/// Deletes a sheet. This cannot be undone and clears the undo / redo history. An unknown sheet yields
+/// an empty change set at the current revision. On -needed the sheet HAS been deleted; see RETRY
+/// CONTRACT.
+@export("ps_delete_sheet_bin")
+pub fn ps_delete_sheet_bin(handle: u64, sheet: u32, mut out_changes: [u8]) -> i32 {
+    let res = std.hot.try_with_box_mut<engine.Workbook, engine.ChangeSet>(handle) { mut wb =>
+        engine.workbook_delete_sheet(mut wb, engine.SheetId { raw: sheet })
+    }
+    match res {
+        .Some(cs) => write_change_set(cs, mut out_changes),
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+/// Writes `source` as it reads after being copied `row_delta` rows down and `col_delta` columns right,
+/// and returns its UTF-8 length (0 for an empty source). Text that is not a valid formula is copied
+/// unchanged. Returns -1 for an invalid handle, -2 for invalid UTF-8, or -needed if `out` is too small;
+/// this changes nothing, so it is safe to retry. Pass at least two bytes, or a -needed of -1 / -2 is
+/// ambiguous.
+@export("ps_shift_formula_delta")
+pub fn ps_shift_formula_delta(handle: u64, source: [u8], row_delta: i32, col_delta: i32, mut out: [u8]) -> i32 {
+    let .Ok(text) = try std.text.from_utf8_slice(source) else {
+        return ERR_MALFORMED
+    }
+    let res = std.hot.try_with_box<engine.Workbook, str>(handle) { wb =>
+        engine.workbook_shift_formula_text(wb, text, row_delta.to_i64(), col_delta.to_i64())
+    }
+    match res {
+        .Some(s) => copy_str_to_out(s, mut out),
+        .None => ERR_BAD_HANDLE,
+    }
+}
+
+/// Rows are clipped to the sheet; columns are not, so cells past the last column come back Empty.
+/// Safe to retry with a larger buffer after -needed.
+@export("ps_read_viewport_bin")
+pub fn ps_read_viewport_bin(
+    handle: u64,
+    sheet: u32,
+    start_row: u32,
+    row_count: u32,
+    start_col: u32,
+    col_count: u32,
+    mut out: [u8],
+) -> i32 {
+    let rows = clamp_count(start_row, row_count)
+    let cols = clamp_count(start_col, col_count)
+    // Reading takes the workbook mutably only to rebuild the lazy row-height table.
+    let res = std.hot.try_with_box_mut<engine.Workbook, Option<engine.ViewportSlice>>(handle) { mut wb =>
+        engine.workbook_read_viewport(mut wb, engine.SheetId { raw: sheet }, start_row, rows, start_col, cols)
+    }
+    match res {
+        .Some(.Some(vp)) => write_viewport(vp, cols, mut out),
+        .Some(.None) => ERR_NO_SHEET,
+        .None => ERR_BAD_HANDLE,
+    }
+}

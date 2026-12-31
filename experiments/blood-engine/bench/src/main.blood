@@ -1,0 +1,261 @@
+namespace bench
+
+priv fn fmt_ms(ns: u64) -> str {
+    let us = ns / 1000
+    let ms_whole = us / 1000
+    let ms_frac = us % 1000
+    let pad = if ms_frac < 10 {
+        "00"
+    } else if ms_frac < 100 {
+        "0"
+    } else {
+        ""
+    }
+    "${ms_whole}.${pad}${ms_frac} ms"
+}
+
+priv fn fmt_us_per_op(ns: u64, ops: u64) -> str {
+    if ops == 0 { return "0 us" }
+    let ns_per = ns / ops
+    let us_whole = ns_per / 1000
+    let us_frac = (ns_per % 1000) / 10
+    let pad = if us_frac < 10 { "0" } else { "" }
+    "${us_whole}.${pad}${us_frac} us/op"
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let line = s.clone()
+    line.push("\n")
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let rows: u32 = 50000
+        let cols: u32 = 4
+
+        println("=== Blood Unified Spreadsheet Engine Benchmark (50,000 rows) ===")
+
+        let wb = engine.workbook_new()
+        let data = engine.workbook_create_sheet(mut wb, "Data", rows, 6)
+        let summary = engine.workbook_create_sheet(mut wb, "Summary", 10, 4)
+
+        // 1. Bulk load 50,000 x 4 packed i64 rows
+        let raw_rows: Vec<Vec<i64>> = Vec.with_capacity(rows.to_u64())
+        for r in 0..rows.to_u64() {
+            let rv: Vec<i64> = Vec.with_capacity(cols.to_u64())
+            rv.push((r + 1).to_i64())
+            rv.push(((r % 100) + 1).to_i64())
+            rv.push(((r * 3) % 997).to_i64())
+            rv.push(10)
+            raw_rows.push(move rv)
+        }
+
+        let allocs_before_load = std.perf.heap_allocs()
+        let t0 = std.perf.now_ns()
+        engine.workbook_bulk_load_i64(mut wb, data, move raw_rows)
+        let dt_load = std.perf.now_ns() - t0
+        let allocs_load = std.perf.heap_allocs() - allocs_before_load
+        println("1. Bulk load 50k x 4 (PackedI64):         ${fmt_ms(dt_load)} (allocs=${allocs_load})")
+
+        // Add sparse row height overrides (200 overrides across 50k rows)
+        for i in 0..200 {
+            let r = (i * 250).to_u32()
+            if engine.workbook_get_row_id(wb, data, r) is .Some(rid) {
+                let _ = engine.workbook_set_row_height(mut wb, data, rid, .Some(44.0))
+            }
+        }
+
+        // 2. 50,000 O(1) RowId -> physical row lookups
+        let sample_ids: Vec<engine.RowId> = Vec.with_capacity(rows.to_u64())
+        for r in 0..rows {
+            if engine.workbook_get_row_id(wb, data, r) is .Some(rid) {
+                sample_ids.push(rid)
+            }
+        }
+        let t_lookup = std.perf.now_ns()
+        let lookup_sum: u64 = 0
+        for i in 0..sample_ids.len() {
+            let phys = engine.workbook_get_physical_row(wb, data, sample_ids[i]) ?? 0
+            lookup_sum = lookup_sum + phys.to_u64()
+        }
+        let dt_lookup = std.perf.now_ns() - t_lookup
+        assert lookup_sum == (rows.to_u64() * (rows.to_u64() - 1)) / 2
+        println("2. RowId O(1) lookup (50k lookups):       ${fmt_ms(dt_lookup)} (${fmt_us_per_op(dt_lookup, 50000)})")
+
+        // 3. Install 1,000 row formulas (col 4: =A{r}+B{r}*2) + 5 full-50k cross-sheet range formulas
+        let formula_writes: Vec<engine.CellWriteOp> = Vec.with_capacity(1005)
+        for r in 0..1000 {
+            let r1 = r + 1
+            formula_writes.push(engine.CellWriteOp {
+                sheet: data,
+                row: r.to_u32(),
+                col: 4,
+                input: engine.CellInput.Formula { source: "=A${r1}+B${r1}*2" },
+            })
+        }
+        formula_writes.push(engine.CellWriteOp {
+            sheet: summary,
+            row: 0,
+            col: 0,
+            input: engine.CellInput.Formula { source: "=SUM(Data!A1:A50000)" },
+        })
+        formula_writes.push(engine.CellWriteOp {
+            sheet: summary,
+            row: 1,
+            col: 0,
+            input: engine.CellInput.Formula { source: "=AVERAGE(Data!A1:A50000)" },
+        })
+        formula_writes.push(engine.CellWriteOp {
+            sheet: summary,
+            row: 2,
+            col: 0,
+            input: engine.CellInput.Formula { source: "=MIN(Data!A1:A50000)" },
+        })
+        formula_writes.push(engine.CellWriteOp {
+            sheet: summary,
+            row: 3,
+            col: 0,
+            input: engine.CellInput.Formula { source: "=MAX(Data!A1:A50000)" },
+        })
+        formula_writes.push(engine.CellWriteOp {
+            sheet: summary,
+            row: 4,
+            col: 0,
+            input: engine.CellInput.Formula { source: "=SUM(Data!E1:E1000)" },
+        })
+
+        let t_finit = std.perf.now_ns()
+        let cs_finit = engine.workbook_set_cells(mut wb, move formula_writes)
+        let dt_finit = std.perf.now_ns() - t_finit
+        let sum_val = engine.cell_value_to_display(engine.workbook_get_value(wb, summary, 0, 0))
+        assert sum_val == "1250025000"
+        println("3. Parse+DAG+Eval 1k row + 5x50k ranges:  ${fmt_ms(dt_finit)} (dirty=${cs_finit.dirty_cells.len()}, SUM=${sum_val})")
+
+        // 4a. Incremental single-cell edit touching 1 row formula + 1k-range SUM (col B, not in 50k col A range)
+        let t_inc_local = std.perf.now_ns()
+        for iter in 0..100 {
+            let _ = engine.workbook_set_cell(mut wb, data, 10, 1, engine.CellInput.Int { val: (iter + 50).to_i64() })
+        }
+        let dt_inc_local = std.perf.now_ns() - t_inc_local
+        println("4a. Incremental edit (1 row + 1k SUM)x100:${fmt_ms(dt_inc_local)} (${fmt_us_per_op(dt_inc_local, 100)})")
+
+        // 4b. Incremental single-cell edit touching 4x 50k-row range formulas (col A)
+        let t_inc_50k = std.perf.now_ns()
+        for iter in 0..20 {
+            let _ = engine.workbook_set_cell(mut wb, data, 10, 0, engine.CellInput.Int { val: (iter + 100).to_i64() })
+        }
+        let dt_inc_50k = std.perf.now_ns() - t_inc_50k
+        println("4b. Incremental edit (4x 50k ranges) x20: ${fmt_ms(dt_inc_50k)} (${fmt_us_per_op(dt_inc_50k, 20)})")
+
+        // 5. Viewport-slice read (50 rows x 5 cols) with sparse row metrics
+        // Warm once to build metrics cache
+        let _ = engine.workbook_read_viewport(mut wb, data, 25000, 50, 0, 5)
+        let t_vp = std.perf.now_ns()
+        let vp_rows_total: u64 = 0
+        for iter in 0..1000 {
+            let start = ((iter * 37) % 49900).to_u32()
+            if engine.workbook_read_viewport(mut wb, data, start, 50, 0, 5) is .Some(vp) {
+                vp_rows_total = vp_rows_total + vp.rows.len()
+            }
+        }
+        let dt_vp = std.perf.now_ns() - t_vp
+        assert vp_rows_total == 50000
+        println("5. Viewport read (50x5 slice) x1000:      ${fmt_ms(dt_vp)} (${fmt_us_per_op(dt_vp, 1000)})")
+
+        // 6. Structural row insert at row 500 (shifts 500 row formulas + 5 cross-sheet ranges + 49.5k RowIds)
+        let t_ins = std.perf.now_ns()
+        let _ = engine.workbook_insert_rows(mut wb, data, 500, 1)
+        let dt_ins = std.perf.now_ns() - t_ins
+        assert engine.workbook_sheet_row_count(wb, data) == 50001
+        assert (engine.workbook_get_formula_text(wb, summary, 0, 0) ?? "") == "=SUM(Data!A1:A50001)"
+        println("6a. Structural insert_rows(at=500, n=1):  ${fmt_ms(dt_ins)}")
+
+        let t_ins_undo = std.perf.now_ns()
+        let _ = engine.workbook_undo(mut wb)
+        let dt_ins_undo = std.perf.now_ns() - t_ins_undo
+        assert engine.workbook_sheet_row_count(wb, data) == 50000
+        assert (engine.workbook_get_formula_text(wb, summary, 0, 0) ?? "") == "=SUM(Data!A1:A50000)"
+        println("6b. Undo insert_rows:                     ${fmt_ms(dt_ins_undo)}")
+
+        let t_ins_redo = std.perf.now_ns()
+        let _ = engine.workbook_redo(mut wb)
+        let dt_ins_redo = std.perf.now_ns() - t_ins_redo
+        assert engine.workbook_sheet_row_count(wb, data) == 50001
+        println("6c. Redo insert_rows:                     ${fmt_ms(dt_ins_redo)}")
+
+        // Undo back to 50k before delete bench
+        let _ = engine.workbook_undo(mut wb)
+
+        // 7. Structural row delete at row 500 + Undo + Redo
+        let t_del = std.perf.now_ns()
+        let _ = engine.workbook_delete_rows(mut wb, data, 500, 1)
+        let dt_del = std.perf.now_ns() - t_del
+        assert engine.workbook_sheet_row_count(wb, data) == 49999
+        println("7a. Structural delete_rows(at=500, n=1):  ${fmt_ms(dt_del)}")
+
+        let t_del_undo = std.perf.now_ns()
+        let _ = engine.workbook_undo(mut wb)
+        let dt_del_undo = std.perf.now_ns() - t_del_undo
+        assert engine.workbook_sheet_row_count(wb, data) == 50000
+        println("7b. Undo delete_rows:                     ${fmt_ms(dt_del_undo)}")
+
+        // 8. Full 50,000-row reorder (reverse all 50k rows) + Undo
+        let rev_order: Vec<engine.RowId> = Vec.with_capacity(50000)
+        let ri: u32 = 50000
+        while ri > 0 {
+            ri = ri - 1
+            if engine.workbook_get_row_id(wb, data, ri) is .Some(rid) {
+                rev_order.push(rid)
+            }
+        }
+        let t_reord = std.perf.now_ns()
+        let _ = engine.workbook_reorder_rows(mut wb, data, move rev_order)
+        let dt_reord = std.perf.now_ns() - t_reord
+        println("8a. Reorder all 50,000 rows (reverse):    ${fmt_ms(dt_reord)}")
+
+        let t_reord_undo = std.perf.now_ns()
+        let _ = engine.workbook_undo(mut wb)
+        let dt_reord_undo = std.perf.now_ns() - t_reord_undo
+        println("8b. Undo 50,000-row reorder:              ${fmt_ms(dt_reord_undo)}")
+
+        // 9. Cell edit undo/redo latency (100 cycles)
+        let t_ur = std.perf.now_ns()
+        for iter in 0..100 {
+            let _ = engine.workbook_set_cell(mut wb, data, 10, 1, engine.CellInput.Int { val: iter.to_i64() })
+            let _ = engine.workbook_undo(mut wb)
+            let _ = engine.workbook_redo(mut wb)
+        }
+        let dt_ur = std.perf.now_ns() - t_ur
+        println("9. Edit+Undo+Redo cycle (100x):           ${fmt_ms(dt_ur)} (${fmt_us_per_op(dt_ur, 100)})")
+
+        // 10. Binary snapshot of the whole workbook (50k x 4 cells + 1,005 formulas)
+        let t_save = std.perf.now_ns()
+        let saved = engine.workbook_save_snapshot(wb)
+        let dt_save = std.perf.now_ns() - t_save
+        println("10a. Save snapshot (${saved.len()} bytes):       ${fmt_ms(dt_save)}")
+
+        let t_load = std.perf.now_ns()
+        let loaded = engine.workbook_load_snapshot(saved.view_of())
+        let dt_load_snap = std.perf.now_ns() - t_load
+        assert loaded.is_ok()
+        println("10b. Load snapshot + evaluate formulas:   ${fmt_ms(dt_load_snap)}")
+
+        // 11. CSV of the Data sheet
+        let t_csv_out = std.perf.now_ns()
+        let csv = engine.workbook_export_csv(wb, data)
+        let dt_csv_out = std.perf.now_ns() - t_csv_out
+        println("11a. Export CSV (${csv.len()} bytes):           ${fmt_ms(dt_csv_out)}")
+
+        let target = engine.workbook_new()
+        let imported = engine.workbook_create_sheet(mut target, "Data", 1, 1)
+        let t_csv_in = std.perf.now_ns()
+        let _ = engine.workbook_import_csv(mut target, imported, csv)
+        let dt_csv_in = std.perf.now_ns() - t_csv_in
+        assert engine.workbook_sheet_row_count(target, imported) == 50000
+        println("11b. Import CSV into an empty sheet:      ${fmt_ms(dt_csv_in)}")
+
+        println("=== Benchmark Complete (all assertions passed) ===")
+        0
+    }
+}

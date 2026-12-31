@@ -1,0 +1,1020 @@
+namespace engine
+
+// ── A1 Column Conversion ────────────────────────────────────────────────────
+
+/// Largest addressable grid: rows up to 10000000, columns up to `ZZZ`.
+pub const MAX_REF_ROWS: u64 = 10000000
+pub const MAX_REF_COLS: u64 = 18278
+
+pub fn col_index_to_letters(col: u32) -> str {
+    let rev: Vec<u8> = Vec.with_capacity(4)
+    let cur = col.to_u64()
+    loop {
+        let rem = (cur % 26).to_u8()
+        rev.push(65 + rem)
+        if cur < 26 {
+            break
+        }
+        cur = (cur / 26) - 1
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0 {
+        i = i - 1
+        out.push_byte(rev[i])
+    }
+    out.to_str() ?? "A"
+}
+
+pub fn letters_to_col_index(text: str) -> Option<u32> {
+    if text.is_empty() || text.len() > 3 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let digit: u64 = if b >= 65 && b <= 90 {
+            (b - 64).to_u64()
+        } else if b >= 97 && b <= 122 {
+            (b - 96).to_u64()
+        } else {
+            return .None
+        }
+        acc = acc * 26 + digit
+    }
+    if acc == 0 {
+        return .None
+    }
+    .Some((acc - 1).to_u32())
+}
+
+// ── Formula AST (Arena-Indexed) ─────────────────────────────────────────────
+
+@derive(Copy, Eq, Hash)
+pub enum UnaryOp {
+    Plus
+    Neg
+}
+
+@derive(Copy, Eq, Hash)
+pub enum BinaryOp {
+    Add
+    Sub
+    Mul
+    Div
+    Pow
+    Concat
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+pub struct CellRefNode {
+    pub sheet_name: Option<str>
+    pub target_sheet: Option<SheetId>
+    pub col: u32
+    pub row: u32
+    pub col_abs: bool
+    pub row_abs: bool
+}
+
+/// Which coordinates of a RangeRefNode are meaningful.
+/// `A:C` is WholeCols (rows span `0..=std.u32.MAX`), `1:5` is WholeRows (columns span
+/// `0..=std.u32.MAX`); evaluation clamps the open axis to the sheet.
+@derive(Copy, Eq, Hash)
+pub enum RangeKind {
+    Bounded
+    WholeCols
+    WholeRows
+}
+
+pub struct RangeRefNode {
+    pub kind: RangeKind = RangeKind.Bounded
+    pub sheet_name: Option<str>
+    pub target_sheet: Option<SheetId>
+    pub start_col: u32
+    pub start_row: u32
+    pub end_col: u32
+    pub end_row: u32
+    pub start_col_abs: bool
+    pub start_row_abs: bool
+    pub end_col_abs: bool
+    pub end_row_abs: bool
+}
+
+pub enum ExprNode {
+    Num { val: f64 }
+    Bool { val: bool }
+    Str { val: str }
+    Err { err: CellError }
+    CellRef { r: CellRefNode }
+    RangeRef { r: RangeRefNode }
+    Unary { op: UnaryOp, operand: u32 }
+    Binary { op: BinaryOp, left: u32, right: u32 }
+    Call { name: str, arg_start: u32, arg_count: u32 }
+}
+
+pub struct ExprArena {
+    pub nodes: Vec<ExprNode>
+    pub call_args: Vec<u32>
+    pub root: u32
+}
+
+pub fn expr_arena_new() -> ExprArena {
+    ExprArena {
+        nodes: Vec.new(),
+        call_args: Vec.new(),
+        root: 0,
+    }
+}
+
+pub fn expr_arena_push(mut a: ExprArena, move node: ExprNode) -> u32 {
+    let idx = a.nodes.len().to_u32()
+    a.nodes.push(move node)
+    idx
+}
+
+pub fn cell_ref_clone(r: CellRefNode) -> CellRefNode {
+    let sname: Option<str> = match r.sheet_name {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    CellRefNode {
+        sheet_name: move sname,
+        target_sheet: r.target_sheet,
+        col: r.col,
+        row: r.row,
+        col_abs: r.col_abs,
+        row_abs: r.row_abs,
+    }
+}
+
+pub fn range_ref_clone(r: RangeRefNode) -> RangeRefNode {
+    let sname: Option<str> = match r.sheet_name {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    RangeRefNode {
+        kind: r.kind,
+        sheet_name: move sname,
+        target_sheet: r.target_sheet,
+        start_col: r.start_col,
+        start_row: r.start_row,
+        end_col: r.end_col,
+        end_row: r.end_row,
+        start_col_abs: r.start_col_abs,
+        start_row_abs: r.start_row_abs,
+        end_col_abs: r.end_col_abs,
+        end_row_abs: r.end_row_abs,
+    }
+}
+
+pub fn expr_node_clone(n: ExprNode) -> ExprNode {
+    match n {
+        ExprNode.Num { val } => ExprNode.Num { val },
+        ExprNode.Bool { val } => ExprNode.Bool { val },
+        ExprNode.Str { val } => ExprNode.Str { val: val.clone() },
+        ExprNode.Err { err } => ExprNode.Err { err },
+        ExprNode.CellRef { r } => ExprNode.CellRef { r: cell_ref_clone(r) },
+        ExprNode.RangeRef { r } => ExprNode.RangeRef { r: range_ref_clone(r) },
+        ExprNode.Unary { op, operand } => ExprNode.Unary { op, operand },
+        ExprNode.Binary { op, left, right } => ExprNode.Binary { op, left, right },
+        ExprNode.Call { name, arg_start, arg_count } => ExprNode.Call {
+            name: name.clone(),
+            arg_start,
+            arg_count,
+        },
+    }
+}
+
+pub fn expr_arena_clone(a: ExprArena) -> ExprArena {
+    let nodes: Vec<ExprNode> = Vec.with_capacity(a.nodes.len())
+    for i in 0..a.nodes.len() {
+        nodes.push(expr_node_clone(a.nodes[i]))
+    }
+    let call_args: Vec<u32> = Vec.with_capacity(a.call_args.len())
+    for i in 0..a.call_args.len() {
+        call_args.push(a.call_args[i])
+    }
+    ExprArena {
+        nodes: move nodes,
+        call_args: move call_args,
+        root: a.root,
+    }
+}
+
+// ── AST Formatting (Canonical Formula String) ───────────────────────────────
+
+priv fn sheet_needs_quotes(name: str) -> bool {
+    if name.is_empty() || is_digit(name.byte(0)) {
+        return true
+    }
+    if std.text.eq_ignore_ascii_case(name, "TRUE") || std.text.eq_ignore_ascii_case(name, "FALSE") {
+        return true
+    }
+    if parse_a1_ref(name).is_some() {
+        return true
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+        if !ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_sheet_prefix(mut out: std.bytes.Bytes, name: str) {
+    if sheet_needs_quotes(name) {
+        out.push_byte(39) // '
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if b == 39 {
+                out.push_byte(39)
+            }
+            out.push_byte(b)
+        }
+        out.push_byte(39)
+    } else {
+        out.push_str(name)
+    }
+    out.push_byte(33) // !
+}
+
+priv fn push_a1(mut out: std.bytes.Bytes, col: u32, row: u32, col_abs: bool, row_abs: bool) {
+    push_col_ref(mut out, col, col_abs)
+    push_row_ref(mut out, row, row_abs)
+}
+
+priv fn push_col_ref(mut out: std.bytes.Bytes, col: u32, locked: bool) {
+    if locked {
+        out.push_byte(36) // $
+    }
+    out.push_str(col_index_to_letters(col))
+}
+
+priv fn push_row_ref(mut out: std.bytes.Bytes, row: u32, locked: bool) {
+    if locked {
+        out.push_byte(36) // $
+    }
+    out.push_u64(row.to_u64() + 1)
+}
+
+priv fn binary_prec(op: BinaryOp) -> u8 {
+    match op {
+        BinaryOp.Eq => 1,
+        BinaryOp.Ne => 1,
+        BinaryOp.Lt => 1,
+        BinaryOp.Le => 1,
+        BinaryOp.Gt => 1,
+        BinaryOp.Ge => 1,
+        BinaryOp.Concat => 2,
+        BinaryOp.Add => 3,
+        BinaryOp.Sub => 3,
+        BinaryOp.Mul => 4,
+        BinaryOp.Div => 4,
+        BinaryOp.Pow => 5,
+    }
+}
+
+priv fn binary_symbol(op: BinaryOp) -> str {
+    match op {
+        BinaryOp.Add => "+",
+        BinaryOp.Sub => "-",
+        BinaryOp.Mul => "*",
+        BinaryOp.Div => "/",
+        BinaryOp.Pow => "^",
+        BinaryOp.Concat => "&",
+        BinaryOp.Eq => "=",
+        BinaryOp.Ne => "<>",
+        BinaryOp.Lt => "<",
+        BinaryOp.Le => "<=",
+        BinaryOp.Gt => ">",
+        BinaryOp.Ge => ">=",
+    }
+}
+
+priv fn format_node(
+    a: ExprArena,
+    idx: u32,
+    parent_prec: u8,
+    sheet_names: Map<SheetId, str>,
+    mut out: std.bytes.Bytes,
+) {
+    let i = idx.to_u64()
+    if i >= a.nodes.len() {
+        out.push_str("#PARSE!")
+        return
+    }
+    match a.nodes[i] {
+        ExprNode.Num { val } => {
+            let s = cell_value_to_display(CellValue.Float { val })
+            out.push_str(s)
+        },
+        ExprNode.Bool { val } => {
+            if val { out.push_str("TRUE") } else { out.push_str("FALSE") }
+        },
+        ExprNode.Str { val } => {
+            out.push_byte(34) // "
+            for k in 0..val.len() {
+                let b = val.byte(k)
+                if b == 34 {
+                    out.push_byte(34)
+                }
+                out.push_byte(b)
+            }
+            out.push_byte(34)
+        },
+        ExprNode.Err { err } => {
+            out.push_str(cell_error_code(err))
+        },
+        ExprNode.CellRef { r } => {
+            if r.sheet_name is .Some(orig_name) {
+                let display_name = match r.target_sheet {
+                    .Some(sid) => sheet_names.lookup(sid) ?? orig_name.clone(),
+                    .None => orig_name.clone(),
+                }
+                push_sheet_prefix(mut out, display_name)
+            }
+            push_a1(mut out, r.col, r.row, r.col_abs, r.row_abs)
+        },
+        ExprNode.RangeRef { r } => {
+            if r.sheet_name is .Some(orig_name) {
+                let display_name = match r.target_sheet {
+                    .Some(sid) => sheet_names.lookup(sid) ?? orig_name.clone(),
+                    .None => orig_name.clone(),
+                }
+                push_sheet_prefix(mut out, display_name)
+            }
+            match r.kind {
+                RangeKind.Bounded => {
+                    push_a1(mut out, r.start_col, r.start_row, r.start_col_abs, r.start_row_abs)
+                    out.push_byte(58) // :
+                    push_a1(mut out, r.end_col, r.end_row, r.end_col_abs, r.end_row_abs)
+                },
+                RangeKind.WholeCols => {
+                    push_col_ref(mut out, r.start_col, r.start_col_abs)
+                    out.push_byte(58) // :
+                    push_col_ref(mut out, r.end_col, r.end_col_abs)
+                },
+                RangeKind.WholeRows => {
+                    push_row_ref(mut out, r.start_row, r.start_row_abs)
+                    out.push_byte(58) // :
+                    push_row_ref(mut out, r.end_row, r.end_row_abs)
+                },
+            }
+        },
+        ExprNode.Unary { op, operand } => {
+            match op {
+                UnaryOp.Plus => out.push_byte(43),
+                UnaryOp.Neg => out.push_byte(45),
+            }
+            format_node(a, operand, 6, sheet_names, mut out)
+        },
+        ExprNode.Binary { op, left, right } => {
+            let prec = binary_prec(op)
+            let wrap = prec < parent_prec
+            if wrap {
+                out.push_byte(40) // (
+            }
+            format_node(a, left, prec, sheet_names, mut out)
+            out.push_str(binary_symbol(op))
+            // The parser is left-associative, so an equal-precedence right child needs
+            // parentheses wherever regrouping would change the value
+            let right_prec = match op {
+                BinaryOp.Add | BinaryOp.Mul | BinaryOp.Concat => prec,
+                _ => prec + 1,
+            }
+            format_node(a, right, right_prec, sheet_names, mut out)
+            if wrap {
+                out.push_byte(41) // )
+            }
+        },
+        ExprNode.Call { name, arg_start, arg_count } => {
+            out.push_str(name)
+            out.push_byte(40) // (
+            let start = arg_start.to_u64()
+            let count = arg_count.to_u64()
+            for k in 0..count {
+                if k > 0 {
+                    out.push_str(", ")
+                }
+                let arg_node = a.call_args[start + k]
+                format_node(a, arg_node, 0, sheet_names, mut out)
+            }
+            out.push_byte(41) // )
+        },
+    }
+}
+
+pub fn format_formula(a: ExprArena, sheet_names: Map<SheetId, str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(32)
+    out.push_byte(61) // =
+    format_node(a, a.root, 0, sheet_names, mut out)
+    out.to_str() ?? "=#PARSE!"
+}
+
+// ── Dependency Extraction ───────────────────────────────────────────────────
+
+@derive(Copy, Eq, Hash)
+pub struct RangeTarget {
+    pub sheet: SheetId
+    pub start_row: u32
+    pub end_row: u32
+    pub start_col: u32
+    pub end_col: u32
+}
+
+pub struct FormulaDeps {
+    pub points: Vec<CellAddr>
+    pub ranges: Vec<RangeTarget>
+}
+
+/// Sheet a reference points at, or `.None` while its sheet name is unresolved.
+priv fn ref_target(sheet_name: Option<str>, target_sheet: Option<SheetId>, owner_sheet: SheetId) -> Option<SheetId> {
+    match target_sheet {
+        .Some(sid) => .Some(sid),
+        .None => if sheet_name.is_none() { .Some(owner_sheet) } else { .None },
+    }
+}
+
+/// Bounding box of a range with its corners in order.
+priv fn range_target(r: RangeRefNode, sheet: SheetId) -> RangeTarget {
+    RangeTarget {
+        sheet,
+        start_row: std.num.min(r.start_row, r.end_row),
+        end_row: std.num.max(r.start_row, r.end_row),
+        start_col: std.num.min(r.start_col, r.end_col),
+        end_col: std.num.max(r.start_col, r.end_col),
+    }
+}
+
+/// Cells SUMIF/AVERAGEIF really read through their third argument: Excel takes only its
+/// top-left corner and applies the shape of the first argument.
+priv fn anchored_sum_range(a: ExprArena, criteria_arg: u32, sum_arg: u32, owner_sheet: SheetId) -> Option<RangeTarget> {
+    let shape = match a.nodes[criteria_arg.to_u64()] {
+        ExprNode.RangeRef { r } => range_target(r, owner_sheet),
+        _ => return .None,
+    }
+    let anchor = match a.nodes[sum_arg.to_u64()] {
+        ExprNode.CellRef { r } => {
+            let .Some(sheet) = ref_target(r.sheet_name, r.target_sheet, owner_sheet) else { return .None }
+            RangeTarget { sheet, start_row: r.row, end_row: r.row, start_col: r.col, end_col: r.col }
+        },
+        ExprNode.RangeRef { r } => {
+            let .Some(sheet) = ref_target(r.sheet_name, r.target_sheet, owner_sheet) else { return .None }
+            range_target(r, sheet)
+        },
+        _ => return .None,
+    }
+    .Some(RangeTarget {
+        sheet: anchor.sheet,
+        start_row: anchor.start_row,
+        end_row: std.u32.saturating_add(anchor.start_row, shape.end_row - shape.start_row),
+        start_col: anchor.start_col,
+        end_col: std.u32.saturating_add(anchor.start_col, shape.end_col - shape.start_col),
+    })
+}
+
+pub fn ast_extract_deps(a: ExprArena, owner_sheet: SheetId) -> FormulaDeps {
+    let points: Vec<CellAddr> = Vec.new()
+    let ranges: Vec<RangeTarget> = Vec.new()
+
+    for i in 0..a.nodes.len() {
+        match a.nodes[i] {
+            ExprNode.CellRef { r } => {
+                if ref_target(r.sheet_name, r.target_sheet, owner_sheet) is .Some(sheet) {
+                    points.push(CellAddr { sheet, row: r.row, col: r.col })
+                }
+            },
+            ExprNode.RangeRef { r } => {
+                if ref_target(r.sheet_name, r.target_sheet, owner_sheet) is .Some(sheet) {
+                    ranges.push(range_target(r, sheet))
+                }
+            },
+            ExprNode.Call { name, arg_start, arg_count } => {
+                if arg_count == 3 && (name == "SUMIF" || name == "AVERAGEIF") {
+                    let first = arg_start.to_u64()
+                    if anchored_sum_range(a, a.call_args[first], a.call_args[first + 2], owner_sheet) is .Some(rt) {
+                        ranges.push(rt)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    FormulaDeps { points: move points, ranges: move ranges }
+}
+
+// ── Late Sheet Binding ──────────────────────────────────────────────────────
+
+/// Lowercased sheet name of a reference whose sheet did not exist when it was parsed.
+priv fn node_unresolved_sheet(n: ExprNode) -> Option<str> {
+    match n {
+        ExprNode.CellRef { r } => {
+            if r.target_sheet.is_some() { return .None }
+            match r.sheet_name {
+                .Some(name) => .Some(std.text.ascii_lower_str(name)),
+                .None => .None,
+            }
+        },
+        ExprNode.RangeRef { r } => {
+            if r.target_sheet.is_some() { return .None }
+            match r.sheet_name {
+                .Some(name) => .Some(std.text.ascii_lower_str(name)),
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// True if any reference names a sheet that is not bound to a SheetId yet.
+pub fn ast_has_unresolved_sheet(a: ExprArena) -> bool {
+    for i in 0..a.nodes.len() {
+        if node_unresolved_sheet(a.nodes[i]).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// Bind unresolved references to the sheet named `lower_name` (case-insensitive).
+/// Returns true if any node was bound.
+pub fn ast_bind_sheet_name(mut a: ExprArena, lower_name: str, sid: SheetId) -> bool {
+    let bound = false
+    for i in 0..a.nodes.len() {
+        let .Some(name) = node_unresolved_sheet(a.nodes[i]) else { continue }
+        if name != lower_name { continue }
+        bind_node(mut a, i, sid)
+        bound = true
+    }
+    bound
+}
+
+/// Bind every unresolved reference whose sheet exists in `sheet_ids_by_lower`.
+/// Needed when an AST snapshot older than the sheet is restored from history.
+pub fn ast_bind_known_sheets(mut a: ExprArena, sheet_ids_by_lower: Map<str, SheetId>) {
+    for i in 0..a.nodes.len() {
+        let .Some(name) = node_unresolved_sheet(a.nodes[i]) else { continue }
+        if sheet_ids_by_lower.lookup_str(name) is .Some(sid) {
+            bind_node(mut a, i, sid)
+        }
+    }
+}
+
+priv fn bind_node(mut a: ExprArena, i: u64, sid: SheetId) {
+    let old = std.mem.replace(mut a.nodes[i], ExprNode.Bool { val: false })
+    let updated = match move old {
+        ExprNode.CellRef { r } => {
+            r.target_sheet = .Some(sid)
+            ExprNode.CellRef { r: move r }
+        },
+        ExprNode.RangeRef { r } => {
+            r.target_sheet = .Some(sid)
+            ExprNode.RangeRef { r: move r }
+        },
+        other => move other,
+    }
+    a.nodes[i] = move updated
+}
+
+// ── AST-Native Structural Reference Shifting ────────────────────────────────
+
+priv fn resolves_to_sheet(
+    sheet_name: Option<str>,
+    target_sheet: Option<SheetId>,
+    owner_sheet: SheetId,
+    changed_sheet: SheetId,
+) -> bool {
+    match target_sheet {
+        .Some(sid) => sid == changed_sheet,
+        .None => sheet_name.is_none() && owner_sheet == changed_sheet,
+    }
+}
+
+/// Shift formula AST references when `count` rows are inserted at `at_row` on `changed_sheet`.
+/// Returns true if any AST node was modified.
+pub fn ast_shift_rows_insert(
+    mut a: ExprArena,
+    owner_sheet: SheetId,
+    changed_sheet: SheetId,
+    at_row: u32,
+    count: u32,
+) -> bool {
+    if count == 0 {
+        return false
+    }
+    let changed = false
+    for i in 0..a.nodes.len() {
+        let old = std.mem.replace(mut a.nodes[i], ExprNode.Bool { val: false })
+        let updated = match move old {
+            ExprNode.CellRef { r } => {
+                if resolves_to_sheet(r.sheet_name, r.target_sheet, owner_sheet, changed_sheet) && r.row >= at_row {
+                    changed = true
+                    ExprNode.CellRef {
+                        r: CellRefNode {
+                            sheet_name: move r.sheet_name,
+                            target_sheet: r.target_sheet,
+                            col: r.col,
+                            row: r.row + count,
+                            col_abs: r.col_abs,
+                            row_abs: r.row_abs,
+                        },
+                    }
+                } else {
+                    ExprNode.CellRef { r: move r }
+                }
+            },
+            ExprNode.RangeRef { r } => {
+                if r.kind != RangeKind.WholeCols
+                    && resolves_to_sheet(r.sheet_name, r.target_sheet, owner_sheet, changed_sheet) {
+                    let sr = r.start_row
+                    let er = r.end_row
+                    let next_sr = if sr >= at_row { sr + count } else { sr }
+                    let next_er = if er >= at_row { er + count } else { er }
+                    if next_sr != sr || next_er != er {
+                        changed = true
+                    }
+                    ExprNode.RangeRef {
+                        r: RangeRefNode {
+                            kind: r.kind,
+                            sheet_name: move r.sheet_name,
+                            target_sheet: r.target_sheet,
+                            start_col: r.start_col,
+                            start_row: next_sr,
+                            end_col: r.end_col,
+                            end_row: next_er,
+                            start_col_abs: r.start_col_abs,
+                            start_row_abs: r.start_row_abs,
+                            end_col_abs: r.end_col_abs,
+                            end_row_abs: r.end_row_abs,
+                        },
+                    }
+                } else {
+                    ExprNode.RangeRef { r: move r }
+                }
+            },
+            other => move other,
+        }
+        a.nodes[i] = move updated
+    }
+    changed
+}
+
+/// Shift/invalidate formula AST references when `count` rows are deleted starting at `at_row`.
+/// References inside `[at_row, at_row + count)` become `#REF!`; ranges partially overlapping shrink.
+/// Returns true if any AST node was modified.
+pub fn ast_shift_rows_delete(
+    mut a: ExprArena,
+    owner_sheet: SheetId,
+    changed_sheet: SheetId,
+    at_row: u32,
+    count: u32,
+) -> bool {
+    if count == 0 {
+        return false
+    }
+    let del_end = at_row + count
+    let changed = false
+    for i in 0..a.nodes.len() {
+        let old = std.mem.replace(mut a.nodes[i], ExprNode.Bool { val: false })
+        let updated = match move old {
+            ExprNode.CellRef { r } => {
+                if resolves_to_sheet(r.sheet_name, r.target_sheet, owner_sheet, changed_sheet) {
+                    if r.row >= at_row && r.row < del_end {
+                        changed = true
+                        ExprNode.Err { err: CellError.Ref }
+                    } else if r.row >= del_end {
+                        changed = true
+                        ExprNode.CellRef {
+                            r: CellRefNode {
+                                sheet_name: move r.sheet_name,
+                                target_sheet: r.target_sheet,
+                                col: r.col,
+                                row: r.row - count,
+                                col_abs: r.col_abs,
+                                row_abs: r.row_abs,
+                            },
+                        }
+                    } else {
+                        ExprNode.CellRef { r: move r }
+                    }
+                } else {
+                    ExprNode.CellRef { r: move r }
+                }
+            },
+            ExprNode.RangeRef { r } => {
+                if r.kind != RangeKind.WholeCols
+                    && resolves_to_sheet(r.sheet_name, r.target_sheet, owner_sheet, changed_sheet) {
+                    let lo = if r.start_row <= r.end_row { r.start_row } else { r.end_row }
+                    let hi = if r.start_row <= r.end_row { r.end_row } else { r.start_row }
+                    if hi < at_row {
+                        ExprNode.RangeRef { r: move r }
+                    } else if lo >= at_row && hi < del_end {
+                        // Entire range deleted -> #REF!
+                        changed = true
+                        ExprNode.Err { err: CellError.Ref }
+                    } else {
+                        let new_lo = if lo < at_row {
+                            lo
+                        } else if lo < del_end {
+                            at_row
+                        } else {
+                            lo - count
+                        }
+                        let new_hi = if hi < del_end {
+                            at_row - 1
+                        } else {
+                            hi - count
+                        }
+                        let next_sr = if r.start_row <= r.end_row { new_lo } else { new_hi }
+                        let next_er = if r.start_row <= r.end_row { new_hi } else { new_lo }
+                        if next_sr != r.start_row || next_er != r.end_row {
+                            changed = true
+                        }
+                        ExprNode.RangeRef {
+                            r: RangeRefNode {
+                                kind: r.kind,
+                                sheet_name: move r.sheet_name,
+                                target_sheet: r.target_sheet,
+                                start_col: r.start_col,
+                                start_row: next_sr,
+                                end_col: r.end_col,
+                                end_row: next_er,
+                                start_col_abs: r.start_col_abs,
+                                start_row_abs: r.start_row_abs,
+                                end_col_abs: r.end_col_abs,
+                                end_row_abs: r.end_row_abs,
+                            },
+                        }
+                    }
+                } else {
+                    ExprNode.RangeRef { r: move r }
+                }
+            },
+            other => move other,
+        }
+        a.nodes[i] = move updated
+    }
+    changed
+}
+
+/// Shift formula AST references when `count` columns are inserted at `at_col` on `changed_sheet`.
+/// Returns true if any AST node was modified.
+pub fn ast_shift_cols_insert(
+    mut a: ExprArena,
+    owner_sheet: SheetId,
+    changed_sheet: SheetId,
+    at_col: u32,
+    count: u32,
+) -> bool {
+    if count == 0 {
+        return false
+    }
+    let changed = false
+    for i in 0..a.nodes.len() {
+        let old = std.mem.replace(mut a.nodes[i], ExprNode.Bool { val: false })
+        let updated = match move old {
+            ExprNode.CellRef { r } => {
+                if resolves_to_sheet(r.sheet_name, r.target_sheet, owner_sheet, changed_sheet) && r.col >= at_col {
+                    changed = true
+                    r.col = r.col + count
+                }
+                ExprNode.CellRef { r: move r }
+            },
+            ExprNode.RangeRef { r } => {
+                if r.kind != RangeKind.WholeRows
+                    && resolves_to_sheet(r.sheet_name, r.target_sheet, owner_sheet, changed_sheet) {
+                    if r.start_col >= at_col {
+                        changed = true
+                        r.start_col = r.start_col + count
+                    }
+                    if r.end_col >= at_col {
+                        changed = true
+                        r.end_col = r.end_col + count
+                    }
+                }
+                ExprNode.RangeRef { r: move r }
+            },
+            other => move other,
+        }
+        a.nodes[i] = move updated
+    }
+    changed
+}
+
+/// Shift/invalidate formula AST references when `count` columns are deleted starting at `at_col`.
+/// References inside `[at_col, at_col + count)` become `#REF!`; partially overlapping ranges shrink.
+/// Returns true if any AST node was modified.
+pub fn ast_shift_cols_delete(
+    mut a: ExprArena,
+    owner_sheet: SheetId,
+    changed_sheet: SheetId,
+    at_col: u32,
+    count: u32,
+) -> bool {
+    if count == 0 {
+        return false
+    }
+    let del_end = at_col + count
+    let changed = false
+    for i in 0..a.nodes.len() {
+        let old = std.mem.replace(mut a.nodes[i], ExprNode.Bool { val: false })
+        let updated = match move old {
+            ExprNode.CellRef { r } => {
+                if !resolves_to_sheet(r.sheet_name, r.target_sheet, owner_sheet, changed_sheet) || r.col < at_col {
+                    ExprNode.CellRef { r: move r }
+                } else if r.col < del_end {
+                    changed = true
+                    ExprNode.Err { err: CellError.Ref }
+                } else {
+                    changed = true
+                    r.col = r.col - count
+                    ExprNode.CellRef { r: move r }
+                }
+            },
+            ExprNode.RangeRef { r } => {
+                let lo = std.num.min(r.start_col, r.end_col)
+                let hi = std.num.max(r.start_col, r.end_col)
+                if r.kind == RangeKind.WholeRows
+                    || !resolves_to_sheet(r.sheet_name, r.target_sheet, owner_sheet, changed_sheet)
+                    || hi < at_col {
+                    ExprNode.RangeRef { r: move r }
+                } else if lo >= at_col && hi < del_end {
+                    changed = true
+                    ExprNode.Err { err: CellError.Ref }
+                } else {
+                    // Some column survives, so `hi` inside the deletion implies `lo < at_col`
+                    let new_lo = if lo < at_col { lo } else if lo < del_end { at_col } else { lo - count }
+                    let new_hi = if hi < del_end { at_col - 1 } else { hi - count }
+                    let ordered = r.start_col <= r.end_col
+                    r.start_col = if ordered { new_lo } else { new_hi }
+                    r.end_col = if ordered { new_hi } else { new_lo }
+                    changed = true
+                    ExprNode.RangeRef { r: move r }
+                }
+            },
+            other => move other,
+        }
+        a.nodes[i] = move updated
+    }
+    changed
+}
+
+/// Turn every reference bound to `deleted` into `#REF!`. Returns true if any node was modified.
+pub fn ast_invalidate_sheet(mut a: ExprArena, deleted: SheetId) -> bool {
+    let changed = false
+    for i in 0..a.nodes.len() {
+        let hit = match a.nodes[i] {
+            ExprNode.CellRef { r } => r.target_sheet == .Some(deleted),
+            ExprNode.RangeRef { r } => r.target_sheet == .Some(deleted),
+            _ => false,
+        }
+        if hit {
+            a.nodes[i] = ExprNode.Err { err: CellError.Ref }
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Remap single-cell AST references on `changed_sheet` when rows are reordered.
+/// Returns true if any AST node was modified.
+pub fn ast_remap_rows_reorder(
+    mut a: ExprArena,
+    owner_sheet: SheetId,
+    changed_sheet: SheetId,
+    old_to_new: [u32],
+) -> bool {
+    let changed = false
+    for i in 0..a.nodes.len() {
+        let old = std.mem.replace(mut a.nodes[i], ExprNode.Bool { val: false })
+        let updated = match move old {
+            ExprNode.CellRef { r } => {
+                if resolves_to_sheet(r.sheet_name, r.target_sheet, owner_sheet, changed_sheet) {
+                    let row_idx = r.row.to_u64()
+                    if row_idx < old_to_new.len() {
+                        let next_row = old_to_new[row_idx]
+                        if next_row != r.row {
+                            changed = true
+                        }
+                        ExprNode.CellRef {
+                            r: CellRefNode {
+                                sheet_name: move r.sheet_name,
+                                target_sheet: r.target_sheet,
+                                col: r.col,
+                                row: next_row,
+                                col_abs: r.col_abs,
+                                row_abs: r.row_abs,
+                            },
+                        }
+                    } else {
+                        ExprNode.CellRef { r: move r }
+                    }
+                } else {
+                    ExprNode.CellRef { r: move r }
+                }
+            },
+            other => move other,
+        }
+        a.nodes[i] = move updated
+    }
+    changed
+}
+
+/// Whether the parser can read a reference to this cell back.
+priv fn in_grid(row: i64, col: i64) -> bool {
+    row >= 0 && row < MAX_REF_ROWS.to_i64() && col >= 0 && col < MAX_REF_COLS.to_i64()
+}
+
+/// Shift relative (non-`-locked) coordinates by `(row_delta, col_delta)` for copy/autofill.
+/// References that shift outside the addressable grid become `#REF!`.
+pub fn ast_shift_by_delta(mut a: ExprArena, row_delta: i64, col_delta: i64) -> bool {
+    if row_delta == 0 && col_delta == 0 {
+        return false
+    }
+    let changed = false
+    for i in 0..a.nodes.len() {
+        let old = std.mem.replace(mut a.nodes[i], ExprNode.Bool { val: false })
+        let updated = match move old {
+            ExprNode.CellRef { r } => {
+                let next_col = if r.col_abs { r.col.to_i64() } else { r.col.to_i64() + col_delta }
+                let next_row = if r.row_abs { r.row.to_i64() } else { r.row.to_i64() + row_delta }
+                if !in_grid(next_row, next_col) {
+                    changed = true
+                    ExprNode.Err { err: CellError.Ref }
+                } else {
+                    let nc = next_col.to_u32()
+                    let nr = next_row.to_u32()
+                    if nc != r.col || nr != r.row {
+                        changed = true
+                    }
+                    ExprNode.CellRef {
+                        r: CellRefNode {
+                            sheet_name: move r.sheet_name,
+                            target_sheet: r.target_sheet,
+                            col: nc,
+                            row: nr,
+                            col_abs: r.col_abs,
+                            row_abs: r.row_abs,
+                        },
+                    }
+                }
+            },
+            ExprNode.RangeRef { r } => {
+                // Only the axis a whole-column/row range names can move
+                let row_delta: i64 = if r.kind == RangeKind.WholeCols { 0 } else { row_delta }
+                let col_delta: i64 = if r.kind == RangeKind.WholeRows { 0 } else { col_delta }
+                let nsc = if r.start_col_abs { r.start_col.to_i64() } else { r.start_col.to_i64() + col_delta }
+                let nsr = if r.start_row_abs { r.start_row.to_i64() } else { r.start_row.to_i64() + row_delta }
+                let nec = if r.end_col_abs { r.end_col.to_i64() } else { r.end_col.to_i64() + col_delta }
+                let ner = if r.end_row_abs { r.end_row.to_i64() } else { r.end_row.to_i64() + row_delta }
+                let inside = match r.kind {
+                    RangeKind.Bounded => in_grid(nsr, nsc) && in_grid(ner, nec),
+                    RangeKind.WholeCols => in_grid(0, nsc) && in_grid(0, nec),
+                    RangeKind.WholeRows => in_grid(nsr, 0) && in_grid(ner, 0),
+                }
+                if !inside {
+                    changed = true
+                    ExprNode.Err { err: CellError.Ref }
+                } else {
+                    changed = true
+                    ExprNode.RangeRef {
+                        r: RangeRefNode {
+                            kind: r.kind,
+                            sheet_name: move r.sheet_name,
+                            target_sheet: r.target_sheet,
+                            start_col: nsc.to_u32(),
+                            start_row: nsr.to_u32(),
+                            end_col: nec.to_u32(),
+                            end_row: ner.to_u32(),
+                            start_col_abs: r.start_col_abs,
+                            start_row_abs: r.start_row_abs,
+                            end_col_abs: r.end_col_abs,
+                            end_row_abs: r.end_row_abs,
+                        },
+                    }
+                }
+            },
+            other => move other,
+        }
+        a.nodes[i] = move updated
+    }
+    changed
+}
+
+test "ast_col_letters_roundtrip" {
+    assert col_index_to_letters(0) == "A"
+    assert col_index_to_letters(25) == "Z"
+    assert col_index_to_letters(26) == "AA"
+    assert col_index_to_letters(701) == "ZZ"
+    assert (letters_to_col_index("A") ?? 999) == 0
+    assert (letters_to_col_index("z") ?? 999) == 25
+    assert (letters_to_col_index("AA") ?? 999) == 26
+    assert (letters_to_col_index("ZZ") ?? 999) == 701
+}

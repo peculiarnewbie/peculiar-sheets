@@ -1,0 +1,444 @@
+namespace engine
+
+// CSV text (RFC 4180) and binary snapshots of whole workbooks.
+
+// ── CSV Export ──────────────────────────────────────────────────────────────
+
+/// Evaluated values as shown in the cells, up to the last non-empty row and column. Every record
+/// ends with CRLF; an empty or unknown sheet gives "".
+pub fn workbook_export_csv(wb: Workbook, sheet: SheetId) -> str {
+    export_csv(wb, sheet, false)
+}
+
+/// Like `workbook_export_csv`, but with the formula text of formula cells.
+pub fn workbook_export_csv_raw(wb: Workbook, sheet: SheetId) -> str {
+    export_csv(wb, sheet, true)
+}
+
+priv fn export_csv(wb: Workbook, sheet: SheetId, formulas: bool) -> str {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return "" }
+    let rows: u32 = 0
+    let cols: u32 = 0
+    for row in 0..sheet_row_count(wb.sheets[sidx]) {
+        let width = used_width(wb.sheets[sidx], row)
+        if width > 0 { rows = row + 1 }
+        cols = std.num.max(cols, width)
+    }
+    let out = std.bytes.Bytes.new()
+    for row in 0..rows {
+        for col in 0..cols {
+            if col > 0 { out.push_byte(44) }
+            let source: Option<str> = if formulas { workbook_get_formula_text(wb, sheet, row, col) } else { .None }
+            push_csv_field(mut out, source ?? cell_value_to_display(workbook_get_value(wb, sheet, row, col)))
+        }
+        out.push_str("\r\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Columns up to the last non-empty cell of a row.
+priv fn used_width(s: Sheet, row: u32) -> u32 {
+    let slot = s.phys_to_slot[row.to_u64()].to_u64()
+    let width = row_cells_len(s.row_slots[slot])
+    while width > 0 && row_cells_get(s.row_slots[slot], width - 1) is RawCell.Empty {
+        width = width - 1
+    }
+    width
+}
+
+priv fn push_csv_field(mut out: std.bytes.Bytes, field: str) {
+    let quote = false
+    for i in 0..field.len() {
+        let b = field.byte(i)
+        if b == 34 || b == 44 || b == 10 || b == 13 { quote = true }
+    }
+    if !quote {
+        out.push_str(field)
+        return
+    }
+    out.push_byte(34)
+    for i in 0..field.len() {
+        if field.byte(i) == 34 { out.push_byte(34) }
+        out.push_byte(field.byte(i))
+    }
+    out.push_byte(34)
+}
+
+// ── CSV Import ──────────────────────────────────────────────────────────────
+
+/// Write CSV text into a sheet from A1 on, as one undo step. The sheet grows as needed. Empty
+/// fields clear their cell; cells outside the CSV's rows and columns keep their content.
+pub fn workbook_import_csv(mut wb: Workbook, sheet: SheetId, csv_text: str) -> ChangeSet {
+    let writes: Vec<CellWriteOp> = Vec.new()
+    if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
+        let row: u32 = 0
+        for record in csv_parse(csv_text) {
+            if row.to_u64() >= MAX_REF_ROWS { break }
+            for i in 0..std.num.min(record.len(), MAX_REF_COLS) {
+                let input = csv_cell_input(record[i])
+                let col = i.to_u32()
+                // Clearing a cell that is empty already would only grow the sheet
+                if input is CellInput.Empty && sheet_get_raw(wb.sheets[sidx], row, col) is RawCell.Empty { continue }
+                writes.push(CellWriteOp { sheet, row, col, input: move input })
+            }
+            row = row + 1
+        }
+    }
+    workbook_set_cells(mut wb, move writes)
+}
+
+/// Records of a CSV text. Lines end with CRLF or LF, the last one optionally. Malformed quoting is
+/// read as literally as possible instead of being rejected.
+priv fn csv_parse(text: str) -> Vec<Vec<str>> {
+    let records: Vec<Vec<str>> = Vec.new()
+    let record: Vec<str> = Vec.new()
+    let at: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    while at < text.len() {
+        let (field, end) = csv_field(text, at)
+        record.push(move field)
+        at = end
+        if at < text.len() && text.byte(at) == 44 {
+            at = at + 1
+            // A comma at the very end still has an empty field after it
+            if at == text.len() { record.push("") }
+            continue
+        }
+        if at < text.len() {
+            at = at + (if text.byte(at) == 13 { 2 } else { 1 })
+        }
+        records.push(std.mem.replace(mut record, Vec.new()))
+    }
+    if !record.is_empty() { records.push(move record) }
+    records
+}
+
+priv fn csv_field_ends(text: str, at: u64) -> bool {
+    if at >= text.len() { return true }
+    let b = text.byte(at)
+    b == 44 || b == 10 || (b == 13 && at + 1 < text.len() && text.byte(at + 1) == 10)
+}
+
+/// The field starting at byte `start`, and the position of the comma or line end after it.
+priv fn csv_field(text: str, start: u64) -> (str, u64) {
+    let at = start
+    if text.byte(start) != 34 {
+        while !csv_field_ends(text, at) { at = at + 1 }
+        return (text[start..at].clone(), at)
+    }
+    let out = std.bytes.Bytes.new()
+    at = at + 1
+    while at < text.len() {
+        let b = text.byte(at)
+        at = at + 1
+        if b == 34 {
+            if at >= text.len() || text.byte(at) != 34 { break }
+            at = at + 1
+        }
+        out.push_byte(b)
+    }
+    // Text after the closing quote is not valid CSV; keep it
+    while !csv_field_ends(text, at) {
+        out.push_byte(text.byte(at))
+        at = at + 1
+    }
+    (out.to_str() ?? "", at)
+}
+
+/// Type a field the way typing it into a cell would. Quotes do not make a field text: a formula
+/// with a comma in it has to be quoted.
+priv fn csv_cell_input(field: str) -> CellInput {
+    if field.is_empty() { return CellInput.Empty }
+    if field.starts_with("=") { return CellInput.Formula { source: field.clone() } }
+    let trimmed = field.trim()
+    if std.text.eq_ignore_ascii_case(trimmed, "TRUE") { return CellInput.Bool { val: true } }
+    if std.text.eq_ignore_ascii_case(trimmed, "FALSE") { return CellInput.Bool { val: false } }
+    if is_decimal_number(trimmed) {
+        let whole: Option<i64> = try std.num.parse_i64(trimmed)
+        if whole is .Some(val) { return CellInput.Int { val } }
+        if criteria_parse_number(trimmed) is .Some(val) { return CellInput.Float { val } }
+    }
+    CellInput.Text { val: field.clone() }
+}
+
+priv fn is_decimal_number(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        // Digits, + - . e E
+        if !(is_digit(b) || b == 43 || b == 45 || b == 46 || b == 69 || b == 101) { return false }
+    }
+    !text.is_empty()
+}
+
+// ── Binary Snapshot ─────────────────────────────────────────────────────────
+//
+// Little-endian; `str` is a u32 byte length and UTF-8, `f64` its bits, `list` a u32 count and items.
+//
+//   "PSWB", version u32, sheet count u32, next sheet id u32, then per sheet:
+//   id u32, name str, col count u32, next row id u64, row count u32, row ids u64..., rows...,
+//   row heights list(row id u64, f64), column widths list(col u32, f64)
+//
+//   row:  0 empty | 1 list(i64) | 2 list(cell)
+//   cell: 0 empty | 1 i64 | 2 f64 | 3 bool u8 | 4 text str | 5 formula str
+//
+// Cached formula values and the undo history are not stored.
+
+const SNAPSHOT_MAGIC: str = "PSWB"
+const SNAPSHOT_VERSION: u32 = 1
+
+/// Widest sheet a snapshot may declare; far beyond `ZZZ`, but keeps a corrupt count from turning
+/// into an endless scan.
+const SNAPSHOT_MAX_COLS: u32 = 16777216
+
+priv fn put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn put_f64(mut out: std.bytes.Bytes, x: f64) {
+    out.push_u64_le(std.f64.to_bits(x))
+}
+
+pub fn workbook_save_snapshot(wb: Workbook) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(SNAPSHOT_MAGIC)
+    out.push_u32_le(SNAPSHOT_VERSION)
+    out.push_u32_le(wb.sheets.len().to_u32())
+    out.push_u32_le(wb.next_sheet_id)
+    for i in 0..wb.sheets.len() {
+        save_sheet(mut out, wb, wb.sheets[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
+    out.push_u32_le(s.id.raw)
+    put_str(mut out, s.name)
+    out.push_u32_le(s.col_count)
+    out.push_u64_le(s.next_row_id)
+    out.push_u32_le(sheet_row_count(s))
+    for i in 0..s.row_ids.len() { out.push_u64_le(s.row_ids[i].raw) }
+    for i in 0..s.row_ids.len() {
+        match s.row_slots[s.phys_to_slot[i].to_u64()] {
+            RowCells.Empty => out.push_byte(0),
+            RowCells.PackedI64 { values } => {
+                out.push_byte(1)
+                out.push_u32_le(values.len().to_u32())
+                for k in 0..values.len() { out.push_u64_le(values[k].to_u64()) }
+            },
+            RowCells.Mixed { values } => {
+                out.push_byte(2)
+                out.push_u32_le(values.len().to_u32())
+                for k in 0..values.len() {
+                    save_cell(mut out, wb, values[k], CellAddr { sheet: s.id, row: i.to_u32(), col: k.to_u32() })
+                }
+            },
+        }
+    }
+
+    // Heights can be set for row ids that do not exist; those have no meaning after loading
+    let heights: Vec<RowId> = Vec.new()
+    for id in s.metrics.overrides_by_id.keys_view() {
+        if s.row_index_by_id.contains(id) { heights.push(id) }
+    }
+    out.push_u32_le(heights.len().to_u32())
+    for i in 0..heights.len() {
+        out.push_u64_le(heights[i].raw)
+        put_f64(mut out, s.metrics.overrides_by_id.lookup(heights[i]) ?? DEFAULT_ROW_HEIGHT)
+    }
+    out.push_u32_le(s.col_widths.len().to_u32())
+    for col in s.col_widths.keys_view() {
+        out.push_u32_le(col)
+        put_f64(mut out, s.col_widths.lookup(col) ?? DEFAULT_COL_WIDTH)
+    }
+}
+
+priv fn save_cell(mut out: std.bytes.Bytes, wb: Workbook, cell: RawCell, addr: CellAddr) {
+    match cell {
+        RawCell.Empty => out.push_byte(0),
+        RawCell.Int { val } => {
+            out.push_byte(1)
+            out.push_u64_le(val.to_u64())
+        },
+        RawCell.Float { val } => {
+            out.push_byte(2)
+            put_f64(mut out, val)
+        },
+        RawCell.Bool { val } => {
+            out.push_byte(3)
+            out.push_byte(if val { 1 } else { 0 })
+        },
+        RawCell.Text { val } => {
+            out.push_byte(4)
+            put_str(mut out, val)
+        },
+        RawCell.Formula => {
+            out.push_byte(5)
+            put_str(mut out, workbook_get_formula_text(wb, addr.sheet, addr.row, addr.col) ?? "")
+        },
+    }
+}
+
+priv struct SnapshotError {
+    reason: str
+}
+
+priv struct SavedFormula {
+    key: StableCellKey
+    source: str
+}
+
+/// Rebuild a workbook from `workbook_save_snapshot`, with the same sheet and row ids, and
+/// evaluate its formulas. Truncated or inconsistent data gives `.Err` with the reason.
+pub fn workbook_load_snapshot(data: [u8]) -> Result<Workbook, str> {
+    match move try load_workbook(data) {
+        .Ok(wb) => .Ok(move wb),
+        .Err(err) => .Err(err.reason.clone()),
+    }
+}
+
+priv fn bad_snapshot(reason: str) -> SnapshotError {
+    SnapshotError { reason: "invalid snapshot: ${reason}" }
+}
+
+priv fn take_u8(mut r: std.bytes.Reader) -> u8 fails { SnapshotError } {
+    r.u8() ?? fail bad_snapshot("truncated")
+}
+
+priv fn take_u32(mut r: std.bytes.Reader) -> u32 fails { SnapshotError } {
+    r.u32_le() ?? fail bad_snapshot("truncated")
+}
+
+priv fn take_u64(mut r: std.bytes.Reader) -> u64 fails { SnapshotError } {
+    r.u64_le() ?? fail bad_snapshot("truncated")
+}
+
+/// Count of items taking at least `item_bytes` each, checked before anything is allocated.
+priv fn take_count(mut r: std.bytes.Reader, item_bytes: u64) -> u64 fails { SnapshotError } {
+    let count = take_u32(mut r)?.to_u64()
+    if count * item_bytes > r.remaining() { fail bad_snapshot("truncated") }
+    count
+}
+
+priv fn take_str(mut r: std.bytes.Reader) -> str fails { SnapshotError } {
+    let len = take_u32(mut r)?
+    let bytes = r.take(len.to_u64()) ?? fail bad_snapshot("truncated")
+    match move try std.text.from_utf8_slice(bytes) {
+        .Ok(text) => move text,
+        .Err(_) => fail bad_snapshot("text is not UTF-8"),
+    }
+}
+
+priv fn load_workbook(data: [u8]) -> Workbook fails { SnapshotError } {
+    let r = std.bytes.Reader.new(data)
+    let magic = std.bytes.of_str(SNAPSHOT_MAGIC)
+    for i in 0..magic.len() {
+        if take_u8(mut r)? != magic[i] { fail bad_snapshot("not a workbook") }
+    }
+    let version = take_u32(mut r)?
+    if version != SNAPSHOT_VERSION { fail bad_snapshot("unsupported version ${version}") }
+
+    let wb = workbook_new()
+    let formulas: Vec<SavedFormula> = Vec.new()
+    let sheet_count = take_u32(mut r)?
+    wb.next_sheet_id = take_u32(mut r)?
+    for _ in 0..sheet_count {
+        let s = load_sheet(mut r, mut formulas)?
+        if s.id.raw >= wb.next_sheet_id || wb.sheet_index_by_id.contains(s.id) { fail bad_snapshot("bad sheet id") }
+        wb.sheet_index_by_id.insert(s.id, wb.sheets.len())
+        wb.sheet_id_by_lower_name.insert(std.text.ascii_lower_str(s.name), s.id)
+        wb.sheet_names_by_id.insert(s.id, s.name.clone())
+        wb.sheets.push(move s)
+    }
+    if !r.is_empty() { fail bad_snapshot("unexpected data at the end") }
+
+    // Only now does every sheet a formula may name exist
+    let keys: Vec<StableCellKey> = Vec.with_capacity(formulas.len())
+    for f in move formulas {
+        let key = f.key
+        let (ast, parsed) = parse_formula_checked(f.source, wb.sheet_id_by_lower_name)
+        let raw_source: Option<str> = if parsed { .None } else { .Some(move f.source) }
+        install_formula(mut wb, key, move ast, move raw_source, CellValue.Empty)
+        keys.push(key)
+    }
+    recalc_formulas(mut wb, keys.view_of())
+    wb
+}
+
+priv fn load_sheet(mut r: std.bytes.Reader, mut formulas: Vec<SavedFormula>) -> Sheet fails { SnapshotError } {
+    let id = SheetId { raw: take_u32(mut r)? }
+    let name = take_str(mut r)?
+    let col_count = take_u32(mut r)?
+    if col_count > SNAPSHOT_MAX_COLS { fail bad_snapshot("too many columns") }
+    let s = sheet_new(id, move name, 0, col_count)
+    s.next_row_id = take_u64(mut r)?
+
+    // A row takes its id and at least a tag
+    let row_count = take_count(mut r, 9)?
+    for i in 0..row_count {
+        let row_id = RowId { raw: take_u64(mut r)? }
+        if row_id.raw >= s.next_row_id || s.row_index_by_id.contains(row_id) { fail bad_snapshot("bad row id") }
+        s.row_ids.push(row_id)
+        s.row_index_by_id.insert(row_id, i.to_u32())
+        s.phys_to_slot.push(i.to_u32())
+    }
+    for i in 0..row_count {
+        let cells = load_row(mut r, id, s.row_ids[i], mut formulas)?
+        if row_cells_len(cells) > col_count { fail bad_snapshot("row wider than its sheet") }
+        s.row_slots.push(move cells)
+    }
+
+    for _ in 0..take_count(mut r, 16)? {
+        let row_id = RowId { raw: take_u64(mut r)? }
+        let height = std.f64.from_bits(take_u64(mut r)?)
+        if !s.row_index_by_id.contains(row_id) { fail bad_snapshot("height of an unknown row") }
+        let _ = row_metrics_set_height(mut s.metrics, row_id, .Some(height))
+    }
+    for _ in 0..take_count(mut r, 12)? {
+        let col = take_u32(mut r)?
+        s.col_widths.insert(col, std.f64.from_bits(take_u64(mut r)?))
+    }
+    s
+}
+
+priv fn load_row(
+    mut r: std.bytes.Reader,
+    sheet: SheetId,
+    row_id: RowId,
+    mut formulas: Vec<SavedFormula>,
+) -> RowCells fails { SnapshotError } {
+    match take_u8(mut r)? {
+        0 => RowCells.Empty,
+        1 => {
+            let count = take_count(mut r, 8)?
+            let values: Vec<i64> = Vec.with_capacity(count)
+            for _ in 0..count { values.push(r.i64_le() ?? fail bad_snapshot("truncated")) }
+            RowCells.PackedI64 { values: move values }
+        },
+        2 => {
+            let count = take_count(mut r, 1)?
+            let values: Vec<RawCell> = Vec.new()
+            for col in 0..count {
+                let cell = match take_u8(mut r)? {
+                    0 => RawCell.Empty,
+                    1 => RawCell.Int { val: r.i64_le() ?? fail bad_snapshot("truncated") },
+                    2 => RawCell.Float { val: std.f64.from_bits(take_u64(mut r)?) },
+                    3 => match take_u8(mut r)? {
+                        0 => RawCell.Bool { val: false },
+                        1 => RawCell.Bool { val: true },
+                        _ => fail bad_snapshot("bad boolean"),
+                    },
+                    4 => RawCell.Text { val: take_str(mut r)? },
+                    5 => {
+                        let key = StableCellKey { sheet, row_id, col: col.to_u32() }
+                        formulas.push(SavedFormula { key, source: take_str(mut r)? })
+                        RawCell.Formula
+                    },
+                    _ => fail bad_snapshot("bad cell type"),
+                }
+                values.push(move cell)
+            }
+            RowCells.Mixed { values: move values }
+        },
+        _ => fail bad_snapshot("bad row type"),
+    }
+}

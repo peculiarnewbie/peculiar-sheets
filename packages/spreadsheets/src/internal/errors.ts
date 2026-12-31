@@ -149,6 +149,13 @@ export class WorkbookHistoryError extends TaggedError("WorkbookHistoryError")<{
 	cause?: unknown;
 }> {}
 
+/** A `SheetBackend` mutation or history step threw. */
+export class SheetBackendOperationError extends TaggedError("SheetBackendOperationError")<{
+	operation: string;
+	message: string;
+	cause?: unknown;
+}> {}
+
 export type FormulaBridgeError =
 	| FormulaSheetResolutionError
 	| FormulaEngineSubscriptionError

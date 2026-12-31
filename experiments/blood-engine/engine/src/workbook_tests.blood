@@ -1,0 +1,586 @@
+namespace engine
+
+test "formula_arithmetic_and_functions" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 10, 5)
+
+    let cmds: Vec<Command> = [
+        Command.SetCell { sheet: s, row: 0, col: 0, input: CellInput.Int { val: 10 } },
+        Command.SetCell { sheet: s, row: 1, col: 0, input: CellInput.Int { val: 20 } },
+        Command.SetCell { sheet: s, row: 2, col: 0, input: CellInput.Int { val: 30 } },
+        Command.SetCell { sheet: s, row: 3, col: 0, input: CellInput.Text { val: "skip" } },
+        Command.SetCell { sheet: s, row: 4, col: 0, input: CellInput.Int { val: -5 } },
+        Command.SetCell { sheet: s, row: 0, col: 1, input: CellInput.Formula { source: "=SUM(A1:A5)" } },
+        Command.SetCell { sheet: s, row: 1, col: 1, input: CellInput.Formula { source: "=AVERAGE(A1:A3)" } },
+        Command.SetCell { sheet: s, row: 2, col: 1, input: CellInput.Formula { source: "=MIN(A1:A5)" } },
+        Command.SetCell { sheet: s, row: 3, col: 1, input: CellInput.Formula { source: "=MAX(A1:A5)" } },
+        Command.SetCell { sheet: s, row: 4, col: 1, input: CellInput.Formula { source: "=COUNT(A1:A5)" } },
+        Command.SetCell { sheet: s, row: 5, col: 1, input: CellInput.Formula { source: "=COUNTA(A1:A5)" } },
+        Command.SetCell { sheet: s, row: 6, col: 1, input: CellInput.Formula { source: "=IF(A1 < A2, A3 * 2 + 1, 0)" } },
+        Command.SetCell { sheet: s, row: 7, col: 1, input: CellInput.Formula { source: "=IF(0 = 0, 42, 1 / 0)" } },
+        Command.SetCell { sheet: s, row: 8, col: 1, input: CellInput.Formula { source: "=ABS(A5) + ROUND(3.14159, 2)" } },
+        Command.SetCell { sheet: s, row: 9, col: 1, input: CellInput.Formula { source: r#"=CONCAT("val=", A1) & "!" "# } },
+    ]
+    let cs = workbook_apply_batch(mut wb, move cmds)
+    assert cs.dirty_cells.len() == 15
+
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 1), CellValue.Int { val: 55 })
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 1), CellValue.Int { val: 20 })
+    assert cell_value_eq(workbook_get_value(wb, s, 2, 1), CellValue.Int { val: -5 })
+    assert cell_value_eq(workbook_get_value(wb, s, 3, 1), CellValue.Int { val: 30 })
+    assert cell_value_eq(workbook_get_value(wb, s, 4, 1), CellValue.Int { val: 4 })
+    assert cell_value_eq(workbook_get_value(wb, s, 5, 1), CellValue.Int { val: 5 })
+    assert cell_value_eq(workbook_get_value(wb, s, 6, 1), CellValue.Int { val: 61 })
+    // Lazy IF must not trigger #DIV/0! on untaken branch
+    assert cell_value_eq(workbook_get_value(wb, s, 7, 1), CellValue.Int { val: 42 })
+    assert cell_value_to_display(workbook_get_value(wb, s, 8, 1)) == "8.14"
+    assert cell_value_eq(workbook_get_value(wb, s, 9, 1), CellValue.Text { val: "val=10!" })
+}
+
+test "diamond_dependency_and_fine_grained_dirty_set" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Main", 5, 5)
+
+    // A1 = 5, B1 = A1 * 2, C1 = A1 + 3, D1 = B1 + C1, E1 = 999 (unrelated)
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Int { val: 5 })
+    let _ = workbook_set_cell(mut wb, s, 0, 1, CellInput.Formula { source: "=A1*2" })
+    let _ = workbook_set_cell(mut wb, s, 0, 2, CellInput.Formula { source: "=A1+3" })
+    let _ = workbook_set_cell(mut wb, s, 0, 3, CellInput.Formula { source: "=B1+C1" })
+    let _ = workbook_set_cell(mut wb, s, 0, 4, CellInput.Int { val: 999 })
+
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 3), CellValue.Int { val: 18 })
+
+    // Mutate A1 -> 10: only A1, B1, C1, D1 should be dirty (4 cells, 1 row), NOT E1!
+    let cs = workbook_set_cell(mut wb, s, 0, 0, CellInput.Int { val: 10 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 1), CellValue.Int { val: 20 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 2), CellValue.Int { val: 13 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 3), CellValue.Int { val: 33 })
+    assert cs.dirty_cells.len() == 4
+    assert cs.dirty_rows.len() == 1
+    assert !cs.structural_changed
+}
+
+test "cross_sheet_refs_and_structural_shift_with_undo_redo" {
+    let wb = workbook_new()
+    let data = workbook_create_sheet(mut wb, "Sales Data", 5, 3)
+    let summary = workbook_create_sheet(mut wb, "Summary", 5, 3)
+
+    // Sales Data: A1=100, A2=200, A3=300
+    let _ = workbook_set_cell(mut wb, data, 0, 0, CellInput.Int { val: 100 })
+    let _ = workbook_set_cell(mut wb, data, 1, 0, CellInput.Int { val: 200 })
+    let _ = workbook_set_cell(mut wb, data, 2, 0, CellInput.Int { val: 300 })
+
+    // Summary: A1 = SUM('Sales Data'!A1:A3), A2 = 'Sales Data'!$A$3 * 2
+    let _ = workbook_set_cell(mut wb, summary, 0, 0, CellInput.Formula { source: "=SUM('Sales Data'!A1:A3)" })
+    let _ = workbook_set_cell(mut wb, summary, 1, 0, CellInput.Formula { source: r"='Sales Data'!$A$3 * 2" })
+
+    assert cell_value_eq(workbook_get_value(wb, summary, 0, 0), CellValue.Int { val: 600 })
+    assert cell_value_eq(workbook_get_value(wb, summary, 1, 0), CellValue.Int { val: 600 })
+
+    // Insert 2 rows at row 1 on Sales Data (between A1 and A2)
+    let r2_id = workbook_get_row_id(wb, data, 2) ?? RowId { raw: 0 }
+    let cs_ins = workbook_insert_rows(mut wb, data, 1, 2)
+    assert cs_ins.structural_changed
+    assert (workbook_get_physical_row(wb, data, r2_id) ?? 99) == 4
+    // Cross-sheet formulas on Summary MUST shift via AST!
+    assert (workbook_get_formula_text(wb, summary, 0, 0) ?? "") == "=SUM('Sales Data'!A1:A5)"
+    assert (workbook_get_formula_text(wb, summary, 1, 0) ?? "") == r"='Sales Data'!$A$5*2"
+    assert cell_value_eq(workbook_get_value(wb, summary, 0, 0), CellValue.Int { val: 600 })
+    assert cell_value_eq(workbook_get_value(wb, summary, 1, 0), CellValue.Int { val: 600 })
+
+    // Write 50 into newly inserted row 1 on Sales Data -> Summary!A1 updates to 650!
+    let _ = workbook_set_cell(mut wb, data, 1, 0, CellInput.Int { val: 50 })
+    assert cell_value_eq(workbook_get_value(wb, summary, 0, 0), CellValue.Int { val: 650 })
+
+    // Undo the cell edit -> 600
+    assert workbook_undo(mut wb).is_some()
+    assert cell_value_eq(workbook_get_value(wb, summary, 0, 0), CellValue.Int { val: 600 })
+
+    // Undo the row insert -> formula text & RowId back to original
+    assert workbook_undo(mut wb).is_some()
+    assert (workbook_get_physical_row(wb, data, r2_id) ?? 99) == 2
+    assert (workbook_get_formula_text(wb, summary, 0, 0) ?? "") == "=SUM('Sales Data'!A1:A3)"
+    assert (workbook_get_formula_text(wb, summary, 1, 0) ?? "") == r"='Sales Data'!$A$3*2"
+    assert cell_value_eq(workbook_get_value(wb, summary, 1, 0), CellValue.Int { val: 600 })
+
+    // Redo the row insert -> shifts back cleanly
+    assert workbook_redo(mut wb).is_some()
+    assert (workbook_get_formula_text(wb, summary, 1, 0) ?? "") == r"='Sales Data'!$A$5*2"
+    assert cell_value_eq(workbook_get_value(wb, summary, 1, 0), CellValue.Int { val: 600 })
+}
+
+test "row_delete_ref_invalidation_and_undo_restores_formulas" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 4, 3)
+
+    // Row 0: 10, Row 1: 20 (plus formula =A1*2 in B2), Row 2: 30, Row 3: =A2+A3 (in A4) and =SUM(A1:A3) (in B4)
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Int { val: 10 })
+    let _ = workbook_set_cell(mut wb, s, 1, 0, CellInput.Int { val: 20 })
+    let _ = workbook_set_cell(mut wb, s, 1, 1, CellInput.Formula { source: "=A1*2" })
+    let _ = workbook_set_cell(mut wb, s, 2, 0, CellInput.Int { val: 30 })
+    let _ = workbook_set_cell(mut wb, s, 3, 0, CellInput.Formula { source: "=A2+A3" })
+    let _ = workbook_set_cell(mut wb, s, 3, 1, CellInput.Formula { source: "=SUM(A1:A3)" })
+
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 1), CellValue.Int { val: 20 })
+    assert cell_value_eq(workbook_get_value(wb, s, 3, 0), CellValue.Int { val: 50 })
+    assert cell_value_eq(workbook_get_value(wb, s, 3, 1), CellValue.Int { val: 60 })
+
+    // Delete row 1 (A2=20, B2==A1*2)
+    let _ = workbook_delete_rows(mut wb, s, 1, 1)
+    assert workbook_sheet_row_count(wb, s) == 3
+
+    // Old row 3 is now row 2: A3 was =A2+A3 -> =#REF!+A2 -> #REF!
+    assert (workbook_get_formula_text(wb, s, 2, 0) ?? "") == "=#REF!+A2"
+    assert cell_value_eq(workbook_get_value(wb, s, 2, 0), CellValue.Err { err: CellError.Ref })
+    // B3 was =SUM(A1:A3) -> =SUM(A1:A2) = 10 + 30 = 40
+    assert (workbook_get_formula_text(wb, s, 2, 1) ?? "") == "=SUM(A1:A2)"
+    assert cell_value_eq(workbook_get_value(wb, s, 2, 1), CellValue.Int { val: 40 })
+
+    // Undo delete -> restores row 1 data, deleted formula B2, AND restores #REF! back to =A2+A3!
+    assert workbook_undo(mut wb).is_some()
+    assert workbook_sheet_row_count(wb, s) == 4
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 0), CellValue.Int { val: 20 })
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 1), CellValue.Int { val: 20 })
+    assert (workbook_get_formula_text(wb, s, 3, 0) ?? "") == "=A2+A3"
+    assert cell_value_eq(workbook_get_value(wb, s, 3, 0), CellValue.Int { val: 50 })
+    assert cell_value_eq(workbook_get_value(wb, s, 3, 1), CellValue.Int { val: 60 })
+
+    // Redo delete
+    assert workbook_redo(mut wb).is_some()
+    assert workbook_sheet_row_count(wb, s) == 3
+    assert cell_value_eq(workbook_get_value(wb, s, 2, 0), CellValue.Err { err: CellError.Ref })
+    assert cell_value_eq(workbook_get_value(wb, s, 2, 1), CellValue.Int { val: 40 })
+}
+
+test "row_reorder_remaps_refs_and_undo_redo" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 3, 3)
+
+    let r0 = workbook_get_row_id(wb, s, 0) ?? RowId { raw: 0 }
+    let r1 = workbook_get_row_id(wb, s, 1) ?? RowId { raw: 0 }
+    let r2 = workbook_get_row_id(wb, s, 2) ?? RowId { raw: 0 }
+
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Int { val: 100 })
+    let _ = workbook_set_cell(mut wb, s, 1, 0, CellInput.Int { val: 200 })
+    let _ = workbook_set_cell(mut wb, s, 2, 0, CellInput.Int { val: 300 })
+    // B1 = A2 * 3 (points to row r1 which has 200 -> 600)
+    let _ = workbook_set_cell(mut wb, s, 0, 1, CellInput.Formula { source: "=A2*3" })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 1), CellValue.Int { val: 600 })
+
+    // Reorder rows to [r2, r0, r1]: r0 moves to phys 1, r1 moves to phys 2
+    let order: Vec<RowId> = [r2, r0, r1]
+    let _ = workbook_reorder_rows(mut wb, s, move order)
+
+    assert (workbook_get_physical_row(wb, s, r0) ?? 99) == 1
+    assert (workbook_get_physical_row(wb, s, r1) ?? 99) == 2
+    // Formula on r0 (now phys row 1, col 1) remapped from =A2*3 to =A3*3 and still evaluates to 600!
+    assert (workbook_get_formula_text(wb, s, 1, 1) ?? "") == "=A3*3"
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 1), CellValue.Int { val: 600 })
+
+    // Undo reorder -> back to [r0, r1, r2] and =A2*3
+    assert workbook_undo(mut wb).is_some()
+    assert (workbook_get_physical_row(wb, s, r0) ?? 99) == 0
+    assert (workbook_get_formula_text(wb, s, 0, 1) ?? "") == "=A2*3"
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 1), CellValue.Int { val: 600 })
+}
+
+test "cycle_detection_and_error_cases" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 5, 5)
+
+    // Direct self-cycle: A1 = A1 + 1
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Formula { source: "=A1+1" })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 0), CellValue.Err { err: CellError.Cycle })
+
+    // Mutual 3-node cycle: B1 = C1 + 1, C1 = D1 + 1, D1 = B1 + 1, E1 = B1 * 2 (downstream)
+    let _ = workbook_set_cell(mut wb, s, 0, 1, CellInput.Formula { source: "=C1+1" })
+    let _ = workbook_set_cell(mut wb, s, 0, 2, CellInput.Formula { source: "=D1+1" })
+    let _ = workbook_set_cell(mut wb, s, 0, 3, CellInput.Formula { source: "=B1+1" })
+    let _ = workbook_set_cell(mut wb, s, 0, 4, CellInput.Formula { source: "=B1*2" })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 1), CellValue.Err { err: CellError.Cycle })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 2), CellValue.Err { err: CellError.Cycle })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 3), CellValue.Err { err: CellError.Cycle })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 4), CellValue.Err { err: CellError.Cycle })
+
+    // Break cycle by setting D1 = 10 -> C1=11, B1=12, E1=24!
+    let _ = workbook_set_cell(mut wb, s, 0, 3, CellInput.Int { val: 10 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 2), CellValue.Int { val: 11 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 1), CellValue.Int { val: 12 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 4), CellValue.Int { val: 24 })
+
+    // Undo breaking cycle -> cycle returns cleanly!
+    assert workbook_undo(mut wb).is_some()
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 1), CellValue.Err { err: CellError.Cycle })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 4), CellValue.Err { err: CellError.Cycle })
+
+    // Division by zero, unknown function, parse error, missing sheet ref
+    let _ = workbook_set_cell(mut wb, s, 1, 0, CellInput.Formula { source: "=10/0" })
+    let _ = workbook_set_cell(mut wb, s, 1, 1, CellInput.Formula { source: "=NOPE(1)" })
+    let _ = workbook_set_cell(mut wb, s, 1, 2, CellInput.Formula { source: "=1 + * 2" })
+    let _ = workbook_set_cell(mut wb, s, 1, 3, CellInput.Formula { source: "=GhostSheet!A1" })
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 0), CellValue.Err { err: CellError.DivZero })
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 1), CellValue.Err { err: CellError.Name })
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 2), CellValue.Err { err: CellError.Parse })
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 3), CellValue.Err { err: CellError.Ref })
+}
+
+test "viewport_slice_reads_with_sparse_row_heights" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Grid", 100, 5)
+    let r2 = workbook_get_row_id(wb, s, 2) ?? RowId { raw: 0 }
+    let _ = workbook_set_row_height(mut wb, s, r2, .Some(56.0))
+    let _ = workbook_set_cell(mut wb, s, 2, 0, CellInput.Int { val: 7 })
+    let _ = workbook_set_cell(mut wb, s, 2, 1, CellInput.Formula { source: "=A3*10" })
+
+    let vp_opt = workbook_read_viewport(mut wb, s, 1, 3, 0, 2)
+    let .Some(vp) = vp_opt else {
+        assert false
+        return
+    }
+    assert vp.total_rows == 100
+    assert vp.total_height == 100.0 * 28.0 + 28.0
+    assert vp.rows.len() == 3
+    assert vp.rows[0].row == 1
+    assert vp.rows[0].top == 28.0
+    assert vp.rows[1].row == 2
+    assert vp.rows[1].row_id == r2
+    assert vp.rows[1].height == 56.0
+    assert cell_value_eq(vp.rows[1].cells[0].value, CellValue.Int { val: 7 })
+    assert !vp.rows[1].cells[0].is_formula
+    assert cell_value_eq(vp.rows[1].cells[1].value, CellValue.Int { val: 70 })
+    assert vp.rows[1].cells[1].is_formula
+    assert vp.rows[2].row == 3
+    assert vp.rows[2].top == 28.0 * 2.0 + 56.0
+}
+
+
+test "mixed_batch_undoes_and_redoes_as_one_step" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 4, 4)
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Int { val: 10 })
+    let _ = workbook_set_cell(mut wb, s, 1, 0, CellInput.Int { val: 20 })
+    let _ = workbook_set_cell(mut wb, s, 3, 1, CellInput.Formula { source: "=A1+A2" })
+    let r1 = workbook_get_row_id(wb, s, 1) ?? RowId { raw: 0 }
+    let depth = wb.history.undo_stack.len()
+
+    let cmds: Vec<Command> = [
+        Command.SetCell { sheet: s, row: 1, col: 0, input: CellInput.Int { val: 25 } },
+        Command.InsertRows { sheet: s, at_row: 1, count: 2 },
+        // Lives only in the inserted rows
+        Command.SetCell { sheet: s, row: 1, col: 0, input: CellInput.Int { val: 7 } },
+        Command.SetCell { sheet: s, row: 1, col: 2, input: CellInput.Formula { source: "=A2*2" } },
+        Command.DeleteRows { sheet: s, at_row: 0, count: 1 },
+        Command.SetRowHeight { sheet: s, row_id: r1, height: .Some(60.0) },
+        Command.SetColWidth { sheet: s, col: 0, width: .Some(200.0) },
+    ]
+    let _ = workbook_apply_batch(mut wb, move cmds)
+    assert wb.history.undo_stack.len() == depth + 1
+    // 4 rows + 2 - 1; r1 went 1 -> 3 -> 2
+    assert workbook_sheet_row_count(wb, s) == 5
+    assert (workbook_get_physical_row(wb, s, r1) ?? 99) == 2
+    assert (workbook_get_formula_text(wb, s, 4, 1) ?? "") == "=#REF!+A3"
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 2), CellValue.Int { val: 14 })
+
+    let rev = wb.revision
+    let .Some(undone) = workbook_undo(mut wb) else {
+        assert false
+        return
+    }
+    assert wb.revision == rev + 1
+    assert undone.revision == wb.revision
+    assert undone.structural_changed
+    assert wb.history.undo_stack.len() == depth
+    assert workbook_sheet_row_count(wb, s) == 4
+    assert (workbook_get_formula_text(wb, s, 3, 1) ?? "") == "=A1+A2"
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 0), CellValue.Int { val: 20 })
+    assert cell_value_eq(workbook_get_value(wb, s, 3, 1), CellValue.Int { val: 30 })
+    assert wb.formulas.len() == 1
+    // Dirty cells carry final positions, and cells of the removed rows are not reported
+    let saw_a2 = false
+    for i in 0..undone.dirty_cells.len() {
+        let dc = undone.dirty_cells[i]
+        assert (workbook_get_physical_row(wb, s, dc.row_id) ?? 99) == dc.row
+        if dc.row == 1 && dc.col == 0 { saw_a2 = true }
+    }
+    assert saw_a2
+
+    let rev2 = wb.revision
+    assert workbook_redo(mut wb).is_some()
+    assert wb.revision == rev2 + 1
+    assert !workbook_can_redo(wb)
+    assert workbook_sheet_row_count(wb, s) == 5
+    assert (workbook_get_physical_row(wb, s, r1) ?? 99) == 2
+    assert (workbook_get_formula_text(wb, s, 4, 1) ?? "") == "=#REF!+A3"
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 2), CellValue.Int { val: 14 })
+    assert cell_value_eq(workbook_get_value(wb, s, 2, 0), CellValue.Int { val: 25 })
+
+    // Recalculation still works after the round trip, and undo works twice
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Int { val: 8 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 2), CellValue.Int { val: 16 })
+    assert workbook_undo(mut wb).is_some()
+    assert workbook_undo(mut wb).is_some()
+    assert cell_value_eq(workbook_get_value(wb, s, 3, 1), CellValue.Int { val: 30 })
+}
+
+test "compound_undo_recalcs_dependents_at_final_row_positions" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 4, 3)
+    let _ = workbook_set_cell(mut wb, s, 2, 0, CellInput.Int { val: 5 })
+    let _ = workbook_set_cell(mut wb, s, 0, 1, CellInput.Formula { source: "=A3*10" })
+    let _ = workbook_set_cell(mut wb, s, 0, 2, CellInput.Formula { source: "=B1+1" })
+
+    let cmds: Vec<Command> = [
+        Command.InsertRows { sheet: s, at_row: 0, count: 1 },
+        Command.SetCell { sheet: s, row: 3, col: 0, input: CellInput.Int { val: 6 } },
+    ]
+    let _ = workbook_apply_batch(mut wb, move cmds)
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 2), CellValue.Int { val: 61 })
+    assert workbook_undo(mut wb).is_some()
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 2), CellValue.Int { val: 51 })
+    assert workbook_redo(mut wb).is_some()
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 2), CellValue.Int { val: 61 })
+}
+
+test "batch_history_counts_as_one_entry_against_the_limit" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 2, 2)
+    wb.history.max_entries = 3
+    for i in 0..3 {
+        let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Int { val: i.to_i64() })
+    }
+    // More sub-entries than max_entries: none of them may be evicted
+    let cmds: Vec<Command> = Vec.new()
+    for _ in 0..5 {
+        cmds.push(Command.InsertRows { sheet: s, at_row: 0, count: 1 })
+    }
+    let _ = workbook_apply_batch(mut wb, move cmds)
+    assert wb.history.undo_stack.len() == 3
+    assert workbook_sheet_row_count(wb, s) == 7
+    assert workbook_undo(mut wb).is_some()
+    assert workbook_sheet_row_count(wb, s) == 2
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 0), CellValue.Int { val: 2 })
+
+    // A batch that changes nothing leaves the redo stack alone
+    let noop: Vec<Command> = [Command.InsertRows { sheet: s, at_row: 0, count: 0 }]
+    let _ = workbook_apply_batch(mut wb, move noop)
+    assert workbook_can_redo(wb)
+    // A batch with a single entry is not wrapped
+    let one: Vec<Command> = [Command.InsertRows { sheet: s, at_row: 0, count: 1 }]
+    let _ = workbook_apply_batch(mut wb, move one)
+    assert !workbook_can_redo(wb)
+    assert wb.history.undo_stack[wb.history.undo_stack.len() - 1] is HistoryEntry.InsertRows { .. }
+}
+
+test "invalid_formula_keeps_its_source_text" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 3, 3)
+    let _ = workbook_set_cell(mut wb, s, 1, 0, CellInput.Formula { source: "= 1 +" })
+    assert (workbook_get_formula_text(wb, s, 1, 0) ?? "") == "= 1 +"
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 0), CellValue.Err { err: CellError.Parse })
+
+    // Unterminated string (lexer), trailing tokens, and an unknown name
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Formula { source: "=\"abc" })
+    let _ = workbook_set_cell(mut wb, s, 0, 1, CellInput.Formula { source: "=1 2" })
+    let _ = workbook_set_cell(mut wb, s, 0, 2, CellInput.Formula { source: "=foo + 1" })
+    assert (workbook_get_formula_text(wb, s, 0, 0) ?? "") == "=\"abc"
+    assert (workbook_get_formula_text(wb, s, 0, 1) ?? "") == "=1 2"
+    assert (workbook_get_formula_text(wb, s, 0, 2) ?? "") == "=foo + 1"
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 2), CellValue.Err { err: CellError.Name })
+
+    // Overwrite, undo, redo, undo
+    let _ = workbook_set_cell(mut wb, s, 1, 0, CellInput.Int { val: 3 })
+    assert workbook_get_formula_text(wb, s, 1, 0).is_none()
+    assert workbook_undo(mut wb).is_some()
+    assert (workbook_get_formula_text(wb, s, 1, 0) ?? "") == "= 1 +"
+    assert workbook_redo(mut wb).is_some()
+    assert workbook_undo(mut wb).is_some()
+
+    // Survives a row insert and a delete + undo of its own row
+    let _ = workbook_insert_rows(mut wb, s, 0, 1)
+    assert (workbook_get_formula_text(wb, s, 2, 0) ?? "") == "= 1 +"
+    let _ = workbook_delete_rows(mut wb, s, 2, 1)
+    assert workbook_undo(mut wb).is_some()
+    assert (workbook_get_formula_text(wb, s, 2, 0) ?? "") == "= 1 +"
+
+    // Redo of the write that introduced the invalid text
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Formula { source: "=SUM(1," })
+    assert workbook_undo(mut wb).is_some()
+    assert workbook_redo(mut wb).is_some()
+    assert (workbook_get_formula_text(wb, s, 0, 0) ?? "") == "=SUM(1,"
+}
+
+test "valid_formulas_store_no_source_text" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 3, 3)
+    let rid = workbook_get_row_id(wb, s, 0) ?? RowId { raw: 0 }
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Formula { source: "=#PARSE!" })
+    let _ = workbook_set_cell(mut wb, s, 0, 1, CellInput.Formula { source: "= b2 + 1" })
+    for col in 0..2 {
+        let key = StableCellKey { sheet: s, row_id: rid, col: col.to_u32() }
+        let stored = match wb.formulas.get_view(key) {
+            .Some(rec) => rec.raw_source.is_some(),
+            .None => true,
+        }
+        assert !stored
+    }
+    let _ = workbook_insert_rows(mut wb, s, 1, 1)
+    assert (workbook_get_formula_text(wb, s, 0, 1) ?? "") == "=B3+1"
+}
+
+test "creating_a_sheet_binds_formulas_waiting_for_it" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 4, 5)
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Formula { source: "=LATER!A1+1" })
+    let _ = workbook_set_cell(mut wb, s, 0, 1, CellInput.Formula { source: "=A1*2" })
+    let _ = workbook_set_cell(mut wb, s, 0, 2, CellInput.Formula { source: "=SUM(Later!A1:A3)" })
+    let _ = workbook_set_cell(mut wb, s, 0, 3, CellInput.Formula { source: "=Later!A1+'Other One'!A1" })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 1), CellValue.Err { err: CellError.Ref })
+    assert wb.unresolved_sheet_formulas.len() == 3
+
+    // Unrelated sheet binds nothing
+    let rev = wb.revision
+    let _ = workbook_create_sheet(mut wb, "Unrelated", 1, 1)
+    assert wb.revision == rev
+    assert wb.unresolved_sheet_formulas.len() == 3
+
+    let later = workbook_create_sheet(mut wb, "Later", 4, 2)
+    assert wb.revision == rev + 1
+    assert wb.unresolved_sheet_formulas.len() == 1
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 0), CellValue.Int { val: 1 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 1), CellValue.Int { val: 2 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 2), CellValue.Int { val: 0 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 3), CellValue.Err { err: CellError.Ref })
+
+    // Registered in the dependency graph: edits propagate, row inserts shift
+    let _ = workbook_set_cell(mut wb, later, 0, 0, CellInput.Int { val: 9 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 1), CellValue.Int { val: 20 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 2), CellValue.Int { val: 9 })
+    let _ = workbook_insert_rows(mut wb, later, 0, 1)
+    assert (workbook_get_formula_text(wb, s, 0, 0) ?? "") == "=Later!A2+1"
+
+    let other = workbook_create_sheet(mut wb, "other one", 2, 2)
+    assert wb.unresolved_sheet_formulas.len() == 0
+    let _ = workbook_set_cell(mut wb, other, 0, 0, CellInput.Int { val: 100 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 3), CellValue.Int { val: 109 })
+}
+
+test "undo_restores_formulas_older_than_the_sheet_they_reference" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 4, 3)
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Formula { source: "=Later!A1" })
+    let _ = workbook_set_cell(mut wb, s, 1, 0, CellInput.Formula { source: "=Later!A1+B4" })
+    // Patched by the insert, overwritten, and deleted, all before Later exists
+    let _ = workbook_insert_rows(mut wb, s, 2, 1)
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Int { val: 1 })
+    let _ = workbook_delete_rows(mut wb, s, 1, 1)
+    assert wb.unresolved_sheet_formulas.len() == 0
+
+    let later = workbook_create_sheet(mut wb, "Later", 2, 2)
+    assert workbook_undo(mut wb).is_some()
+    assert workbook_undo(mut wb).is_some()
+    assert workbook_undo(mut wb).is_some()
+    assert (workbook_get_formula_text(wb, s, 1, 0) ?? "") == "=Later!A1+B4"
+    assert wb.unresolved_sheet_formulas.len() == 0
+
+    let _ = workbook_set_cell(mut wb, later, 0, 0, CellInput.Int { val: 42 })
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 0), CellValue.Int { val: 42 })
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 0), CellValue.Int { val: 42 })
+}
+
+test "bulk_load_recalculates_existing_formulas" {
+    let wb = workbook_new()
+    let data = workbook_create_sheet(mut wb, "Data", 3, 2)
+    let sum = workbook_create_sheet(mut wb, "Summary", 3, 2)
+    let _ = workbook_set_cell(mut wb, sum, 0, 0, CellInput.Formula { source: "=SUM(Data!A1:A3)" })
+    let _ = workbook_set_cell(mut wb, sum, 1, 0, CellInput.Formula { source: "=A1*2" })
+    let _ = workbook_set_cell(mut wb, data, 0, 5, CellInput.Formula { source: "=A3+1" })
+    let _ = workbook_set_cell(mut wb, sum, 2, 0, CellInput.Formula { source: "=Data!B2" })
+
+    let rows: Vec<Vec<i64>> = [[1, 10], [2, 20], [3, 30]]
+    workbook_bulk_load_i64(mut wb, data, move rows)
+    assert cell_value_eq(workbook_get_value(wb, sum, 0, 0), CellValue.Int { val: 6 })
+    assert cell_value_eq(workbook_get_value(wb, sum, 1, 0), CellValue.Int { val: 12 })
+    assert cell_value_eq(workbook_get_value(wb, sum, 2, 0), CellValue.Int { val: 20 })
+}
+
+test "bulk_load_forgets_overwritten_formulas" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 2, 2)
+    // A1 = A2 is overwritten; if it lingered, A2 = A1 + 1 would look like a cycle
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Formula { source: "=A2" })
+    let _ = workbook_set_cell(mut wb, s, 1, 0, CellInput.Formula { source: "=A1+1" })
+    let rows: Vec<Vec<i64>> = [[5]]
+    workbook_bulk_load_i64(mut wb, s, move rows)
+    assert workbook_get_formula_text(wb, s, 0, 0).is_none()
+    assert cell_value_eq(workbook_get_value(wb, s, 0, 0), CellValue.Int { val: 5 })
+    assert cell_value_eq(workbook_get_value(wb, s, 1, 0), CellValue.Int { val: 6 })
+}
+
+test "error_handlers_see_cycles_in_any_edit_order" {
+    // A1 is a self-cycle, B1:C1 a two-cell cycle; the rest only read them
+    let sources: Vec<str> = [
+        "=A1",
+        "=C1+1",
+        "=B1+1",
+        "=IFERROR(A1, 7)",
+        "=ISERROR(A1)",
+        "=A1+1",
+        "=IFERROR(B1, 7)+D1",
+        "=IF(FALSE, C1, 3)",
+    ]
+    let want: Vec<str> = ["#CYCLE!", "#CYCLE!", "#CYCLE!", "7", "TRUE", "#CYCLE!", "14", "3"]
+    let n = sources.len()
+    // Strides coprime to 8 visit all cells; with the start this gives 32 different orders
+    for start in 0..n {
+        for half in 0..4 {
+            let wb = workbook_new()
+            let s = workbook_create_sheet(mut wb, "Sheet1", 1, 8)
+            for i in 0..n {
+                let col = (start + i * (half * 2 + 1)) % n
+                let _ = workbook_set_cell_str(mut wb, s, 0, col.to_u32(), sources[col])
+            }
+            for touched in 0..n {
+                for col in 0..n {
+                    assert cell_value_to_display(workbook_get_value(wb, s, 0, col.to_u32())) == want[col]
+                }
+                // Entering a formula again must not change anything
+                let _ = workbook_set_cell_str(mut wb, s, 0, touched.to_u32(), sources[touched])
+            }
+        }
+    }
+}
+
+test "handled_cycle_recovers_with_undo" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 2, 3)
+    let _ = workbook_set_cell_str(mut wb, s, 0, 0, "=A1")
+    let _ = workbook_set_cell_str(mut wb, s, 0, 1, "=IFERROR(A1, 7)")
+    let _ = workbook_set_cell_str(mut wb, s, 0, 2, "=SUM(A1:B1)")
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Int { val: 2 })
+    assert cell_value_to_display(workbook_get_value(wb, s, 0, 1)) == "2"
+    assert cell_value_to_display(workbook_get_value(wb, s, 0, 2)) == "4"
+    assert workbook_undo(mut wb).is_some()
+    assert cell_value_to_display(workbook_get_value(wb, s, 0, 0)) == "#CYCLE!"
+    assert cell_value_to_display(workbook_get_value(wb, s, 0, 1)) == "7"
+    assert cell_value_to_display(workbook_get_value(wb, s, 0, 2)) == "#CYCLE!"
+    // Reading its own range is a cycle as well
+    let _ = workbook_set_cell_str(mut wb, s, 1, 0, "=SUM(A1:A2)")
+    let _ = workbook_set_cell_str(mut wb, s, 1, 1, "=IFERROR(A2, 1)")
+    assert cell_value_to_display(workbook_get_value(wb, s, 1, 0)) == "#CYCLE!"
+    assert cell_value_to_display(workbook_get_value(wb, s, 1, 1)) == "1"
+}
+
+test "long_dependency_chains_and_cycles" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Sheet1", 3000, 1)
+    let writes: Vec<CellWriteOp> = Vec.new()
+    for r in 1..3000 {
+        writes.push(CellWriteOp { sheet: s, row: r.to_u32(), col: 0, input: CellInput.Formula { source: "=A${r}+1" } })
+    }
+    let _ = workbook_set_cells(mut wb, move writes)
+    assert cell_value_eq(workbook_get_value(wb, s, 2999, 0), CellValue.Int { val: 2999 })
+    let _ = workbook_set_cell_str(mut wb, s, 0, 0, "=A3000")
+    assert cell_value_eq(workbook_get_value(wb, s, 1500, 0), CellValue.Err { err: CellError.Cycle })
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Int { val: 10 })
+    assert cell_value_eq(workbook_get_value(wb, s, 2999, 0), CellValue.Int { val: 3009 })
+}

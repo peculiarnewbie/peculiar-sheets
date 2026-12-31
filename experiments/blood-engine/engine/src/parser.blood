@@ -1,0 +1,842 @@
+namespace engine
+
+// ── Formula Lexer & Recursive-Descent Parser ────────────────────────────────
+
+priv enum TokenKind {
+    /// `digits`: written with decimal digits only, so it can also name a row (`1:5`)
+    Number { val: f64, digits: bool }
+    Str { val: str }
+    Ident { text: str }
+    QuotedIdent { text: str }
+    ErrorLit { err: CellError }
+    Plus
+    Minus
+    Star
+    Slash
+    Caret
+    Amp
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    LParen
+    RParen
+    Comma
+    Colon
+    Bang
+    Eof
+}
+
+priv struct Token {
+    kind: TokenKind
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn all_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        if !is_digit(text.byte(i)) { return false }
+    }
+    !text.is_empty()
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_alpha(b) || b == 95 || b == 36 // letter, _, $
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 95 || b == 36 || b == 46 // letter, digit, _, $, .
+}
+
+priv fn tokenize_formula(source: str) -> Result<Vec<Token>, CellError> {
+    let tokens: Vec<Token> = Vec.with_capacity(16)
+    let len = source.len()
+    let pos: u64 = 0
+
+    // Skip leading whitespace and '='
+    while pos < len && (source.byte(pos) == 32 || source.byte(pos) == 9) {
+        pos = pos + 1
+    }
+    if pos < len && source.byte(pos) == 61 {
+        pos = pos + 1
+    }
+
+    while pos < len {
+        let b = source.byte(pos)
+
+        // Whitespace
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            pos = pos + 1
+            continue
+        }
+
+        // Number literal
+        if is_digit(b) || (b == 46 && pos + 1 < len && is_digit(source.byte(pos + 1))) {
+            let start = pos
+            while pos < len && is_digit(source.byte(pos)) {
+                pos = pos + 1
+            }
+            if pos < len && source.byte(pos) == 46 {
+                pos = pos + 1
+                while pos < len && is_digit(source.byte(pos)) {
+                    pos = pos + 1
+                }
+            }
+            if pos < len && (source.byte(pos) == 69 || source.byte(pos) == 101) {
+                let save = pos
+                pos = pos + 1
+                if pos < len && (source.byte(pos) == 43 || source.byte(pos) == 45) {
+                    pos = pos + 1
+                }
+                let exp_start = pos
+                while pos < len && is_digit(source.byte(pos)) {
+                    pos = pos + 1
+                }
+                if pos == exp_start {
+                    pos = save
+                }
+            }
+            let slice = source[start..pos]
+            let digits = all_digits(slice)
+            let parsed = try std.num.parse_f64(slice)
+            match parsed {
+                .Ok(v) => tokens.push(Token { kind: TokenKind.Number { val: v, digits } }),
+                .Err(_) => return .Err(CellError.Parse),
+            }
+            continue
+        }
+
+        // Double-quoted string literal
+        if b == 34 {
+            pos = pos + 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while pos < len {
+                let c = source.byte(pos)
+                if c == 34 {
+                    if pos + 1 < len && source.byte(pos + 1) == 34 {
+                        buf.push_byte(34)
+                        pos = pos + 2
+                    } else {
+                        pos = pos + 1
+                        closed = true
+                        break
+                    }
+                } else {
+                    buf.push_byte(c)
+                    pos = pos + 1
+                }
+            }
+            if !closed {
+                return .Err(CellError.Parse)
+            }
+            let s = buf.to_str() ?? ""
+            tokens.push(Token { kind: TokenKind.Str { val: move s } })
+            continue
+        }
+
+        // Single-quoted sheet name: 'My Sheet'!A1
+        if b == 39 {
+            pos = pos + 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while pos < len {
+                let c = source.byte(pos)
+                if c == 39 {
+                    if pos + 1 < len && source.byte(pos + 1) == 39 {
+                        buf.push_byte(39)
+                        pos = pos + 2
+                    } else {
+                        pos = pos + 1
+                        closed = true
+                        break
+                    }
+                } else {
+                    buf.push_byte(c)
+                    pos = pos + 1
+                }
+            }
+            if !closed {
+                return .Err(CellError.Parse)
+            }
+            let s = buf.to_str() ?? ""
+            tokens.push(Token { kind: TokenKind.QuotedIdent { text: move s } })
+            continue
+        }
+
+        // Error literal: #REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #CYCLE!, #PARSE!
+        if b == 35 {
+            let start = pos
+            pos = pos + 1
+            while pos < len {
+                let c = source.byte(pos)
+                if is_alpha(c) || is_digit(c) || c == 47 || c == 33 || c == 63 {
+                    pos = pos + 1
+                    if c == 33 || c == 63 {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+            let lit = source[start..pos]
+            match parse_cell_error(lit) {
+                .Some(err) => tokens.push(Token { kind: TokenKind.ErrorLit { err } }),
+                .None => return .Err(CellError.Parse),
+            }
+            continue
+        }
+
+        // Identifier / Cell ref / Function name / Sheet name
+        if is_ident_start(b) {
+            let start = pos
+            pos = pos + 1
+            while pos < len && is_ident_cont(source.byte(pos)) {
+                pos = pos + 1
+            }
+            let text = source[start..pos].clone()
+            tokens.push(Token { kind: TokenKind.Ident { text: move text } })
+            continue
+        }
+
+        // Two-char comparison operators
+        if b == 60 { // <
+            if pos + 1 < len && source.byte(pos + 1) == 62 {
+                tokens.push(Token { kind: TokenKind.Ne })
+                pos = pos + 2
+            } else if pos + 1 < len && source.byte(pos + 1) == 61 {
+                tokens.push(Token { kind: TokenKind.Le })
+                pos = pos + 2
+            } else {
+                tokens.push(Token { kind: TokenKind.Lt })
+                pos = pos + 1
+            }
+            continue
+        }
+        if b == 62 { // >
+            if pos + 1 < len && source.byte(pos + 1) == 61 {
+                tokens.push(Token { kind: TokenKind.Ge })
+                pos = pos + 2
+            } else {
+                tokens.push(Token { kind: TokenKind.Gt })
+                pos = pos + 1
+            }
+            continue
+        }
+
+        // Single-char operators & punctuation
+        if b == 43 { tokens.push(Token { kind: TokenKind.Plus }); pos = pos + 1; continue }
+        if b == 45 { tokens.push(Token { kind: TokenKind.Minus }); pos = pos + 1; continue }
+        if b == 42 { tokens.push(Token { kind: TokenKind.Star }); pos = pos + 1; continue }
+        if b == 47 { tokens.push(Token { kind: TokenKind.Slash }); pos = pos + 1; continue }
+        if b == 94 { tokens.push(Token { kind: TokenKind.Caret }); pos = pos + 1; continue }
+        if b == 38 { tokens.push(Token { kind: TokenKind.Amp }); pos = pos + 1; continue }
+        if b == 61 { tokens.push(Token { kind: TokenKind.Eq }); pos = pos + 1; continue }
+        if b == 40 { tokens.push(Token { kind: TokenKind.LParen }); pos = pos + 1; continue }
+        if b == 41 { tokens.push(Token { kind: TokenKind.RParen }); pos = pos + 1; continue }
+        if b == 44 { tokens.push(Token { kind: TokenKind.Comma }); pos = pos + 1; continue }
+        if b == 58 { tokens.push(Token { kind: TokenKind.Colon }); pos = pos + 1; continue }
+        if b == 33 { tokens.push(Token { kind: TokenKind.Bang }); pos = pos + 1; continue }
+
+        return .Err(CellError.Parse)
+    }
+
+    tokens.push(Token { kind: TokenKind.Eof })
+    .Ok(move tokens)
+}
+
+// ── A1 Reference Parsing ────────────────────────────────────────────────────
+
+@derive(Copy)
+pub struct ParsedA1 {
+    pub col: u32
+    pub row: u32
+    pub col_abs: bool
+    pub row_abs: bool
+}
+
+pub fn parse_a1_ref(text: str) -> Option<ParsedA1> {
+    let len = text.len()
+    if len < 2 {
+        return .None
+    }
+    let pos: u64 = 0
+    let col_abs = false
+    if text.byte(pos) == 36 {
+        col_abs = true
+        pos = pos + 1
+    }
+    let col_start = pos
+    while pos < len && is_alpha(text.byte(pos)) {
+        pos = pos + 1
+    }
+    let col_len = pos - col_start
+    if col_len == 0 || col_len > 3 {
+        return .None
+    }
+    let col_opt = letters_to_col_index(text[col_start..pos])
+    let .Some(col) = col_opt else {
+        return .None
+    }
+
+    let row_abs = false
+    if pos < len && text.byte(pos) == 36 {
+        row_abs = true
+        pos = pos + 1
+    }
+    let row_start = pos
+    while pos < len && is_digit(text.byte(pos)) {
+        pos = pos + 1
+    }
+    if pos == row_start || pos != len {
+        return .None
+    }
+    let row_opt: Option<u64> = try std.num.parse_u64(text[row_start..pos])
+    let .Some(row_num) = row_opt else {
+        return .None
+    }
+    if row_num == 0 || row_num > MAX_REF_ROWS {
+        return .None
+    }
+    .Some(ParsedA1 {
+        col,
+        row: (row_num - 1).to_u32(),
+        col_abs,
+        row_abs,
+    })
+}
+
+/// One end of a whole-column (`A:C`) or whole-row (`1:5`) range.
+@derive(Copy)
+priv struct AxisRef {
+    is_col: bool
+    index: u32
+    locked: bool
+}
+
+priv fn parse_axis_token(kind: TokenKind) -> Option<AxisRef> {
+    match kind {
+        TokenKind.Number { val, digits } => {
+            if !digits || val < 1.0 || val > MAX_REF_ROWS.to_f64() { return .None }
+            .Some(AxisRef { is_col: false, index: val.to_u32() - 1, locked: false })
+        },
+        TokenKind.Ident { text } => {
+            let locked = text.byte(0) == 36 // $
+            let body = if locked { text[1..text.len()] } else { text[0..text.len()] }
+            if letters_to_col_index(body) is .Some(index) {
+                return .Some(AxisRef { is_col: true, index, locked })
+            }
+            // A row reaches the lexer as an identifier only when it is locked: `$5`
+            if !all_digits(body) { return .None }
+            let row: Option<u64> = try std.num.parse_u64(body)
+            let .Some(n) = row else { return .None }
+            if n == 0 || n > MAX_REF_ROWS { return .None }
+            .Some(AxisRef { is_col: false, index: (n - 1).to_u32(), locked })
+        },
+        _ => .None,
+    }
+}
+
+// ── Recursive Descent Parser ────────────────────────────────────────────────
+
+priv struct ParserState {
+    tokens: Vec<Token>
+    pos: u64
+    arena: ExprArena
+    sheet_ids_by_lower: Map<str, SheetId>
+}
+
+priv fn peek_at(p: ParserState, offset: u64) -> TokenKind {
+    let idx = p.pos + offset
+    if idx >= p.tokens.len() {
+        return TokenKind.Eof
+    }
+    match p.tokens[idx].kind {
+        TokenKind.Number { val, digits } => TokenKind.Number { val, digits },
+        TokenKind.Str { val } => TokenKind.Str { val: val.clone() },
+        TokenKind.Ident { text } => TokenKind.Ident { text: text.clone() },
+        TokenKind.QuotedIdent { text } => TokenKind.QuotedIdent { text: text.clone() },
+        TokenKind.ErrorLit { err } => TokenKind.ErrorLit { err },
+        TokenKind.Plus => TokenKind.Plus,
+        TokenKind.Minus => TokenKind.Minus,
+        TokenKind.Star => TokenKind.Star,
+        TokenKind.Slash => TokenKind.Slash,
+        TokenKind.Caret => TokenKind.Caret,
+        TokenKind.Amp => TokenKind.Amp,
+        TokenKind.Eq => TokenKind.Eq,
+        TokenKind.Ne => TokenKind.Ne,
+        TokenKind.Lt => TokenKind.Lt,
+        TokenKind.Le => TokenKind.Le,
+        TokenKind.Gt => TokenKind.Gt,
+        TokenKind.Ge => TokenKind.Ge,
+        TokenKind.LParen => TokenKind.LParen,
+        TokenKind.RParen => TokenKind.RParen,
+        TokenKind.Comma => TokenKind.Comma,
+        TokenKind.Colon => TokenKind.Colon,
+        TokenKind.Bang => TokenKind.Bang,
+        TokenKind.Eof => TokenKind.Eof,
+    }
+}
+
+priv fn parse_expr(mut p: ParserState) -> Result<u32, CellError> {
+    parse_comparison(mut p)
+}
+
+priv fn parse_comparison(mut p: ParserState) -> Result<u32, CellError> {
+    let left = match parse_concat(mut p) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        let op_opt: Option<BinaryOp> = match peek_at(p, 0) {
+            TokenKind.Eq => .Some(BinaryOp.Eq),
+            TokenKind.Ne => .Some(BinaryOp.Ne),
+            TokenKind.Lt => .Some(BinaryOp.Lt),
+            TokenKind.Le => .Some(BinaryOp.Le),
+            TokenKind.Gt => .Some(BinaryOp.Gt),
+            TokenKind.Ge => .Some(BinaryOp.Ge),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else {
+            break
+        }
+        p.pos = p.pos + 1
+        let right = match parse_concat(mut p) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+        left = expr_arena_push(mut p.arena, ExprNode.Binary { op, left, right })
+    }
+    .Ok(left)
+}
+
+priv fn parse_concat(mut p: ParserState) -> Result<u32, CellError> {
+    let left = match parse_additive(mut p) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    while peek_at(p, 0) is TokenKind.Amp {
+        p.pos = p.pos + 1
+        let right = match parse_additive(mut p) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+        left = expr_arena_push(mut p.arena, ExprNode.Binary { op: BinaryOp.Concat, left, right })
+    }
+    .Ok(left)
+}
+
+priv fn parse_additive(mut p: ParserState) -> Result<u32, CellError> {
+    let left = match parse_multiplicative(mut p) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        let op_opt: Option<BinaryOp> = match peek_at(p, 0) {
+            TokenKind.Plus => .Some(BinaryOp.Add),
+            TokenKind.Minus => .Some(BinaryOp.Sub),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else {
+            break
+        }
+        p.pos = p.pos + 1
+        let right = match parse_multiplicative(mut p) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+        left = expr_arena_push(mut p.arena, ExprNode.Binary { op, left, right })
+    }
+    .Ok(left)
+}
+
+priv fn parse_multiplicative(mut p: ParserState) -> Result<u32, CellError> {
+    let left = match parse_power(mut p) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        let op_opt: Option<BinaryOp> = match peek_at(p, 0) {
+            TokenKind.Star => .Some(BinaryOp.Mul),
+            TokenKind.Slash => .Some(BinaryOp.Div),
+            _ => .None,
+        }
+        let .Some(op) = op_opt else {
+            break
+        }
+        p.pos = p.pos + 1
+        let right = match parse_power(mut p) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+        left = expr_arena_push(mut p.arena, ExprNode.Binary { op, left, right })
+    }
+    .Ok(left)
+}
+
+priv fn parse_power(mut p: ParserState) -> Result<u32, CellError> {
+    let left = match parse_unary(mut p) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    while peek_at(p, 0) is TokenKind.Caret {
+        p.pos = p.pos + 1
+        let right = match parse_unary(mut p) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+        left = expr_arena_push(mut p.arena, ExprNode.Binary { op: BinaryOp.Pow, left, right })
+    }
+    .Ok(left)
+}
+
+priv fn parse_unary(mut p: ParserState) -> Result<u32, CellError> {
+    match peek_at(p, 0) {
+        TokenKind.Plus => {
+            p.pos = p.pos + 1
+            let operand = match parse_unary(mut p) {
+                .Ok(n) => n,
+                .Err(e) => return .Err(e),
+            }
+            .Ok(expr_arena_push(mut p.arena, ExprNode.Unary { op: UnaryOp.Plus, operand }))
+        },
+        TokenKind.Minus => {
+            p.pos = p.pos + 1
+            let operand = match parse_unary(mut p) {
+                .Ok(n) => n,
+                .Err(e) => return .Err(e),
+            }
+            .Ok(expr_arena_push(mut p.arena, ExprNode.Unary { op: UnaryOp.Neg, operand }))
+        },
+        _ => parse_primary(mut p),
+    }
+}
+
+/// Consume a whole-column or whole-row range (`A:C`, `$1:5`) if one starts here.
+priv fn parse_whole_range(
+    mut p: ParserState,
+    sheet_name: Option<str>,
+    target_sheet: Option<SheetId>,
+) -> Option<u32> {
+    if p.pos + 2 >= p.tokens.len() || !(p.tokens[p.pos + 1].kind is TokenKind.Colon) {
+        return .None
+    }
+    let .Some(first) = parse_axis_token(p.tokens[p.pos].kind) else { return .None }
+    let .Some(last) = parse_axis_token(p.tokens[p.pos + 2].kind) else { return .None }
+    if first.is_col != last.is_col {
+        return .None
+    }
+    p.pos = p.pos + 3
+    let sname = clone_opt_str(sheet_name)
+    let r = if first.is_col {
+        RangeRefNode {
+            kind: RangeKind.WholeCols,
+            sheet_name: move sname,
+            target_sheet,
+            start_col: first.index,
+            start_row: 0,
+            end_col: last.index,
+            end_row: std.u32.MAX,
+            start_col_abs: first.locked,
+            start_row_abs: false,
+            end_col_abs: last.locked,
+            end_row_abs: false,
+        }
+    } else {
+        RangeRefNode {
+            kind: RangeKind.WholeRows,
+            sheet_name: move sname,
+            target_sheet,
+            start_col: 0,
+            start_row: first.index,
+            end_col: std.u32.MAX,
+            end_row: last.index,
+            start_col_abs: false,
+            start_row_abs: first.locked,
+            end_col_abs: false,
+            end_row_abs: last.locked,
+        }
+    }
+    .Some(expr_arena_push(mut p.arena, ExprNode.RangeRef { r: move r }))
+}
+
+priv fn parse_ref_after_optional_sheet(
+    mut p: ParserState,
+    move sheet_name: Option<str>,
+    target_sheet: Option<SheetId>,
+    first_ref_text: str,
+) -> Result<u32, CellError> {
+    let first_opt = parse_a1_ref(first_ref_text)
+    let .Some(first) = first_opt else {
+        return .Err(CellError.Name)
+    }
+
+    if peek_at(p, 0) is TokenKind.Colon {
+        p.pos = p.pos + 1
+        match peek_at(p, 0) {
+            TokenKind.Ident { text: end_text } => {
+                p.pos = p.pos + 1
+                let end_opt = parse_a1_ref(end_text)
+                let .Some(second) = end_opt else {
+                    return .Err(CellError.Ref)
+                }
+                let node = ExprNode.RangeRef {
+                    r: RangeRefNode {
+                        sheet_name: move sheet_name,
+                        target_sheet,
+                        start_col: first.col,
+                        start_row: first.row,
+                        end_col: second.col,
+                        end_row: second.row,
+                        start_col_abs: first.col_abs,
+                        start_row_abs: first.row_abs,
+                        end_col_abs: second.col_abs,
+                        end_row_abs: second.row_abs,
+                    },
+                }
+                return .Ok(expr_arena_push(mut p.arena, move node))
+            },
+            TokenKind.ErrorLit { err } => {
+                p.pos = p.pos + 1
+                return .Ok(expr_arena_push(mut p.arena, ExprNode.Err { err }))
+            },
+            _ => return .Err(CellError.Parse),
+        }
+    }
+
+    let node = ExprNode.CellRef {
+        r: CellRefNode {
+            sheet_name: move sheet_name,
+            target_sheet,
+            col: first.col,
+            row: first.row,
+            col_abs: first.col_abs,
+            row_abs: first.row_abs,
+        },
+    }
+    .Ok(expr_arena_push(mut p.arena, move node))
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn parse_primary(mut p: ParserState) -> Result<u32, CellError> {
+    if parse_whole_range(mut p, .None, .None) is .Some(node) {
+        return .Ok(node)
+    }
+    match peek_at(p, 0) {
+        TokenKind.Number { val, .. } => {
+            p.pos = p.pos + 1
+            .Ok(expr_arena_push(mut p.arena, ExprNode.Num { val }))
+        },
+        TokenKind.Str { val } => {
+            p.pos = p.pos + 1
+            .Ok(expr_arena_push(mut p.arena, ExprNode.Str { val: move val }))
+        },
+        TokenKind.ErrorLit { err } => {
+            p.pos = p.pos + 1
+            .Ok(expr_arena_push(mut p.arena, ExprNode.Err { err }))
+        },
+        TokenKind.LParen => {
+            p.pos = p.pos + 1
+            let inner = match parse_expr(mut p) {
+                .Ok(n) => n,
+                .Err(e) => return .Err(e),
+            }
+            if !(peek_at(p, 0) is TokenKind.RParen) {
+                return .Err(CellError.Parse)
+            }
+            p.pos = p.pos + 1
+            .Ok(inner)
+        },
+        TokenKind.QuotedIdent { text } => {
+            p.pos = p.pos + 1
+            if !(peek_at(p, 0) is TokenKind.Bang) {
+                return .Err(CellError.Parse)
+            }
+            p.pos = p.pos + 1
+            let lower = std.text.ascii_lower_str(text)
+            let target_sheet = p.sheet_ids_by_lower.lookup_str(lower)
+            let sheet_name: Option<str> = .Some(move text)
+            if parse_whole_range(mut p, sheet_name, target_sheet) is .Some(node) {
+                return .Ok(node)
+            }
+            match peek_at(p, 0) {
+                TokenKind.Ident { text: ref_text } => {
+                    p.pos = p.pos + 1
+                    parse_ref_after_optional_sheet(mut p, move sheet_name, target_sheet, ref_text)
+                },
+                TokenKind.ErrorLit { err } => {
+                    p.pos = p.pos + 1
+                    .Ok(expr_arena_push(mut p.arena, ExprNode.Err { err }))
+                },
+                _ => .Err(CellError.Parse),
+            }
+        },
+        TokenKind.Ident { text } => {
+            p.pos = p.pos + 1
+            // Cross-sheet ref: Sheet2!A1 or Sheet2!A1:B5
+            if peek_at(p, 0) is TokenKind.Bang {
+                p.pos = p.pos + 1
+                let lower = std.text.ascii_lower_str(text)
+                let target_sheet = p.sheet_ids_by_lower.lookup_str(lower)
+                let sheet_name: Option<str> = .Some(move text)
+                if parse_whole_range(mut p, sheet_name, target_sheet) is .Some(node) {
+                    return .Ok(node)
+                }
+                match peek_at(p, 0) {
+                    TokenKind.Ident { text: ref_text } => {
+                        p.pos = p.pos + 1
+                        return parse_ref_after_optional_sheet(mut p, move sheet_name, target_sheet, ref_text)
+                    },
+                    TokenKind.ErrorLit { err } => {
+                        p.pos = p.pos + 1
+                        return .Ok(expr_arena_push(mut p.arena, ExprNode.Err { err }))
+                    },
+                    _ => return .Err(CellError.Parse),
+                }
+            }
+
+            // Function call: FUNC(arg1, arg2, ...)
+            if peek_at(p, 0) is TokenKind.LParen {
+                p.pos = p.pos + 1
+                let local_args: Vec<u32> = Vec.new()
+                if !(peek_at(p, 0) is TokenKind.RParen) {
+                    loop {
+                        let arg_node = match parse_expr(mut p) {
+                            .Ok(n) => n,
+                            .Err(e) => return .Err(e),
+                        }
+                        local_args.push(arg_node)
+                        if peek_at(p, 0) is TokenKind.Comma {
+                            p.pos = p.pos + 1
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if !(peek_at(p, 0) is TokenKind.RParen) {
+                    return .Err(CellError.Parse)
+                }
+                p.pos = p.pos + 1
+                let arg_start = p.arena.call_args.len().to_u32()
+                let arg_count = local_args.len().to_u32()
+                for k in 0..local_args.len() {
+                    p.arena.call_args.push(local_args[k])
+                }
+                let fname = ascii_upper_str(text)
+                return .Ok(expr_arena_push(mut p.arena, ExprNode.Call {
+                    name: move fname,
+                    arg_start,
+                    arg_count,
+                }))
+            }
+
+            // Boolean literal
+            if std.text.eq_ignore_ascii_case(text, "TRUE") {
+                return .Ok(expr_arena_push(mut p.arena, ExprNode.Bool { val: true }))
+            }
+            if std.text.eq_ignore_ascii_case(text, "FALSE") {
+                return .Ok(expr_arena_push(mut p.arena, ExprNode.Bool { val: false }))
+            }
+
+            // Same-sheet A1 cell or range ref
+            parse_ref_after_optional_sheet(mut p, .None, .None, text)
+        },
+        _ => .Err(CellError.Parse),
+    }
+}
+
+pub fn parse_formula(source: str, sheet_ids_by_lower: Map<str, SheetId>) -> ExprArena {
+    let (arena, _) = parse_formula_checked(source, sheet_ids_by_lower)
+    arena
+}
+
+/// Parse a formula and report whether the source was understood. On failure the arena is a
+/// single error node that cannot be formatted back to the source, so callers must keep the text.
+/// A valid formula that merely contains an error literal (`=#REF!`) reports true.
+pub fn parse_formula_checked(source: str, sheet_ids_by_lower: Map<str, SheetId>) -> (ExprArena, bool) {
+    let tok_res = tokenize_formula(source)
+    let tokens = match move tok_res {
+        .Ok(ts) => move ts,
+        .Err(err) => {
+            let a = expr_arena_new()
+            a.root = expr_arena_push(mut a, ExprNode.Err { err })
+            return (move a, false)
+        },
+    }
+
+    let state = ParserState {
+        tokens: move tokens,
+        pos: 0,
+        arena: expr_arena_new(),
+        sheet_ids_by_lower: sheet_ids_by_lower.clone(),
+    }
+
+    let res = parse_expr(mut state)
+    match res {
+        .Ok(root) => {
+            if !(peek_at(state, 0) is TokenKind.Eof) {
+                let err_arena = expr_arena_new()
+                err_arena.root = expr_arena_push(mut err_arena, ExprNode.Err { err: CellError.Parse })
+                return (move err_arena, false)
+            }
+            state.arena.root = root
+            (move state.arena, true)
+        },
+        .Err(err) => {
+            let err_arena = expr_arena_new()
+            err_arena.root = expr_arena_push(mut err_arena, ExprNode.Err { err })
+            (move err_arena, false)
+        },
+    }
+}
+
+test "parser_and_ast_shift_roundtrip" {
+    let ids: Map<str, SheetId> = Map.new()
+    ids.insert("sheet1", SheetId { raw: 0 })
+    ids.insert("sales data", SheetId { raw: 1 })
+
+    let names: Map<SheetId, str> = Map.new()
+    names.insert(SheetId { raw: 0 }, "Sheet1")
+    names.insert(SheetId { raw: 1 }, "Sales Data")
+
+    let ast = parse_formula(r"=SUM(A1:A5) + 'Sales Data'!$B$2 * (C3 - 1)", ids)
+    let formatted = format_formula(ast, names)
+    assert formatted == r"=SUM(A1:A5)+'Sales Data'!$B$2*(C3-1)"
+
+    // Insert 2 rows at row 1 (0-indexed, i.e., before row 2) on Sheet1
+    let changed = ast_shift_rows_insert(mut ast, SheetId { raw: 0 }, SheetId { raw: 0 }, 1, 2)
+    assert changed
+    let after_insert = format_formula(ast, names)
+    assert after_insert == r"=SUM(A1:A7)+'Sales Data'!$B$2*(C5-1)"
+
+    // Delete 1 row at row 4 (0-indexed, i.e., row 5 -> C5 becomes #REF!)
+    let changed_del = ast_shift_rows_delete(mut ast, SheetId { raw: 0 }, SheetId { raw: 0 }, 4, 1)
+    assert changed_del
+    let after_del = format_formula(ast, names)
+    assert after_del == r"=SUM(A1:A6)+'Sales Data'!$B$2*(#REF!-1)"
+
+    // Copy shift with $ locks
+    let copy_ast = parse_formula(r"=$A$1+B2", ids)
+    let _ = ast_shift_by_delta(mut copy_ast, 3, 2)
+    assert format_formula(copy_ast, names) == r"=$A$1+D5"
+}

@@ -1,5 +1,5 @@
 import HyperFormula from "hyperformula";
-import { Sheet } from "peculiar-sheets";
+import { Sheet, formulaSheetId } from "peculiar-sheets";
 import type { ColumnDef, CellValue } from "peculiar-sheets";
 
 // Mutation sort combined with formulas — HyperFormula recomputes
@@ -7,7 +7,7 @@ import type { ColumnDef, CellValue } from "peculiar-sheets";
 
 const hf = HyperFormula.buildEmpty({ licenseKey: "gpl-v3" });
 const sheetName = hf.addSheet("sort-mutation-formulas");
-const sheetId = hf.getSheetId(sheetName)!;
+const sheetId = formulaSheetId(hf.getSheetId(sheetName)!);
 
 const columns: ColumnDef[] = [
   { id: "a", header: "A", width: 100, editable: true, sortable: true },

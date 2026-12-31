@@ -1,0 +1,203 @@
+/// Headless tests: the shipped `draw` and `on` through a real `ui.Scene`, with no window or GPU.
+namespace desktop
+
+priv struct Rig {
+    app: SheetApp
+    scene: ui.Scene<Msg>
+    shell: ui.Window
+}
+
+/// `ui.Scene` wants `on` to return the commands; `ui.app.run` takes them by `mut`.
+priv fn scene_on(mut s: SheetApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move msg, mut cmds)
+    move cmds
+}
+
+priv fn rig() -> Rig {
+    let r = Rig {
+        app: boot(),
+        scene: ui.Scene.open<Msg>(64, 1100.0, 720.0),
+        shell: ui.Window.headless(.Dark),
+    }
+    frame(mut r)
+    r
+}
+
+priv fn frame(mut r: Rig) {
+    let _ = r.scene.step_with(r.app, mut r.shell, ui.OutlineText {}, draw)
+}
+
+priv fn send(mut r: Rig, move msg: Msg) {
+    ui.dispatch_with(mut r.scene, mut r.app, move msg, draw, scene_on)
+    frame(mut r)
+}
+
+priv fn input(mut r: Rig, ev: ui.Input) {
+    r.scene.input_with(mut r.app, ev, draw, scene_on)
+    frame(mut r)
+}
+
+priv fn app_id() -> ui.Id { ui.key("app") }
+priv fn row_id(row: u64) -> ui.Id { app_id().child("grid").child("rows").index(row) }
+
+/// Text the scene actually declared for a cell, not what the state holds.
+priv fn drawn(r: Rig, row: u64, col: u64) -> str {
+    r.scene.a11y.speak(row_id(row).index(col).child("value"))
+}
+
+priv fn drawn_rows(r: Rig, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if r.scene.slab.v.decl.find(row_id(i)) is .Some(_) { n += 1 } }
+    n
+}
+
+priv fn value(r: Rig, row: u32, col: u32) -> str {
+    engine.cell_value_to_display(engine.workbook_get_value(r.app.wb, r.app.data_sheet, row, col))
+}
+
+test "first frame draws 20 of 50,000 rows and the summary" {
+    let r = rig()
+    assert r.app.total_rows == 50000
+    assert r.app.rows.len() == 20
+    assert drawn_rows(r, 0, 200) == 20
+    assert drawn(r, 0, 0).contains("1")
+    assert drawn(r, 9, 4).contains("30")
+    assert r.app.summary[0] == "1250025000"
+    assert r.app.summary[1] == "25000.5"
+    assert r.app.summary[2] == "1"
+    assert r.app.summary[3] == "50000"
+    assert r.app.summary[4] == "601500"
+}
+
+test "loading is not undoable" {
+    let r = rig()
+    send(mut r, .Undo)
+    assert r.app.status_msg == "Nothing to undo"
+    assert r.app.summary[4] == "601500"
+}
+
+test "editing a cell recalculates its row formula and the other sheet, and undoes" {
+    let r = rig()
+    send(mut r, .Select { row: 0, col: 0 })
+    send(mut r, .EditFormula { text: "1001" })
+    send(mut r, .Commit)
+    assert value(r, 0, 4) == "1003"
+    assert drawn(r, 0, 0).contains("1001")
+    assert r.app.summary[0] == "1250026000"
+    assert r.app.summary[4] == "602500"
+    send(mut r, .Undo)
+    assert r.app.summary[0] == "1250025000"
+    assert r.app.summary[4] == "601500"
+    send(mut r, .Redo)
+    assert r.app.summary[0] == "1250026000"
+}
+
+test "selecting a formula cell seeds the bar with its source" {
+    let r = rig()
+    send(mut r, .Select { row: 4, col: 4 })
+    assert r.app.formula_input == "=A5+B5*2"
+    send(mut r, .EditFormula { text: "=A5*10" })
+    send(mut r, .Commit)
+    assert value(r, 4, 4) == "50"
+}
+
+test "typed input becomes the right kind of value" {
+    assert parse_input("42") is .Int { .. }
+    assert parse_input("4.5") is .Float { .. }
+    assert parse_input("true") is .Bool { .. }
+    assert parse_input("=A1") is .Formula { .. }
+    assert parse_input("hello") is .Text { .. }
+    assert parse_input("  ") is .Empty
+}
+
+test "inserting and deleting rows shifts formulas and undoes" {
+    let r = rig()
+    send(mut r, .Select { row: 2, col: 0 })
+    send(mut r, .InsertRow)
+    assert r.app.total_rows == 50001
+    assert value(r, 2, 0) == ""
+    assert value(r, 3, 0) == "3"
+    assert r.app.summary[0] == "1250025000"
+    send(mut r, .Select { row: 3, col: 4 })
+    assert r.app.formula_input == "=A4+B4*2"
+    send(mut r, .Undo)
+    assert r.app.total_rows == 50000
+    send(mut r, .Select { row: 0, col: 0 })
+    send(mut r, .DeleteRow)
+    assert r.app.total_rows == 49999
+    assert r.app.summary[0] == "1250024999"
+    assert r.app.summary[2] == "2"
+    send(mut r, .Undo)
+    assert r.app.summary[0] == "1250025000"
+}
+
+test "reversing 50,000 rows redraws, recalculates, undoes and redoes" {
+    let r = rig()
+    send(mut r, .Reverse)
+    assert value(r, 0, 0) == "50000"
+    assert value(r, 49999, 0) == "1"
+    assert drawn(r, 0, 0).contains("50000")
+    assert r.app.summary[0] == "1250025000"
+    assert value(r, 49999, 4) == "3"
+    // Row formulas moved to the bottom, so the fixed range E1:E1000 is now empty.
+    assert r.app.summary[4] == "0"
+    send(mut r, .Undo)
+    assert value(r, 0, 0) == "1"
+    assert r.app.summary[4] == "601500"
+    send(mut r, .Redo)
+    assert value(r, 0, 0) == "50000"
+}
+
+test "resizing a row changes its drawn height, and toggles back" {
+    let r = rig()
+    send(mut r, .Select { row: 1, col: 0 })
+    send(mut r, .ResizeRow)
+    assert r.app.rows[1].height == 56.0
+    send(mut r, .ResizeRow)
+    assert r.app.rows[1].height == 28.0
+}
+
+test "scrolling draws only the new window and stops at both ends" {
+    let r = rig()
+    send(mut r, .JumpTo { row: 24999 })
+    assert r.app.rows[0].row == 24999
+    assert drawn(r, 24999, 0).contains("25000")
+    assert drawn_rows(r, 0, 50000) == 20
+    send(mut r, .JumpTo { row: 50000 })
+    assert r.app.rows[r.app.rows.len() - 1].row == 49999
+    send(mut r, .PageDown)
+    assert r.app.rows[r.app.rows.len() - 1].row == 49999
+    send(mut r, .JumpTo { row: 0 })
+    send(mut r, .PageUp)
+    assert r.app.scroll_row == 0
+}
+
+test "real input: click a cell, type, press Enter, use a button and the wheel" {
+    let r = rig()
+    input(mut r, .Activate { id: row_id(1).index(0) })
+    assert r.app.selected_row == 1
+    assert r.app.formula_input == "2"
+    // Selecting focuses the formula bar, so typing goes straight in.
+    input(mut r, .Commit { text: "5" })
+    assert r.app.formula_input.contains("5")
+    let typed = r.app.formula_input.clone()
+    input(mut r, .Key { key: ui.KeyIn.Enter })
+    assert value(r, 1, 0) == typed
+    input(mut r, .Activate { id: app_id().child("toolbar").child("undo") })
+    assert value(r, 1, 0) == "2"
+    input(mut r, .Wheel { x: 300.0, y: 400.0, dy: 84.0 })
+    assert r.app.scroll_row == 3
+    input(mut r, .Wheel { x: 300.0, y: 400.0, dy: 14.0 })
+    input(mut r, .Wheel { x: 300.0, y: 400.0, dy: 14.0 })
+    assert r.app.scroll_row == 4
+}
+
+test "real input: pointer press on a cell selects it" {
+    let r = rig()
+    let rect = r.scene.rect_of(row_id(3).index(2))
+    let .Some(b) = rect else { assert false; return }
+    input(mut r, .Down { x: b.x + 10.0, y: b.y + 10.0 })
+    input(mut r, .Up { x: b.x + 10.0, y: b.y + 10.0 })
+    assert r.app.selected_row == 3
+    assert r.app.selected_col == 2
+}

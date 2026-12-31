@@ -1,0 +1,916 @@
+namespace engine
+
+// Property tests driven by `std.Tape`: every draw shrinks towards 0, so choice 0 is always the
+// simplest one. Helpers report the first violation as text ("" means fine) instead of asserting,
+// because only an `assert` inside a test body takes part in shrinking.
+
+const FUZZ_COLS: u32 = 5
+
+// ── Shared Helpers ──────────────────────────────────────────────────────────
+
+priv fn fz_u32(mut t: std.Tape, n: u64) -> u32 {
+    t.pick(n).to_u32()
+}
+
+/// A1 text of a cell, optionally with `$` locks (bit 0: column, bit 1: row).
+priv fn fz_a1(col: u32, row: u32, locks: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if locks % 2 == 1 { out.push_byte(36) }
+    out.push_str(col_index_to_letters(col))
+    if locks / 2 == 1 { out.push_byte(36) }
+    out.push_u64(row.to_u64() + 1)
+    out.to_str() ?? "A1"
+}
+
+/// Value text tagged with its type, so that `1`, `1.0`, `TRUE` and `"1"` all differ.
+priv fn fz_value(v: CellValue) -> str {
+    let shown = cell_value_to_display(v)
+    match v {
+        CellValue.Empty => "empty",
+        CellValue.Int { .. } => "int ${shown}",
+        CellValue.Float { val } => "float ${std.text.show(val)}",
+        CellValue.Bool { .. } => "bool ${shown}",
+        CellValue.Text { .. } => "text ${shown}",
+        CellValue.Err { .. } => "err ${shown}",
+    }
+}
+
+/// Complete observable state, one line per row and per cell.
+priv fn fz_snapshot(wb: Workbook) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("formulas ${wb.formulas.len()} unresolved ${wb.unresolved_sheet_formulas.len()}")
+    for i in 0..wb.sheets.len() {
+        let sid = wb.sheets[i].id
+        let rows = workbook_sheet_row_count(wb, sid)
+        out.push("sheet ${i} rows ${rows} height overrides ${wb.sheets[i].metrics.overrides_by_id.len()}")
+        for r in 0..rows {
+            let rid = workbook_get_row_id(wb, sid, r) ?? RowId { raw: 0 }
+            let height = match row_metrics_get_override(wb.sheets[i].metrics, rid) {
+                .Some(h) => std.text.show(h),
+                .None => "default",
+            }
+            out.push("sheet ${i} row ${r} id ${rid.raw} height ${height}")
+            for c in 0..FUZZ_COLS {
+                let val = fz_value(workbook_get_value(wb, sid, r, c))
+                let kind = if workbook_is_formula(wb, sid, r, c) { "formula" } else { "literal" }
+                let text = workbook_get_formula_text(wb, sid, r, c) ?? "-"
+                out.push("sheet ${i} ${fz_a1(c, r, 0)} ${kind} ${text} -> ${val}")
+            }
+        }
+    }
+    out
+}
+
+priv fn fz_diff(want: Vec<str>, got: Vec<str>) -> str {
+    let n = if want.len() < got.len() { want.len() } else { got.len() }
+    for i in 0..n {
+        if want[i] != got[i] {
+            return "want [${want[i]}] got [${got[i]}]"
+        }
+    }
+    if want.len() != got.len() {
+        return "want ${want.len()} lines, got ${got.len()}"
+    }
+    ""
+}
+
+/// RowId <-> physical row bijection and row metrics consistency.
+priv fn fz_check_rows(mut wb: Workbook) -> str {
+    for i in 0..wb.sheets.len() {
+        let sid = wb.sheets[i].id
+        let rows = workbook_sheet_row_count(wb, sid)
+        if wb.sheets[i].row_index_by_id.len() != rows.to_u64() {
+            return "sheet ${i}: ${wb.sheets[i].row_index_by_id.len()} row ids indexed for ${rows} rows"
+        }
+        row_metrics_rebuild_if_dirty(mut wb.sheets[i].metrics, rows, wb.sheets[i].row_index_by_id)
+        let expected_top: f64 = 0.0
+        for r in 0..rows {
+            let .Some(rid) = workbook_get_row_id(wb, sid, r) else {
+                return "sheet ${i} row ${r}: no row id"
+            }
+            let back = workbook_get_physical_row(wb, sid, rid) ?? 999999
+            if back != r {
+                return "sheet ${i} row ${r}: id ${rid.raw} maps back to ${back}"
+            }
+            let height = row_metrics_get_height(wb.sheets[i].metrics, rows, r)
+            let wanted = row_metrics_get_override(wb.sheets[i].metrics, rid) ?? DEFAULT_ROW_HEIGHT
+            if height != wanted || height <= 0.0 {
+                return "sheet ${i} row ${r}: height ${height}, override ${wanted}"
+            }
+            let top = row_metrics_get_top(wb.sheets[i].metrics, rows, r)
+            if top != expected_top {
+                return "sheet ${i} row ${r}: top ${top}, want ${expected_top}"
+            }
+            let hit = row_metrics_row_at_offset(wb.sheets[i].metrics, rows, top + 0.5)
+            if hit != r {
+                return "sheet ${i} row ${r}: offset ${top + 0.5} hits row ${hit}"
+            }
+            expected_top = top + height
+        }
+        let total = row_metrics_total_height(wb.sheets[i].metrics, rows)
+        if total != expected_top {
+            return "sheet ${i}: total height ${total}, want ${expected_top}"
+        }
+    }
+    ""
+}
+
+/// Fisher-Yates over the current row ids. All-zero draws give the identity.
+priv fn fz_permutation(mut t: std.Tape, wb: Workbook, sheet: SheetId) -> Vec<RowId> {
+    let ids: Vec<RowId> = Vec.new()
+    for r in 0..workbook_sheet_row_count(wb, sheet) {
+        ids.push(workbook_get_row_id(wb, sheet, r) ?? RowId { raw: 0 })
+    }
+    let i = ids.len()
+    while i > 1 {
+        i = i - 1
+        let j = i - t.pick(i + 1)
+        let tmp = ids[i]
+        ids[i] = ids[j]
+        ids[j] = tmp
+    }
+    ids
+}
+
+priv fn fz_two_sheets(rows: u32) -> Workbook {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "Data", rows, FUZZ_COLS)
+    let _ = workbook_create_sheet(mut wb, "Summary", rows, FUZZ_COLS)
+    // These sheets are far below the size from which ranges are cached
+    wb.range_agg_cache.min_cells = 1
+    wb
+}
+
+priv fn fz_agg(a: CachedRangeAgg) -> str {
+    let err = match a.first_err { .Some(e) => cell_error_code(e), .None => "none" }
+    // A failed range has no other result than its error
+    if a.first_err.is_some() { return "error ${err}" }
+    let sum = if a.sum_ok { std.text.show(a.sum) } else { "?" }
+    let lo = if a.min_ok && a.num_count > 0 { std.text.show(a.min_val) } else { "?" }
+    let hi = if a.max_ok && a.num_count > 0 { std.text.show(a.max_val) } else { "?" }
+    "sum ${sum} min ${lo} max ${hi} numbers ${a.num_count} filled ${a.non_empty_count}"
+}
+
+/// Every cached range aggregate must equal a scan from scratch in all parts it calls valid.
+priv fn fz_check_range_cache(wb: Workbook) -> str {
+    let ids = wb.range_agg_cache.sheets.keys_view()
+    for i in 0..ids.len() {
+        let .Some(entries) = wb.range_agg_cache.sheets.get_view(ids[i]) else { continue }
+        for k in 0..entries.targets.len() {
+            let t = entries.targets[k]
+            let cached = entries.aggs[k]
+            let fresh = range_agg_scan(wb, t)
+            fresh.sum_ok = cached.sum_ok
+            fresh.min_ok = cached.min_ok
+            fresh.max_ok = cached.max_ok
+            if fz_agg(cached) != fz_agg(fresh) {
+                let range = "${fz_a1(t.start_col, t.start_row, 0)}:${fz_a1(t.end_col, t.end_row, 0)}"
+                return "sheet ${ids[i].raw} ${range}: cached ${fz_agg(cached)}, scanned ${fz_agg(fresh)}"
+            }
+            if (entries.index.lookup(t) ?? 999999) != k { return "range ${k} is indexed wrongly" }
+        }
+        if entries.index.len() != entries.targets.len() { return "index and entries differ in size" }
+    }
+    ""
+}
+
+// ── 1. Undo / Redo Roundtrip ────────────────────────────────────────────────
+
+/// Any cell content. References may point a little past the last row, and may form cycles.
+priv fn fz_any_input(mut t: std.Tape, rows: u32) -> CellInput {
+    let span = rows.to_u64() + 2
+    match t.pick(12) {
+        0 => CellInput.Int { val: t.int_span(0, 20) - 5 },
+        1 => CellInput.Float { val: t.pick(40).to_f64() / 8.0 + 0.1 },
+        2 => CellInput.Text { val: if t.bool() { "7" } else { "abc" } },
+        3 => CellInput.Empty,
+        4 => {
+            let a = fz_a1(fz_u32(mut t, 5), fz_u32(mut t, span), t.pick(4))
+            let b = fz_a1(fz_u32(mut t, 5), fz_u32(mut t, span), 0)
+            CellInput.Formula { source: "=${a}+${b}" }
+        },
+        5 => {
+            let c = fz_u32(mut t, 5)
+            let a = fz_a1(c, fz_u32(mut t, span), 0)
+            let b = fz_a1(c, fz_u32(mut t, span), 0)
+            CellInput.Formula { source: "=SUM(${a}:${b})" }
+        },
+        6 => {
+            let a = fz_a1(fz_u32(mut t, 5), fz_u32(mut t, span), t.pick(4))
+            CellInput.Formula { source: "=Data!${a}*2" }
+        },
+        7 => {
+            let c = fz_u32(mut t, 5)
+            let a = fz_a1(c, fz_u32(mut t, span), 0)
+            let b = fz_a1(c, fz_u32(mut t, span), 0)
+            CellInput.Formula { source: "=SUM(Data!${a}:${b})" }
+        },
+        8 => CellInput.Formula { source: "=1+" },
+        9 => {
+            let a = fz_a1(fz_u32(mut t, 5), fz_u32(mut t, span), 0)
+            CellInput.Formula { source: "=IF(Summary!${a}>3, ${a}, \"no\")" }
+        },
+        10 => CellInput.Bool { val: t.bool() },
+        _ => {
+            let a = fz_a1(fz_u32(mut t, 5), fz_u32(mut t, span), 0)
+            CellInput.Formula { source: "=Missing!${a}" }
+        },
+    }
+}
+
+priv fn fz_height(mut t: std.Tape) -> Option<f64> {
+    match t.pick(4) {
+        0 => .None,
+        1 => .Some(28.0),
+        2 => .Some(44.0),
+        _ => .Some(60.0),
+    }
+}
+
+/// Edits mixed with inserts (and sometimes a delete or a height) as one batch. Row counts are
+/// tracked while generating so that every edit hits an existing row.
+priv fn fz_compound(mut t: std.Tape, wb: Workbook, sheet: SheetId) -> Vec<Command> {
+    let cmds: Vec<Command> = Vec.new()
+    let rows = workbook_sheet_row_count(wb, sheet)
+    let first_id = workbook_get_row_id(wb, sheet, 0)
+    let n = 2 + t.pick(4)
+    for k in 0..n {
+        // The second command is always an insert, so a batch always has several history entries
+        let what = if k == 1 { 1 } else { t.pick(4) }
+        if what == 1 || rows == 0 {
+            let count = 1 + fz_u32(mut t, 3)
+            cmds.push(Command.InsertRows { sheet, at_row: fz_u32(mut t, rows.to_u64() + 1), count })
+            rows = rows + count
+        } else if what == 2 && rows > 1 {
+            cmds.push(Command.DeleteRows { sheet, at_row: fz_u32(mut t, rows.to_u64()), count: 1 })
+            rows = rows - 1
+        } else if what == 3 && k == 0 && first_id is .Some(row_id) {
+            cmds.push(Command.SetRowHeight { sheet, row_id, height: fz_height(mut t) })
+        } else {
+            let row = fz_u32(mut t, rows.to_u64())
+            let col = fz_u32(mut t, 5)
+            cmds.push(Command.SetCell { sheet, row, col, input: fz_any_input(mut t, rows) })
+        }
+    }
+    cmds
+}
+
+priv fn fz_random_op(mut t: std.Tape, mut wb: Workbook) {
+    let sheet = SheetId { raw: fz_u32(mut t, 2) }
+    let rows = workbook_sheet_row_count(wb, sheet)
+    let op = t.pick(10)
+    if rows == 0 || op == 5 {
+        // On an emptied sheet everything becomes an insert: an edit would append rows
+        let at = fz_u32(mut t, rows.to_u64() + 1)
+        let _ = workbook_insert_rows(mut wb, sheet, at, 1 + fz_u32(mut t, 3))
+    } else if op < 5 {
+        let row = fz_u32(mut t, rows.to_u64())
+        let col = fz_u32(mut t, 5)
+        let input = fz_any_input(mut t, rows)
+        let _ = workbook_set_cell(mut wb, sheet, row, col, move input)
+    } else if op == 6 {
+        let at = fz_u32(mut t, rows.to_u64())
+        let _ = workbook_delete_rows(mut wb, sheet, at, 1 + fz_u32(mut t, 2))
+    } else if op == 7 {
+        let order = fz_permutation(mut t, wb, sheet)
+        let _ = workbook_reorder_rows(mut wb, sheet, move order)
+    } else if op == 8 {
+        let rid = workbook_get_row_id(wb, sheet, fz_u32(mut t, rows.to_u64())) ?? RowId { raw: 0 }
+        let _ = workbook_set_row_height(mut wb, sheet, rid, fz_height(mut t))
+    } else {
+        let cmds = fz_compound(mut t, wb, sheet)
+        let _ = workbook_apply_batch(mut wb, move cmds)
+    }
+}
+
+test "fuzz_undo_redo_roundtrip" (seed: u64, mut random: std.Tape) {
+    let wb = fz_two_sheets(5)
+    // Some content that predates the recorded operations
+    for r in 0..4 {
+        let _ = workbook_set_cell(mut wb, SheetId { raw: 0 }, r.to_u32(), 0, CellInput.Int { val: r.to_i64() + 1 })
+    }
+    let _ = workbook_set_cell(mut wb, SheetId { raw: 1 }, 0, 0, CellInput.Formula { source: "=SUM(Data!A1:A4)" })
+    let base = wb.history.undo_stack.len()
+
+    // states[k] is the workbook after k recorded steps: states[0] initial, last one final
+    let states: Vec<Vec<str>> = Vec.new()
+    states.push(fz_snapshot(wb))
+    let ops = 15 + random.pick(16)
+    for _ in 0..ops {
+        fz_random_op(mut random, mut wb)
+        assert fz_check_rows(mut wb) == ""
+        assert fz_check_range_cache(wb) == ""
+        states.push(fz_snapshot(wb))
+        // Every operation, compound batches included, is exactly one undo step
+        assert wb.history.undo_stack.len() == base + states.len() - 1
+    }
+
+    let k = states.len() - 1
+    while k > 0 {
+        k = k - 1
+        assert workbook_undo(mut wb).is_some()
+        assert fz_check_rows(mut wb) == ""
+        assert fz_check_range_cache(wb) == ""
+        assert fz_diff(states[k], fz_snapshot(wb)) == ""
+    }
+    while k + 1 < states.len() {
+        k = k + 1
+        assert workbook_redo(mut wb).is_some()
+        assert fz_check_rows(mut wb) == ""
+        assert fz_check_range_cache(wb) == ""
+        assert fz_diff(states[k], fz_snapshot(wb)) == ""
+    }
+    assert !workbook_can_redo(wb)
+}
+
+/// Same roundtrip, but edits may land below the last row, which makes the engine append rows.
+test "fuzz_undo_edit_below_last_row" (seed: u64, mut random: std.Tape) {
+    let wb = fz_two_sheets(3)
+    let data = SheetId { raw: 0 }
+    let _ = workbook_set_cell(mut wb, data, 0, 0, CellInput.Int { val: 1 })
+    let _ = workbook_set_cell(mut wb, data, 1, 0, CellInput.Int { val: 2 })
+    let _ = workbook_set_cell(mut wb, data, 0, 1, CellInput.Formula { source: "=A2*10" })
+    let before = fz_snapshot(wb)
+    let steps = 1 + random.pick(4)
+    for _ in 0..steps {
+        if random.bool() {
+            let order = fz_permutation(mut random, wb, data)
+            let _ = workbook_reorder_rows(mut wb, data, move order)
+        } else {
+            let row = fz_u32(mut random, 6)
+            let _ = workbook_set_cell(mut wb, data, row, 0, CellInput.Int { val: 9 })
+        }
+    }
+    let after = fz_snapshot(wb)
+    for _ in 0..steps { assert workbook_undo(mut wb).is_some() }
+    assert fz_diff(before, fz_snapshot(wb)) == ""
+    for _ in 0..steps { assert workbook_redo(mut wb).is_some() }
+    assert fz_diff(after, fz_snapshot(wb)) == ""
+}
+
+// ── 2. No Stale Formula Cache ───────────────────────────────────────────────
+
+/// Formula for `Data` column `col` that only reads columns to its left, so no cycle is possible
+/// whatever happens to the rows. Column 0 holds integers.
+priv fn fz_layered_input(mut t: std.Tape, col: u32, rows: u32) -> CellInput {
+    if col == 0 {
+        return CellInput.Int { val: t.int_span(0, 50) }
+    }
+    let span = rows.to_u64() + 1
+    let left = col.to_u64()
+    let a = fz_a1(fz_u32(mut t, left), fz_u32(mut t, span), t.pick(4))
+    let b = fz_a1(fz_u32(mut t, left), fz_u32(mut t, span), 0)
+    let source = match t.pick(9) {
+        6 => "=AVERAGE(${a}:${b})",
+        7 => "=COUNT(${a}:${b})*10+COUNTA(${b}:${a})",
+        8 => "=SUM(${a}:${b}, ${a}, ${b}:${a})",
+        0 => "=${a}+${b}",
+        1 => "=SUM(${a}:${b})",
+        2 => "=${a}*3-${b}",
+        3 => "=IF(${a}>${b}, ${a}, SUM(${b}:${a}))",
+        4 => "=MAX(${a}:${b})+MIN(${b}, 4)",
+        _ => "=${a}/${b}",
+    }
+    CellInput.Formula { source: move source }
+}
+
+/// `Summary` column 0 reads `Data`, column 1 reads `Summary` column 0.
+priv fn fz_summary_input(mut t: std.Tape, col: u32, rows: u32) -> CellInput {
+    let span = rows.to_u64() + 1
+    let source = if col == 0 {
+        let a = fz_a1(fz_u32(mut t, 3), fz_u32(mut t, span), t.pick(4))
+        let b = fz_a1(fz_u32(mut t, 3), fz_u32(mut t, span), 0)
+        if t.bool() { "=SUM(Data!${a}:${b})" } else { "=Data!${a}*2+Data!${b}" }
+    } else {
+        let a = fz_a1(0, fz_u32(mut t, span), 0)
+        let b = fz_a1(0, fz_u32(mut t, span), 0)
+        if t.bool() { "=COUNTA(${a}:${b})" } else { "=${a}-${b}" }
+    }
+    CellInput.Formula { source: move source }
+}
+
+/// Every cached value must equal a fresh evaluation of its AST and of its re-parsed text. The
+/// graph is acyclic, so agreement at every single cell means the whole workbook is up to date.
+/// Evaluation reads cached range aggregates, so those are compared with a scan first.
+priv fn fz_check_caches(wb: Workbook) -> str {
+    let ranges = fz_check_range_cache(wb)
+    if ranges != "" { return move ranges }
+    let seen: u64 = 0
+    for i in 0..wb.sheets.len() {
+        let sid = wb.sheets[i].id
+        for r in 0..workbook_sheet_row_count(wb, sid) {
+            let rid = workbook_get_row_id(wb, sid, r) ?? RowId { raw: 0 }
+            for c in 0..FUZZ_COLS {
+                if !workbook_is_formula(wb, sid, r, c) { continue }
+                seen = seen + 1
+                let text = workbook_get_formula_text(wb, sid, r, c) ?? "missing"
+                let cached = workbook_get_value(wb, sid, r, c)
+                let fresh = match wb.formulas.get_view(StableCellKey { sheet: sid, row_id: rid, col: c }) {
+                    .Some(rec) => workbook_eval_node(wb, sid, rec.ast, rec.ast.root),
+                    .None => return "sheet ${i} ${fz_a1(c, r, 0)}: formula cell without a record",
+                }
+                if !cell_value_exact_eq(cached, fresh) {
+                    return "sheet ${i} ${fz_a1(c, r, 0)} ${text}: cached ${fz_value(cached)}, fresh ${fz_value(fresh)}"
+                }
+                let ast = parse_formula(text, wb.sheet_id_by_lower_name)
+                let reparsed = workbook_eval_node(wb, sid, ast, ast.root)
+                if !cell_value_exact_eq(cached, reparsed) {
+                    return "sheet ${i} ${fz_a1(c, r, 0)} ${text}: cached ${fz_value(cached)}, reparsed ${fz_value(reparsed)}"
+                }
+            }
+        }
+    }
+    if seen != wb.formulas.len() {
+        return "${seen} formula cells but ${wb.formulas.len()} formula records"
+    }
+    ""
+}
+
+test "fuzz_no_stale_formula_cache" (seed: u64, mut random: std.Tape) {
+    let data = SheetId { raw: 0 }
+    let summary = SheetId { raw: 1 }
+    let wb = fz_two_sheets(4)
+    for r in 0..4 {
+        for c in 0..3 {
+            let input = fz_layered_input(mut random, c.to_u32(), 4)
+            let _ = workbook_set_cell(mut wb, data, r.to_u32(), c.to_u32(), move input)
+        }
+        for c in 0..2 {
+            let input = fz_summary_input(mut random, c.to_u32(), 4)
+            let _ = workbook_set_cell(mut wb, summary, r.to_u32(), c.to_u32(), move input)
+        }
+    }
+    assert wb.formulas.len() == 16
+    assert fz_check_caches(wb) == ""
+
+    let ops = 8 + random.pick(13)
+    for _ in 0..ops {
+        let sheet = if random.pick(4) == 3 { summary } else { data }
+        let rows = workbook_sheet_row_count(wb, sheet)
+        let op = random.pick(10)
+        if op == 8 {
+            let _ = workbook_undo(mut wb)
+        } else if op == 9 {
+            let _ = workbook_redo(mut wb)
+        } else if rows == 0 || op == 5 {
+            let at = fz_u32(mut random, rows.to_u64() + 1)
+            let _ = workbook_insert_rows(mut wb, sheet, at, 1 + fz_u32(mut random, 3))
+        } else if op == 6 {
+            let at = fz_u32(mut random, rows.to_u64())
+            let _ = workbook_delete_rows(mut wb, sheet, at, 1 + fz_u32(mut random, 2))
+        } else if op == 7 {
+            let order = fz_permutation(mut random, wb, sheet)
+            let _ = workbook_reorder_rows(mut wb, sheet, move order)
+        } else {
+            let row = fz_u32(mut random, rows.to_u64())
+            let col = fz_u32(mut random, if sheet == data { 3 } else { 2 })
+            let input = if random.pick(6) == 5 {
+                CellInput.Empty
+            } else if sheet == data {
+                fz_layered_input(mut random, col, rows)
+            } else {
+                fz_summary_input(mut random, col, rows)
+            }
+            let _ = workbook_set_cell(mut wb, sheet, row, col, move input)
+        }
+        assert fz_check_caches(wb) == ""
+    }
+}
+
+// ── 3. Format and Reparse ───────────────────────────────────────────────────
+
+priv fn fz_ref_text(mut t: std.Tape) -> str {
+    let sheet = match t.pick(4) {
+        0 => "",
+        1 => "Data!",
+        2 => "'Sales Data'!",
+        _ => "'It''s'!",
+    }
+    let cell = fz_a1(fz_u32(mut t, 30), fz_u32(mut t, 12), t.pick(4))
+    "${sheet}${cell}"
+}
+
+priv fn fz_range_text(mut t: std.Tape) -> str {
+    let start = fz_ref_text(mut t)
+    let end = fz_a1(fz_u32(mut t, 30), fz_u32(mut t, 12), t.pick(4))
+    "${start}:${end}"
+}
+
+/// Random formula text. Operands are often parenthesized, so all tree shapes are reachable.
+priv fn fz_expr_text(mut t: std.Tape, depth: u64) -> str {
+    let kind = if depth == 0 { t.pick(4) } else { t.pick(9) }
+    match kind {
+        0 => std.text.show(t.pick(100)),
+        1 => fz_ref_text(mut t),
+        2 => match t.pick(5) {
+            0 => "0.5",
+            1 => "1e-7",
+            2 => "123456.789",
+            3 => "TRUE",
+            _ => "#DIV/0!",
+        },
+        3 => if t.bool() { "\"a\"\"b\"" } else { "\"\"" },
+        4 => {
+            let inner = fz_expr_text(mut t, depth - 1)
+            if t.bool() { "-(${inner})" } else { "+${inner}" }
+        },
+        5 => {
+            let func = match t.pick(3) { 0 => "SUM", 1 => "min", _ => "MAX" }
+            let range = fz_range_text(mut t)
+            let arg = fz_expr_text(mut t, depth - 1)
+            "${func}(${range}, ${arg})"
+        },
+        6 => {
+            let cond = fz_expr_text(mut t, depth - 1)
+            let yes = fz_expr_text(mut t, depth - 1)
+            let no = fz_expr_text(mut t, depth - 1)
+            "IF(${cond}, ${yes}, ${no})"
+        },
+        _ => {
+            let ops: Vec<str> = ["+", "-", "*", "/", "^", "&", "=", "<>", "<", "<=", ">", ">="]
+            let op = ops[t.pick(ops.len())].clone()
+            let left = fz_expr_text(mut t, depth - 1)
+            let right = fz_expr_text(mut t, depth - 1)
+            match t.pick(4) {
+                0 => "${left}${op}${right}",
+                1 => "(${left}) ${op} ${right}",
+                2 => "${left}${op}(${right})",
+                _ => "(${left})${op}(${right})",
+            }
+        },
+    }
+}
+
+priv fn fz_register_sheets(names: Vec<str>, mut ids: Map<str, SheetId>, mut by_id: Map<SheetId, str>) {
+    for i in 0..names.len() {
+        let sid = SheetId { raw: i.to_u32() }
+        ids.insert(std.text.ascii_lower_str(names[i]), sid)
+        by_id.insert(sid, names[i].clone())
+    }
+}
+
+/// "" when `ast` formats to text that parses cleanly and formats back to the same text.
+priv fn fz_check_reparse(ast: ExprArena, ids: Map<str, SheetId>, names: Map<SheetId, str>) -> str {
+    let text = format_formula(ast, names)
+    let (again, parsed) = parse_formula_checked(text, ids)
+    if !parsed {
+        return "${text} does not parse"
+    }
+    let text2 = format_formula(again, names)
+    if text2 != text {
+        return "${text} became ${text2}"
+    }
+    if text.contains("#PARSE!") {
+        return "${text} contains a parse error"
+    }
+    ""
+}
+
+test "fuzz_ast_format_reparse" (seed: u64, mut random: std.Tape) {
+    let ids: Map<str, SheetId> = Map.new()
+    let names: Map<SheetId, str> = Map.new()
+    let all: Vec<str> = ["Main", "Data", "Sales Data", "It's"]
+    fz_register_sheets(all, mut ids, mut names)
+
+    let owner = SheetId { raw: 0 }
+    let source = "=${fz_expr_text(mut random, 3)}"
+    let (ast, parsed) = parse_formula_checked(source, ids)
+    assert parsed
+    assert fz_check_reparse(ast, ids, names) == ""
+
+    let steps = random.pick(8)
+    for _ in 0..steps {
+        let changed = SheetId { raw: fz_u32(mut random, 4) }
+        match random.pick(4) {
+            0 => {
+                let at = fz_u32(mut random, 14)
+                let _ = ast_shift_rows_insert(mut ast, owner, changed, at, 1 + fz_u32(mut random, 3))
+            },
+            1 => {
+                let at = fz_u32(mut random, 14)
+                let _ = ast_shift_rows_delete(mut ast, owner, changed, at, 1 + fz_u32(mut random, 3))
+            },
+            2 => {
+                let map: Vec<u32> = Vec.new()
+                for i in 0..12 { map.push(i.to_u32()) }
+                let i = map.len()
+                while i > 1 {
+                    i = i - 1
+                    let j = i - random.pick(i + 1)
+                    let tmp = map[i]
+                    map[i] = map[j]
+                    map[j] = tmp
+                }
+                let _ = ast_remap_rows_reorder(mut ast, owner, changed, map.view_of())
+            },
+            _ => {
+                let rows = random.int_span(0, 8) - 4
+                let cols = random.int_span(0, 8) - 4
+                let _ = ast_shift_by_delta(mut ast, rows, cols)
+            },
+        }
+        assert fz_check_reparse(ast, ids, names) == ""
+    }
+}
+
+/// Text stability alone would accept a formatter that drops parentheses that matter. Two levels
+/// of operators over tiny integers keep all arithmetic exact, so values can be compared.
+test "fuzz_ast_reparse_keeps_value" (seed: u64, mut random: std.Tape) {
+    let wb = fz_two_sheets(1)
+    let main = SheetId { raw: 0 }
+    let ops: Vec<str> = ["+", "-", "*", "^", "&", "=", "<", ">="]
+    let parts: Vec<str> = Vec.new()
+    for _ in 0..2 {
+        let a = random.pick(4)
+        let b = random.pick(4)
+        parts.push(if random.bool() { "(${a}${ops[random.pick(ops.len())]}${b})" } else { "${a}" })
+    }
+    let source = "=${parts[0]}${ops[random.pick(ops.len())]}${parts[1]}"
+    let ast = parse_formula(source, wb.sheet_id_by_lower_name)
+    let text = format_formula(ast, wb.sheet_names_by_id)
+    let again = parse_formula(text, wb.sheet_id_by_lower_name)
+    let want = fz_value(workbook_eval_node(wb, main, ast, ast.root))
+    let got = fz_value(workbook_eval_node(wb, main, again, again.root))
+    assert "${source} as ${text} is ${got}" == "${source} as ${text} is ${want}"
+}
+
+/// Sheets may be called anything; references to them must survive a format and reparse.
+test "fuzz_ast_sheet_name_quoting" (seed: u64, mut random: std.Tape) {
+    let ids: Map<str, SheetId> = Map.new()
+    let names: Map<SheetId, str> = Map.new()
+    let alphabet: Vec<str> = ["a", "Z", "_", "1", " ", "'", "!", ".", "-", "$"]
+    let name = ""
+    let len = 1 + random.pick(4)
+    for _ in 0..len { name.push(alphabet[random.pick(alphabet.len())]) }
+    let all: Vec<str> = [move name]
+    fz_register_sheets(all, mut ids, mut names)
+
+    let ast = expr_arena_new()
+    ast.root = expr_arena_push(mut ast, ExprNode.CellRef {
+        r: CellRefNode {
+            sheet_name: .Some(all[0].clone()),
+            target_sheet: .Some(SheetId { raw: 0 }),
+            col: 0,
+            row: 0,
+            col_abs: false,
+            row_abs: false,
+        },
+    })
+    assert fz_check_reparse(ast, ids, names) == ""
+}
+
+// ── 4. Cycles ───────────────────────────────────────────────────────────────
+
+/// Model of one cell: its constant and which cells it adds up (`refs[j]`: how often cell j).
+priv struct FzNode {
+    constant: i64
+    refs: Vec<i64>
+}
+
+priv fn fz_graph_clone(g: Vec<FzNode>) -> Vec<FzNode> {
+    let out: Vec<FzNode> = Vec.new()
+    for i in 0..g.len() {
+        let refs: Vec<i64> = Vec.new()
+        for j in 0..g[i].refs.len() { refs.push(g[i].refs[j]) }
+        out.push(FzNode { constant: g[i].constant, refs: move refs })
+    }
+    out
+}
+
+/// Cells are laid out in two columns: 0..3 are A1:A4, 4..7 are B1:B4.
+priv fn fz_node_a1(i: u64) -> str {
+    fz_a1((i / 4).to_u32(), (i % 4).to_u32(), 0)
+}
+
+/// Expected value of every cell; `.None` for cells on a cycle or reading (transitively) from one.
+priv fn fz_oracle(g: Vec<FzNode>) -> Vec<Option<i64>> {
+    let n = g.len()
+    let reach: Vec<bool> = Vec.filled(n * n, false)
+    for i in 0..n {
+        for j in 0..n { reach[i * n + j] = g[i].refs[j] > 0 }
+    }
+    for k in 0..n {
+        for i in 0..n {
+            for j in 0..n {
+                if reach[i * n + k] && reach[k * n + j] { reach[i * n + j] = true }
+            }
+        }
+    }
+    // Acyclic values settle within n rounds of plain iteration
+    let vals: Vec<i64> = Vec.filled(n, 0)
+    let bad: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        for j in 0..n {
+            if reach[j * n + j] && (i == j || reach[i * n + j]) { bad[i] = true }
+        }
+    }
+    for _ in 0..n {
+        for i in 0..n {
+            if bad[i] { continue }
+            let sum = g[i].constant
+            for j in 0..n { sum = sum + g[i].refs[j] * vals[j] }
+            vals[i] = sum
+        }
+    }
+    let out: Vec<Option<i64>> = Vec.new()
+    for i in 0..n { out.push(if bad[i] { .None } else { .Some(vals[i]) }) }
+    out
+}
+
+priv fn fz_check_cycles(wb: Workbook, g: Vec<FzNode>) -> str {
+    let want = fz_oracle(g)
+    for i in 0..g.len() {
+        let got = workbook_get_value(wb, SheetId { raw: 0 }, (i % 4).to_u32(), (i / 4).to_u32())
+        let expected = match want[i] {
+            .Some(v) => CellValue.Int { val: v },
+            .None => CellValue.Err { err: CellError.Cycle },
+        }
+        if !cell_value_exact_eq(got, expected) {
+            return "${fz_node_a1(i)}: got ${fz_value(got)}, want ${fz_value(expected)}"
+        }
+    }
+    ""
+}
+
+/// Rewrite one cell in both the model and the workbook. 0 refs makes it a plain integer.
+priv fn fz_mutate_node(mut t: std.Tape, mut wb: Workbook, mut g: Vec<FzNode>) {
+    let n = g.len()
+    let i = t.pick(n)
+    let constant = t.int_span(0, 9)
+    let refs: Vec<i64> = Vec.filled(n, 0)
+    let source = "=${constant}"
+    let count = t.pick(4)
+    for _ in 0..count {
+        let a = t.pick(n)
+        if t.pick(4) == 3 {
+            // A range down the rest of the column: one edge per cell it covers
+            let b = a
+            while b % 4 != 3 && b + 1 < n { b = b + 1 }
+            for j in a..=b { refs[j] = refs[j] + 1 }
+            source.push("+SUM(${fz_node_a1(a)}:${fz_node_a1(b)})")
+        } else {
+            refs[a] = refs[a] + 1
+            source.push("+${fz_node_a1(a)}")
+        }
+    }
+    g[i] = FzNode { constant, refs: move refs }
+    let input = if count == 0 { CellInput.Int { val: constant } } else { CellInput.Formula { source: move source } }
+    let _ = workbook_set_cell(mut wb, SheetId { raw: 0 }, (i % 4).to_u32(), (i / 4).to_u32(), move input)
+}
+
+test "fuzz_cycle_creation_and_recovery" (seed: u64, mut random: std.Tape) {
+    let wb = fz_two_sheets(4)
+    let n = 4 + random.pick(5)
+    let g: Vec<FzNode> = Vec.new()
+    for i in 0..n {
+        g.push(FzNode { constant: 1, refs: Vec.filled(n, 0) })
+        let _ = workbook_set_cell(mut wb, SheetId { raw: 0 }, (i % 4).to_u32(), (i / 4).to_u32(), CellInput.Int { val: 1 })
+    }
+
+    // graphs[at] models the current workbook; undo and redo move `at`
+    let graphs: Vec<Vec<FzNode>> = Vec.new()
+    graphs.push(move g)
+    let at: u64 = 0
+    let ops = 12 + random.pick(19)
+    for _ in 0..ops {
+        let what = random.pick(6)
+        if what == 4 && at > 0 {
+            assert workbook_undo(mut wb).is_some()
+            at = at - 1
+        } else if what == 5 && at + 1 < graphs.len() {
+            assert workbook_redo(mut wb).is_some()
+            at = at + 1
+        } else {
+            let next = fz_graph_clone(graphs[at])
+            fz_mutate_node(mut random, mut wb, mut next)
+            while graphs.len() > at + 1 { let _ = try graphs.pop() }
+            graphs.push(move next)
+            at = at + 1
+        }
+        assert fz_check_cycles(wb, graphs[at]) == ""
+    }
+    while at > 0 {
+        at = at - 1
+        assert workbook_undo(mut wb).is_some()
+        assert fz_check_cycles(wb, graphs[at]) == ""
+    }
+    while at + 1 < graphs.len() {
+        at = at + 1
+        assert workbook_redo(mut wb).is_some()
+        assert fz_check_cycles(wb, graphs[at]) == ""
+    }
+}
+
+/// Formula over the cells A1:B4 that may read itself, and may catch the errors it reads.
+priv fn fz_catching_formula(mut t: std.Tape) -> str {
+    let a = fz_node_a1(t.pick(8))
+    let b = fz_node_a1(t.pick(8))
+    match t.pick(7) {
+        0 => "=${t.pick(9)}",
+        1 => "=${a}+1",
+        2 => "=IFERROR(${a}, 7)",
+        3 => "=ISERROR(${a})",
+        4 => "=${a}+IFERROR(${b}, 100)",
+        5 => "=SUM(${a}:${b})",
+        _ => "=IFERROR(SUM(${a}:${b}), COUNT(${b}))",
+    }
+}
+
+priv fn fz_write_nodes(mut wb: Workbook, order: Vec<u64>, sources: Vec<str>) {
+    for i in 0..order.len() {
+        let k = order[i]
+        let _ = workbook_set_cell_str(mut wb, SheetId { raw: 0 }, (k % 4).to_u32(), (k / 4).to_u32(), sources[k])
+    }
+}
+
+test "fuzz_cycle_results_ignore_edit_order" (seed: u64, mut random: std.Tape) {
+    let sources: Vec<str> = Vec.new()
+    let detours: Vec<str> = Vec.new()
+    let in_order: Vec<u64> = Vec.new()
+    let shuffled: Vec<u64> = Vec.new()
+    for k in 0..8 {
+        sources.push(fz_catching_formula(mut random))
+        detours.push(fz_catching_formula(mut random))
+        in_order.push(k)
+        shuffled.push(k)
+    }
+    let i = shuffled.len()
+    while i > 1 {
+        i = i - 1
+        let j = i - random.pick(i + 1)
+        let tmp = shuffled[i]
+        shuffled[i] = shuffled[j]
+        shuffled[j] = tmp
+    }
+
+    let direct = fz_two_sheets(4)
+    fz_write_nodes(mut direct, in_order, sources)
+    // Same final content, reached through other formulas and in another order
+    let roundabout = fz_two_sheets(4)
+    fz_write_nodes(mut roundabout, in_order, detours)
+    fz_write_nodes(mut roundabout, shuffled, sources)
+    assert fz_diff(fz_snapshot(direct), fz_snapshot(roundabout)) == ""
+    assert fz_check_range_cache(roundabout) == ""
+
+    // All at once, in one recalculation
+    let batch = fz_two_sheets(4)
+    let writes: Vec<CellWriteOp> = Vec.new()
+    for n in 0..shuffled.len() {
+        let k = shuffled[n]
+        writes.push(CellWriteOp {
+            sheet: SheetId { raw: 0 },
+            row: (k % 4).to_u32(),
+            col: (k / 4).to_u32(),
+            input: cell_input_from_str(sources[k]),
+        })
+    }
+    let _ = workbook_set_cells(mut batch, move writes)
+    assert fz_diff(fz_snapshot(direct), fz_snapshot(batch)) == ""
+}
+
+// ── 5. Snapshots ────────────────────────────────────────────────────────────
+
+test "fuzz_snapshot_roundtrip" (seed: u64, mut random: std.Tape) {
+    let wb = fz_two_sheets(4)
+    let ops = 5 + random.pick(16)
+    for _ in 0..ops { fz_random_op(mut random, mut wb) }
+
+    let saved = workbook_save_snapshot(wb)
+    let .Ok(loaded) = workbook_load_snapshot(saved.view_of()) else {
+        assert false
+        return
+    }
+    assert fz_diff(fz_snapshot(wb), fz_snapshot(loaded)) == ""
+    assert fz_check_rows(mut loaded) == ""
+    assert workbook_save_snapshot(loaded) == saved
+    // The dependency graph works too: the same edits have the same effect
+    for _ in 0..3 {
+        let row = fz_u32(mut random, 4)
+        let val = random.int_span(0, 50)
+        for s in 0..2 {
+            let sheet = SheetId { raw: s.to_u32() }
+            let _ = workbook_set_cell(mut wb, sheet, row, 0, CellInput.Int { val })
+            let _ = workbook_set_cell(mut loaded, sheet, row, 0, CellInput.Int { val })
+        }
+        assert fz_diff(fz_snapshot(wb), fz_snapshot(loaded)) == ""
+    }
+}
+
+test "fuzz_snapshot_load_survives_corruption" (seed: u64, mut random: std.Tape) {
+    let wb = fz_two_sheets(3)
+    for _ in 0..8 { fz_random_op(mut random, mut wb) }
+    let saved = workbook_save_snapshot(wb)
+    for _ in 0..40 {
+        let data = saved.clone()
+        for _ in 0..1 + random.pick(3) {
+            let at = random.pick(data.len())
+            data[at] = if random.bool() { random.pick(256).to_u8() } else { 255 }
+        }
+        // Either result is fine, as long as a workbook that loads is a working one
+        if move workbook_load_snapshot(data.view_of()) is .Ok(loaded) {
+            assert fz_check_rows(mut loaded) == ""
+        }
+        let cut = random.pick(saved.len())
+        assert workbook_load_snapshot(saved.view_of()[0..cut]).is_err()
+    }
+}

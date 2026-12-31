@@ -14,6 +14,7 @@ import {
 	untrack,
 } from "solid-js";
 import { computeFillPreview, getAutoFillSourceRange, resolveAutoFillMode } from "../core/autofill";
+import type { SheetBackend } from "../core/backend";
 import {
 	type ColumnIndex,
 	columnIdx,
@@ -47,7 +48,7 @@ import {
 	mapToRecord,
 	recordToMap,
 } from "../core/sizing";
-import type { SheetStore } from "../core/state";
+import type { HistoryTransitionTransaction, SheetStore } from "../core/state";
 import { useSheetCustomization } from "../customization";
 import type { FormulaBridge } from "../formula/bridge";
 import {
@@ -58,8 +59,14 @@ import {
 	shiftFormulaByDelta,
 } from "../formula/references";
 import { createCommandSignal } from "../internal/commandSignal";
-import { ClipboardAccessError } from "../internal/errors";
-import { isApplied, type OperationOutcome, Result, type ResultLike } from "../internal/result";
+import { ClipboardAccessError, SheetBackendOperationError } from "../internal/errors";
+import {
+	getErrorMessage,
+	isApplied,
+	type OperationOutcome,
+	Result,
+	type ResultLike,
+} from "../internal/result";
 import { errorTraceContext, withTraceContext } from "../internal/trace";
 import type {
 	CellMutation,
@@ -303,7 +310,7 @@ export default function Grid(props: GridProps) {
 	const [searchCurrentIndex, setSearchCurrentIndex] = createSignal(-1);
 	const [resizeSession, setResizeSession] = createSignal<ResizeSessionState | null>(null);
 
-	const hasFormulaEngine = () => Boolean(props.formulaBridge);
+	const hasFormulaEngine = () => Boolean(props.formulaBridge || props.store.backend);
 	const rowGutterWidth = () => (props.showReferenceHeaders ? ROW_GUTTER_WIDTH : 0);
 	const currentSortState = createMemo(() =>
 		props.sortState !== undefined ? (props.sortState ?? null) : internalSortState(),
@@ -312,14 +319,27 @@ export default function Grid(props: GridProps) {
 		() => props.sortBehavior === "view" && currentSortState() !== null,
 	);
 
-	const committedColumnWidths = createMemo(() =>
-		props.columnSizing ? recordToMap<string>(props.columnSizing) : props.store.columnWidths(),
-	);
-	const committedRowHeights = createMemo(() =>
-		props.rowSizing
-			? recordToMap<RowId>(props.rowSizing, (key) => rowId(key))
-			: props.store.rowHeights(),
-	);
+	/**
+	 * Every backend write is an undo step, so a live (`onChange`) resize is shown
+	 * from the session and written once, when it ends.
+	 */
+	const liveBackendResize = () =>
+		props.store.backend && props.resizeMode === "onChange" ? resizeSession() : null;
+
+	const committedColumnWidths = createMemo(() => {
+		if (props.columnSizing) return recordToMap<string>(props.columnSizing);
+		const widths = props.store.columnWidths();
+		const live = liveBackendResize();
+		if (live?.columnTargetId === undefined) return widths;
+		return new Map(widths).set(live.columnTargetId, live.previewSize);
+	});
+	const committedRowHeights = createMemo(() => {
+		if (props.rowSizing) return recordToMap<RowId>(props.rowSizing, (key) => rowId(key));
+		const heights = props.store.rowHeights();
+		const live = liveBackendResize();
+		if (live?.rowTargetId === undefined) return heights;
+		return new Map(heights).set(live.rowTargetId, live.previewSize);
+	});
 	const columnSizingRecord = createMemo(
 		() => props.columnSizing ?? mapToRecord(props.store.columnWidths()),
 	);
@@ -584,8 +604,46 @@ export default function Grid(props: GridProps) {
 		return committedRowHeights().get(id) ?? props.rowHeight;
 	}
 
+	/** Run one backend mutation. A failure is traced and leaves the sheet as it was. */
+	function runOnBackend(operation: string, run: () => boolean): "applied" | "unchanged" | "failed" {
+		const trace = withTraceContext({ module: "grid", operation, phase: "backend" });
+		const result = Result.try({
+			try: run,
+			catch: (cause) =>
+				new SheetBackendOperationError({ operation, message: getErrorMessage(cause), cause }),
+		});
+		if (Result.isError(result)) {
+			trace.err(errorTraceContext(result.error));
+			return "failed";
+		}
+		if (!result.value) {
+			trace.noop({ reason: "unchanged" });
+			return "unchanged";
+		}
+		trace.ok();
+		return "applied";
+	}
+
+	/** True when the mutation changed something, so the host should hear of it. */
+	function commitToBackend(operation: string, run: () => boolean): boolean {
+		return runOnBackend(operation, run) === "applied";
+	}
+
+	function writeCellsToBackend(backend: SheetBackend, mutations: CellMutation[]) {
+		return runOnBackend("setCells", () =>
+			backend.setCells(
+				mutations.map(({ address, newValue }) => ({
+					row: address.row,
+					col: address.col,
+					value: newValue,
+				})),
+			),
+		);
+	}
+
+	// With a backend, `finalizeResizeSession` writes the size.
 	function updateCommittedColumnWidth(columnId: string, width: number) {
-		if (props.columnSizing === undefined) {
+		if (props.columnSizing === undefined && !props.store.backend) {
 			props.store.setColumnWidth(columnId, width);
 		}
 		props.onColumnSizingChange?.({
@@ -595,7 +653,7 @@ export default function Grid(props: GridProps) {
 	}
 
 	function updateCommittedRowHeight(id: RowId, height: number) {
-		if (props.rowSizing === undefined) {
+		if (props.rowSizing === undefined && !props.store.backend) {
 			props.store.setRowHeight(id, height);
 		}
 		props.onRowSizingChange?.({
@@ -1068,6 +1126,11 @@ export default function Grid(props: GridProps) {
 	}
 
 	function getDisplayCellValueForPhysicalRow(row: PhysicalRowIndex, col: ColumnIndex): CellValue {
+		const { backend } = props.store;
+		if (backend) {
+			subscribeRawRow(row);
+			return backend.getDisplayValue(row, col);
+		}
 		const rawValue = getRawCellValueForPhysicalRow(row, col);
 		if (props.formulaBridge && typeof props.formulaBridge.revision === "function") {
 			props.formulaBridge.revision();
@@ -1084,7 +1147,8 @@ export default function Grid(props: GridProps) {
 	}
 
 	function getRawRowValues(row: VisualRowIndex): CellRowValues | undefined {
-		if (props.formulaBridge) return undefined;
+		// Raw rows can stand in for display values only when nothing evaluates them.
+		if (hasFormulaEngine()) return undefined;
 		return getRawRowForPhysicalRow(getPhysicalRowForVisualRow(row));
 	}
 
@@ -1093,6 +1157,11 @@ export default function Grid(props: GridProps) {
 		columns: readonly { index: number }[],
 	): CellValue[] {
 		const physical = getPhysicalRowForVisualRow(row);
+		const { backend } = props.store;
+		if (backend) {
+			subscribeRawRow(physical);
+			return columns.map((column) => backend.getDisplayValue(physical, column.index));
+		}
 		// One row subscription covers all raw cells. Formula reads still track
 		// their own dependencies, and the bridge revision covers engine updates.
 		const values = getRawRowForPhysicalRow(physical);
@@ -1183,10 +1252,20 @@ export default function Grid(props: GridProps) {
 		);
 	}
 
+	function beginHistoryTransition(direction: "undo" | "redo"): HistoryTransitionTransaction | null {
+		const begin = () => (direction === "undo" ? props.store.beginUndo() : props.store.beginRedo());
+		if (!props.store.backend) return begin();
+		let transition: HistoryTransitionTransaction | null = null;
+		commitToBackend(direction, () => {
+			transition = begin();
+			return transition !== null;
+		});
+		return transition;
+	}
+
 	function applyLocalHistoryCommand(direction: "undo" | "redo"): void {
 		coordinateHistoryCommand({
-			beginTransition: () =>
-				direction === "undo" ? props.store.beginUndo() : props.store.beginRedo(),
+			beginTransition: () => beginHistoryTransition(direction),
 			getCells: () => props.store.cells,
 			emitOperation,
 			formula: getFormulaSyncPort(),
@@ -1243,6 +1322,13 @@ export default function Grid(props: GridProps) {
 	}
 
 	function applyBatchMutations(mutations: CellMutation[]) {
+		const { backend } = props.store;
+		if (backend) {
+			if (mutations.length > 0 && writeCellsToBackend(backend, mutations) === "applied") {
+				emitOperation({ type: "batch-edit", mutations });
+			}
+			return;
+		}
 		coordinateBatchMutations(
 			{
 				applyMutations: (batch) => {
@@ -1485,15 +1571,21 @@ export default function Grid(props: GridProps) {
 				})
 			: parseEditValue(editMode.initialValue, editorText());
 
-		const mutation = buildCellMutation(editMode.address, nextValue, "user");
-		if (mutation && !syncMutationToFormulaEngine(mutation)) {
+		let mutation = buildCellMutation(editMode.address, nextValue, "user");
+		const { backend } = props.store;
+		if (backend) {
+			// Like a failed formula sync, a failed write keeps the editor open.
+			const outcome = mutation ? writeCellsToBackend(backend, [mutation]) : "unchanged";
+			if (outcome === "failed") return;
+			if (outcome === "unchanged") mutation = null;
+		} else if (mutation && !syncMutationToFormulaEngine(mutation)) {
 			return;
 		}
 
 		props.store.setEditMode(null);
 
 		if (mutation) {
-			applyMutations(props.store, [mutation]);
+			if (!backend) applyMutations(props.store, [mutation]);
 			emitOperation({ type: "cell-edit", mutation });
 		}
 
@@ -1923,12 +2015,12 @@ export default function Grid(props: GridProps) {
 				switch (columnState.mode) {
 					case "formula-copy":
 						if (typeof sourceValue === "string" && isFormulaValue(sourceValue)) {
-							nextValue = shiftFormulaByDelta(
-								sourceValue,
+							const rowDelta =
 								getPhysicalRowForVisualRow(visualRow(row)) -
-									getPhysicalRowForVisualRow(visualRow(sourceRow)),
-								0,
-							);
+								getPhysicalRowForVisualRow(visualRow(sourceRow));
+							nextValue =
+								props.store.backend?.shiftFormula?.(sourceValue, rowDelta, 0) ??
+								shiftFormulaByDelta(sourceValue, rowDelta, 0);
 						} else {
 							nextValue = sourceValue;
 						}
@@ -2007,6 +2099,14 @@ export default function Grid(props: GridProps) {
 			focusGrid();
 			return;
 		}
+		const { backend } = props.store;
+		if (backend) {
+			if (commitToBackend("insertRows", () => backend.insertRows(atIndex, count))) {
+				emitOperation({ type: "row-insert", atIndex, count });
+			}
+			focusGrid();
+			return;
+		}
 		const selBefore = props.store.selection();
 		const cellsBefore = props.store.copyCells();
 		const rowIdsBefore = [...props.store.rowIds()];
@@ -2022,6 +2122,14 @@ export default function Grid(props: GridProps) {
 		);
 		emitOperation({ type: "row-insert", atIndex, count });
 		focusGrid();
+	}
+
+	/** Keep the selection on an existing row. */
+	function clampSelectionAfterDelete(anchor: VisualCellAddress) {
+		const newRowCount = props.store.rowCount();
+		if (newRowCount === 0) return;
+		const clampedRow = Math.min(anchor.row, newRowCount - 1);
+		props.store.setSelection(selectCell({ row: visualRow(clampedRow), col: anchor.col }));
 	}
 
 	function handleDeleteRows(atIndex: number, count: number) {
@@ -2040,6 +2148,16 @@ export default function Grid(props: GridProps) {
 			focusGrid();
 			return;
 		}
+		const { backend } = props.store;
+		if (backend) {
+			const { anchor } = props.store.selection();
+			if (commitToBackend("deleteRows", () => backend.deleteRows(physicalAtIndex, count))) {
+				clampSelectionAfterDelete(anchor);
+				emitOperation({ type: "row-delete", atIndex: physicalAtIndex, count });
+			}
+			focusGrid();
+			return;
+		}
 		const selBefore = props.store.selection();
 		const previousCells = props.store.copyCells();
 		const rowIdsBefore = [...props.store.rowIds()];
@@ -2049,14 +2167,7 @@ export default function Grid(props: GridProps) {
 			return;
 		}
 
-		// Clamp selection if it's now beyond the last row
-		const newRowCount = props.store.rowCount();
-		if (newRowCount > 0) {
-			const clampedRow = Math.min(selBefore.anchor.row, newRowCount - 1);
-			props.store.setSelection(
-				selectCell({ row: visualRow(clampedRow), col: selBefore.anchor.col }),
-			);
-		}
+		clampSelectionAfterDelete(selBefore.anchor);
 
 		props.store.pushRowOperation(
 			{ type: "deleteRows", atIndex: physicalAtIndex, count, removedData, previousCells },
@@ -2191,7 +2302,12 @@ export default function Grid(props: GridProps) {
 		}
 
 		const selectionBefore = props.store.selection();
-		props.store.reorderRows(nextOrder);
+		const { backend } = props.store;
+		if (backend) {
+			if (!commitToBackend("reorderRows", () => backend.reorderRows(nextOrder))) return;
+		} else {
+			props.store.reorderRows(nextOrder);
+		}
 
 		const remappedSelection = remapSelectionForRowOrder(selectionBefore, oldOrder, nextOrder);
 		if (remappedSelection) {
@@ -2607,12 +2723,20 @@ export default function Grid(props: GridProps) {
 		const session = resizeSession();
 		if (!session?.isActive) return;
 		const selection = props.store.selection();
+		const { backend } = props.store;
 
 		if (session.previewSize !== session.startSize) {
 			if (session.axis === "column") {
 				const columnId = session.columnTargetId;
 				if (!columnId) return;
-				if (props.columnSizing === undefined) {
+				if (backend && props.columnSizing === undefined) {
+					const col = props.columns.findIndex((column) => column.id === columnId);
+					const { previewSize } = session;
+					if (!commitToBackend("setColumnWidth", () => backend.setColumnWidth(col, previewSize))) {
+						setResizeSession(null);
+						return;
+					}
+				} else if (props.columnSizing === undefined) {
 					props.store.pushColumnResize(
 						{ columnId, oldWidth: session.startSize, newWidth: session.previewSize },
 						selection,
@@ -2627,7 +2751,13 @@ export default function Grid(props: GridProps) {
 			} else {
 				const id = session.rowTargetId;
 				if (id === undefined) return;
-				if (props.rowSizing === undefined) {
+				if (backend && props.rowSizing === undefined) {
+					const { previewSize } = session;
+					if (!commitToBackend("setRowHeight", () => backend.setRowHeight(id, previewSize))) {
+						setResizeSession(null);
+						return;
+					}
+				} else if (props.rowSizing === undefined) {
 					props.store.pushRowResize(
 						{ rowId: id, oldHeight: session.startSize, newHeight: session.previewSize },
 						selection,
@@ -2769,8 +2899,13 @@ export default function Grid(props: GridProps) {
 						"external",
 					);
 					if (!mutation) return;
-					if (!syncMutationToFormulaEngine(mutation)) return;
-					applyMutations(props.store, [mutation]);
+					const { backend } = props.store;
+					if (backend) {
+						if (writeCellsToBackend(backend, [mutation]) !== "applied") return;
+					} else {
+						if (!syncMutationToFormulaEngine(mutation)) return;
+						applyMutations(props.store, [mutation]);
+					}
 					emitOperation({ type: "cell-edit", mutation });
 				},
 				setCellValues: (writes) => {

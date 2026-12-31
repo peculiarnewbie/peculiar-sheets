@@ -63,6 +63,12 @@ export type {
 	VisualCellAddress,
 } from "./types";
 
+export type {
+	SheetBackend,
+	SheetBackendCellChange,
+	SheetBackendCellWrite,
+	SheetBackendTransition,
+} from "./core/backend";
 export type { RangeStyleRule, StyleTarget } from "./rangeStyles";
 export type {
 	AppliedOutcome,

@@ -1,5 +1,6 @@
 import type { JSX } from "@solidjs/web";
 import type { WorkbookSheetBinding } from "./workbook/types";
+import type { SheetBackend } from "./core/backend";
 import type {
 	ColumnIndex,
 	FormulaSheetId,
@@ -355,6 +356,13 @@ export interface SheetProps {
 	formulaEngine?: FormulaEngineConfig;
 	/** Optional headless workbook binding for cross-sheet coordination. */
 	workbook?: WorkbookSheetBinding;
+	/**
+	 * Optional external owner of cells, formulas, row structure, sizes and undo
+	 * history. When set, `data` and `rowIds` are ignored (pass `data={[]}`), and
+	 * `formulaEngine` and `workbook` must be omitted. Read once, on mount; the
+	 * host creates and disposes it.
+	 */
+	backend?: SheetBackend;
 	/** When true, renders a formula bar for the selected cell. */
 	showFormulaBar?: boolean;
 	/** When true, renders spreadsheet-style row/column reference headers. */

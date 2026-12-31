@@ -29,6 +29,7 @@ import FormulaRowDeleteSheet from "./demos/formula-row-delete";
 import CrossSheetDemo from "./demos/cross-sheet";
 import CustomRenderingSheet from "./demos/custom-rendering";
 import StylingSheet from "./demos/styling";
+import BloodWasmDemo from "./demos/blood-wasm";
 
 // ── Raw source strings for the code toggle ──────────────────
 import basicCode from "./demos/basic?raw";
@@ -48,6 +49,7 @@ import formulaRowDeleteCode from "./demos/formula-row-delete?raw";
 import crossSheetCode from "./demos/cross-sheet?raw";
 import customRenderingCode from "./demos/custom-rendering?raw";
 import stylingCode from "./demos/styling?raw";
+import bloodWasmCode from "./demos/blood-wasm?raw";
 
 // ── Install command ─────────────────────────────────────────
 
@@ -226,6 +228,14 @@ const DEMOS = [
 		badges: ["createRangeStyles", "getCellStyle", "getRowClass", "CSS variables", "focused row"],
 		tall: false,
 	},
+	{
+		id: "blood-wasm",
+		tab: "Blood WASM",
+		title: "Blood WASM Engine",
+		desc: "An experimental engine that keeps all 50,000 rows and their formulas in WebAssembly. The grid reads only the rows on screen. Edit, insert, delete or reverse rows, then undo, and watch the cross-sheet totals follow.",
+		badges: ["50K rows", "135KB WASM (gzip)", "Binary ABI", "Zero JS Matrix", "AST Undo/Redo"],
+		tall: true,
+	},
 ] as const;
 
 type DemoId = (typeof DEMOS)[number]["id"];
@@ -248,6 +258,7 @@ const DEMO_CODE: Record<DemoId, string> = {
 	"cross-sheet": crossSheetCode,
 	"custom-rendering": customRenderingCode,
 	styling: stylingCode,
+	"blood-wasm": bloodWasmCode,
 };
 
 const GROUPS = [
@@ -259,7 +270,7 @@ const GROUPS = [
 		name: "Sorting",
 		ids: ["sort-view", "sort-mutation", "sort-external", "sort-mutation-formulas"],
 	},
-	{ name: "Advanced", ids: ["large", "custom-rendering", "styling"] },
+	{ name: "Advanced", ids: ["large", "blood-wasm", "custom-rendering", "styling"] },
 ] as const satisfies readonly {
 	readonly name: string;
 	readonly ids: readonly DemoId[];
@@ -573,6 +584,9 @@ function DemoPlayground() {
 													</Match>
 													<Match when={activeId() === "styling"}>
 														<StylingSheet />
+													</Match>
+													<Match when={activeId() === "blood-wasm"}>
+														<BloodWasmDemo />
 													</Match>
 												</Switch>
 												<Show when={viewMode() === "replay" && hasScenarios()}>
