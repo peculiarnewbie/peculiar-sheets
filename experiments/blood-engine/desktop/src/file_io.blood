@@ -1,0 +1,261 @@
+/// Loading, saving and picking spreadsheet files through `std.sys.Fs` and `FileDialogHost`.
+namespace desktop
+
+pub struct LoadedWorkbook {
+    pub wb: engine.Workbook
+    pub path: str
+    /// One line for the status bar.
+    pub summary: str
+}
+
+/// Size of a new sheet. An imported file gets at least this much room.
+pub const NEW_SHEET_ROWS: u32 = 1000
+pub const NEW_SHEET_COLS: u32 = 26
+
+// ── Paths ───────────────────────────────────────────────────────────────────
+
+/// Last part of a path, with `/` or `\` separators.
+pub fn path_file_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 { start = i + 1 }
+    }
+    path[start..path.len()].clone()
+}
+
+/// File name without its extension.
+pub fn path_file_stem(path: str) -> str {
+    let name = path_file_name(path)
+    let end = name.len()
+    for i in 0..name.len() { if name.byte(i) == 46 { end = i } }
+    name[0..end].clone()
+}
+
+/// `ext` includes the dot, in lower case.
+pub fn path_has_ext(path: str, ext: str) -> bool {
+    std.text.ascii_lower_str(path).ends_with(ext)
+}
+
+priv fn io_error_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "file not found"
+        .Denied | .NotPermitted => "permission denied"
+        .Exists => "file already exists"
+        .IsDir => "it is a folder"
+        .NotDir => "part of the path is not a folder"
+        .Other { code } => "system error $code"
+        _ => "the file could not be accessed"
+    }
+}
+
+// ── Load & Save ─────────────────────────────────────────────────────────────
+
+/// Open a `.pswb` workbook, or import any other file as delimited text. The result has no undo
+/// history, so the first Undo cannot empty it.
+pub fn load_workbook_file(path: str) -> Result<LoadedWorkbook, str> needs { std.sys.Fs } {
+    let name = path_file_name(path)
+    if path_has_ext(path, ".pswb") {
+        let bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind, .. } => { return .Err("Cannot open $name: ${io_error_text(kind)}") }
+        }
+        return match move engine.workbook_load_snapshot(bytes.view_of()) {
+            .Ok(wb) => {
+                let summary = "Opened $name (${wb.sheets.len()} sheets)"
+                .Ok(LoadedWorkbook { wb: move wb, path: path.clone(), summary: move summary })
+            }
+            .Err(reason) => .Err("Cannot open $name: $reason")
+        }
+    }
+
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => { return .Err("Cannot open $name: ${io_error_text(kind)}") }
+        std.Malformed { .. } => { return .Err("Cannot open $name: it is not UTF-8 text") }
+    }
+    let stem = path_file_stem(path)
+    let sheet_name = if stem.trim().is_empty() { "Sheet1" } else { move stem }
+    let wb = engine.workbook_new()
+    let sheet = engine.workbook_create_sheet(mut wb, move sheet_name, NEW_SHEET_ROWS, NEW_SHEET_COLS)
+    let tabbed = path_has_ext(path, ".tsv") || (path_has_ext(path, ".txt") && text.contains("\t"))
+    let _ = engine.workbook_import_csv(mut wb, sheet, if tabbed { tsv_to_csv(text) } else { move text })
+    engine.history_clear(mut wb.history)
+    .Ok(LoadedWorkbook { wb: move wb, path: path.clone(), summary: "Imported $name" })
+}
+
+/// The CSV importer splits on commas only.
+priv fn tsv_to_csv(tsv: str) -> str {
+    let start: u64 = if tsv.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let out = std.bytes.Bytes.new()
+    for row in parse_tsv_rows(tsv[start..tsv.len()]) {
+        for i in 0..row.len() {
+            if i > 0 { out.push_byte(44) }
+            out.push_byte(34)
+            out.push_str(row[i].replace("\"", "\"\""))
+            out.push_byte(34)
+        }
+        out.push_byte(10)
+    }
+    out.to_str() ?? ""
+}
+
+/// Write `active_sheet` as CSV values to a `.csv` path, or the whole workbook to any other path.
+/// Gives a status line.
+pub fn save_workbook_file(wb: engine.Workbook, active_sheet: engine.SheetId, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let name = path_file_name(path)
+    try {
+        if path_has_ext(path, ".csv") {
+            std.sys.write_text(path, engine.workbook_export_csv(wb, active_sheet))?
+        } else {
+            std.sys.Fs.write(path, engine.workbook_save_snapshot(wb))?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err("Cannot save $name: ${io_error_text(kind)}") }
+    }
+    .Ok("Saved $name")
+}
+
+// ── Native Dialogs ──────────────────────────────────────────────────────────
+
+/// Why a dialog could not be shown, or its answer not used. Cancelling is not an error.
+@derive(Eq, Show)
+pub enum FileDialogError {
+    /// The path or a title cannot be converted between UTF-8 and UTF-16.
+    BadText
+    TooLong
+    /// `code` is the Win32 `CommDlgExtendedError`.
+    Native { code: i32 }
+}
+
+pub fn FileDialogError.message(e: FileDialogError) -> str {
+    match e {
+        .BadText => "The file name contains characters that cannot be used"
+        .TooLong => "The file path is too long"
+        .Native { code } => "Windows could not show the file dialog (error $code)"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SaveKind {
+    Workbook
+    Csv
+}
+
+pub fn SaveKind.ext(kind: SaveKind) -> str {
+    match kind {
+        .Workbook => ".pswb"
+        .Csv => ".csv"
+    }
+}
+
+/// Asks the user for a path. `.None` means they cancelled.
+pub service FileDialogHost {
+    fn open_file(title: str) -> Option<str> fails { FileDialogError }
+    fn save_file(title: str, suggested: str, kind: SaveKind) -> Option<str> fails { FileDialogError }
+}
+
+pub fn pick_open_file() -> Option<str> needs { FileDialogHost } fails { FileDialogError } {
+    FileDialogHost.open_file("Open Spreadsheet")?
+}
+
+pub fn pick_save_workbook_file(suggested: str) -> Option<str> needs { FileDialogHost } fails { FileDialogError } {
+    FileDialogHost.save_file("Save Workbook", suggested, .Workbook)?
+}
+
+pub fn pick_export_csv_file(suggested: str) -> Option<str> needs { FileDialogHost } fails { FileDialogError } {
+    FileDialogHost.save_file("Export Sheet as CSV", suggested, .Csv)?
+}
+
+// ── Windows ─────────────────────────────────────────────────────────────────
+
+/// `c/win_dialog.c`. Both give the length of the path, 0 for cancelled, or a negative error.
+pub extern service WinFileDialogs {
+    fn open_file(title: [u8], mut out_path: [u8]) -> i32 = "bs_win_open_file"
+    fn save_file(title: [u8], default_name: [u8], is_csv: i32, mut out_path: [u8]) -> i32 = "bs_win_save_file"
+}
+
+/// The longest Windows path is 32,767 UTF-16 units, each at most 3 bytes of UTF-8.
+const DIALOG_PATH_BYTES: u64 = 98304
+
+priv fn dialog_buffer() -> Vec<u8> { [0u8 for _ in 0..DIALOG_PATH_BYTES] }
+
+priv fn dialog_answer(status: i32, path: Vec<u8>) -> Option<str> fails { FileDialogError } {
+    if status == 0 { return .None }
+    if status == -1 { fail .BadText }
+    if status == -2 { fail .TooLong }
+    if status < 0 { fail .Native { code: -status - 1000 } }
+    let text = try { std.text.from_utf8_slice(path.view_of()[0..status.to_u64()])? } catch {
+        std.Malformed { .. } => { fail .BadText }
+    }
+    .Some(move text)
+}
+
+pub layer FileDialogHost.Live: FileDialogHost needs { WinFileDialogs } {
+    fn open_file(title: str) -> Option<str> fails { FileDialogError } {
+        let path = dialog_buffer()
+        let status = WinFileDialogs.open_file(std.bytes.of_str(title).view_of(), mut path)
+        dialog_answer(status, path)?
+    }
+
+    fn save_file(title: str, suggested: str, kind: SaveKind) -> Option<str> fails { FileDialogError } {
+        let path = dialog_buffer()
+        let is_csv: i32 = if kind is .Csv { 1 } else { 0 }
+        let status = WinFileDialogs.save_file(std.bytes.of_str(title).view_of(), std.bytes.of_str(suggested).view_of(), is_csv, mut path)
+        dialog_answer(status, path)?
+    }
+}
+
+// ── Test Double ─────────────────────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub enum FileDialogCall {
+    Open { title: str }
+    Save { title: str, suggested: str, kind: SaveKind }
+}
+
+priv struct FileDialogMemory {
+    replies: Vec<Result<Option<str>, FileDialogError>> = []
+    calls: Vec<FileDialogCall> = []
+}
+
+/// Scripts `FileDialogHost.Memory` and reads what it was asked.
+pub service FileDialogCtrl {
+    /// Answer for the next dialog of either kind. Without one, a dialog counts as cancelled.
+    fn push_reply(reply: Result<Option<str>, FileDialogError>)
+    fn calls() -> Vec<FileDialogCall>
+}
+
+pub layer FileDialogHost.Memory: FileDialogHost, FileDialogCtrl {
+    let state: Shared<Mutex<FileDialogMemory>> = Shared.new_mutex(FileDialogMemory {})
+
+    fn push_reply(reply: Result<Option<str>, FileDialogError>) {
+        state.with_mutex { mut st => st.replies.push(reply.clone()) }
+    }
+
+    fn calls() -> Vec<FileDialogCall> {
+        state.with_mutex { mut st => st.calls.clone() }
+    }
+
+    fn open_file(title: str) -> Option<str> fails { FileDialogError } {
+        let reply = state.with_mutex { mut st =>
+            st.calls.push(.Open { title: title.clone() })
+            st.replies.try_remove(0)
+        }
+        dialog_scripted(move reply)?
+    }
+
+    fn save_file(title: str, suggested: str, kind: SaveKind) -> Option<str> fails { FileDialogError } {
+        let reply = state.with_mutex { mut st =>
+            st.calls.push(.Save { title: title.clone(), suggested: suggested.clone(), kind })
+            st.replies.try_remove(0)
+        }
+        dialog_scripted(move reply)?
+    }
+}
+
+priv fn dialog_scripted(move reply: Option<Result<Option<str>, FileDialogError>>) -> Option<str> fails { FileDialogError } {
+    match move reply {
+        .Some(.Ok(path)) => path
+        .Some(.Err(e)) => { fail e }
+        .None => .None
+    }
+}

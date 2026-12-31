@@ -1,0 +1,628 @@
+/// Headless tests of the application core: clipboard helpers, file access and `app_apply_msg`.
+namespace desktop
+
+priv fn core_do(mut s: DesktopApp, move msg: AppMsg) { let _ = app_apply_msg(mut s, move msg) }
+
+priv fn core_type(mut s: DesktopApp, row: u32, col: u32, text: str) {
+    core_do(mut s, .SelectCell { row, col, extend: false })
+    core_do(mut s, .UpdateFormulaInput { text: text.clone() })
+    core_do(mut s, .CommitEdit { move_row: 0, move_col: 0 })
+}
+
+priv fn core_select(mut s: DesktopApp, r0: u32, c0: u32, r1: u32, c1: u32) {
+    core_do(mut s, .SelectCell { row: r0, col: c0, extend: false })
+    core_do(mut s, .SelectCell { row: r1, col: c1, extend: true })
+}
+
+/// Formula or display text, as the formula bar would show it.
+priv fn core_text(s: DesktopApp, row: u32, col: u32) -> str { clip_cell_text(s.wb, s.active_sheet, row, col) }
+
+priv fn core_value(s: DesktopApp, row: u32, col: u32) -> str {
+    engine.cell_value_to_display(engine.workbook_get_value(s.wb, s.active_sheet, row, col))
+}
+
+/// Column A of the first `n` rows, joined with commas.
+priv fn core_col_a(s: DesktopApp, n: u32) -> str {
+    let parts = [core_value(s, r, 0) for r in 0..n]
+    std.text.join(parts, ",")
+}
+
+// ── Clipboard helpers ───────────────────────────────────────────────────────
+
+test "core: typed text becomes the right kind of input" {
+    assert parse_user_input("=A1") is .Formula { .. }
+    assert parse_user_input("  ") is .Empty
+    assert parse_user_input("true") is .Bool { val: true }
+    assert parse_user_input("FALSE") is .Bool { val: false }
+    assert parse_user_input(" -42 ") is .Int { val: -42 }
+    // Beyond what an f64 holds exactly
+    assert parse_user_input("9007199254740993") is .Int { val: 9007199254740993 }
+    assert parse_user_input("4.5") is .Float { .. }
+    assert parse_user_input("1e3") is .Float { .. }
+    assert parse_user_input("99999999999999999999") is .Float { .. }
+    assert parse_user_input("nan") is .Text { .. }
+    assert parse_user_input("12 apples") is .Text { .. }
+}
+
+test "core: addresses" {
+    assert cell_ref_label(0, 0) == "A1"
+    assert cell_ref_label(9, 27) == "AB10"
+    assert range_ref_label(2, 1, 2, 1) == "B3"
+    assert range_ref_label(4, 2, 0, 0) == "A1:C5"
+    assert parse_goto_address("  $$b$$7 ") == .Some((6, 1))
+    assert parse_goto_address("hello") is .None
+    assert parse_goto_address("A0") is .None
+    assert parse_goto_address("") is .None
+}
+
+test "core: TSV rows" {
+    let rows = parse_tsv_rows("a\tb\r\n\tc\r\n")
+    assert rows.len() == 2
+    assert rows[0] == ["a", "b"]
+    assert rows[1] == ["", "c"]
+    assert parse_tsv_rows("a\n\n").len() == 2
+    assert parse_tsv_rows("a\t") == [["a", ""]]
+    assert parse_tsv_rows("") == [[""]]
+    // Quotes count only when they wrap something that needs them
+    assert parse_tsv_rows("\"x\ny\"\tz") == [["x\ny", "z"]]
+    assert parse_tsv_rows("\"hi\"\t5\"\n\"open") == [["\"hi\"", "5\""], ["\"open"]]
+}
+
+test "core: awkward cell text survives copy and paste" {
+    let texts: Vec<str> = ["a\tb", "two\nlines", "\"quoted\"", "\"open", "say \"hi\"", "é ✓", "\"", ""]
+    let s = desktop_app_new_blank()
+    for i in 0..texts.len() {
+        let _ = engine.workbook_set_cell(mut s.wb, s.active_sheet, i.to_u32(), 0, .Text { val: texts[i].clone() })
+    }
+    let last = texts.len().to_u32() - 1
+    let rows = parse_tsv_rows(encode_range_tsv(s.wb, s.active_sheet, 0, last, 0, 0))
+    assert rows.len() == texts.len()
+    for i in 0..texts.len() { assert rows[i] == [texts[i].clone()] }
+}
+
+test "core: copy writes formulas, paste shifts them only with an origin" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 0, "1")
+    core_type(mut s, 0, 1, "=A1+$$A$$1")
+    let tsv = encode_range_tsv(s.wb, s.active_sheet, 0, 0, 0, 1)
+    assert tsv == "1\t=A1+$$A$$1"
+    let moved = build_paste_commands(s.wb, s.active_sheet, 3, 2, tsv, .Some((0, 0)))
+    let _ = engine.workbook_apply_batch(mut s.wb, move moved)
+    assert core_text(s, 3, 3) == "=C4+$$A$$1"
+    let kept = build_paste_commands(s.wb, s.active_sheet, 5, 2, tsv, .None)
+    let _ = engine.workbook_apply_batch(mut s.wb, move kept)
+    assert core_text(s, 5, 3) == "=A1+$$A$$1"
+}
+
+test "core: selection statistics" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 0, "4")
+    core_type(mut s, 1, 0, "-1.5")
+    core_type(mut s, 2, 0, "text")
+    core_type(mut s, 3, 0, "TRUE")
+    core_select(mut s, 0, 0, 9, 3)
+    let st = s.sel_stats
+    assert st.count == 4
+    assert st.num_count == 2
+    assert st.sum == 2.5
+    assert st.avg == 1.25
+    assert st.min == -1.5
+    assert st.max == 4.0
+    assert !st.capped
+    core_select(mut s, 5, 5, 6, 6)
+    assert s.sel_stats.count == 0
+    assert s.sel_stats.avg == 0.0
+}
+
+test "core: sort order of mixed values" {
+    let s = desktop_app_new_blank()
+    let values: Vec<str> = ["pear", "", "=1/0", "10", "TRUE", "Apple", "2.5", "FALSE"]
+    for i in 0..values.len() { core_type(mut s, i.to_u32(), 0, values[i]) }
+    core_do(mut s, .SortActiveCol { ascending: true })
+    assert core_col_a(s, 9) == "2.5,10,Apple,pear,FALSE,TRUE,#DIV/0!,,"
+    core_do(mut s, .SortActiveCol { ascending: false })
+    assert core_col_a(s, 9) == "10,2.5,pear,Apple,TRUE,FALSE,#DIV/0!,,"
+    core_do(mut s, .Undo)
+    core_do(mut s, .Undo)
+    assert core_col_a(s, 8) == "pear,,#DIV/0!,10,TRUE,Apple,2.5,FALSE"
+}
+
+test "core: sorting a sorted column adds no undo step" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 0, "1")
+    core_type(mut s, 1, 0, "2")
+    let depth = s.wb.history.undo_stack.len()
+    core_do(mut s, .SortActiveCol { ascending: true })
+    assert s.wb.history.undo_stack.len() == depth
+}
+
+test "core: find wraps, ignores case, and reads formulas and wildcards literally" {
+    let s = desktop_app_new_blank()
+    let sheet = s.active_sheet
+    core_type(mut s, 1, 1, "Éclair")
+    core_type(mut s, 4, 0, "what?")
+    core_type(mut s, 6, 2, "=SUM(A1:A3)")
+    assert find_next_cell(s.wb, sheet, "éCL", 0, 0) == .Some((1, 1))
+    assert find_next_cell(s.wb, sheet, "éCL", 5, 0) == .Some((1, 1))
+    // The start cell comes last
+    assert find_next_cell(s.wb, sheet, "clair", 1, 1) == .Some((1, 1))
+    assert find_next_cell(s.wb, sheet, "?", 0, 0) == .Some((4, 0))
+    assert find_next_cell(s.wb, sheet, "*", 0, 0) is .None
+    assert find_next_cell(s.wb, sheet, "sum(", 0, 0) == .Some((6, 2))
+    assert find_next_cell(s.wb, sheet, "clair", 4000000000, 4000000000) == .Some((1, 1))
+    assert find_next_cell(s.wb, sheet, "", 0, 0) is .None
+}
+
+// ── Files ───────────────────────────────────────────────────────────────────
+
+test "core: a workbook file keeps sheets, formulas and column widths" {
+    provide { std.sys.MemFs } {
+        let s = desktop_app_new_blank()
+        core_type(mut s, 0, 0, "21")
+        core_type(mut s, 0, 1, "=A1*2")
+        core_do(mut s, .AdjustColWidth { delta: 32.0 })
+        core_do(mut s, .AddSheet)
+        core_type(mut s, 0, 0, "=Sheet1!B1+1")
+        assert save_workbook_file(s.wb, s.active_sheet, "/budget.PSWB") is .Ok(_)
+
+        let .Ok(loaded) = move load_workbook_file("/budget.PSWB") else { assert false; return }
+        core_do(mut s, .FileLoaded { loaded: move loaded })
+        assert s.tabs.len() == 2
+        assert app_window_title(s) == "Blood Sheets — budget.PSWB"
+        assert core_text(s, 0, 1) == "=A1*2"
+        assert app_col_width(s, 1) == 160.0
+        assert !s.can_undo
+        core_do(mut s, .SwitchSheet { sheet: s.tabs[1].id })
+        assert core_value(s, 0, 0) == "43"
+    }
+}
+
+test "core: CSV and TSV import, CSV export" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/Sales 2026.csv", "name,qty\r\n\"a, b\",3\r\n=B2*2,TRUE\r\n")?
+        let .Ok(loaded) = move load_workbook_file("/Sales 2026.csv") else { assert false; return }
+        let s = desktop_app_from_loaded(move loaded)
+        assert s.tabs[0].name == "Sales 2026"
+        assert core_value(s, 1, 0) == "a, b"
+        assert core_value(s, 2, 0) == "6"
+        assert !s.can_undo
+        assert !s.unsaved
+        assert save_workbook_file(s.wb, s.active_sheet, "/out.csv") is .Ok(_)
+        assert std.sys.Fs.read_text("/out.csv")? == "name,qty\r\n\"a, b\",3\r\n6,TRUE\r\n"
+
+        std.sys.write_text("/t.tsv", "a,b\t1\nsay \"hi\"\t2\n")?
+        let .Ok(tabbed) = move load_workbook_file("/t.tsv") else { assert false; return }
+        let t = desktop_app_from_loaded(move tabbed)
+        assert core_value(t, 0, 0) == "a,b"
+        assert core_value(t, 1, 0) == "say \"hi\""
+        assert core_value(t, 1, 1) == "2"
+    }
+}
+
+test "core: file errors are reported" {
+    provide { std.sys.MemFs } {
+        let .Err(missing) = move load_workbook_file("/nope.csv") else { assert false; return }
+        assert missing == "Cannot open nope.csv: file not found"
+        std.sys.write_text("/bad.pswb", "not a workbook")?
+        assert load_workbook_file("/bad.pswb") is .Err(_)
+        std.sys.Fs.write("/bad.csv", [0xFFu8, 0xFEu8])?
+        assert load_workbook_file("/bad.csv") is .Err(_)
+        std.sys.write_text("/.csv", "1")?
+        let .Ok(unnamed) = move load_workbook_file("/.csv") else { assert false; return }
+        assert desktop_app_from_loaded(move unnamed).tabs[0].name == "Sheet1"
+    }
+}
+
+test "core: dialogs ask for the right files" {
+    provide { FileDialogHost.Memory } {
+        FileDialogCtrl.push_reply(.Ok(.Some("C:\\a.pswb")))
+        FileDialogCtrl.push_reply(.Ok(.None))
+        FileDialogCtrl.push_reply(.Ok(.Some("C:\\b.pswb")))
+        assert pick_open_file()? == .Some("C:\\a.pswb")
+        assert pick_open_file()? is .None
+        assert pick_save_workbook_file("b.pswb")? == .Some("C:\\b.pswb")
+        assert pick_export_csv_file("b.csv")? is .None
+        FileDialogCtrl.push_reply(.Err(.Native { code: 2 }))
+        let refused = try pick_open_file()
+        assert refused == .Err(.Native { code: 2 })
+        assert FileDialogCtrl.calls() == [
+            .Open { title: "Open Spreadsheet" },
+            .Open { title: "Open Spreadsheet" },
+            .Save { title: "Save Workbook", suggested: "b.pswb", kind: .Workbook },
+            .Save { title: "Export Sheet as CSV", suggested: "b.csv", kind: .Csv },
+            .Open { title: "Open Spreadsheet" },
+        ]
+    }
+}
+
+// Bad arguments are refused before a window opens, so this runs the real C code safely
+test "core: the native dialog refuses text it cannot convert" {
+    provide { WinFileDialogs } {
+        let out: Vec<u8> = [0, 0, 0, 0]
+        let bad: Vec<u8> = [0xFF, 0x41]
+        let cut: Vec<u8> = [0xE2, 0x9C]
+        let title: Vec<u8> = [65u8 for _ in 0..256]
+        assert WinFileDialogs.open_file(bad.view_of(), mut out) == -1
+        assert WinFileDialogs.save_file(std.bytes.of_str("Save").view_of(), cut.view_of(), 0, mut out) == -1
+        assert WinFileDialogs.open_file(title.view_of(), mut out) == -2
+    }
+}
+
+test "core: paths" {
+    assert path_file_name("C:\\a\\b.c.csv") == "b.c.csv"
+    assert path_file_stem("C:\\a/b.c.csv") == "b.c"
+    assert path_file_stem("plain") == "plain"
+}
+
+// ── App: editing ────────────────────────────────────────────────────────────
+
+test "core: a blank app" {
+    let s = desktop_app_new_blank()
+    assert s.total_rows == 1000
+    assert s.total_cols == 26
+    assert s.tabs.len() == 1
+    assert s.tabs[0].name == "Sheet1"
+    assert s.rows.len() == s.visible_rows.to_u64()
+    assert s.rows[0].cells.len() == s.visible_cols.to_u64()
+    assert app_window_title(s) == "Blood Sheets — Untitled"
+}
+
+test "core: edit, commit, cancel, undo and redo" {
+    let s = desktop_app_new_blank()
+    assert app_apply_msg(mut s, .StartEditWithChar { ch: "4" }) == .FocusFormulaBar
+    core_do(mut s, .StartEditWithChar { ch: "2" })
+    assert s.formula_input == "42"
+    core_do(mut s, .CommitEdit { move_row: 1, move_col: 0 })
+    assert !s.editing
+    assert core_value(s, 0, 0) == "42"
+    assert s.anchor_row == 1
+    assert s.unsaved
+    assert app_window_title(s) == "Blood Sheets — Untitled*"
+
+    core_do(mut s, .SelectCell { row: 0, col: 0, extend: false })
+    assert s.formula_input == "42"
+    core_do(mut s, .UpdateFormulaInput { text: "99" })
+    core_do(mut s, .CancelEdit)
+    assert s.formula_input == "42"
+    assert core_value(s, 0, 0) == "42"
+
+    // Undo while typing drops only the typing
+    core_do(mut s, .UpdateFormulaInput { text: "99" })
+    core_do(mut s, .Undo)
+    assert core_value(s, 0, 0) == "42"
+    core_do(mut s, .Undo)
+    assert core_value(s, 0, 0) == ""
+    assert s.can_redo
+    core_do(mut s, .Redo)
+    assert s.formula_input == "42"
+}
+
+test "core: selecting elsewhere commits, scrolling does not, unchanged text writes nothing" {
+    let s = desktop_app_new_blank()
+    core_do(mut s, .UpdateFormulaInput { text: "=1+" })
+    core_do(mut s, .Wheel { dx: 0.0, dy: 280.0, shift: false })
+    assert s.editing
+    assert s.scroll_row == 10
+    assert s.formula_input == "=1+"
+    core_do(mut s, .UpdateFormulaInput { text: "=1+1" })
+    core_do(mut s, .SelectCell { row: 5, col: 5, extend: false })
+    assert core_value(s, 0, 0) == "2"
+    assert s.formula_input == ""
+
+    let revision = s.revision
+    core_do(mut s, .StartEdit)
+    core_do(mut s, .CommitEdit { move_row: 1, move_col: 0 })
+    assert s.revision == revision
+}
+
+// ── App: selection and scrolling ────────────────────────────────────────────
+
+test "core: range selection, clearing it, and keyboard movement" {
+    let s = desktop_app_new_blank()
+    for r in 0..3u32 { core_type(mut s, r, 0, "7") }
+    core_do(mut s, .SelectCell { row: 2, col: 1, extend: false })
+    core_do(mut s, .MoveCursor { drow: -2, dcol: -5, extend: true })
+    assert app_selection_label(s) == "A1:B3"
+    assert app_is_selected(s, 1, 1)
+    assert !app_is_selected(s, 3, 0)
+    assert s.sel_stats.sum == 21.0
+    core_do(mut s, .ClearSelection)
+    assert core_col_a(s, 3) == ",,"
+    core_do(mut s, .Undo)
+    assert core_col_a(s, 3) == "7,7,7"
+
+    // Without extending, movement starts from the active cell
+    core_do(mut s, .MoveCursor { drow: 1, dcol: 0, extend: false })
+    assert app_selection_label(s) == "B4"
+    core_do(mut s, .End { ctrl: true })
+    assert app_selection_label(s) == "Z1000"
+    core_do(mut s, .MoveCursor { drow: 1, dcol: 1, extend: false })
+    assert app_selection_label(s) == "Z1000"
+    assert s.rows[s.rows.len() - 1].row == 999
+    core_do(mut s, .Home { ctrl: false })
+    assert app_selection_label(s) == "A1000"
+    core_do(mut s, .Home { ctrl: true })
+    assert s.scroll_row == 0
+    core_do(mut s, .Page { down: true, extend: true })
+    assert s.anchor_row == 0
+    assert s.focus_row > 10
+    core_do(mut s, .Page { down: false, extend: false })
+    assert app_selection_label(s) == "A1"
+}
+
+test "core: scrolling and resizing keep the view inside the sheet" {
+    let s = desktop_app_new_blank()
+    core_do(mut s, .JumpTo { row: 4000000000, col: 4000000000 })
+    assert s.rows[s.rows.len() - 1].row == 999
+    assert s.scroll_col + s.visible_cols == 26
+    assert s.anchor_row == 0
+    core_do(mut s, .ScrollRows { delta: -2147483648 })
+    core_do(mut s, .ScrollCols { delta: -2147483648 })
+    assert s.scroll_row == 0
+    assert s.scroll_col == 0
+    // Two halves of a row add up
+    core_do(mut s, .Wheel { dx: 0.0, dy: 14.0, shift: false })
+    assert s.scroll_row == 0
+    core_do(mut s, .Wheel { dx: 0.0, dy: 14.0, shift: false })
+    assert s.scroll_row == 1
+    core_do(mut s, .Wheel { dx: 0.0, dy: 256.0, shift: true })
+    assert s.scroll_col == 2
+    assert s.scroll_row == 1
+
+    let (rows, cols) = (s.visible_rows, s.visible_cols)
+    core_do(mut s, .Resized { w: 640.0, h: 400.0 })
+    assert s.visible_rows < rows
+    assert s.visible_cols < cols
+    core_do(mut s, .Resized { w: 0.0, h: 0.0 })
+    assert s.visible_rows == 1
+    assert s.visible_cols == 1
+}
+
+test "core: tall rows and wide columns leave room for fewer" {
+    let s = desktop_app_new_blank()
+    let (rows, cols) = (s.visible_rows, s.visible_cols)
+    core_select(mut s, 0, 0, 9, 1)
+    core_do(mut s, .ToggleRowHeight)
+    core_do(mut s, .AdjustColWidth { delta: 300.0 })
+    assert s.rows[9].height == APP_TALL_ROW_H
+    assert s.visible_rows < rows
+    assert s.visible_cols < cols
+    core_do(mut s, .Undo)
+    assert app_col_width(s, 0) == APP_DEFAULT_COL_W
+    core_do(mut s, .ToggleRowHeight)
+    assert s.visible_rows == rows
+}
+
+// ── App: clipboard ──────────────────────────────────────────────────────────
+
+test "core: copy and paste through the OS clipboard" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 0, "5")
+    core_type(mut s, 1, 0, "=A1*2")
+    core_select(mut s, 0, 0, 1, 0)
+    let .CopyToOsClipboard { text } = app_apply_msg(mut s, .Copy) else { assert false; return }
+    assert text == "5\n=A1*2"
+    core_do(mut s, .SelectCell { row: 3, col: 2, extend: false })
+    assert app_apply_msg(mut s, .RequestPaste) == .RequestPasteFromOsClipboard
+    // Windows may turn the line ends into CRLF
+    core_do(mut s, .ApplyPaste { text: "5\r\n=A1*2" })
+    assert core_text(s, 4, 2) == "=C4*2"
+    assert core_value(s, 4, 2) == "10"
+    assert app_selection_label(s) == "C4:C5"
+    // One undo step
+    core_do(mut s, .Undo)
+    assert core_value(s, 3, 2) == ""
+    assert core_value(s, 4, 2) == ""
+
+    // Text from another app keeps its references
+    core_do(mut s, .ApplyPaste { text: "=A1+1\tx" })
+    assert core_text(s, 3, 2) == "=A1+1"
+    let revision = s.revision
+    core_do(mut s, .ApplyPaste { text: "" })
+    assert s.revision == revision
+}
+
+test "core: pasting past the edge grows the sheet" {
+    let s = desktop_app_new_blank()
+    core_do(mut s, .End { ctrl: true })
+    core_do(mut s, .ApplyPaste { text: "1\t2\n3\t4" })
+    assert s.total_rows == 1001
+    assert s.total_cols == 27
+    assert app_selection_label(s) == "Z1000:AA1001"
+}
+
+test "core: cut moves cells once, also onto itself" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 0, "1")
+    core_type(mut s, 1, 0, "=B9")
+    core_select(mut s, 0, 0, 1, 0)
+    core_do(mut s, .Cut)
+    assert core_value(s, 0, 0) == "1"
+    let text = s.clip_tsv.clone()
+    core_do(mut s, .SelectCell { row: 1, col: 0, extend: false })
+    core_do(mut s, .ApplyPaste { text: text.clone() })
+    assert core_text(s, 0, 0) == ""
+    assert core_text(s, 1, 0) == "1"
+    assert core_text(s, 2, 0) == "=B9"
+    // Pasting again copies from the new place
+    core_do(mut s, .SelectCell { row: 1, col: 1, extend: false })
+    core_do(mut s, .ApplyPaste { text: text.clone() })
+    assert core_text(s, 1, 0) == "1"
+    assert core_text(s, 2, 1) == "=C9"
+    core_do(mut s, .Undo)
+    core_do(mut s, .Undo)
+    assert core_text(s, 0, 0) == "1"
+    assert core_text(s, 1, 0) == "=B9"
+}
+
+test "core: an edit after a cut keeps the source" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 0, "1")
+    core_do(mut s, .Cut)
+    let text = s.clip_tsv.clone()
+    core_type(mut s, 5, 5, "x")
+    core_do(mut s, .ApplyPaste { text: move text })
+    assert core_value(s, 0, 0) == "1"
+    assert core_value(s, 5, 5) == "1"
+}
+
+test "core: fill down shifts formulas and copies literals" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 0, "3")
+    core_type(mut s, 0, 1, "=A1*2+$$A$$1")
+    core_select(mut s, 0, 0, 3, 1)
+    core_do(mut s, .FillDown)
+    assert core_col_a(s, 5) == "3,3,3,3,"
+    assert core_text(s, 3, 1) == "=A4*2+$$A$$1"
+    assert core_value(s, 3, 1) == "9"
+    core_do(mut s, .Undo)
+    assert core_col_a(s, 2) == "3,"
+    let revision = s.revision
+    core_do(mut s, .SelectCell { row: 0, col: 0, extend: false })
+    core_do(mut s, .FillDown)
+    assert s.revision == revision
+}
+
+// ── App: structure and sheets ───────────────────────────────────────────────
+
+test "core: inserting and deleting the selected rows and columns" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 2, 2, "=A1")
+    core_select(mut s, 0, 0, 1, 0)
+    core_do(mut s, .InsertRow)
+    assert s.total_rows == 1002
+    assert core_text(s, 4, 2) == "=A3"
+    core_do(mut s, .InsertCol)
+    assert core_text(s, 4, 3) == "=B3"
+    core_do(mut s, .DeleteCol)
+    core_do(mut s, .DeleteRow)
+    assert s.total_rows == 1000
+    assert core_text(s, 2, 2) == "=A1"
+    core_select(mut s, 0, 0, 999, 25)
+    core_do(mut s, .DeleteRow)
+    core_do(mut s, .DeleteCol)
+    assert s.total_rows == 1000
+    assert s.total_cols == 26
+}
+
+test "core: sheets are added, renamed, switched and deleted" {
+    let s = desktop_app_new_blank()
+    let first = s.active_sheet
+    core_type(mut s, 0, 0, "8")
+    core_do(mut s, .AddSheet)
+    assert s.tabs.len() == 2
+    assert s.active_sheet == s.tabs[1].id
+    core_type(mut s, 0, 0, "=Sheet1!A1")
+
+    core_do(mut s, .OpenRenameSheet)
+    assert s.rename_input == "Sheet2"
+    core_do(mut s, .UpdateRenameInput { text: "sheet1" })
+    core_do(mut s, .CommitRenameSheet)
+    assert s.rename_open
+    core_do(mut s, .UpdateRenameInput { text: " Report " })
+    core_do(mut s, .CommitRenameSheet)
+    assert !s.rename_open
+    assert s.tabs[1].name == "Report"
+
+    // A pending edit belongs to the sheet it was typed in
+    core_do(mut s, .SelectCell { row: 1, col: 0, extend: false })
+    core_do(mut s, .UpdateFormulaInput { text: "note" })
+    core_do(mut s, .SwitchSheet { sheet: first })
+    assert core_value(s, 1, 0) == ""
+    core_do(mut s, .DeleteActiveSheet)
+    assert s.tabs.len() == 1
+    assert app_active_sheet_name(s) == "Report"
+    assert core_value(s, 0, 0) == "#REF!"
+    assert core_value(s, 1, 0) == "note"
+    core_do(mut s, .DeleteActiveSheet)
+    assert s.tabs.len() == 1
+    core_do(mut s, .AddSheet)
+    assert s.tabs[1].name == "Sheet2"
+}
+
+test "core: find and go to" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 700, 20, "Needle fy24")
+    core_do(mut s, .ToggleFind)
+    assert s.find_open
+    core_do(mut s, .UpdateFindInput { text: "c500" })
+    core_do(mut s, .RunFindOrGoto)
+    assert app_selection_label(s) == "C500"
+    // FY24 is an address, but not one in this sheet
+    core_do(mut s, .UpdateFindInput { text: "FY24" })
+    core_do(mut s, .RunFindOrGoto)
+    assert app_selection_label(s) == "U701"
+    assert s.scroll_row <= 700
+    assert s.scroll_row + s.visible_rows > 700
+    core_do(mut s, .UpdateFindInput { text: "nowhere" })
+    core_do(mut s, .RunFindOrGoto)
+    assert app_selection_label(s) == "U701"
+    core_do(mut s, .CloseFind)
+    assert !s.find_open
+}
+
+// ── App: files ──────────────────────────────────────────────────────────────
+
+test "core: save, save as and export" {
+    let s = desktop_app_new_blank()
+    core_do(mut s, .UpdateFormulaInput { text: "1" })
+    assert app_apply_msg(mut s, .TriggerSave) == .RequestSaveDialog
+    // The pending edit is in the workbook by now
+    assert core_value(s, 0, 0) == "1"
+    assert app_apply_msg(mut s, .TriggerExportCsv) == .RequestExportCsvDialog
+    core_do(mut s, .FileSaved { path: "C:\\x\\copy.csv", msg: "Saved copy.csv" })
+    assert s.unsaved
+    assert s.file_path is .None
+    core_do(mut s, .FileSaved { path: "C:\\x\\book.pswb", msg: "Saved book.pswb" })
+    assert !s.unsaved
+    assert app_window_title(s) == "Blood Sheets — book.pswb"
+    assert app_suggested_file_name(s, ".csv") == "book.csv"
+    assert app_apply_msg(mut s, .TriggerSave) == .SaveToCurrentPath { path: "C:\\x\\book.pswb" }
+    assert app_apply_msg(mut s, .TriggerSaveAs) == .RequestSaveDialog
+    assert app_apply_msg(mut s, .TriggerOpen) == .RequestOpenDialog
+    core_do(mut s, .FileError { msg: "Disk full" })
+    assert s.status_msg == "Disk full"
+}
+
+test "core: a CSV document is saved in place only while CSV can hold it" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/d.csv", "1,2\r\n")?
+        let .Ok(loaded) = move load_workbook_file("/d.csv") else { assert false; return }
+        let s = desktop_app_new_blank()
+        core_do(mut s, .Resized { w: 900.0, h: 500.0 })
+        core_do(mut s, .FileLoaded { loaded: move loaded })
+        assert s.window_w == 900.0
+        core_type(mut s, 0, 0, "3")
+        assert app_apply_msg(mut s, .TriggerSave) == .SaveToCurrentPath { path: "/d.csv" }
+        core_do(mut s, .FileSaved { path: "/d.csv", msg: "Saved d.csv" })
+        assert !s.unsaved
+        core_type(mut s, 0, 2, "=A1+B1")
+        assert app_apply_msg(mut s, .TriggerSave) == .RequestSaveDialog
+    }
+}
+
+test "core: the 50k sample calculates and stays quick to select" {
+    let s = desktop_app_new_sample_50k()
+    assert s.tabs.len() == 2
+    assert s.total_rows == 50000
+    assert s.total_cols == 8
+    assert !s.can_undo
+    assert core_value(s, 24, 4) == "75"
+    assert core_value(s, 24, 6) == "Low"
+    assert core_value(s, 1, 5) == std.text.show(engine.date_serial(2026, 1, 2))
+    core_select(mut s, 0, 0, 49999, 7)
+    assert s.sel_stats.capped
+
+    core_do(mut s, .SwitchSheet { sheet: s.tabs[1].id })
+    assert core_value(s, 0, 1) == "1250025000"
+    assert core_value(s, 1, 1) == "25000.5"
+    assert core_value(s, 2, 1) == "1"
+    assert core_value(s, 3, 1) == "50000"
+    assert core_value(s, 4, 1) == "601500"
+    // Rows 51-100 of every hundred: ids sum to 262,750 + quantities 37,750 * 2
+    assert core_value(s, 5, 1) == "338250"
+    assert core_value(s, 6, 1) == "75"
+    core_do(mut s, .NewBlank)
+    assert s.tabs.len() == 1
+    assert s.total_rows == 1000
+}

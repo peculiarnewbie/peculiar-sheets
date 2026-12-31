@@ -1,203 +1,545 @@
-/// Headless tests: the shipped `draw` and `on` through a real `ui.Scene`, with no window or GPU.
+/// Headless UI tests: the shipped `draw` and `app_update` through a real `ui.Scene`, driven by keys,
+/// text and pointer events, with no window or GPU.
 namespace desktop
 
+/// `clipboard` stands in for the OS clipboard; `last_effect` is what the window would be asked next.
+priv struct UiState {
+    app: DesktopApp
+    clipboard: str
+    last_effect: AppEffect
+}
+
 priv struct Rig {
-    app: SheetApp
-    scene: ui.Scene<Msg>
+    st: UiState
+    scene: ui.Scene<AppMsg>
     shell: ui.Window
 }
 
-/// `ui.Scene` wants `on` to return the commands; `ui.app.run` takes them by `mut`.
-priv fn scene_on(mut s: SheetApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    on(mut s, move msg, mut cmds)
+priv fn rig_draw(st: UiState, mut v: ui.View<AppMsg>) { draw(st.app, mut v) }
+
+priv fn rig_on(mut st: UiState, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> {
+    st.last_effect = app_update(mut st.app, move msg, mut cmds)
+    match st.last_effect {
+        .CopyToOsClipboard { text } => { st.clipboard = text.clone() }
+        .RequestPasteFromOsClipboard => cmds.send(.ApplyPaste { text: st.clipboard.clone() })
+        _ => {}
+    }
     move cmds
 }
 
-priv fn rig() -> Rig {
+priv fn rig(move app: DesktopApp) -> Rig {
     let r = Rig {
-        app: boot(),
-        scene: ui.Scene.open<Msg>(64, 1100.0, 720.0),
+        st: UiState { app: move app, clipboard: "", last_effect: .None },
+        scene: ui.Scene.open<AppMsg>(2048, APP_DEFAULT_W, APP_DEFAULT_H),
         shell: ui.Window.headless(.Dark),
     }
     frame(mut r)
+    // As `run_window` does, so that keys reach the grid
+    send(mut r, .CancelEdit)
     r
 }
 
-priv fn frame(mut r: Rig) {
-    let _ = r.scene.step_with(r.app, mut r.shell, ui.OutlineText {}, draw)
-}
+priv fn blank() -> Rig { rig(desktop_app_new_blank()) }
 
-priv fn send(mut r: Rig, move msg: Msg) {
-    ui.dispatch_with(mut r.scene, mut r.app, move msg, draw, scene_on)
+priv fn frame(mut r: Rig) { let _ = r.scene.step_with(r.st, mut r.shell, ui.OutlineText {}, rig_draw) }
+
+priv fn send(mut r: Rig, move msg: AppMsg) {
+    ui.dispatch_with(mut r.scene, mut r.st, move msg, rig_draw, rig_on)
     frame(mut r)
 }
 
 priv fn input(mut r: Rig, ev: ui.Input) {
-    r.scene.input_with(mut r.app, ev, draw, scene_on)
+    r.scene.input_with(mut r.st, ev, rig_draw, rig_on)
     frame(mut r)
 }
 
-priv fn app_id() -> ui.Id { ui.key("app") }
-priv fn row_id(row: u64) -> ui.Id { app_id().child("grid").child("rows").index(row) }
+priv fn press(mut r: Rig, key: ui.KeyIn) { input(mut r, .Key { key }) }
+priv fn press_shift(mut r: Rig, key: ui.KeyIn) { input(mut r, .Key { key, mods: ui.Mods { shift: true } }) }
+priv fn press_ctrl(mut r: Rig, key: ui.KeyIn) { input(mut r, .Key { key, mods: ui.Mods { cmd: true } }) }
+priv fn write(mut r: Rig, text: str) { input(mut r, .Commit { text: text.clone() }) }
+priv fn click_button(mut r: Rig, key: str) { input(mut r, .Activate { id: toolbar_id().child(key) }) }
 
-/// Text the scene actually declared for a cell, not what the state holds.
-priv fn drawn(r: Rig, row: u64, col: u64) -> str {
-    r.scene.a11y.speak(row_id(row).index(col).child("value"))
+/// Type into the active cell and press Enter.
+priv fn enter(mut r: Rig, text: str) {
+    write(mut r, text)
+    press(mut r, .Enter)
 }
+
+/// Resize as the window does: the scene first, then the message.
+priv fn resize(mut r: Rig, w: f32, h: f32) {
+    input(mut r, .Resize { width: w, height: h })
+    send(mut r, .Resized { w, h })
+}
+
+priv fn row_id(row: u64) -> ui.Id { grid_id().child("rows").index(row) }
+priv fn cell_id(row: u64, col: u64) -> ui.Id { row_id(row).index(col) }
+
+/// Text the scene declared for a cell, not what the state holds.
+priv fn drawn(r: Rig, row: u64, col: u64) -> str { r.scene.a11y.speak(cell_id(row, col).child("value")) }
+
+priv fn is_drawn(r: Rig, id: ui.Id) -> bool { r.scene.slab.v.decl.find(id) is .Some(_) }
 
 priv fn drawn_rows(r: Rig, from: u64, to: u64) -> u64 {
     let n: u64 = 0
-    for i in from..to { if r.scene.slab.v.decl.find(row_id(i)) is .Some(_) { n += 1 } }
+    for i in from..to { if is_drawn(r, row_id(i)) { n = n + 1 } }
     n
 }
 
 priv fn value(r: Rig, row: u32, col: u32) -> str {
-    engine.cell_value_to_display(engine.workbook_get_value(r.app.wb, r.app.data_sheet, row, col))
+    engine.cell_value_to_display(engine.workbook_get_value(r.st.app.wb, r.st.app.active_sheet, row, col))
 }
 
-test "first frame draws 20 of 50,000 rows and the summary" {
-    let r = rig()
-    assert r.app.total_rows == 50000
-    assert r.app.rows.len() == 20
-    assert drawn_rows(r, 0, 200) == 20
+priv fn source(r: Rig, row: u32, col: u32) -> str { clip_cell_text(r.st.app.wb, r.st.app.active_sheet, row, col) }
+priv fn label(r: Rig) -> str { app_selection_label(r.st.app) }
+
+/// Middle of a cell in window points.
+priv fn cell_point(r: Rig, row: u64, col: u64) -> (f32, f32) {
+    match r.scene.rect_of(cell_id(row, col)) {
+        .Some(b) => (b.x + b.w / 2.0, b.y + 10.0)
+        .None => (-1.0, -1.0)
+    }
+}
+
+priv fn drag(mut r: Rig, from: (f32, f32), to: (f32, f32)) {
+    input(mut r, .Down { x: from.0, y: from.1 })
+    input(mut r, .Move { x: to.0, y: to.1 })
+    input(mut r, .Up { x: to.0, y: to.1 })
+}
+
+priv fn click(mut r: Rig, at: (f32, f32)) {
+    input(mut r, .Down { x: at.0, y: at.1 })
+    input(mut r, .Up { x: at.0, y: at.1 })
+}
+
+// ── Rendering ───────────────────────────────────────────────────────────────
+
+test "ui: the 50k sample draws only the rows that fit" {
+    let r = rig(desktop_app_new_sample_50k())
+    let app = r.st.app
+    assert app.total_rows == 50000
+    assert drawn_rows(r, 0, 300) == app.visible_rows.to_u64()
     assert drawn(r, 0, 0).contains("1")
     assert drawn(r, 9, 4).contains("30")
-    assert r.app.summary[0] == "1250025000"
-    assert r.app.summary[1] == "25000.5"
-    assert r.app.summary[2] == "1"
-    assert r.app.summary[3] == "50000"
-    assert r.app.summary[4] == "601500"
+    assert drawn(r, 0, 6).contains("Low")
+    assert app_window_title(app) == "Blood Sheets — Untitled"
 }
 
-test "loading is not undoable" {
-    let r = rig()
-    send(mut r, .Undo)
-    assert r.app.status_msg == "Nothing to undo"
-    assert r.app.summary[4] == "601500"
+test "ui: the state's layout constants match what is drawn" {
+    let r = blank()
+    assert TOOLBAR_H + FORMULA_H + COL_HEADER_H + BOTTOM_H == APP_CHROME_H
+    let .Some(grid) = r.scene.rect_of(grid_id()) else { assert false; return }
+    assert grid.x == 0.0
+    assert grid.w == APP_DEFAULT_W
+    assert grid.h == APP_DEFAULT_H - APP_CHROME_H + COL_HEADER_H
+    let .Some(first) = r.scene.rect_of(cell_id(0, 0)) else { assert false; return }
+    assert first.x == APP_GUTTER_W
+    assert first.y == grid.y + COL_HEADER_H
+    // The rows reach the bottom of the grid, and the last one starts inside it
+    let last = r.st.app.rows[r.st.app.rows.len() - 1].row.to_u64()
+    let .Some(end) = r.scene.rect_of(row_id(last)) else { assert false; return }
+    assert end.y < grid.y + grid.h
+    assert end.y + end.h >= grid.y + grid.h
 }
 
-test "editing a cell recalculates its row formula and the other sheet, and undoes" {
-    let r = rig()
-    send(mut r, .Select { row: 0, col: 0 })
-    send(mut r, .EditFormula { text: "1001" })
-    send(mut r, .Commit)
-    assert value(r, 0, 4) == "1003"
-    assert drawn(r, 0, 0).contains("1001")
-    assert r.app.summary[0] == "1250026000"
-    assert r.app.summary[4] == "602500"
-    send(mut r, .Undo)
-    assert r.app.summary[0] == "1250025000"
-    assert r.app.summary[4] == "601500"
-    send(mut r, .Redo)
-    assert r.app.summary[0] == "1250026000"
+test "ui: resizing the window changes how many rows and columns are drawn" {
+    let r = blank()
+    let (rows, cols) = (r.st.app.visible_rows, r.st.app.visible_cols)
+    resize(mut r, 1900.0, 1200.0)
+    assert r.st.app.visible_rows > rows
+    assert r.st.app.visible_cols > cols
+    assert drawn_rows(r, 0, 200) == r.st.app.visible_rows.to_u64()
+    resize(mut r, 640.0, 400.0)
+    assert r.st.app.visible_rows < rows
+    assert r.st.app.visible_cols < cols
+    assert !is_drawn(r, cell_id(0, 6))
 }
 
-test "selecting a formula cell seeds the bar with its source" {
-    let r = rig()
-    send(mut r, .Select { row: 4, col: 4 })
-    assert r.app.formula_input == "=A5+B5*2"
-    send(mut r, .EditFormula { text: "=A5*10" })
-    send(mut r, .Commit)
-    assert value(r, 4, 4) == "50"
+test "ui: long and wide values stay inside their cell" {
+    let r = blank()
+    enter(mut r, "123456789012345678")
+    assert drawn(r, 0, 0).contains("###")
+    enter(mut r, "first\u{000A}second")
+    assert !drawn(r, 1, 0).contains("second")
+    enter(mut r, "=1/0")
+    assert drawn(r, 2, 0).contains("#DIV/0!")
 }
 
-test "typed input becomes the right kind of value" {
-    assert parse_input("42") is .Int { .. }
-    assert parse_input("4.5") is .Float { .. }
-    assert parse_input("true") is .Bool { .. }
-    assert parse_input("=A1") is .Formula { .. }
-    assert parse_input("hello") is .Text { .. }
-    assert parse_input("  ") is .Empty
+// ── Keyboard ────────────────────────────────────────────────────────────────
+
+test "ui: typing replaces the cell, Enter commits, Escape cancels" {
+    let r = blank()
+    write(mut r, "4")
+    assert r.st.app.editing
+    assert r.scene.focused() == formula_field_id()
+    write(mut r, "2")
+    assert r.st.app.formula_input == "42"
+    // The cell follows the formula bar while typing
+    assert drawn(r, 0, 0).contains("42")
+    press(mut r, .Enter)
+    assert value(r, 0, 0) == "42"
+    assert label(r) == "A2"
+    assert r.scene.focused() == grid_id()
+    assert app_window_title(r.st.app) == "Blood Sheets — Untitled*"
+
+    enter(mut r, "=A1*2")
+    assert value(r, 1, 0) == "84"
+    press(mut r, .Up)
+    press(mut r, .F { n: 2 })
+    write(mut r, "+1")
+    assert r.st.app.formula_input == "=A1*2+1"
+    press(mut r, .Escape)
+    assert !r.st.app.editing
+    assert value(r, 1, 0) == "84"
+    assert label(r) == "A2"
+
+    write(mut r, "7")
+    press(mut r, .Tab)
+    assert value(r, 1, 0) == "7"
+    assert label(r) == "B2"
+    press_shift(mut r, .Tab)
+    press_shift(mut r, .Enter)
+    assert label(r) == "A1"
+    // A leading space is text too
+    press(mut r, .Space)
+    assert r.st.app.formula_input == " "
 }
 
-test "inserting and deleting rows shifts formulas and undoes" {
-    let r = rig()
-    send(mut r, .Select { row: 2, col: 0 })
-    send(mut r, .InsertRow)
-    assert r.app.total_rows == 50001
-    assert value(r, 2, 0) == ""
-    assert value(r, 3, 0) == "3"
-    assert r.app.summary[0] == "1250025000"
-    send(mut r, .Select { row: 3, col: 4 })
-    assert r.app.formula_input == "=A4+B4*2"
-    send(mut r, .Undo)
-    assert r.app.total_rows == 50000
-    send(mut r, .Select { row: 0, col: 0 })
-    send(mut r, .DeleteRow)
-    assert r.app.total_rows == 49999
-    assert r.app.summary[0] == "1250024999"
-    assert r.app.summary[2] == "2"
-    send(mut r, .Undo)
-    assert r.app.summary[0] == "1250025000"
+test "ui: a focused formula bar keeps its own editing keys" {
+    let r = blank()
+    enter(mut r, "abc")
+    press(mut r, .Up)
+    press(mut r, .F { n: 2 })
+    press(mut r, .Backspace)
+    assert r.st.app.formula_input == "ab"
+    press(mut r, .Left)
+    write(mut r, "X")
+    assert r.st.app.formula_input == "aXb"
+    assert label(r) == "A1"
+    // Down is not one of them
+    press(mut r, .Down)
+    assert value(r, 0, 0) == "aXb"
+    assert label(r) == "A2"
 }
 
-test "reversing 50,000 rows redraws, recalculates, undoes and redoes" {
-    let r = rig()
-    send(mut r, .Reverse)
-    assert value(r, 0, 0) == "50000"
-    assert value(r, 49999, 0) == "1"
-    assert drawn(r, 0, 0).contains("50000")
-    assert r.app.summary[0] == "1250025000"
-    assert value(r, 49999, 4) == "3"
-    // Row formulas moved to the bottom, so the fixed range E1:E1000 is now empty.
-    assert r.app.summary[4] == "0"
-    send(mut r, .Undo)
-    assert value(r, 0, 0) == "1"
-    assert r.app.summary[4] == "601500"
-    send(mut r, .Redo)
-    assert value(r, 0, 0) == "50000"
+test "ui: Shift+arrows select a range with statistics, Delete clears it" {
+    let r = blank()
+    enter(mut r, "10")
+    enter(mut r, "20")
+    enter(mut r, "60")
+    press_ctrl(mut r, .Home)
+    assert selection_summary(r.st.app) == ""
+    press_shift(mut r, .Down)
+    press_shift(mut r, .Down)
+    press_shift(mut r, .Right)
+    assert label(r) == "A1:B3"
+    assert selection_summary(r.st.app) == "Count: 3  Sum: 90  Avg: 30"
+    assert r.scene.a11y.speak(app_id().child("bottom").child("status").child("stats")).contains("Sum: 90")
+    press(mut r, .Delete)
+    assert value(r, 1, 0) == ""
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert value(r, 1, 0) == "20"
+    press_ctrl(mut r, .Char { ch: 'y' })
+    assert value(r, 1, 0) == ""
+    input(mut r, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true, shift: true } })
+    assert r.st.app.status_msg == "Nothing to redo"
 }
 
-test "resizing a row changes its drawn height, and toggles back" {
-    let r = rig()
-    send(mut r, .Select { row: 1, col: 0 })
-    send(mut r, .ResizeRow)
-    assert r.app.rows[1].height == 56.0
-    send(mut r, .ResizeRow)
-    assert r.app.rows[1].height == 28.0
+test "ui: Home, End and paging move through the sheet" {
+    let r = rig(desktop_app_new_sample_50k())
+    press_ctrl(mut r, .End)
+    assert label(r) == "H50000"
+    assert is_drawn(r, cell_id(49999, 7))
+    press(mut r, .Home)
+    assert label(r) == "A50000"
+    press_ctrl(mut r, .Home)
+    press(mut r, .PageDown)
+    assert r.st.app.scroll_row > 10
+    assert is_drawn(r, row_id(r.st.app.anchor_row.to_u64()))
+    press(mut r, .PageUp)
+    assert label(r) == "A1"
 }
 
-test "scrolling draws only the new window and stops at both ends" {
-    let r = rig()
-    send(mut r, .JumpTo { row: 24999 })
-    assert r.app.rows[0].row == 24999
-    assert drawn(r, 24999, 0).contains("25000")
-    assert drawn_rows(r, 0, 50000) == 20
-    send(mut r, .JumpTo { row: 50000 })
-    assert r.app.rows[r.app.rows.len() - 1].row == 49999
-    send(mut r, .PageDown)
-    assert r.app.rows[r.app.rows.len() - 1].row == 49999
-    send(mut r, .JumpTo { row: 0 })
-    send(mut r, .PageUp)
-    assert r.app.scroll_row == 0
+// ── Pointer ─────────────────────────────────────────────────────────────────
+
+test "ui: click, click again to edit, drag, and use the headers" {
+    let r = blank()
+    enter(mut r, "5")
+    let b3 = cell_point(r, 2, 1)
+    click(mut r, b3)
+    assert label(r) == "B3"
+    assert !r.st.app.editing
+    assert r.scene.focused() == grid_id()
+    click(mut r, cell_point(r, 0, 0))
+    click(mut r, cell_point(r, 0, 0))
+    assert r.st.app.editing
+    write(mut r, "5")
+    // Clicking elsewhere commits
+    click(mut r, b3)
+    assert value(r, 0, 0) == "55"
+    // Dragging works from the active cell too
+    drag(mut r, b3, cell_point(r, 5, 3))
+    assert label(r) == "B3:D6"
+    assert !r.st.app.editing
+
+    let .Some(grid) = r.scene.rect_of(grid_id()) else { assert false; return }
+    click(mut r, (cell_point(r, 0, 4).0, grid.y + 5.0))
+    assert r.st.app.anchor_col == 4
+    click(mut r, (5.0, cell_point(r, 8, 0).1))
+    assert r.st.app.anchor_row == 8
+    let before = label(r)
+    click(mut r, (5.0, grid.y + 5.0))
+    assert label(r) == before
 }
 
-test "real input: click a cell, type, press Enter, use a button and the wheel" {
-    let r = rig()
-    input(mut r, .Activate { id: row_id(1).index(0) })
-    assert r.app.selected_row == 1
-    assert r.app.formula_input == "2"
-    // Selecting focuses the formula bar, so typing goes straight in.
-    input(mut r, .Commit { text: "5" })
-    assert r.app.formula_input.contains("5")
-    let typed = r.app.formula_input.clone()
-    input(mut r, .Key { key: ui.KeyIn.Enter })
-    assert value(r, 1, 0) == typed
-    input(mut r, .Activate { id: app_id().child("toolbar").child("undo") })
-    assert value(r, 1, 0) == "2"
+test "ui: a Shift press extends the selection" {
+    let r = blank()
+    let at = ui.InputEvent {
+        kind: .Down { button: .Left, clicks: 1 }, x: APP_GUTTER_W + 130.0, y: COL_HEADER_H + 60.0,
+        rect: ui.Rect { x: 0.0, y: 0.0, w: 1280.0, h: 692.0 }, mods: ui.Mods { shift: true }, time_ns: 0,
+    }
+    let .Send(msg) = grid_input(r.st.app, move at) else { assert false; return }
+    send(mut r, move msg)
+    assert label(r) == "A1:B3"
+}
+
+test "ui: dragging past the edge scrolls" {
+    let r = blank()
+    let bottom = APP_DEFAULT_H - 2.0
+    let rows = r.st.app.visible_rows
+    drag(mut r, cell_point(r, 3, 1), (200.0, bottom))
+    assert r.st.app.focus_row == rows
+    assert r.st.app.scroll_row > 0
+    assert grid_drag_cell(r.st.app, 200.0, 200.0, 200.0, -50.0).0 == r.st.app.scroll_row - 1
+    assert grid_drag_cell(r.st.app, 200.0, 200.0, 5000.0, 100.0).1 == r.st.app.visible_cols
+}
+
+test "ui: the wheel scrolls and keeps a half-typed edit" {
+    let r = blank()
+    write(mut r, "=1+")
     input(mut r, .Wheel { x: 300.0, y: 400.0, dy: 84.0 })
-    assert r.app.scroll_row == 3
-    input(mut r, .Wheel { x: 300.0, y: 400.0, dy: 14.0 })
-    input(mut r, .Wheel { x: 300.0, y: 400.0, dy: 14.0 })
-    assert r.app.scroll_row == 4
+    assert r.st.app.scroll_row == 3
+    assert r.st.app.formula_input == "=1+"
+    assert !is_drawn(r, row_id(2))
+    write(mut r, "1")
+    press(mut r, .Enter)
+    assert value(r, 0, 0) == "2"
 }
 
-test "real input: pointer press on a cell selects it" {
-    let r = rig()
-    let rect = r.scene.rect_of(row_id(3).index(2))
-    let .Some(b) = rect else { assert false; return }
-    input(mut r, .Down { x: b.x + 10.0, y: b.y + 10.0 })
-    input(mut r, .Up { x: b.x + 10.0, y: b.y + 10.0 })
-    assert r.app.selected_row == 3
-    assert r.app.selected_col == 2
+// ── Clipboard & Fill ────────────────────────────────────────────────────────
+
+test "ui: Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+D" {
+    let r = blank()
+    enter(mut r, "3")
+    press_ctrl(mut r, .Home)
+    press(mut r, .Right)
+    enter(mut r, "=A1*2")
+    press(mut r, .Up)
+    press_ctrl(mut r, .Char { ch: 'c' })
+    assert r.st.clipboard == "=A1*2"
+    press(mut r, .Down)
+    press_ctrl(mut r, .Char { ch: 'v' })
+    assert source(r, 1, 1) == "=A2*2"
+
+    press_ctrl(mut r, .Home)
+    press_shift(mut r, .Right)
+    press_shift(mut r, .Down)
+    press_shift(mut r, .Down)
+    press_ctrl(mut r, .Char { ch: 'd' })
+    assert value(r, 2, 0) == "3"
+    assert source(r, 2, 1) == "=A3*2"
+    assert value(r, 2, 1) == "6"
+
+    press_ctrl(mut r, .Home)
+    press_ctrl(mut r, .Char { ch: 'x' })
+    press(mut r, .Right)
+    press(mut r, .Right)
+    click_button(mut r, "paste")
+    assert value(r, 0, 0) == ""
+    assert value(r, 0, 2) == "3"
+}
+
+// ── Find ────────────────────────────────────────────────────────────────────
+
+test "ui: Ctrl+F goes to an address and finds text" {
+    let r = rig(desktop_app_new_sample_50k())
+    let rows = r.st.app.visible_rows
+    press_ctrl(mut r, .Char { ch: 'f' })
+    assert r.scene.focused() == find_field_id()
+    // The find bar takes its height from the rows
+    assert r.st.app.visible_rows < rows
+    write(mut r, "A25000")
+    press(mut r, .Enter)
+    assert label(r) == "A25000"
+    assert drawn(r, 24999, 0).contains("25000")
+    assert r.scene.focused() == find_field_id()
+
+    send(mut r, .UpdateFindInput { text: "west" })
+    press(mut r, .Enter)
+    assert label(r) == "H4"
+    input(mut r, .Activate { id: app_id().child("find").child("go") })
+    assert label(r) == "H8"
+    press(mut r, .Escape)
+    assert !is_drawn(r, find_field_id())
+    assert r.scene.focused() == grid_id()
+    assert r.st.app.visible_rows == rows
+    // Resizing while it is open, then replacing the document, which closes it
+    press_ctrl(mut r, .Char { ch: 'f' })
+    resize(mut r, 1000.0, 700.0)
+    assert r.st.app.window_h == 700.0 - FIND_H
+    click_button(mut r, "new")
+    assert !r.st.app.find_open
+    assert r.st.app.window_h == 700.0
+}
+
+// ── Sheets ──────────────────────────────────────────────────────────────────
+
+test "ui: sheets are added, renamed, switched and deleted from the tab bar" {
+    let r = blank()
+    let tabs = app_id().child("bottom").child("tabs")
+    assert !is_drawn(r, tabs.child("delete"))
+    enter(mut r, "8")
+    input(mut r, .Activate { id: tabs.child("add") })
+    assert r.st.app.tabs.len() == 2
+    enter(mut r, "=Sheet1!A1")
+    assert value(r, 0, 0) == "8"
+
+    input(mut r, .Activate { id: tabs.child("rename") })
+    assert r.scene.focused() == rename_field_id()
+    write(mut r, " B")
+    press(mut r, .Enter)
+    assert app_active_sheet_name(r.st.app) == "Sheet2 B"
+    assert r.scene.focused() == grid_id()
+    input(mut r, .Activate { id: tabs.child("rename") })
+    write(mut r, "zzz")
+    press(mut r, .Escape)
+    assert app_active_sheet_name(r.st.app) == "Sheet2 B"
+
+    send(mut r, .SwitchSheet { sheet: r.st.app.tabs[0].id })
+    assert app_active_sheet_name(r.st.app) == "Sheet1"
+    input(mut r, .Activate { id: tabs.child("delete") })
+    assert r.st.app.tabs.len() == 1
+    assert app_active_sheet_name(r.st.app) == "Sheet2 B"
+    assert value(r, 0, 0) == "#REF!"
+}
+
+// ── Structure ───────────────────────────────────────────────────────────────
+
+test "ui: toolbar buttons change rows, columns and order, and undo" {
+    let r = blank()
+    for text in ["2", "3", "1"] { enter(mut r, text) }
+    press_ctrl(mut r, .Home)
+    click_button(mut r, "sort_up")
+    assert [value(r, i, 0) for i in 0..3u32] == ["1", "2", "3"]
+    click_button(mut r, "sort_down")
+    assert [value(r, i, 0) for i in 0..3u32] == ["3", "2", "1"]
+    click_button(mut r, "undo")
+    click_button(mut r, "undo")
+    assert [value(r, i, 0) for i in 0..3u32] == ["2", "3", "1"]
+    click_button(mut r, "redo")
+    assert value(r, 0, 0) == "1"
+
+    click_button(mut r, "col_add")
+    assert value(r, 0, 1) == "1"
+    click_button(mut r, "col_del")
+    assert value(r, 0, 0) == "1"
+    click_button(mut r, "row_add")
+    assert value(r, 1, 0) == "1"
+    click_button(mut r, "row_del")
+    assert value(r, 0, 0) == "1"
+
+    click_button(mut r, "row_h")
+    let .Some(tall) = r.scene.rect_of(row_id(0)) else { assert false; return }
+    assert tall.h == 56.0
+    click_button(mut r, "wider")
+    let .Some(wide) = r.scene.rect_of(cell_id(0, 0)) else { assert false; return }
+    assert wide.w == APP_DEFAULT_COL_W + 24.0
+    click_button(mut r, "narrower")
+    assert app_col_width(r.st.app, 0) == APP_DEFAULT_COL_W
+    // Enter moves on instead of pressing the button again
+    press(mut r, .Enter)
+    assert app_col_width(r.st.app, 0) == APP_DEFAULT_COL_W
+    assert label(r) == "A2"
+}
+
+// ── Files ───────────────────────────────────────────────────────────────────
+
+/// Press a shortcut or button first, then let the effect run as the window would.
+priv fn run_effect(mut r: Rig) needs { FileDialogHost, std.sys.Fs } {
+    let reply = run_file_effect(r.st.app, r.st.last_effect)
+    if move reply is .Some(msg) { send(mut r, move msg) }
+}
+
+test "ui: save, edit, save again and reopen a workbook" {
+    provide { std.sys.MemFs, FileDialogHost.Memory } {
+        let r = blank()
+        enter(mut r, "21")
+        enter(mut r, "=A1*2")
+        press_ctrl(mut r, .Char { ch: 's' })
+        // Cancelled
+        run_effect(mut r)
+        assert r.st.app.unsaved
+        FileDialogCtrl.push_reply(.Ok(.Some("/plan.txt")))
+        press_ctrl(mut r, .Char { ch: 's' })
+        run_effect(mut r)
+        assert r.st.app.status_msg == "Workbooks need a name ending in .pswb"
+        assert r.st.app.unsaved
+        FileDialogCtrl.push_reply(.Ok(.Some("/plan.pswb")))
+        press_ctrl(mut r, .Char { ch: 's' })
+        run_effect(mut r)
+        assert app_window_title(r.st.app) == "Blood Sheets — plan.pswb"
+
+        // Now the path is known: no dialog
+        enter(mut r, "9")
+        press_ctrl(mut r, .Char { ch: 's' })
+        assert r.st.last_effect == .SaveToCurrentPath { path: "/plan.pswb" }
+        run_effect(mut r)
+        assert !r.st.app.unsaved
+
+        click_button(mut r, "new")
+        assert value(r, 0, 0) == ""
+        FileDialogCtrl.push_reply(.Ok(.Some("/plan.pswb")))
+        press_ctrl(mut r, .Char { ch: 'o' })
+        run_effect(mut r)
+        assert source(r, 1, 0) == "=A1*2"
+        assert value(r, 2, 0) == "9"
+        assert drawn(r, 1, 0).contains("42")
+    }
+}
+
+test "ui: export CSV, open it, and report failures" {
+    provide { std.sys.MemFs, FileDialogHost.Memory } {
+        let r = blank()
+        enter(mut r, "a, b")
+        enter(mut r, "=1+1")
+        FileDialogCtrl.push_reply(.Ok(.Some("/out.csv")))
+        click_button(mut r, "csv")
+        run_effect(mut r)
+        assert std.sys.Fs.read_text("/out.csv")? == "\"a, b\"\r\n2\r\n"
+        assert r.st.app.unsaved
+
+        FileDialogCtrl.push_reply(.Ok(.Some("/out.csv")))
+        click_button(mut r, "open")
+        run_effect(mut r)
+        assert r.st.app.tabs[0].name == "out"
+        assert value(r, 0, 0) == "a, b"
+
+        FileDialogCtrl.push_reply(.Ok(.Some("/gone.csv")))
+        click_button(mut r, "open")
+        run_effect(mut r)
+        assert r.st.app.status_msg == "Cannot open gone.csv: file not found"
+        FileDialogCtrl.push_reply(.Err(.Native { code: 2 }))
+        click_button(mut r, "open")
+        run_effect(mut r)
+        assert r.st.app.status_msg.contains("error 2")
+        assert value(r, 0, 0) == "a, b"
+    }
+}
+
+test "ui: a file named on the command line opens at start" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/in.csv", "x,1\r\n")?
+        assert core_value(boot(["/in.csv"]), 0, 0) == "x"
+        assert boot(["/no.csv"]).status_msg == "Cannot open no.csv: file not found"
+        assert boot([]).total_rows == 50000
+    }
 }

@@ -1,0 +1,958 @@
+/// Headless state of the spreadsheet app. `app_apply_msg` is the only way it changes; anything that
+/// needs the OS comes back as an `AppEffect` for the window code to run. Every message leaves the
+/// caches fresh, so drawing only reads.
+namespace desktop
+
+// ── Layout ──────────────────────────────────────────────────────────────────
+
+pub const APP_DEFAULT_W: f32 = 1280.0
+pub const APP_DEFAULT_H: f32 = 800.0
+/// Width of the row number column.
+pub const APP_GUTTER_W: f32 = 56.0
+/// Height of everything around the rows: toolbar, formula bar, column header, tabs, status bar.
+/// The window code should keep these in step with what it draws.
+pub const APP_CHROME_H: f32 = 134.0
+pub const APP_DEFAULT_COL_W: f32 = 128.0
+pub const APP_MIN_COL_W: f32 = 40.0
+pub const APP_MAX_COL_W: f32 = 800.0
+pub const APP_TALL_ROW_H: f64 = 56.0
+/// Most rows or columns one wheel event may cross.
+const APP_MAX_WHEEL_STEPS: i64 = 100000
+
+pub const SAMPLE_ROWS: u32 = 50000
+pub const SAMPLE_FORMULA_ROWS: u32 = 1000
+
+// ── Types ───────────────────────────────────────────────────────────────────
+
+pub struct SheetTabInfo {
+    pub id: engine.SheetId
+    pub name: str
+}
+
+@derive(Eq, Show)
+pub enum AppEffect {
+    None
+    FocusFormulaBar
+    CopyToOsClipboard { text: str }
+    /// Read the OS clipboard, then send `AppMsg.ApplyPaste`.
+    RequestPasteFromOsClipboard
+    /// Pick and load a file, then send `AppMsg.FileLoaded` or `AppMsg.FileError`.
+    RequestOpenDialog
+    /// Pick a path and save there, then send `AppMsg.FileSaved` or `AppMsg.FileError`.
+    RequestSaveDialog
+    /// Same as `RequestSaveDialog`, for a CSV of the active sheet.
+    RequestExportCsvDialog
+    SaveToCurrentPath { path: str }
+}
+
+pub struct DesktopApp {
+    pub wb: engine.Workbook
+    pub active_sheet: engine.SheetId
+    pub tabs: Vec<SheetTabInfo>
+    pub file_path: Option<str>
+    pub unsaved: bool
+
+    pub window_w: f32
+    pub window_h: f32
+    pub scroll_row: u32
+    pub scroll_col: u32
+    /// Rows and columns to draw from the scroll position on. The last one may be cut off.
+    pub visible_rows: u32
+    pub visible_cols: u32
+
+    /// The active cell, which the formula bar shows and edits. The selection spans from here...
+    pub anchor_row: u32
+    pub anchor_col: u32
+    /// ...to here. Extending the selection moves only this corner.
+    pub focus_row: u32
+    pub focus_col: u32
+
+    pub editing: bool
+    pub formula_input: str
+    pub find_open: bool
+    pub find_input: str
+    pub rename_open: bool
+    pub rename_input: str
+
+    /// Widths of the active sheet that differ from the default; the workbook owns them.
+    pub col_widths: Map<u32, f32>
+    pub default_col_w: f32
+
+    /// What this app copied last, to tell its own text from other apps' on paste.
+    pub clip_tsv: str
+    pub clip_origin: Option<(engine.SheetId, u32, u32)>
+    pub clip_is_cut: bool
+    /// Sheet, first row, last row, first column, last column.
+    pub clip_cut_bounds: Option<(engine.SheetId, u32, u32, u32, u32)>
+
+    /// Caches written by `app_refresh`, read by drawing.
+    pub rows: Vec<engine.ViewportRow>
+    pub total_rows: u32
+    pub total_cols: u32
+    pub sel_stats: SelectionStats
+    pub can_undo: bool
+    pub can_redo: bool
+    pub revision: u64
+
+    pub status_msg: str
+    /// Set by the window code, which has a clock.
+    pub last_op_us: u64
+    /// Wheel distance not yet worth a whole row or column, in points.
+    pub wheel_rest_y: f32
+    pub wheel_rest_x: f32
+}
+
+pub enum AppMsg {
+    // Window and scrolling; the selection stays
+    Resized { w: f32, h: f32 }
+    Wheel { dx: f32, dy: f32, shift: bool }
+    ScrollRows { delta: i32 }
+    ScrollCols { delta: i32 }
+    /// Scroll so that this cell is at the top left.
+    JumpTo { row: u32, col: u32 }
+
+    // Selection
+    SelectCell { row: u32, col: u32, extend: bool }
+    MoveCursor { drow: i32, dcol: i32, extend: bool }
+    /// First column, or A1 with `ctrl`.
+    Home { ctrl: bool }
+    /// Last column, or the last cell of the sheet with `ctrl`.
+    End { ctrl: bool }
+    Page { down: bool, extend: bool }
+
+    // Editing
+    StartEdit
+    /// Typing on a selected cell replaces its content.
+    StartEditWithChar { ch: str }
+    UpdateFormulaInput { text: str }
+    CommitEdit { move_row: i32, move_col: i32 }
+    CancelEdit
+    ClearSelection
+
+    // Clipboard and fill
+    Copy
+    Cut
+    RequestPaste
+    ApplyPaste { text: str }
+    FillDown
+
+    Undo
+    Redo
+
+    // Structure; these work on every selected row or column
+    InsertRow
+    DeleteRow
+    InsertCol
+    DeleteCol
+    SortActiveCol { ascending: bool }
+    ToggleRowHeight
+    AdjustColWidth { delta: f32 }
+
+    // Sheets
+    SwitchSheet { sheet: engine.SheetId }
+    AddSheet
+    OpenRenameSheet
+    UpdateRenameInput { text: str }
+    CommitRenameSheet
+    CancelRenameSheet
+    DeleteActiveSheet
+
+    // Find and go to
+    ToggleFind
+    UpdateFindInput { text: str }
+    RunFindOrGoto
+    CloseFind
+
+    // Files
+    NewBlank
+    LoadSample50k
+    TriggerOpen
+    TriggerSave
+    TriggerSaveAs
+    TriggerExportCsv
+    FileLoaded { loaded: LoadedWorkbook }
+    FileSaved { path: str, msg: str }
+    FileError { msg: str }
+}
+
+// ── Constructors ────────────────────────────────────────────────────────────
+
+priv fn app_from_workbook(move wb: engine.Workbook, file_path: Option<str>, move status: str) -> DesktopApp {
+    // Every message relies on an active sheet
+    if wb.sheets.is_empty() {
+        let _ = engine.workbook_create_sheet(mut wb, "Sheet1", NEW_SHEET_ROWS, NEW_SHEET_COLS)
+    }
+    // Building or loading is not an edit
+    engine.history_clear(mut wb.history)
+    let first = wb.sheets[0].id
+    let app = DesktopApp {
+        wb: move wb,
+        active_sheet: first,
+        tabs: Vec.new(),
+        file_path: file_path.clone(),
+        unsaved: false,
+        window_w: APP_DEFAULT_W,
+        window_h: APP_DEFAULT_H,
+        scroll_row: 0,
+        scroll_col: 0,
+        visible_rows: 1,
+        visible_cols: 1,
+        anchor_row: 0,
+        anchor_col: 0,
+        focus_row: 0,
+        focus_col: 0,
+        editing: false,
+        formula_input: "",
+        find_open: false,
+        find_input: "",
+        rename_open: false,
+        rename_input: "",
+        col_widths: Map.new(),
+        default_col_w: APP_DEFAULT_COL_W,
+        clip_tsv: "",
+        clip_origin: .None,
+        clip_is_cut: false,
+        clip_cut_bounds: .None,
+        rows: Vec.new(),
+        total_rows: 0,
+        total_cols: 0,
+        sel_stats: SelectionStats { count: 0, num_count: 0, sum: 0.0, avg: 0.0, min: 0.0, max: 0.0, capped: false },
+        can_undo: false,
+        can_redo: false,
+        revision: 0,
+        status_msg: move status,
+        last_op_us: 0,
+        wheel_rest_y: 0.0,
+        wheel_rest_x: 0.0,
+    }
+    app_refresh(mut app)
+    app
+}
+
+pub fn desktop_app_new_blank() -> DesktopApp {
+    app_from_workbook(engine.workbook_new(), .None, "Ready")
+}
+
+pub fn desktop_app_from_loaded(move loaded: LoadedWorkbook) -> DesktopApp {
+    let LoadedWorkbook { wb, path, summary } = move loaded
+    app_from_workbook(move wb, .Some(move path), move summary)
+}
+
+/// "Data" has 50,000 rows: id, quantity, price, constant, then for the first 1,000 rows a total, a
+/// date, a status and a region. "Summary" aggregates it with cross-sheet formulas.
+pub fn desktop_app_new_sample_50k() -> DesktopApp {
+    let wb = engine.workbook_new()
+    let data = engine.workbook_create_sheet(mut wb, "Data", SAMPLE_ROWS, 8)
+    let summary = engine.workbook_create_sheet(mut wb, "Summary", 100, 8)
+
+    let raw: Vec<Vec<i64>> = Vec.with_capacity(SAMPLE_ROWS.to_u64())
+    for r in 0..SAMPLE_ROWS.to_i64() {
+        let row: Vec<i64> = Vec.with_capacity(4)
+        row.push(r + 1)
+        row.push(r % 100 + 1)
+        row.push(r * 3 % 997)
+        row.push(10)
+        raw.push(move row)
+    }
+    engine.workbook_bulk_load_i64(mut wb, data, move raw)
+
+    let regions: [str; 4] = ["North", "South", "East", "West"]
+    let writes: Vec<engine.CellWriteOp> = Vec.with_capacity(SAMPLE_FORMULA_ROWS.to_u64() * 4 + 20)
+    for r in 0..SAMPLE_FORMULA_ROWS {
+        let n = r + 1
+        app_push_formula(mut writes, data, r, 4, "=A$n+B$n*2")
+        app_push_formula(mut writes, data, r, 5, "=DATE(2026,1,1)+$r")
+        app_push_formula(mut writes, data, r, 6, "=IF(B$n>50,\"High\",\"Low\")")
+        let place = regions[(r % 4).to_u64()].clone()
+        writes.push(engine.CellWriteOp { sheet: data, row: r, col: 7, input: .Text { val: move place } })
+    }
+
+    let lines: Vec<(str, str)> = [
+        ("Sum of ids", "=SUM(Data!A1:A$SAMPLE_ROWS)"),
+        ("Average id", "=AVERAGE(Data!A1:A$SAMPLE_ROWS)"),
+        ("Smallest id", "=MIN(Data!A1:A$SAMPLE_ROWS)"),
+        ("Largest id", "=MAX(Data!A1:A$SAMPLE_ROWS)"),
+        ("Sum of totals", "=SUM(Data!E1:E$SAMPLE_FORMULA_ROWS)"),
+        ("Totals with High status", "=SUMIF(Data!G1:G$SAMPLE_FORMULA_ROWS,\"High\",Data!E1:E$SAMPLE_FORMULA_ROWS)"),
+        ("Total of id 25", "=XLOOKUP(25,Data!A1:A$SAMPLE_FORMULA_ROWS,Data!E1:E$SAMPLE_FORMULA_ROWS)"),
+    ]
+    for i in 0..lines.len() {
+        let row = i.to_u32()
+        writes.push(engine.CellWriteOp { sheet: summary, row, col: 0, input: .Text { val: lines[i].0.clone() } })
+        app_push_formula(mut writes, summary, row, 1, lines[i].1.clone())
+    }
+    let _ = engine.workbook_set_cells(mut wb, move writes)
+    let _ = engine.workbook_set_col_width(mut wb, summary, 0, .Some(200.0))
+    app_from_workbook(move wb, .None, "Loaded sample with $SAMPLE_ROWS rows")
+}
+
+priv fn app_push_formula(mut writes: Vec<engine.CellWriteOp>, sheet: engine.SheetId, row: u32, col: u32, move source: str) {
+    writes.push(engine.CellWriteOp { sheet, row, col, input: .Formula { source: move source } })
+}
+
+// ── Reading State ───────────────────────────────────────────────────────────
+
+/// Selected rectangle: first row, last row, first column, last column.
+pub fn app_selection(s: DesktopApp) -> (u32, u32, u32, u32) {
+    (
+        std.num.min<u32>(s.anchor_row, s.focus_row),
+        std.num.max<u32>(s.anchor_row, s.focus_row),
+        std.num.min<u32>(s.anchor_col, s.focus_col),
+        std.num.max<u32>(s.anchor_col, s.focus_col),
+    )
+}
+
+pub fn app_is_selected(s: DesktopApp, row: u32, col: u32) -> bool {
+    let (r0, r1, c0, c1) = app_selection(s)
+    row >= r0 && row <= r1 && col >= c0 && col <= c1
+}
+
+pub fn app_selection_label(s: DesktopApp) -> str {
+    range_ref_label(s.anchor_row, s.anchor_col, s.focus_row, s.focus_col)
+}
+
+pub fn app_col_width(s: DesktopApp, col: u32) -> f32 {
+    s.col_widths.lookup(col) ?? s.default_col_w
+}
+
+pub fn app_active_sheet_name(s: DesktopApp) -> str {
+    engine.workbook_find_sheet_name(s.wb, s.active_sheet) ?? ""
+}
+
+/// File name to offer in a save dialog. `ext` includes the dot.
+pub fn app_suggested_file_name(s: DesktopApp, ext: str) -> str {
+    let stem = match s.file_path {
+        .Some(path) => path_file_stem(path)
+        .None => "Untitled"
+    }
+    "$stem$ext"
+}
+
+pub fn app_window_title(s: DesktopApp) -> str {
+    let name = match s.file_path {
+        .Some(path) => path_file_name(path)
+        .None => "Untitled"
+    }
+    "Blood Sheets — $name${if s.unsaved { "*" } else { "" }}"
+}
+
+/// Saving as CSV would drop formulas or other sheets.
+pub fn app_csv_would_lose_data(s: DesktopApp) -> bool {
+    s.wb.sheets.len() > 1 || s.wb.formulas.len() > 0
+}
+
+/// "1 row", "3 rows"
+priv fn app_count(n: u64, noun: str) -> str {
+    "$n $noun${if n == 1 { "" } else { "s" }}"
+}
+
+// ── Refresh ─────────────────────────────────────────────────────────────────
+
+/// Bring every cache in line with the workbook, after clamping the selection and scroll position.
+pub fn app_refresh(mut s: DesktopApp) {
+    app_sync_sheet(mut s)
+
+    let tabs: Vec<SheetTabInfo> = Vec.with_capacity(s.wb.sheets.len())
+    for sheet in s.wb.sheets { tabs.push(SheetTabInfo { id: sheet.id, name: sheet.name.clone() }) }
+    s.tabs = move tabs
+
+    let (r0, r1, c0, c1) = app_selection(s)
+    s.sel_stats = compute_selection_stats(s.wb, s.active_sheet, r0, r1, c0, c1)
+    s.can_undo = engine.workbook_can_undo(s.wb)
+    s.can_redo = engine.workbook_can_redo(s.wb)
+    if !s.editing {
+        s.formula_input = clip_cell_text(s.wb, s.active_sheet, s.anchor_row, s.anchor_col)
+    }
+    app_refresh_viewport(mut s)
+}
+
+/// Sheet size, row offsets, column widths and a selection inside the sheet. Moving the view to a
+/// cell relies on these.
+priv fn app_sync_sheet(mut s: DesktopApp) {
+    if !s.wb.sheet_index_by_id.contains(s.active_sheet) { s.active_sheet = s.wb.sheets[0].id }
+    s.total_rows = engine.workbook_sheet_row_count(s.wb, s.active_sheet)
+    s.total_cols = engine.workbook_sheet_col_count(s.wb, s.active_sheet)
+    let last_row = std.u32.saturating_sub(s.total_rows, 1)
+    let last_col = std.u32.saturating_sub(s.total_cols, 1)
+    s.anchor_row = std.num.min<u32>(s.anchor_row, last_row)
+    s.focus_row = std.num.min<u32>(s.focus_row, last_row)
+    s.anchor_col = std.num.min<u32>(s.anchor_col, last_col)
+    s.focus_col = std.num.min<u32>(s.focus_col, last_col)
+
+    // An empty read brings the engine's row offsets up to date
+    let _ = engine.workbook_read_viewport(mut s.wb, s.active_sheet, 0, 0, 0, 0)
+
+    let widths: Map<u32, f32> = Map.new()
+    if s.wb.sheet_index_by_id.lookup(s.active_sheet) is .Some(at) {
+        for col in s.wb.sheets[at].col_widths.keys_view() {
+            if s.wb.sheets[at].col_widths.lookup(col) is .Some(w) { widths.insert(col, w.to_f32()) }
+        }
+    }
+    s.col_widths = move widths
+}
+
+/// Only what scrolling and resizing change; the selection statistics can stay.
+priv fn app_refresh_viewport(mut s: DesktopApp) {
+    s.scroll_row = std.num.min<u32>(s.scroll_row, app_max_scroll_row(s))
+    s.scroll_col = std.num.min<u32>(s.scroll_col, app_max_scroll_col(s))
+
+    let used: f32 = 0.0
+    let row = s.scroll_row
+    while row < s.total_rows && used < app_grid_h(s) {
+        used = used + app_row_height(s, row)
+        row = row + 1
+    }
+    s.visible_rows = std.num.max<u32>(row - s.scroll_row, 1)
+
+    used = 0.0
+    let col = s.scroll_col
+    while col < s.total_cols && used < app_grid_w(s) {
+        used = used + app_col_width(s, col)
+        col = col + 1
+    }
+    s.visible_cols = std.num.max<u32>(col - s.scroll_col, 1)
+
+    let shown_cols = std.num.min<u32>(s.visible_cols, s.total_cols - s.scroll_col)
+    match engine.workbook_read_viewport(mut s.wb, s.active_sheet, s.scroll_row, s.visible_rows, s.scroll_col, shown_cols) {
+        .Some(slice) => { s.rows = move slice.rows }
+        .None => { s.rows = Vec.new() }
+    }
+    s.revision = s.wb.revision
+}
+
+priv fn app_grid_h(s: DesktopApp) -> f32 { std.num.max(s.window_h - APP_CHROME_H, 1.0) }
+priv fn app_grid_w(s: DesktopApp) -> f32 { std.num.max(s.window_w - APP_GUTTER_W, 1.0) }
+
+priv fn app_row_height(s: DesktopApp, row: u32) -> f32 {
+    match s.wb.sheet_index_by_id.lookup(s.active_sheet) {
+        .Some(at) => engine.row_metrics_get_height(s.wb.sheets[at].metrics, s.total_rows, row).to_f32()
+        .None => engine.DEFAULT_ROW_HEIGHT.to_f32()
+    }
+}
+
+/// First row to show so that `last` is the bottom row and fully visible.
+priv fn app_top_row_for(s: DesktopApp, last: u32) -> u32 {
+    let row = last
+    let used = app_row_height(s, row)
+    while row > 0 {
+        used = used + app_row_height(s, row - 1)
+        if used > app_grid_h(s) { break }
+        row = row - 1
+    }
+    row
+}
+
+priv fn app_left_col_for(s: DesktopApp, last: u32) -> u32 {
+    let col = last
+    let used = app_col_width(s, col)
+    while col > 0 {
+        used = used + app_col_width(s, col - 1)
+        if used > app_grid_w(s) { break }
+        col = col - 1
+    }
+    col
+}
+
+priv fn app_max_scroll_row(s: DesktopApp) -> u32 { app_top_row_for(s, std.u32.saturating_sub(s.total_rows, 1)) }
+priv fn app_max_scroll_col(s: DesktopApp) -> u32 { app_left_col_for(s, std.u32.saturating_sub(s.total_cols, 1)) }
+
+/// Scroll as little as possible to show the moving corner of the selection in full.
+priv fn app_reveal_focus(mut s: DesktopApp) {
+    app_sync_sheet(mut s)
+    s.scroll_row = std.num.min<u32>(s.focus_row, std.num.max<u32>(s.scroll_row, app_top_row_for(s, s.focus_row)))
+    s.scroll_col = std.num.min<u32>(s.focus_col, std.num.max<u32>(s.scroll_col, app_left_col_for(s, s.focus_col)))
+}
+
+// ── Selection ───────────────────────────────────────────────────────────────
+
+priv fn app_offset(at: u32, delta: i64, count: u32) -> u32 {
+    let last = std.u32.saturating_sub(count, 1).to_i64()
+    std.num.clamp<i64>(at.to_i64() + delta, 0, last).to_u32()
+}
+
+priv fn app_select(mut s: DesktopApp, row: u32, col: u32, extend: bool) {
+    s.focus_row = row
+    s.focus_col = col
+    if !extend {
+        s.anchor_row = row
+        s.anchor_col = col
+    }
+    app_reveal_focus(mut s)
+}
+
+priv fn app_move_cursor(mut s: DesktopApp, drow: i64, dcol: i64, extend: bool) {
+    let (row, col) = if extend { (s.focus_row, s.focus_col) } else { (s.anchor_row, s.anchor_col) }
+    app_select(mut s, app_offset(row, drow, s.total_rows), app_offset(col, dcol, s.total_cols), extend)
+}
+
+priv fn app_open_sheet(mut s: DesktopApp, sheet: engine.SheetId) {
+    s.active_sheet = sheet
+    s.scroll_row = 0
+    s.scroll_col = 0
+    s.wheel_rest_x = 0.0
+    s.wheel_rest_y = 0.0
+    s.rename_open = false
+    app_select(mut s, 0, 0, false)
+}
+
+// ── Editing ─────────────────────────────────────────────────────────────────
+
+/// Called when the workbook content changed. A cut only holds until the next change, since its
+/// source may no longer be where it was; its text can still be pasted as a copy.
+priv fn app_note_change(mut s: DesktopApp) {
+    s.unsaved = true
+    s.clip_is_cut = false
+    s.clip_cut_bounds = .None
+}
+
+/// Write a pending edit into the active cell. Text that was not changed is not written, so it
+/// neither adds an undo step nor retypes the cell.
+priv fn app_commit_pending(mut s: DesktopApp) {
+    if !s.editing { return }
+    s.editing = false
+    if s.formula_input == clip_cell_text(s.wb, s.active_sheet, s.anchor_row, s.anchor_col) { return }
+    let input = parse_user_input(s.formula_input)
+    let changes = engine.workbook_set_cell(mut s.wb, s.active_sheet, s.anchor_row, s.anchor_col, move input)
+    s.status_msg = "Set ${cell_ref_label(s.anchor_row, s.anchor_col)}: ${app_count(changes.dirty_cells.len(), "cell")} updated"
+    app_note_change(mut s)
+}
+
+priv fn app_clear_commands(s: DesktopApp) -> Vec<engine.Command> {
+    let cmds: Vec<engine.Command> = Vec.new()
+    let (r0, r1, c0, c1) = app_selection(s)
+    for row in r0..=r1 {
+        for col in c0..=c1 {
+            if engine.workbook_get_value(s.wb, s.active_sheet, row, col) is .Empty
+                && !engine.workbook_is_formula(s.wb, s.active_sheet, row, col) { continue }
+            cmds.push(.SetCell { sheet: s.active_sheet, row, col, input: .Empty })
+        }
+    }
+    cmds
+}
+
+priv fn app_clear_selection(mut s: DesktopApp) {
+    let cmds = app_clear_commands(s)
+    s.status_msg = "Cleared ${app_count(cmds.len(), "cell")}"
+    let _ = engine.workbook_apply_batch(mut s.wb, move cmds)
+}
+
+// ── Clipboard & Fill ────────────────────────────────────────────────────────
+
+priv fn app_copy(mut s: DesktopApp, cut: bool) -> AppEffect {
+    let (r0, r1, c0, c1) = app_selection(s)
+    s.clip_tsv = encode_range_tsv(s.wb, s.active_sheet, r0, r1, c0, c1)
+    s.clip_origin = .Some((s.active_sheet, r0, c0))
+    s.clip_is_cut = cut
+    s.clip_cut_bounds = if cut { .Some((s.active_sheet, r0, r1, c0, c1)) } else { .None }
+    s.status_msg = "${if cut { "Cut" } else { "Copied" }} ${app_selection_label(s)}"
+    .CopyToOsClipboard { text: s.clip_tsv.clone() }
+}
+
+/// The OS clipboard may hand text back with other line ends.
+priv fn app_same_clip_text(a: str, b: str) -> bool {
+    a == b || a.replace("\r\n", "\n") == b.replace("\r\n", "\n")
+}
+
+/// Text this app copied moves relative references along. A cut keeps formulas as they are and
+/// empties its source in the same undo step.
+priv fn app_paste(mut s: DesktopApp, text: str) {
+    let own = s.clip_origin.is_some() && app_same_clip_text(text, s.clip_tsv)
+    if text.is_empty() && !own {
+        s.status_msg = "Nothing to paste"
+        return
+    }
+    let (r0, _, c0, _) = app_selection(s)
+    let sheet = s.active_sheet
+    let height: u64 = 0
+    let width: u64 = 0
+    for row in parse_tsv_rows(text) {
+        height = height + 1
+        width = std.num.max<u64>(width, row.len())
+    }
+    let last_row = std.num.min<u64>(r0.to_u64() + height, engine.MAX_REF_ROWS) - 1
+    let last_col = std.num.min<u64>(c0.to_u64() + width, engine.MAX_REF_COLS) - 1
+
+    let moving = own && s.clip_is_cut
+    let origin: Option<(u32, u32)> = .None
+    if own && !moving {
+        if s.clip_origin is .Some((_, row, col)) { origin = .Some((row, col)) }
+    }
+    let cmds: Vec<engine.Command> = Vec.new()
+    if moving {
+        if s.clip_cut_bounds is .Some((from_sheet, fr0, fr1, fc0, fc1)) {
+            for row in fr0..=fr1 {
+                for col in fc0..=fc1 {
+                    let overwritten = from_sheet == sheet && row >= r0 && row.to_u64() <= last_row
+                        && col >= c0 && col.to_u64() <= last_col
+                    if !overwritten { cmds.push(.SetCell { sheet: from_sheet, row, col, input: .Empty }) }
+                }
+            }
+        }
+    }
+    for cmd in move build_paste_commands(s.wb, sheet, r0, c0, text, origin) { cmds.push(move cmd) }
+    let _ = engine.workbook_apply_batch(mut s.wb, move cmds)
+    // The cut cells live here now, so pasting them again copies from here
+    if moving { s.clip_origin = .Some((sheet, r0, c0)) }
+
+    s.anchor_row = r0
+    s.anchor_col = c0
+    s.focus_row = last_row.to_u32()
+    s.focus_col = last_col.to_u32()
+    app_sync_sheet(mut s)
+    s.status_msg = "Pasted $height × $width cells"
+}
+
+priv fn app_fill_down(mut s: DesktopApp) {
+    let (r0, r1, c0, c1) = app_selection(s)
+    if r0 == r1 {
+        s.status_msg = "Select at least two rows to fill down"
+        return
+    }
+    let cmds = build_fill_down_commands(s.wb, s.active_sheet, r0, r1, c0, c1)
+    s.status_msg = "Filled ${app_count(cmds.len(), "cell")}"
+    let _ = engine.workbook_apply_batch(mut s.wb, move cmds)
+}
+
+// ── Rows & Columns ──────────────────────────────────────────────────────────
+
+priv fn app_sort(mut s: DesktopApp, ascending: bool) {
+    let order = build_sort_row_order(s.wb, s.active_sheet, s.anchor_col, ascending)
+    let sorted = true
+    for i in 0..order.len() {
+        if engine.workbook_get_row_id(s.wb, s.active_sheet, i.to_u32()) != .Some(order[i]) {
+            sorted = false
+            break
+        }
+    }
+    let letter = engine.col_index_to_letters(s.anchor_col)
+    if sorted {
+        s.status_msg = "Column $letter is already sorted"
+        return
+    }
+    let _ = engine.workbook_reorder_rows(mut s.wb, s.active_sheet, move order)
+    s.status_msg = "Sorted by column $letter, ${if ascending { "ascending" } else { "descending" }}"
+}
+
+priv fn app_toggle_row_height(mut s: DesktopApp) {
+    let (r0, r1, _, _) = app_selection(s)
+    let tall = app_row_height(s, s.anchor_row).to_f64() == APP_TALL_ROW_H
+    let height: Option<f64> = if tall { .None } else { .Some(APP_TALL_ROW_H) }
+    let cmds: Vec<engine.Command> = Vec.new()
+    for row in r0..=r1 {
+        let .Some(row_id) = engine.workbook_get_row_id(s.wb, s.active_sheet, row) else { continue }
+        cmds.push(.SetRowHeight { sheet: s.active_sheet, row_id, height })
+    }
+    s.status_msg = "Resized ${app_count(cmds.len(), "row")}"
+    let _ = engine.workbook_apply_batch(mut s.wb, move cmds)
+}
+
+priv fn app_adjust_col_width(mut s: DesktopApp, delta: f32) {
+    let (_, _, c0, c1) = app_selection(s)
+    let cmds: Vec<engine.Command> = Vec.new()
+    for col in c0..=c1 {
+        let old = app_col_width(s, col)
+        let width = std.f32.clamp(old + delta, APP_MIN_COL_W, APP_MAX_COL_W)
+        if width != old { cmds.push(.SetColWidth { sheet: s.active_sheet, col, width: .Some(width.to_f64()) }) }
+    }
+    s.status_msg = "Resized ${app_count(cmds.len(), "column")}"
+    let _ = engine.workbook_apply_batch(mut s.wb, move cmds)
+}
+
+// ── Sheets ──────────────────────────────────────────────────────────────────
+
+priv fn app_add_sheet(mut s: DesktopApp) {
+    let n = s.wb.sheets.len() + 1
+    while engine.workbook_find_sheet_id(s.wb, "Sheet$n").is_some() { n = n + 1 }
+    let sheet = engine.workbook_create_sheet(mut s.wb, "Sheet$n", NEW_SHEET_ROWS, NEW_SHEET_COLS)
+    app_note_change(mut s)
+    app_open_sheet(mut s, sheet)
+    s.status_msg = "Added Sheet$n"
+}
+
+priv fn app_commit_rename(mut s: DesktopApp) {
+    if !s.rename_open { return }
+    let name = s.rename_input.trim()
+    if name.is_empty() {
+        s.status_msg = "A sheet needs a name"
+        return
+    }
+    if name != app_active_sheet_name(s) {
+        if !engine.workbook_rename_sheet(mut s.wb, s.active_sheet, name.clone()) {
+            s.status_msg = "Another sheet is already called $name"
+            return
+        }
+        s.status_msg = "Renamed sheet to $name"
+    }
+    s.rename_open = false
+}
+
+priv fn app_delete_active_sheet(mut s: DesktopApp) {
+    if s.wb.sheets.len() < 2 {
+        s.status_msg = "A workbook keeps at least one sheet"
+        return
+    }
+    let name = app_active_sheet_name(s)
+    let at = s.wb.sheet_index_by_id.lookup(s.active_sheet) ?? 0
+    let _ = engine.workbook_delete_sheet(mut s.wb, s.active_sheet)
+    let next = s.wb.sheets[std.num.min<u64>(at, s.wb.sheets.len() - 1)].id
+    app_open_sheet(mut s, next)
+    s.status_msg = "Deleted $name"
+}
+
+// ── Find & Go To ────────────────────────────────────────────────────────────
+
+/// An address inside the sheet goes there. Anything else, such as "FY24", is searched for.
+priv fn app_find_or_goto(mut s: DesktopApp) {
+    let query = s.find_input.trim()
+    if query.is_empty() {
+        s.status_msg = "Type an address or text to find"
+        return
+    }
+    if parse_goto_address(query) is .Some((row, col)) {
+        if row < s.total_rows && col < s.total_cols {
+            app_select(mut s, row, col, false)
+            s.status_msg = "Went to ${cell_ref_label(row, col)}"
+            return
+        }
+    }
+    match find_next_cell(s.wb, s.active_sheet, query, s.anchor_row, s.anchor_col) {
+        .Some((row, col)) => {
+            app_select(mut s, row, col, false)
+            s.status_msg = "Found \"$query\" in ${cell_ref_label(row, col)}"
+        }
+        .None => { s.status_msg = "\"$query\" was not found" }
+    }
+}
+
+// ── Files ───────────────────────────────────────────────────────────────────
+
+/// Take over a new document in the same window.
+priv fn app_replace(mut s: DesktopApp, move next: DesktopApp) {
+    next.window_w = s.window_w
+    next.window_h = s.window_h
+    // Pasting from the previous document still works, as plain text
+    s = move next
+    app_refresh(mut s)
+}
+
+/// Where Save goes. Files opened as text are saved back only when CSV can hold everything.
+priv fn app_save(mut s: DesktopApp) -> AppEffect {
+    let .Some(path) = s.file_path.clone() else { return .RequestSaveDialog }
+    if path_has_ext(path, ".pswb") { return .SaveToCurrentPath { path: move path } }
+    if path_has_ext(path, ".csv") {
+        if !app_csv_would_lose_data(s) { return .SaveToCurrentPath { path: move path } }
+        s.status_msg = "CSV cannot keep formulas or more than one sheet: save as a workbook"
+    }
+    .RequestSaveDialog
+}
+
+/// An exported CSV is a copy: the document keeps its own path and its unsaved changes.
+priv fn app_file_saved(mut s: DesktopApp, move path: str, move msg: str) {
+    s.status_msg = move msg
+    if path_has_ext(path, ".csv") {
+        let current = match s.file_path {
+            .Some(own) => own == path
+            .None => false
+        }
+        if !current || app_csv_would_lose_data(s) { return }
+    }
+    s.file_path = .Some(move path)
+    s.unsaved = false
+}
+
+// ── Scrolling ───────────────────────────────────────────────────────────────
+
+/// Whole steps in `distance`, and the rest, so that slow trackpad scrolling still moves.
+priv fn app_wheel_steps(distance: f32, step: f32) -> (i64, f32) {
+    let steps = std.num.clamp<i64>((distance / step).to_i64(), -APP_MAX_WHEEL_STEPS, APP_MAX_WHEEL_STEPS)
+    if steps == APP_MAX_WHEEL_STEPS || steps == -APP_MAX_WHEEL_STEPS { return (steps, 0.0) }
+    (steps, distance - steps.to_f32() * step)
+}
+
+priv fn app_wheel(mut s: DesktopApp, dx: f32, dy: f32, shift: bool) {
+    // Shift turns a vertical wheel sideways
+    let (x, y) = if shift { (dx + dy, 0.0f32) } else { (dx, dy) }
+    let (rows, rest_y) = app_wheel_steps(s.wheel_rest_y + y, engine.DEFAULT_ROW_HEIGHT.to_f32())
+    let (cols, rest_x) = app_wheel_steps(s.wheel_rest_x + x, s.default_col_w)
+    s.wheel_rest_y = rest_y
+    s.wheel_rest_x = rest_x
+    s.scroll_row = app_offset(s.scroll_row, rows, s.total_rows)
+    s.scroll_col = app_offset(s.scroll_col, cols, s.total_cols)
+}
+
+// ── Update ──────────────────────────────────────────────────────────────────
+
+priv enum AppMsgKind {
+    /// Changes only the view: selection, edit and statistics stay as they are.
+    View
+    /// Leaves a half-typed edit alone.
+    KeepsEdit
+    /// Writes a half-typed edit first, as clicking elsewhere does in other spreadsheets.
+    CommitsEdit
+    /// Starts another document.
+    Replaces
+}
+
+priv fn app_msg_kind(msg: AppMsg) -> AppMsgKind {
+    match msg {
+        .Resized { .. } | .Wheel { .. } | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. } => .View
+        .StartEdit | .StartEditWithChar { .. } | .UpdateFormulaInput { .. } | .CancelEdit | .Undo | .Redo
+            | .UpdateRenameInput { .. } | .CancelRenameSheet
+            | .ToggleFind | .UpdateFindInput { .. } | .CloseFind
+            | .FileSaved { .. } | .FileError { .. } => .KeepsEdit
+        .NewBlank | .LoadSample50k | .FileLoaded { .. } => .Replaces
+        _ => .CommitsEdit
+    }
+}
+
+/// Apply one message and refresh. The returned effect is for the caller to carry out.
+pub fn app_apply_msg(mut s: DesktopApp, move msg: AppMsg) -> AppEffect {
+    let kind = app_msg_kind(msg)
+    if kind is .CommitsEdit { app_commit_pending(mut s) }
+    let before = s.wb.revision
+    let effect = app_dispatch(mut s, move msg)
+    match kind {
+        .Replaces => {}
+        .View => app_refresh_viewport(mut s)
+        _ => {
+            if s.wb.revision != before { app_note_change(mut s) }
+            app_refresh(mut s)
+        }
+    }
+    effect
+}
+
+priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect {
+    let (r0, r1, c0, c1) = app_selection(s)
+    let sheet = s.active_sheet
+    match move msg {
+        .Resized { w, h } => {
+            s.window_w = w
+            s.window_h = h
+        }
+        .Wheel { dx, dy, shift } => app_wheel(mut s, dx, dy, shift)
+        .ScrollRows { delta } => { s.scroll_row = app_offset(s.scroll_row, delta.to_i64(), s.total_rows) }
+        .ScrollCols { delta } => { s.scroll_col = app_offset(s.scroll_col, delta.to_i64(), s.total_cols) }
+        .JumpTo { row, col } => {
+            s.scroll_row = row
+            s.scroll_col = col
+        }
+
+        .SelectCell { row, col, extend } => app_select(mut s, row, col, extend)
+        .MoveCursor { drow, dcol, extend } => app_move_cursor(mut s, drow.to_i64(), dcol.to_i64(), extend)
+        .Home { ctrl } => {
+            let row = if ctrl { 0 } else { s.anchor_row }
+            app_select(mut s, row, 0, false)
+        }
+        .End { ctrl } => {
+            let row = if ctrl { std.u32.saturating_sub(s.total_rows, 1) } else { s.anchor_row }
+            app_select(mut s, row, std.u32.saturating_sub(s.total_cols, 1), false)
+        }
+        .Page { down, extend } => {
+            let page = std.num.max<i64>(s.visible_rows.to_i64() - 1, 1)
+            let delta = if down { page } else { -page }
+            s.scroll_row = app_offset(s.scroll_row, delta, s.total_rows)
+            app_move_cursor(mut s, delta, 0, extend)
+        }
+
+        .StartEdit => {
+            s.editing = true
+            return .FocusFormulaBar
+        }
+        .StartEditWithChar { ch } => {
+            // A second key can arrive before the formula bar has the focus
+            if s.editing { s.formula_input.push(ch) } else { s.formula_input = move ch }
+            s.editing = true
+            return .FocusFormulaBar
+        }
+        .UpdateFormulaInput { text } => {
+            s.formula_input = move text
+            s.editing = true
+        }
+        .CommitEdit { move_row, move_col } => app_move_cursor(mut s, move_row.to_i64(), move_col.to_i64(), false)
+        .CancelEdit => { s.editing = false }
+        .ClearSelection => app_clear_selection(mut s)
+
+        .Copy => { return app_copy(mut s, false) }
+        .Cut => { return app_copy(mut s, true) }
+        .RequestPaste => { return .RequestPasteFromOsClipboard }
+        .ApplyPaste { text } => app_paste(mut s, text)
+        .FillDown => app_fill_down(mut s)
+
+        // While typing, Undo takes back the typing
+        .Undo => {
+            if s.editing {
+                s.editing = false
+                s.status_msg = "Edit cancelled"
+            } else {
+                s.status_msg = if engine.workbook_undo(mut s.wb) is .Some(_) { "Undone" } else { "Nothing to undo" }
+            }
+        }
+        .Redo => {
+            if !s.editing {
+                s.status_msg = if engine.workbook_redo(mut s.wb) is .Some(_) { "Redone" } else { "Nothing to redo" }
+            }
+        }
+
+        .InsertRow => {
+            let count = r1 - r0 + 1
+            let _ = engine.workbook_insert_rows(mut s.wb, sheet, r0, count)
+            s.status_msg = "Inserted ${app_count(count.to_u64(), "row")} above row ${r0 + 1}"
+        }
+        .DeleteRow => {
+            let count = r1 - r0 + 1
+            if count >= s.total_rows {
+                s.status_msg = "A sheet keeps at least one row"
+            } else {
+                let _ = engine.workbook_delete_rows(mut s.wb, sheet, r0, count)
+                s.status_msg = "Deleted ${app_count(count.to_u64(), "row")} from row ${r0 + 1}"
+            }
+        }
+        .InsertCol => {
+            let count = c1 - c0 + 1
+            let _ = engine.workbook_insert_cols(mut s.wb, sheet, c0, count)
+            s.status_msg = "Inserted ${app_count(count.to_u64(), "column")} before column ${engine.col_index_to_letters(c0)}"
+        }
+        .DeleteCol => {
+            let count = c1 - c0 + 1
+            if count >= s.total_cols {
+                s.status_msg = "A sheet keeps at least one column"
+            } else {
+                let _ = engine.workbook_delete_cols(mut s.wb, sheet, c0, count)
+                s.status_msg = "Deleted ${app_count(count.to_u64(), "column")} from column ${engine.col_index_to_letters(c0)}"
+            }
+        }
+        .SortActiveCol { ascending } => app_sort(mut s, ascending)
+        .ToggleRowHeight => app_toggle_row_height(mut s)
+        .AdjustColWidth { delta } => app_adjust_col_width(mut s, delta)
+
+        .SwitchSheet { sheet: target } => {
+            if target != sheet && s.wb.sheet_index_by_id.contains(target) { app_open_sheet(mut s, target) }
+        }
+        .AddSheet => app_add_sheet(mut s)
+        .OpenRenameSheet => {
+            s.rename_open = true
+            s.rename_input = app_active_sheet_name(s)
+        }
+        .UpdateRenameInput { text } => { s.rename_input = move text }
+        .CommitRenameSheet => app_commit_rename(mut s)
+        .CancelRenameSheet => { s.rename_open = false }
+        .DeleteActiveSheet => app_delete_active_sheet(mut s)
+
+        .ToggleFind => { s.find_open = !s.find_open }
+        .UpdateFindInput { text } => { s.find_input = move text }
+        .RunFindOrGoto => app_find_or_goto(mut s)
+        .CloseFind => { s.find_open = false }
+
+        .NewBlank => app_replace(mut s, desktop_app_new_blank())
+        .LoadSample50k => app_replace(mut s, desktop_app_new_sample_50k())
+        .TriggerOpen => { return .RequestOpenDialog }
+        .TriggerSave => { return app_save(mut s) }
+        .TriggerSaveAs => { return .RequestSaveDialog }
+        .TriggerExportCsv => { return .RequestExportCsvDialog }
+        .FileLoaded { loaded } => app_replace(mut s, desktop_app_from_loaded(move loaded))
+        .FileSaved { path, msg } => app_file_saved(mut s, move path, move msg)
+        .FileError { msg } => { s.status_msg = move msg }
+    }
+    .None
+}

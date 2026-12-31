@@ -1,0 +1,369 @@
+/// Pure spreadsheet helpers: input typing, addresses, TSV, paste, fill, sort, find, statistics.
+/// No UI or file dependencies.
+namespace desktop
+
+// ── Input & Addresses ───────────────────────────────────────────────────────
+
+/// What typing `text` into a cell means. `engine.cell_input_from_str` keeps numbers as text.
+pub fn parse_user_input(text: str) -> engine.CellInput {
+    if text.starts_with("=") { return engine.CellInput.Formula { source: text.clone() } }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return engine.CellInput.Empty }
+    if std.text.eq_ignore_ascii_case(trimmed, "TRUE") { return engine.CellInput.Bool { val: true } }
+    if std.text.eq_ignore_ascii_case(trimmed, "FALSE") { return engine.CellInput.Bool { val: false } }
+    // An integer too large for i64 falls through to a float
+    let whole: Option<i64> = try std.num.parse_i64(trimmed)
+    if whole is .Some(val) { return engine.CellInput.Int { val } }
+    if engine.criteria_parse_number(trimmed) is .Some(val) { return engine.CellInput.Float { val } }
+    engine.CellInput.Text { val: text.clone() }
+}
+
+pub fn cell_ref_label(row: u32, col: u32) -> str {
+    "${engine.col_index_to_letters(col)}${row.to_u64() + 1}"
+}
+
+/// `A1` for one cell, else `A1:C5`. The corners may come in any order.
+pub fn range_ref_label(r0: u32, c0: u32, r1: u32, c1: u32) -> str {
+    let first = cell_ref_label(std.num.min<u32>(r0, r1), std.num.min<u32>(c0, c1))
+    if r0 == r1 && c0 == c1 { return first }
+    "$first:${cell_ref_label(std.num.max<u32>(r0, r1), std.num.max<u32>(c0, c1))}"
+}
+
+/// `(row, col)` of an A1 address, zero-based.
+pub fn parse_goto_address(text: str) -> Option<(u32, u32)> {
+    let trimmed = text.trim()
+    match engine.parse_a1_ref(trimmed) {
+        .Some(at) => .Some((at.row, at.col))
+        .None => .None
+    }
+}
+
+// ── TSV ─────────────────────────────────────────────────────────────────────
+//
+// Like Excel, a field holding a tab, line break or leading quote is wrapped in quotes with inner
+// quotes doubled; every other field is written as it is.
+
+const TAB: u8 = 9
+const LF: u8 = 10
+const CR: u8 = 13
+const QUOTE: u8 = 34
+
+/// Formula text of formula cells and display values of the rest. The rectangle is cut to the sheet.
+pub fn encode_range_tsv(wb: engine.Workbook, sheet: engine.SheetId, min_r: u32, max_r: u32, min_c: u32, max_c: u32) -> str {
+    let (end_r, end_c) = clip_range_ends(wb, sheet, max_r, max_c)
+    let out = std.bytes.Bytes.new()
+    for r in min_r..end_r {
+        if r > min_r { out.push_byte(LF) }
+        for c in min_c..end_c {
+            if c > min_c { out.push_byte(TAB) }
+            clip_push_field(mut out, clip_cell_text(wb, sheet, r, c))
+        }
+    }
+    // A last row that is one empty cell would read as a trailing newline, which paste ignores
+    let n = out.len()
+    if n > 0 && out.view_of()[n - 1] == LF { out.push_byte(LF) }
+    out.to_str() ?? ""
+}
+
+/// Exclusive ends of a range after cutting it to the sheet.
+priv fn clip_range_ends(wb: engine.Workbook, sheet: engine.SheetId, max_r: u32, max_c: u32) -> (u32, u32) {
+    (
+        std.num.min<u32>(std.u32.saturating_add(max_r, 1), engine.workbook_sheet_row_count(wb, sheet)),
+        std.num.min<u32>(std.u32.saturating_add(max_c, 1), engine.workbook_sheet_col_count(wb, sheet)),
+    )
+}
+
+/// Text that reproduces a cell when typed in: its formula, or its display value.
+pub fn clip_cell_text(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32) -> str {
+    match engine.workbook_get_formula_text(wb, sheet, row, col) {
+        .Some(source) => source
+        .None => engine.cell_value_to_display(engine.workbook_get_value(wb, sheet, row, col))
+    }
+}
+
+priv fn clip_push_field(mut out: std.bytes.Bytes, field: str) {
+    let quote = field.starts_with("\"")
+    for i in 0..field.len() {
+        let b = field.byte(i)
+        if b == TAB || b == LF || b == CR { quote = true }
+    }
+    if !quote {
+        out.push_str(field)
+        return
+    }
+    out.push_byte(QUOTE)
+    for i in 0..field.len() {
+        if field.byte(i) == QUOTE { out.push_byte(QUOTE) }
+        out.push_byte(field.byte(i))
+    }
+    out.push_byte(QUOTE)
+}
+
+/// Rows of tab-separated fields. Lines end with CRLF or LF; one trailing line end is ignored.
+pub fn parse_tsv_rows(tsv: str) -> Vec<Vec<str>> {
+    let end = tsv.len()
+    if tsv.ends_with("\r\n") { end = end - 2 } else if tsv.ends_with("\n") { end = end - 1 }
+
+    let rows: Vec<Vec<str>> = Vec.new()
+    let row: Vec<str> = Vec.new()
+    let at: u64 = 0
+    while true {
+        if clip_quoted_field(tsv, at, end) is .Some((field, next)) {
+            row.push(field.clone())
+            at = next
+        } else {
+            let start = at
+            while at < end && tsv.byte(at) != TAB && tsv.byte(at) != LF { at = at + 1 }
+            let stop = if at > start && at < end && tsv.byte(at) == LF && tsv.byte(at - 1) == CR { at - 1 } else { at }
+            row.push(tsv[start..stop].clone())
+        }
+        if at >= end { break }
+        if tsv.byte(at) == CR { at = at + 1 }
+        if tsv.byte(at) == LF { rows.push(std.mem.replace(mut row, Vec.new())) }
+        at = at + 1
+    }
+    rows.push(move row)
+    rows
+}
+
+/// The quoted field starting at `start` and the position of the separator after it. `.None` when
+/// the quotes are ordinary text: they do not wrap the whole field, or nothing in it needs them.
+priv fn clip_quoted_field(tsv: str, start: u64, end: u64) -> Option<(str, u64)> {
+    if start >= end || tsv.byte(start) != QUOTE { return .None }
+    let out = std.bytes.Bytes.new()
+    let needed = false
+    let at = start + 1
+    while at < end {
+        let b = tsv.byte(at)
+        at = at + 1
+        if b == QUOTE {
+            if at < end && tsv.byte(at) == QUOTE {
+                at = at + 1
+                needed = true
+            } else {
+                let closed = at == end || tsv.byte(at) == TAB || tsv.byte(at) == LF
+                    || (tsv.byte(at) == CR && at + 1 < end && tsv.byte(at + 1) == LF)
+                if !closed || !needed { return .None }
+                return .Some((out.to_str() ?? "", at))
+            }
+        } else if b == TAB || b == LF || b == CR {
+            needed = true
+        }
+        out.push_byte(b)
+    }
+    .None
+}
+
+// ── Paste & Fill ────────────────────────────────────────────────────────────
+
+/// Writes that paste `tsv` with its top-left cell at `(dst_row, dst_col)`. With `origin`, the cell
+/// the text was copied from, relative references in formulas move along; without it they are kept.
+pub fn build_paste_commands(
+    wb: engine.Workbook,
+    target_sheet: engine.SheetId,
+    dst_row: u32,
+    dst_col: u32,
+    tsv: str,
+    origin: Option<(u32, u32)>,
+) -> Vec<engine.Command> {
+    let cmds: Vec<engine.Command> = Vec.new()
+    let total_rows = engine.workbook_sheet_row_count(wb, target_sheet).to_u64()
+    let total_cols = engine.workbook_sheet_col_count(wb, target_sheet).to_u64()
+    let rows = parse_tsv_rows(tsv)
+    for dr in 0..rows.len() {
+        let row = dst_row.to_u64() + dr
+        if row >= engine.MAX_REF_ROWS { break }
+        for dc in 0..rows[dr].len() {
+            let col = dst_col.to_u64() + dc
+            if col >= engine.MAX_REF_COLS { break }
+            let input = clip_paste_input(wb, rows[dr][dc], dst_row, dst_col, origin)
+            // Clearing a cell outside the sheet would only grow it
+            if input is .Empty && (row >= total_rows || col >= total_cols) { continue }
+            cmds.push(.SetCell { sheet: target_sheet, row: row.to_u32(), col: col.to_u32(), input: move input })
+        }
+    }
+    cmds
+}
+
+priv fn clip_paste_input(wb: engine.Workbook, text: str, dst_row: u32, dst_col: u32, origin: Option<(u32, u32)>) -> engine.CellInput {
+    if text.starts_with("=") {
+        if origin is .Some((src_r, src_c)) {
+            let source = engine.workbook_shift_formula_text(
+                wb, text, dst_row.to_i64() - src_r.to_i64(), dst_col.to_i64() - src_c.to_i64()
+            )
+            return engine.CellInput.Formula { source: move source }
+        }
+    }
+    parse_user_input(text)
+}
+
+/// Writes that copy row `min_r` down to `max_r`, moving relative references along.
+pub fn build_fill_down_commands(
+    wb: engine.Workbook,
+    sheet: engine.SheetId,
+    min_r: u32,
+    max_r: u32,
+    min_c: u32,
+    max_c: u32,
+) -> Vec<engine.Command> {
+    let cmds: Vec<engine.Command> = Vec.new()
+    let (end_r, end_c) = clip_range_ends(wb, sheet, max_r, max_c)
+    for c in min_c..end_c {
+        let formula = engine.workbook_get_formula_text(wb, sheet, min_r, c)
+        let value = engine.workbook_get_value(wb, sheet, min_r, c)
+        for r in std.u32.saturating_add(min_r, 1)..end_r {
+            let input: engine.CellInput = match formula {
+                .Some(source) => .Formula {
+                    source: engine.workbook_shift_formula_text(wb, source, (r - min_r).to_i64(), 0)
+                }
+                .None => clip_literal_input(value)
+            }
+            cmds.push(.SetCell { sheet, row: r, col: c, input: move input })
+        }
+    }
+    cmds
+}
+
+priv fn clip_literal_input(v: engine.CellValue) -> engine.CellInput {
+    match v {
+        .Empty => .Empty
+        .Int { val } => .Int { val }
+        .Float { val } => .Float { val }
+        .Bool { val } => .Bool { val }
+        .Text { val } => .Text { val: val.clone() }
+        .Err { err } => .Text { val: engine.cell_error_code(err) }
+    }
+}
+
+// ── Selection Statistics ────────────────────────────────────────────────────
+
+/// Most cells `compute_selection_stats` looks at.
+pub const STATS_CELL_CAP: u64 = 50000
+
+/// `count` is every non-empty cell; the rest cover numbers only and are 0 when there are none.
+@derive(Copy)
+pub struct SelectionStats {
+    pub count: u64
+    pub num_count: u64
+    pub sum: f64
+    pub avg: f64
+    pub min: f64
+    pub max: f64
+    /// The selection was too large, so only its first `STATS_CELL_CAP` cells are included.
+    pub capped: bool
+}
+
+pub fn compute_selection_stats(
+    wb: engine.Workbook,
+    sheet: engine.SheetId,
+    min_r: u32,
+    max_r: u32,
+    min_c: u32,
+    max_c: u32,
+) -> SelectionStats {
+    let st = SelectionStats { count: 0, num_count: 0, sum: 0.0, avg: 0.0, min: 0.0, max: 0.0, capped: false }
+    let (end_r, end_c) = clip_range_ends(wb, sheet, max_r, max_c)
+    let seen: u64 = 0
+    for r in min_r..end_r {
+        for c in min_c..end_c {
+            if seen == STATS_CELL_CAP {
+                st.capped = true
+                break
+            }
+            seen = seen + 1
+            let num: Option<f64> = match engine.workbook_get_value(wb, sheet, r, c) {
+                .Empty => { continue }
+                .Int { val } => .Some(val.to_f64())
+                .Float { val } => .Some(val)
+                _ => .None
+            }
+            st.count = st.count + 1
+            let .Some(n) = num else { continue }
+            if st.num_count == 0 || n < st.min { st.min = n }
+            if st.num_count == 0 || n > st.max { st.max = n }
+            st.num_count = st.num_count + 1
+            st.sum = st.sum + n
+        }
+        if st.capped { break }
+    }
+    if st.num_count > 0 { st.avg = st.sum / st.num_count.to_f64() }
+    st
+}
+
+// ── Sort ────────────────────────────────────────────────────────────────────
+
+priv struct ClipSortKey {
+    /// 0 number, 1 text, 2 bool, 3 error, 4 empty
+    rank: u8
+    num: f64
+    text: str
+    id: engine.RowId
+}
+
+priv fn clip_sort_key(v: engine.CellValue, id: engine.RowId) -> ClipSortKey {
+    match v {
+        .Int { val } => ClipSortKey { rank: 0, num: val.to_f64(), text: "", id }
+        .Float { val } => ClipSortKey { rank: 0, num: val, text: "", id }
+        .Text { val } => ClipSortKey { rank: 1, num: 0.0, text: std.text.ascii_lower_str(val), id }
+        .Bool { val } => ClipSortKey { rank: 2, num: if val { 1.0 } else { 0.0 }, text: "", id }
+        .Err { err } => ClipSortKey { rank: 3, num: 0.0, text: engine.cell_error_code(err), id }
+        .Empty => ClipSortKey { rank: 4, num: 0.0, text: "", id }
+    }
+}
+
+priv fn clip_sort_compare(a: ClipSortKey, b: ClipSortKey, ascending: bool) -> std.Ordering {
+    // The kinds keep their order in both directions, so empty rows always end up last
+    if a.rank != b.rank { return if a.rank < b.rank { .Less } else { .Greater } }
+    let less = a.num < b.num || (a.num == b.num && a.text < b.text)
+    let greater = a.num > b.num || (a.num == b.num && a.text > b.text)
+    if less { return if ascending { .Less } else { .Greater } }
+    if greater { return if ascending { .Greater } else { .Less } }
+    .Equal
+}
+
+/// Every row of the sheet ordered by its value in `col`: numbers, text (ignoring case), booleans,
+/// errors, empty. `ascending` applies within each kind; equal rows keep their order.
+pub fn build_sort_row_order(wb: engine.Workbook, sheet: engine.SheetId, col: u32, ascending: bool) -> Vec<engine.RowId> {
+    let total = engine.workbook_sheet_row_count(wb, sheet)
+    let keys: Vec<ClipSortKey> = Vec.with_capacity(total.to_u64())
+    for r in 0..total {
+        let .Some(id) = engine.workbook_get_row_id(wb, sheet, r) else { continue }
+        keys.push(clip_sort_key(engine.workbook_get_value(wb, sheet, r, col), id))
+    }
+    keys.sort_by { a, b => clip_sort_compare(a, b, ascending) }
+    [k.id for k in keys]
+}
+
+// ── Find ────────────────────────────────────────────────────────────────────
+
+/// Next cell in reading order after the start whose display value or formula contains `query`,
+/// ignoring case. Wraps around, so the start cell itself is checked last.
+pub fn find_next_cell(wb: engine.Workbook, sheet: engine.SheetId, query: str, start_row: u32, start_col: u32) -> Option<(u32, u32)> {
+    let rows = engine.workbook_sheet_row_count(wb, sheet).to_u64()
+    let cols = engine.workbook_sheet_col_count(wb, sheet).to_u64()
+    if query.is_empty() || rows == 0 || cols == 0 { return .None }
+
+    // The engine's matcher folds Unicode case; `~` takes the special meaning from its wildcards
+    let pattern = engine.wildcard_compile(query.replace("~", "~~").replace("*", "~*").replace("?", "~?"))
+    let total = rows * cols
+    let start = if start_row.to_u64() >= rows {
+        total - 1
+    } else {
+        start_row.to_u64() * cols + std.num.min<u64>(start_col.to_u64(), cols - 1)
+    }
+    for step in 1..=total {
+        let at = (start + step) % total
+        let row = (at / cols).to_u32()
+        let col = (at % cols).to_u32()
+        let value = engine.workbook_get_value(wb, sheet, row, col)
+        if !(value is .Empty) && clip_text_matches(pattern, engine.cell_value_to_display(value)) { return .Some((row, col)) }
+        if engine.workbook_get_formula_text(wb, sheet, row, col) is .Some(source) {
+            if clip_text_matches(pattern, source) { return .Some((row, col)) }
+        }
+    }
+    .None
+}
+
+priv fn clip_text_matches(pattern: engine.WildcardPattern, text: str) -> bool {
+    engine.wildcard_find(pattern, text, 0).is_some()
+}

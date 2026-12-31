@@ -1,383 +1,638 @@
-/// Native desktop spreadsheet: `pkg/ui` drawing directly over the `engine` package, no FFI.
-///
-/// `on` is the only place that touches the workbook. Every message ends in `refresh`, which caches
-/// the visible slice and the summary bar, so `draw` never reads or mutates the engine.
+/// Native desktop spreadsheet window. `draw` shows a `DesktopApp`, `app_update` feeds messages to
+/// `app_apply_msg` and keeps the keyboard focus where typing should go, and `main` owns the OS side:
+/// window, clipboard, dialogs and files.
 namespace desktop
 
-pub const DATA_ROWS: u32 = 50000
-pub const FORMULA_ROWS: u32 = 1000
-pub const VISIBLE_ROWS: u32 = 20
-pub const VISIBLE_COLS: u32 = 5
-/// Rows still shown at the very end. Fewer than `VISIBLE_ROWS`, so the last row stays on screen
-/// when the window is short or some rows are taller than the default.
-pub const TAIL_ROWS: u32 = 15
-pub const TALL_ROW: f64 = 56.0
+// ── Layout & Colors ─────────────────────────────────────────────────────────
 
-@derive(Eq)
-pub enum Msg {
-    InsertRow
-    DeleteRow
-    Reverse
-    ResizeRow
-    Undo
-    Redo
-    PageUp
-    PageDown
-    JumpTo { row: u32 }
-    Wheel { dy: f32 }
-    MoveSelection { down: bool }
-    Select { row: u32, col: u32 }
-    EditFormula { text: str }
-    Commit
-}
+/// Together these make up `APP_CHROME_H`. The find bar is extra; see `app_update`.
+pub const TOOLBAR_H: f32 = 40.0
+pub const FORMULA_H: f32 = 38.0
+pub const COL_HEADER_H: f32 = 26.0
+pub const BOTTOM_H: f32 = 30.0
+pub const FIND_H: f32 = 38.0
 
-pub struct SheetApp {
-    pub wb: engine.Workbook
-    pub data_sheet: engine.SheetId
-    pub summary_sheet: engine.SheetId
-    pub scroll_row: u32
-    pub selected_row: u32
-    pub selected_col: u32
-    pub formula_input: str
-    pub status_msg: str
-    /// Caches written by `refresh`, read by `draw`.
-    pub rows: Vec<engine.ViewportRow>
-    pub total_rows: u32
-    pub summary: Vec<str>
-    /// Wheel distance not yet worth a whole row, in points.
-    pub wheel_rest: f32
-}
-
-// ── Workbook setup ──────────────────────────────────────────────────────────
-
-pub fn boot() -> SheetApp {
-    let wb = engine.workbook_new()
-    let data = engine.workbook_create_sheet(mut wb, "Data", DATA_ROWS, 6)
-    let summary = engine.workbook_create_sheet(mut wb, "Summary", 10, 4)
-
-    let raw: Vec<Vec<i64>> = Vec.with_capacity(DATA_ROWS.to_u64())
-    for r in 0..DATA_ROWS.to_u64() {
-        let row: Vec<i64> = Vec.with_capacity(4)
-        row.push((r + 1).to_i64())
-        row.push((r % 100 + 1).to_i64())
-        row.push((r * 3 % 997).to_i64())
-        row.push(10)
-        raw.push(move row)
-    }
-    engine.workbook_bulk_load_i64(mut wb, data, move raw)
-
-    let writes: Vec<engine.CellWriteOp> = Vec.with_capacity(FORMULA_ROWS.to_u64() + 5)
-    for r in 0..FORMULA_ROWS {
-        let n = r + 1
-        writes.push(engine.CellWriteOp {
-            sheet: data, row: r, col: 4, input: engine.CellInput.Formula { source: "=A${n}+B${n}*2" },
-        })
-    }
-    let aggregates: Vec<str> = Vec.new()
-    aggregates.push("=SUM(Data!A1:A${DATA_ROWS})")
-    aggregates.push("=AVERAGE(Data!A1:A${DATA_ROWS})")
-    aggregates.push("=MIN(Data!A1:A${DATA_ROWS})")
-    aggregates.push("=MAX(Data!A1:A${DATA_ROWS})")
-    aggregates.push("=SUM(Data!E1:E${FORMULA_ROWS})")
-    for i in 0..aggregates.len() {
-        writes.push(engine.CellWriteOp {
-            sheet: summary, row: i.to_u32(), col: 0, input: engine.CellInput.Formula { source: aggregates[i].clone() },
-        })
-    }
-    let _ = engine.workbook_set_cells(mut wb, move writes)
-    // Loading is not an edit: the first Undo must not remove the formulas.
-    engine.history_clear(mut wb.history)
-
-    let app = SheetApp {
-        wb: move wb,
-        data_sheet: data,
-        summary_sheet: summary,
-        scroll_row: 0,
-        selected_row: 0,
-        selected_col: 0,
-        formula_input: "",
-        status_msg: "Loaded ${DATA_ROWS} rows",
-        rows: Vec.new(),
-        total_rows: DATA_ROWS,
-        summary: Vec.new(),
-        wheel_rest: 0.0,
-    }
-    refresh(mut app)
-    seed_formula_bar(mut app)
-    app
-}
-
-// ── State helpers ───────────────────────────────────────────────────────────
-
-pub fn cell_label(row: u32, col: u32) -> str {
-    "${engine.col_index_to_letters(col)}${row + 1}"
-}
-
-priv fn max_scroll(total: u32) -> u32 {
-    std.u32.saturating_sub(total, TAIL_ROWS)
-}
-
-/// Clamp positions to the sheet, then cache what `draw` shows.
-priv fn refresh(mut s: SheetApp) {
-    s.total_rows = engine.workbook_sheet_row_count(s.wb, s.data_sheet)
-    s.scroll_row = std.num.min<u32>(s.scroll_row, max_scroll(s.total_rows))
-    s.selected_row = std.num.min<u32>(s.selected_row, std.u32.saturating_sub(s.total_rows, 1))
-    match engine.workbook_read_viewport(mut s.wb, s.data_sheet, s.scroll_row, VISIBLE_ROWS, 0, VISIBLE_COLS) {
-        .Some(slice) => { s.rows = move slice.rows }
-        .None => { s.rows = Vec.new() }
-    }
-    let shown: Vec<str> = Vec.with_capacity(5)
-    for r in 0..5u32 {
-        shown.push(engine.cell_value_to_display(engine.workbook_get_value(s.wb, s.summary_sheet, r, 0)))
-    }
-    s.summary = move shown
-}
-
-priv fn seed_formula_bar(mut s: SheetApp) {
-    s.formula_input = match engine.workbook_get_formula_text(s.wb, s.data_sheet, s.selected_row, s.selected_col) {
-        .Some(source) => source
-        .None => engine.cell_value_to_display(
-            engine.workbook_get_value(s.wb, s.data_sheet, s.selected_row, s.selected_col)
-        )
-    }
-}
-
-/// What typing `text` into a cell means. `engine.cell_input_from_str` keeps numbers as text.
-pub fn parse_input(text: str) -> engine.CellInput {
-    if text.starts_with("=") { return engine.CellInput.Formula { source: text.clone() } }
-    if text.trim().is_empty() { return engine.CellInput.Empty }
-    if std.text.eq_ignore_ascii_case(text, "TRUE") { return engine.CellInput.Bool { val: true } }
-    if std.text.eq_ignore_ascii_case(text, "FALSE") { return engine.CellInput.Bool { val: false } }
-    match engine.criteria_parse_number(text) {
-        .Some(n) => match engine.workbook_normalize_num(n) {
-            .Int { val } => engine.CellInput.Int { val }
-            _ => engine.CellInput.Float { val: n }
-        }
-        .None => engine.CellInput.Text { val: text.clone() }
-    }
-}
-
-priv fn commit(mut s: SheetApp) {
-    let input = parse_input(s.formula_input)
-    let changes = engine.workbook_set_cell(mut s.wb, s.data_sheet, s.selected_row, s.selected_col, move input)
-    s.status_msg = "Set ${cell_label(s.selected_row, s.selected_col)}: ${changes.dirty_cells.len()} cells updated"
-}
-
-priv fn reverse_rows(mut s: SheetApp) {
-    let total = engine.workbook_sheet_row_count(s.wb, s.data_sheet)
-    let order: Vec<engine.RowId> = Vec.with_capacity(total.to_u64())
-    for i in 0..total {
-        if engine.workbook_get_row_id(s.wb, s.data_sheet, total - 1 - i) is .Some(id) { order.push(id) }
-    }
-    let _ = engine.workbook_reorder_rows(mut s.wb, s.data_sheet, move order)
-    s.status_msg = "Reversed ${total} rows"
-}
-
-/// Switch the selected row between its default height and `TALL_ROW`.
-priv fn toggle_row_height(mut s: SheetApp) {
-    let .Some(id) = engine.workbook_get_row_id(s.wb, s.data_sheet, s.selected_row) else { return }
-    let tall = false
-    if engine.workbook_read_viewport(mut s.wb, s.data_sheet, s.selected_row, 1, 0, 1) is .Some(slice) {
-        for r in slice.rows { tall = r.height == TALL_ROW }
-    }
-    let height: Option<f64> = if tall { .None } else { .Some(TALL_ROW) }
-    let _ = engine.workbook_set_row_height(mut s.wb, s.data_sheet, id, height)
-    s.status_msg = "Resized row ${s.selected_row + 1}"
-}
-
-/// Turn wheel distance into whole rows, keeping the rest so slow trackpad scrolling still moves.
-priv fn scroll_by(mut s: SheetApp, dy: f32) {
-    let row_pt = engine.DEFAULT_ROW_HEIGHT.to_f32()
-    let distance = s.wheel_rest + dy
-    let steps = (distance / row_pt).to_i64()
-    s.wheel_rest = distance - steps.to_f32() * row_pt
-    let target = s.scroll_row.to_i64() + steps
-    let limit = max_scroll(s.total_rows).to_i64()
-    s.scroll_row = std.num.max<i64>(0, std.num.min<i64>(target, limit)).to_u32()
-}
-
-priv fn keep_selection_visible(mut s: SheetApp) {
-    if s.selected_row < s.scroll_row {
-        s.scroll_row = s.selected_row
-    } else if s.selected_row >= s.scroll_row + TAIL_ROWS {
-        s.scroll_row = s.selected_row + 1 - TAIL_ROWS
-    }
-}
-
-// ── Update ──────────────────────────────────────────────────────────────────
-
-pub fn formula_field_id() -> ui.Id {
-    ui.key("app").child("formula").child("input")
-}
-
-pub fn on(mut s: SheetApp, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
-    // Scrolling must not discard a half-typed formula; everything else reloads the bar.
-    let reseed = true
-    match move msg {
-        .InsertRow => {
-            let _ = engine.workbook_insert_rows(mut s.wb, s.data_sheet, s.selected_row, 1)
-            s.status_msg = "Inserted row ${s.selected_row + 1}"
-        }
-        .DeleteRow => {
-            if s.total_rows > 1 {
-                let _ = engine.workbook_delete_rows(mut s.wb, s.data_sheet, s.selected_row, 1)
-                s.status_msg = "Deleted row ${s.selected_row + 1}"
-            } else {
-                s.status_msg = "A sheet keeps at least one row"
-            }
-        }
-        .Reverse => reverse_rows(mut s)
-        .ResizeRow => toggle_row_height(mut s)
-        .Undo => { s.status_msg = if engine.workbook_undo(mut s.wb) is .Some(_) { "Undone" } else { "Nothing to undo" } }
-        .Redo => { s.status_msg = if engine.workbook_redo(mut s.wb) is .Some(_) { "Redone" } else { "Nothing to redo" } }
-        .PageUp => {
-            s.scroll_row = std.u32.saturating_sub(s.scroll_row, VISIBLE_ROWS)
-            reseed = false
-        }
-        .PageDown => {
-            s.scroll_row = s.scroll_row + VISIBLE_ROWS
-            reseed = false
-        }
-        .JumpTo { row } => {
-            s.scroll_row = row
-            reseed = false
-        }
-        .Wheel { dy } => {
-            scroll_by(mut s, dy)
-            reseed = false
-        }
-        .MoveSelection { down } => {
-            s.selected_row = if down { s.selected_row + 1 } else { std.u32.saturating_sub(s.selected_row, 1) }
-            s.selected_row = std.num.min<u32>(s.selected_row, std.u32.saturating_sub(s.total_rows, 1))
-            keep_selection_visible(mut s)
-        }
-        .Select { row, col } => {
-            s.selected_row = row
-            s.selected_col = col
-            cmds.focus(formula_field_id())
-        }
-        .EditFormula { text } => {
-            s.formula_input = move text
-            return
-        }
-        .Commit => commit(mut s)
-    }
-    refresh(mut s)
-    if reseed { seed_formula_bar(mut s) }
-}
-
-// ── Draw ────────────────────────────────────────────────────────────────────
-
-const GUTTER_W: f32 = 72.0
-const COL_W: f32 = 180.0
+const COL_WIDTH_STEP: f32 = 24.0
+/// Longest piece of a cell that is drawn. No column is wide enough for more.
+const CELL_DRAW_CHARS: u64 = 256
+/// Sheet tabs drawn before the active one, so that it stays on screen.
+const TABS_BEFORE_ACTIVE: u64 = 4
 
 priv fn rgb(r: u8, g: u8, b: u8) -> ui.Color { ui.Color.srgb(r, g, b, 1.0) }
 
-priv fn edit_formula(move text: str) -> Msg { .EditFormula { text: move text } }
+priv fn color_page() -> ui.Color { rgb(20, 23, 30) }
+priv fn color_bar() -> ui.Color { rgb(28, 32, 41) }
+priv fn color_header() -> ui.Color { rgb(34, 39, 50) }
+priv fn color_header_on() -> ui.Color { rgb(48, 66, 100) }
+priv fn color_line() -> ui.Color { rgb(44, 50, 62) }
+priv fn color_muted() -> ui.Color { rgb(146, 156, 175) }
+priv fn color_text() -> ui.Color { rgb(222, 227, 237) }
+priv fn color_accent() -> ui.Color { rgb(70, 145, 255) }
+priv fn color_editing() -> ui.Color { rgb(110, 210, 160) }
 
-priv fn wheel_reply(move e: ui.InputEvent) -> ui.Reply<Msg> {
+priv fn font(size_pt: f32) -> ui.Font { ui.Font { size_pt } }
+
+// ── Element Ids ─────────────────────────────────────────────────────────────
+
+pub fn app_id() -> ui.Id { ui.key("app") }
+pub fn toolbar_id() -> ui.Id { app_id().child("toolbar") }
+pub fn formula_field_id() -> ui.Id { app_id().child("formula").child("input") }
+pub fn find_field_id() -> ui.Id { app_id().child("find").child("find_input") }
+pub fn rename_field_id() -> ui.Id { app_id().child("bottom").child("tabs").child("rename_input") }
+pub fn grid_id() -> ui.Id { app_id().child("grid") }
+
+// ── Update ──────────────────────────────────────────────────────────────────
+
+priv enum FocusTarget {
+    Keep
+    Grid
+    Formula
+    Find
+    Rename
+}
+
+/// Fields keep the focus while their own text changes. Everything else gives it back to the grid,
+/// so typing goes into the active cell and Enter does not press the last clicked button again.
+priv fn focus_target_for(msg: AppMsg) -> FocusTarget {
+    match msg {
+        .Resized { .. } | .Wheel { .. } | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
+            | .UpdateFormulaInput { .. } | .UpdateFindInput { .. } | .UpdateRenameInput { .. } | .RunFindOrGoto
+            | .ApplyPaste { .. } | .FileSaved { .. } | .FileError { .. } => .Keep
+        .ToggleFind => .Find
+        .OpenRenameSheet | .CommitRenameSheet => .Rename
+        _ => .Grid
+    }
+}
+
+/// Apply one message from the window. The effect is for the caller, which may use the OS.
+pub fn app_update(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) -> AppEffect {
+    let target = focus_target_for(msg)
+    let start = std.perf.now_ns()
+
+    // The find bar takes room from the rows, so the state sees a window that much shorter
+    let had_find = s.find_open
+    if msg is .Resized { w, h } {
+        let _ = app_apply_msg(mut s, .Resized { w, h: if had_find { h - FIND_H } else { h } })
+        return .None
+    }
+    let effect = app_apply_msg(mut s, move msg)
+    if s.find_open != had_find {
+        let h = if s.find_open { s.window_h - FIND_H } else { s.window_h + FIND_H }
+        let _ = app_apply_msg(mut s, .Resized { w: s.window_w, h })
+    }
+    s.last_op_us = std.u64.saturating_sub(std.perf.now_ns(), start) / 1000
+
+    match target {
+        .Keep => {}
+        .Find => cmds.focus(if s.find_open { find_field_id() } else { grid_id() })
+        .Rename => cmds.focus(if s.rename_open { rename_field_id() } else { grid_id() })
+        _ => cmds.focus(if effect is .FocusFormulaBar { formula_field_id() } else { grid_id() })
+    }
+    effect
+}
+
+// ── Grid Input ──────────────────────────────────────────────────────────────
+
+/// Cell under a point relative to the grid's top left corner. A column header keeps the row of the
+/// moving selection corner, and a row number keeps its column. `.None` is empty space or the corner.
+pub fn grid_cell_at(s: DesktopApp, x: f32, y: f32) -> Option<(u32, u32)> {
+    let on_header = y < COL_HEADER_H
+    let on_gutter = x < APP_GUTTER_W
+    if on_header && on_gutter { return .None }
+    let row = if on_header { s.focus_row } else { grid_row_at(s, y)? }
+    let col = if on_gutter { s.focus_col } else { grid_col_at(s, x)? }
+    .Some((row, col))
+}
+
+priv fn grid_row_at(s: DesktopApp, y: f32) -> Option<u32> {
+    let bottom = COL_HEADER_H
+    for r in s.rows {
+        bottom = bottom + r.height.to_f32()
+        if y < bottom { return .Some(r.row) }
+    }
+    .None
+}
+
+priv fn grid_col_at(s: DesktopApp, x: f32) -> Option<u32> {
+    let right = APP_GUTTER_W
+    for col in s.scroll_col..grid_col_end(s) {
+        right = right + app_col_width(s, col)
+        if x < right { return .Some(col) }
+    }
+    .None
+}
+
+priv fn grid_col_end(s: DesktopApp) -> u32 { std.num.min<u32>(s.scroll_col + s.visible_cols, s.total_cols) }
+
+/// Where a drag that began at (`start_x`, `start_y`) puts the moving corner. Leaving the visible
+/// cells moves one past them, which scrolls.
+pub fn grid_drag_cell(s: DesktopApp, start_x: f32, start_y: f32, x: f32, y: f32) -> (u32, u32) {
+    let row = if start_y < COL_HEADER_H {
+        s.focus_row
+    } else if y < COL_HEADER_H {
+        std.u32.saturating_sub(s.scroll_row, 1)
+    } else if y >= s.window_h - APP_CHROME_H + COL_HEADER_H {
+        s.scroll_row + s.visible_rows
+    } else {
+        grid_row_at(s, y) ?? s.scroll_row + s.visible_rows
+    }
+    let col = if start_x < APP_GUTTER_W {
+        s.focus_col
+    } else if x < APP_GUTTER_W {
+        std.u32.saturating_sub(s.scroll_col, 1)
+    } else if x >= s.window_w {
+        s.scroll_col + s.visible_cols
+    } else {
+        grid_col_at(s, x) ?? s.scroll_col + s.visible_cols
+    }
+    (std.num.min<u32>(row, s.total_rows - 1), std.num.min<u32>(col, s.total_cols - 1))
+}
+
+priv fn grid_drag(s: DesktopApp, e: ui.DragEvent) -> Option<AppMsg> {
+    let (x, y) = (e.x - e.rect.x, e.y - e.rect.y)
     match e.kind {
-        .Wheel { dy, .. } => .Send(.Wheel { dy })
+        .Start => {
+            let (row, col) = grid_cell_at(s, x, y)?
+            // Clicking the active cell again edits it
+            let again = x >= APP_GUTTER_W && y >= COL_HEADER_H && row == s.anchor_row && col == s.anchor_col
+                && s.focus_row == s.anchor_row && s.focus_col == s.anchor_col
+            .Some(if again { .StartEdit } else { .SelectCell { row, col, extend: false } })
+        }
+        .Move => {
+            let (row, col) = grid_drag_cell(s, e.start_x - e.rect.x, e.start_y - e.rect.y, x, y)
+            if row == s.focus_row && col == s.focus_col { return .None }
+            .Some(.SelectCell { row, col, extend: true })
+        }
+        _ => .None
+    }
+}
+
+priv fn grid_input(s: DesktopApp, move e: ui.InputEvent) -> ui.Reply<AppMsg> {
+    match e.kind {
+        .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, shift: e.mods.shift })
+        // A plain press goes on to `grid_drag`, which does not know about Shift
+        .Down { button: .Left, .. } => {
+            if !e.mods.shift { return .Pass }
+            match grid_cell_at(s, e.x, e.y) {
+                .Some((row, col)) => .Send(.SelectCell { row, col, extend: true })
+                .None => .Take
+            }
+        }
+        .Text { text } => .Send(.StartEditWithChar { ch: text.clone() })
+        .Key { key: .Space, .. } => {
+            if e.mods.cmd || e.mods.ctrl || e.mods.opt { return .Pass }
+            .Send(.StartEditWithChar { ch: " " })
+        }
         _ => .Pass
     }
 }
 
-priv fn draw_toolbar(s: SheetApp, mut v: ui.View<Msg>) {
-    v.row("toolbar", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-        v.button("insert", "Insert Row", .InsertRow)
-        v.button("delete", "Delete Row", .DeleteRow)
-        v.button("reverse", "Reverse 50k", .Reverse)
-        v.button("resize", "Resize Row", .ResizeRow)
-        v.button("undo", "Undo", .Undo)
-        v.button("redo", "Redo", .Redo)
-        v.button("page_up", "Page Up", .PageUp)
-        v.button("page_down", "Page Down", .PageDown)
-        v.button("jump_25k", "Jump 25k", .JumpTo { row: 24999 })
-        v.button("jump_50k", "Jump 50k", .JumpTo { row: s.total_rows })
+// ── Draw: Bars ──────────────────────────────────────────────────────────────
+
+priv fn bar_style(mut v: ui.View<AppMsg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(color_bar()), pad: ui.Insets.xy(8.0, 0.0), clip_children: true, snap_children: true })
+}
+
+priv fn button_look(color: ui.Color) -> ui.Style {
+    ui.Style {
+        bg: .Some(rgb(42, 48, 61)),
+        hover_bg: .Some(rgb(56, 64, 82)),
+        pressed_bg: .Some(rgb(70, 82, 106)),
+        color: .Some(color),
+        radius: 5.0,
+        pad: ui.Insets.xy(8.0, 5.0),
+        font: font(12.0),
     }
 }
 
-priv fn draw_summary(s: SheetApp, mut v: ui.View<Msg>) {
-    let bar = v.style(ui.Style { bg: .Some(rgb(32, 38, 50)), radius: 6.0, pad: ui.Insets.xy(12.0, 7.0) })
-    let name = v.style(ui.Style { color: .Some(rgb(140, 150, 168)) })
-    let value = v.style(ui.Style { color: .Some(rgb(130, 210, 170)) })
-    let names: [str; 5] = ["SUM", "AVG", "MIN", "MAX", "Formula SUM"]
-    v.row("summary", ui.Box { style: bar, gap: 24.0, align: .Center }) { mut v =>
-        for i in 0..s.summary.len() {
-            v.row_ix(i, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                v.text("name", names[i], name)
-                v.text("value", s.summary[i], value)
-            }
-        }
+priv fn field_spec(mut v: ui.View<AppMsg>, w: ui.Sizing, border: ui.Color) -> ui.FieldSpec {
+    let style = v.style(ui.Style {
+        bg: .Some(color_page()), color: .Some(color_text()), border: .Some(border), border_w: 1.0,
+        radius: 4.0, pad: ui.Insets.xy(8.0, 4.0), font: font(13.0),
+    })
+    ui.FieldSpec { w, h: .Fixed(28.0), style }
+}
+
+priv fn draw_toolbar(s: DesktopApp, mut v: ui.View<AppMsg>) {
+    let bar = bar_style(mut v)
+    let on = v.style(button_look(color_text()))
+    let off = v.style(button_look(rgb(92, 99, 114)))
+    v.row("toolbar", ui.Box { h: .Fixed(TOOLBAR_H), style: bar, gap: 4.0, align: .Center }) { mut v =>
+        v.button_styled("new", "New", on, .NewBlank)
+        v.button_styled("open", "Open", on, .TriggerOpen)
+        v.button_styled("save", "Save", on, .TriggerSave)
+        v.button_styled("csv", "CSV", on, .TriggerExportCsv)
+        v.button_styled("sample", "50k", on, .LoadSample50k)
+        draw_separator("sep_edit", mut v)
+        v.button_styled("undo", "Undo", if s.can_undo { on } else { off }, .Undo)
+        v.button_styled("redo", "Redo", if s.can_redo { on } else { off }, .Redo)
+        v.button_styled("copy", "Copy", on, .Copy)
+        v.button_styled("paste", "Paste", on, .RequestPaste)
+        v.button_styled("fill", "Fill↓", on, .FillDown)
+        draw_separator("sep_structure", mut v)
+        v.button_styled("row_add", "+Row", on, .InsertRow)
+        v.button_styled("row_del", "-Row", on, .DeleteRow)
+        v.button_styled("col_add", "+Col", on, .InsertCol)
+        v.button_styled("col_del", "-Col", on, .DeleteCol)
+        v.button_styled("sort_up", "Sort↑", on, .SortActiveCol { ascending: true })
+        v.button_styled("sort_down", "Sort↓", on, .SortActiveCol { ascending: false })
+        v.button_styled("row_h", "Row H", on, .ToggleRowHeight)
+        v.button_styled("narrower", "W-", on, .AdjustColWidth { delta: -COL_WIDTH_STEP })
+        v.button_styled("wider", "W+", on, .AdjustColWidth { delta: COL_WIDTH_STEP })
+        v.button_styled("find", "Find", on, .ToggleFind)
     }
 }
 
-priv fn draw_formula_bar(s: SheetApp, mut v: ui.View<Msg>) {
-    let address = v.style(ui.Style { color: .Some(rgb(120, 170, 255)) })
-    v.row("formula", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        v.text_box("address", cell_label(s.selected_row, s.selected_col), .Fixed(GUTTER_W), .Hug, address)
-        v.field("input", "Value or formula", s.formula_input, ui.FieldSpec {}, edit_formula)
-        v.button("commit", "Commit", .Commit)
+priv fn draw_separator(key: str, mut v: ui.View<AppMsg>) {
+    let line = v.style(ui.Style { bg: .Some(color_line()) })
+    v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fixed(20.0), style: line })
+}
+
+priv fn draw_find(s: DesktopApp, mut v: ui.View<AppMsg>) {
+    let bar = bar_style(mut v)
+    let name = v.style(ui.Style { color: .Some(color_muted()), font: font(12.0) })
+    let button = v.style(button_look(color_text()))
+    let spec = field_spec(mut v, .Fixed(320.0), color_line())
+    v.row("find", ui.Box { h: .Fixed(FIND_H), style: bar, gap: 8.0, align: .Center }) { mut v =>
+        v.text("name", "Find / GoTo", name)
+        v.field("find_input", "A25000 or search text", s.find_input, spec) { move text => .UpdateFindInput { text: move text } }
+        // These win over the grid's Enter and Escape while the field has the focus
+        v.on_key(.Enter, ui.Mods {}, .RunFindOrGoto)
+        v.on_key(.Escape, ui.Mods {}, .CloseFind)
+        v.button_styled("go", "Go / Next", button, .RunFindOrGoto)
+        v.button_styled("close", "Close", button, .CloseFind)
     }
 }
 
-priv fn draw_grid(s: SheetApp, mut v: ui.View<Msg>) {
-    let line = rgb(48, 54, 66)
-    let clip = v.style(ui.Style { clip_children: true, border_w: 1.0, border: .Some(line), snap_children: true })
-    let head = v.style(ui.Style { bg: .Some(rgb(38, 43, 54)), color: .Some(rgb(160, 168, 184)), pad: ui.Insets.xy(8.0, 5.0) })
-    let cell = v.style(ui.Style { border_w: 0.5, border: .Some(line), hover_bg: .Some(rgb(40, 46, 60)), pad: ui.Insets.xy(8.0, 5.0) })
-    let picked = v.style(ui.Style { border_w: 2.0, border: .Some(rgb(90, 150, 255)), bg: .Some(rgb(34, 52, 86)), pad: ui.Insets.xy(8.0, 5.0) })
-    let plain = v.style(ui.Style { color: .Some(rgb(225, 229, 238)) })
-    let computed = v.style(ui.Style { color: .Some(rgb(130, 210, 170)) })
+priv fn draw_formula_bar(s: DesktopApp, mut v: ui.View<AppMsg>) {
+    let bar = bar_style(mut v)
+    let address = v.style(ui.Style { color: .Some(rgb(120, 170, 255)), font: font(13.0) })
+    let fx = v.style(ui.Style { color: .Some(color_editing()), font: font(13.0) })
+    let button = v.style(button_look(if s.editing { color_text() } else { rgb(92, 99, 114) }))
+    let spec = field_spec(mut v, .Fill, if s.editing { color_editing() } else { color_line() })
+    // A long range needs more room than the row numbers
+    let label = app_selection_label(s)
+    let label_w = std.num.max<f32>(APP_GUTTER_W, label.len().to_f32() * 8.5)
+    v.row("formula", ui.Box { h: .Fixed(FORMULA_H), style: bar, gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("address", label, .Fixed(label_w), .Hug, address)
+        v.text("fx", "fx", fx)
+        v.field("input", "Enter value or =formula...", s.formula_input, spec) { move text => .UpdateFormulaInput { text: move text } }
+        v.button_styled("commit", "✓", button, .CommitEdit { move_row: 0, move_col: 0 })
+        v.describe_click_label("Commit")
+        v.button_styled("cancel", "✕", button, .CancelEdit)
+        v.describe_click_label("Cancel")
+    }
+}
 
-    v.col("grid", ui.Box { h: .Fill, style: clip }) { mut v =>
-        v.row("header", ui.Box { h: .Fixed(28.0) }) { mut v =>
-            v.text_box("corner", "", .Fixed(GUTTER_W), .Fixed(28.0), head)
-            for c in 0..VISIBLE_COLS {
-                v.col_ix(c.to_u64(), ui.Box { w: .Fixed(COL_W), h: .Fixed(28.0), style: head }) { mut v =>
-                    v.text("letter", engine.col_index_to_letters(c), ui.StyleId.none())
+// ── Draw: Grid ──────────────────────────────────────────────────────────────
+
+/// First line of a cell, cut to what a column can show.
+priv fn cell_line(v: engine.CellValue) -> str {
+    let text = engine.cell_value_to_display(v)
+    let end: u64 = 0
+    let count: u64 = 0
+    while end < text.len() && count < CELL_DRAW_CHARS {
+        let b = text.byte(end)
+        if b == 10 || b == 13 { break }
+        end = end + 1
+        while end < text.len() && text.byte(end) >= 128 && text.byte(end) < 192 { end = end + 1 }
+        count = count + 1
+    }
+    if end == text.len() { text } else { text[0..end].clone() }
+}
+
+priv fn cell_color(c: engine.ViewportCell) -> ui.Color {
+    if c.value is .Err { .. } { return rgb(248, 113, 113) }
+    if c.is_formula { return rgb(125, 214, 175) }
+    match c.value {
+        .Bool { .. } => rgb(235, 190, 110)
+        .Int { .. } | .Float { .. } => rgb(232, 236, 244)
+        _ => rgb(210, 216, 228)
+    }
+}
+
+priv fn draw_cell(s: DesktopApp, row: u32, h: f32, c: engine.ViewportCell, mut v: ui.View<AppMsg>) {
+    let active = row == s.anchor_row && c.col == s.anchor_col
+    let selected = app_is_selected(s, row, c.col)
+    let border = if !active { color_line() } else if s.editing { color_editing() } else { color_accent() }
+    let look = v.style(ui.Style {
+        bg: .Some(if selected && !active { rgb(32, 52, 84) } else { color_page() }),
+        border: .Some(border),
+        border_w: if active { 2.0 } else { 0.5 },
+        clip_children: true,
+        snap_children: true,
+        pad: ui.Insets.xy(6.0, 0.0),
+    })
+    let w = app_col_width(s, c.col)
+    v.row_ix(c.col.to_u64(), ui.Box { w: .Fixed(w), h: .Fixed(h), style: look, align: .Center }) { mut v =>
+        // While typing, the cell shows what the formula bar holds
+        let typing = active && s.editing
+        if c.value is .Empty && !typing { return }
+        let text = if typing { cell_line(.Text { val: s.formula_input.clone() }) } else { cell_line(c.value) }
+        let numeric = !typing && (c.value is .Int { .. } || c.value is .Float { .. })
+        let cell_font = font(13.0)
+        let room = w - 12.0
+        if numeric && text.len().to_f32() * 8.0 > room && v.measure_text(text, cell_font) > room { text = "###" }
+        let ink = v.style(ui.Style {
+            color: .Some(if typing { color_text() } else { cell_color(c) }),
+            font: cell_font,
+            text_align: .Some(if numeric { .Right } else { .Left }),
+        })
+        // Text gets a box as wide as it could need: the cell clips it, and it never wraps
+        let text_w = if numeric { room } else { std.num.max<f32>(room, text.len().to_f32() * 14.0) }
+        v.text_box("value", text, .Fixed(text_w), .Hug, ink)
+    }
+}
+
+priv fn draw_grid(s: DesktopApp, mut v: ui.View<AppMsg>) {
+    let (r0, r1, c0, c1) = app_selection(s)
+    let page = v.style(ui.Style { bg: .Some(color_page()), clip_children: true, snap_children: true })
+    let base = ui.Style {
+        bg: .Some(color_header()), color: .Some(color_muted()), border: .Some(color_line()), border_w: 0.5,
+        clip_children: true, snap_children: true, font: font(12.0),
+    }
+    let head = v.style(base)
+    let head_on = v.style(ui.Style { bg: .Some(color_header_on()), color: .Some(color_text()), ..base })
+    let ink = v.style(ui.Style { color: .Some(color_muted()), font: font(12.0) })
+    let ink_on = v.style(ui.Style { color: .Some(color_text()), font: font(12.0) })
+
+    v.col("grid", ui.Box { h: .Fill, style: page }) { mut v =>
+        v.row("header", ui.Box { h: .Fixed(COL_HEADER_H) }) { mut v =>
+            let corner = ui.Box { w: .Fixed(APP_GUTTER_W), h: .Fixed(COL_HEADER_H), style: head, align: .Center, justify: .Center }
+            v.row("corner", corner) { mut v => v.text("mark", "#", ink) }
+            for col in s.scroll_col..grid_col_end(s) {
+                let on = col >= c0 && col <= c1
+                let b = ui.Box {
+                    w: .Fixed(app_col_width(s, col)), h: .Fixed(COL_HEADER_H),
+                    style: if on { head_on } else { head }, align: .Center, justify: .Center,
+                }
+                v.row_ix(col.to_u64(), b) { mut v =>
+                    v.text("letter", engine.col_index_to_letters(col), if on { ink_on } else { ink })
                 }
             }
         }
         v.col("rows", ui.Box {}) { mut v =>
             for r in s.rows {
                 let h = r.height.to_f32()
+                let on = r.row >= r0 && r.row <= r1
                 v.row_ix(r.row.to_u64(), ui.Box { h: .Fixed(h) }) { mut v =>
-                    v.text_box("number", "${r.row + 1}", .Fixed(GUTTER_W), .Fixed(h), head)
-                    for c in r.cells {
-                        let here = r.row == s.selected_row && c.col == s.selected_col
-                        v.col_ix(c.col.to_u64(), ui.Box { w: .Fixed(COL_W), h: .Fixed(h), style: if here { picked } else { cell } }) { mut v =>
-                            v.on_click(.Select { row: r.row, col: c.col })
-                            v.text("value", engine.cell_value_to_display(c.value), if c.is_formula { computed } else { plain })
-                        }
+                    let b = ui.Box {
+                        w: .Fixed(APP_GUTTER_W), h: .Fixed(h),
+                        style: if on { head_on } else { head }, align: .Center, justify: .Center,
                     }
+                    v.row("number", b) { mut v => v.text("n", "${r.row + 1}", if on { ink_on } else { ink }) }
+                    for c in r.cells { draw_cell(s, r.row, h, c, mut v) }
                 }
             }
         }
     }
-    v.on_input_masked(ui.InputMask.of(.Wheel), wheel_reply)
+    v.on_drag { e => grid_drag(s, e) }
+    let mask = ui.InputMask.of(.Down).with(.Wheel).with(.Key).with(.Text)
+    v.on_input_masked(mask) { move e => grid_input(s, move e) }
+    v.describe_label("Sheet ${app_active_sheet_name(s)}, ${app_selection_label(s)}")
 }
 
-pub fn draw(s: SheetApp, mut v: ui.View<Msg>) {
-    let page = v.style(ui.Style { bg: .Some(rgb(22, 25, 32)), pad: ui.Insets.all(10.0) })
-    let muted = v.style(ui.Style { color: .Some(rgb(140, 150, 168)) })
-    v.col("app", ui.Box { h: .Fill, gap: 8.0, style: page }) { mut v =>
-        draw_toolbar(s, mut v)
-        draw_summary(s, mut v)
-        draw_formula_bar(s, mut v)
-        draw_grid(s, mut v)
-        v.text("status", "${s.status_msg}  |  rows ${s.scroll_row + 1}-${s.scroll_row.to_u64() + s.rows.len()} of ${s.total_rows}", muted)
-        v.key(ui.KeyIn.Enter, ui.Mods {}, .Commit)
-        v.key(ui.KeyIn.Up, ui.Mods {}, .MoveSelection { down: false })
-        v.key(ui.KeyIn.Down, ui.Mods {}, .MoveSelection { down: true })
-        v.key(ui.KeyIn.PageUp, ui.Mods {}, .PageUp)
-        v.key(ui.KeyIn.PageDown, ui.Mods {}, .PageDown)
+// ── Draw: Tabs & Status ─────────────────────────────────────────────────────
+
+priv fn stat_text(n: f64) -> str { engine.cell_value_to_display(engine.workbook_normalize_num(n)) }
+
+/// Count, sum and average of a selection with more than one filled cell.
+pub fn selection_summary(s: DesktopApp) -> str {
+    let st = s.sel_stats
+    if st.count < 2 { return "" }
+    let numbers = if st.num_count > 0 { "  Sum: ${stat_text(st.sum)}  Avg: ${stat_text(st.avg)}" } else { "" }
+    "Count: ${st.count}$numbers${if st.capped { "  (first $STATS_CELL_CAP cells)" } else { "" }}"
+}
+
+priv fn draw_tabs(s: DesktopApp, mut v: ui.View<AppMsg>) {
+    let base = ui.Style { pad: ui.Insets.xy(10.0, 4.0), ..button_look(color_muted()) }
+    let tab = v.style(base)
+    let tab_on = v.style(ui.Style { bg: .Some(color_header_on()), color: .Some(rgb(255, 255, 255)), ..base })
+    let button = v.style(base)
+    let spec = ui.FieldSpec { h: .Fixed(24.0), ..field_spec(mut v, .Fixed(150.0), color_accent()) }
+    let clip = v.style(ui.Style { clip_children: true, snap_children: true })
+    let active: u64 = 0
+    for i in 0..s.tabs.len() { if s.tabs[i].id == s.active_sheet { active = i } }
+
+    v.row("tabs", ui.Box { style: clip, gap: 4.0, align: .Center }) { mut v =>
+        v.button_styled("add", "+", button, .AddSheet)
+        v.describe_click_label("Add sheet")
+        for i in std.u64.saturating_sub(active, TABS_BEFORE_ACTIVE)..s.tabs.len() {
+            if i == active && s.rename_open {
+                v.field("rename_input", "Sheet name", s.rename_input, spec) { move text => .UpdateRenameInput { text: move text } }
+                v.on_key(.Enter, ui.Mods {}, .CommitRenameSheet)
+                v.on_key(.Escape, ui.Mods {}, .CancelRenameSheet)
+                continue
+            }
+            v.row_at("tab", i, ui.Box { w: .Hug }) { mut v =>
+                let msg: AppMsg = if i == active { .OpenRenameSheet } else { .SwitchSheet { sheet: s.tabs[i].id } }
+                v.button_styled("name", s.tabs[i].name, if i == active { tab_on } else { tab }, move msg)
+            }
+            if i == active {
+                v.button_styled("rename", "Rename", button, .OpenRenameSheet)
+                if s.tabs.len() > 1 {
+                    v.button_styled("delete", "×", button, .DeleteActiveSheet)
+                    v.describe_click_label("Delete sheet")
+                }
+            }
+        }
     }
 }
 
+priv fn draw_bottom(s: DesktopApp, mut v: ui.View<AppMsg>) {
+    let bar = bar_style(mut v)
+    let muted = v.style(ui.Style { color: .Some(color_muted()), font: font(12.0) })
+    let bright = v.style(ui.Style { color: .Some(color_text()), font: font(12.0) })
+    let stats = selection_summary(s)
+    let last = s.scroll_row.to_u64() + s.rows.len()
+    v.row("bottom", ui.Box { h: .Fixed(BOTTOM_H), style: bar, gap: 16.0, align: .Center }) { mut v =>
+        draw_tabs(s, mut v)
+        v.row("status", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
+            v.text("message", s.status_msg, bright)
+            if !stats.is_empty() { v.text("stats", stats, bright) }
+            v.text("rows", "rows ${s.scroll_row + 1}–$last of ${s.total_rows}", muted)
+            v.text("rev", "rev ${s.revision} (${s.last_op_us} us)", muted)
+        }
+    }
+}
+
+// ── Draw: Shortcuts ─────────────────────────────────────────────────────────
+
+/// A focused text field takes the keys it edits with first, so these get only what it leaves:
+/// Enter, Escape, Tab, Up, Down and most Ctrl chords. On Windows, `cmd` is the Ctrl key.
+priv fn draw_shortcuts(mut v: ui.View<AppMsg>) {
+    let none = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    let ctrl = ui.Mods { cmd: true }
+
+    v.key(.Up, none, .MoveCursor { drow: -1, dcol: 0, extend: false })
+    v.key(.Down, none, .MoveCursor { drow: 1, dcol: 0, extend: false })
+    v.key(.Left, none, .MoveCursor { drow: 0, dcol: -1, extend: false })
+    v.key(.Right, none, .MoveCursor { drow: 0, dcol: 1, extend: false })
+    v.key(.Up, shift, .MoveCursor { drow: -1, dcol: 0, extend: true })
+    v.key(.Down, shift, .MoveCursor { drow: 1, dcol: 0, extend: true })
+    v.key(.Left, shift, .MoveCursor { drow: 0, dcol: -1, extend: true })
+    v.key(.Right, shift, .MoveCursor { drow: 0, dcol: 1, extend: true })
+    v.key(.Home, none, .Home { ctrl: false })
+    v.key(.End, none, .End { ctrl: false })
+    v.key(.Home, ctrl, .Home { ctrl: true })
+    v.key(.End, ctrl, .End { ctrl: true })
+    v.key(.PageUp, none, .Page { down: false, extend: false })
+    v.key(.PageDown, none, .Page { down: true, extend: false })
+    v.key(.PageUp, shift, .Page { down: false, extend: true })
+    v.key(.PageDown, shift, .Page { down: true, extend: true })
+
+    v.key(.Enter, none, .CommitEdit { move_row: 1, move_col: 0 })
+    v.key(.Enter, shift, .CommitEdit { move_row: -1, move_col: 0 })
+    v.key(.Tab, none, .CommitEdit { move_row: 0, move_col: 1 })
+    v.key(.Tab, shift, .CommitEdit { move_row: 0, move_col: -1 })
+    v.key(.Escape, none, .CancelEdit)
+    v.key(.Delete, none, .ClearSelection)
+    v.key(.Backspace, none, .ClearSelection)
+    v.key(.F { n: 2 }, none, .StartEdit)
+
+    v.key(.Char { ch: 'z' }, ctrl, .Undo)
+    v.key(.Char { ch: 'y' }, ctrl, .Redo)
+    v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
+    v.key(.Char { ch: 'c' }, ctrl, .Copy)
+    v.key(.Char { ch: 'x' }, ctrl, .Cut)
+    v.key(.Char { ch: 'v' }, ctrl, .RequestPaste)
+    v.key(.Char { ch: 'd' }, ctrl, .FillDown)
+    v.key(.Char { ch: 'f' }, ctrl, .ToggleFind)
+    v.key(.Char { ch: 's' }, ctrl, .TriggerSave)
+    v.key(.Char { ch: 's' }, ui.Mods { cmd: true, shift: true }, .TriggerSaveAs)
+    v.key(.Char { ch: 'o' }, ctrl, .TriggerOpen)
+}
+
+pub fn draw(s: DesktopApp, mut v: ui.View<AppMsg>) {
+    let page = v.style(ui.Style { bg: .Some(color_page()), snap_children: true })
+    v.col("app", ui.Box { h: .Fill, style: page }) { mut v =>
+        draw_toolbar(s, mut v)
+        if s.find_open { draw_find(s, mut v) }
+        draw_formula_bar(s, mut v)
+        draw_grid(s, mut v)
+        draw_bottom(s, mut v)
+        draw_shortcuts(mut v)
+    }
+}
+
+// ── Effects ─────────────────────────────────────────────────────────────────
+
+/// Run a file effect and give the message that reports it. `.None` means the user cancelled, or
+/// the effect has nothing to do with files.
+pub fn run_file_effect(s: DesktopApp, effect: AppEffect) -> Option<AppMsg> needs { FileDialogHost, std.sys.Fs } {
+    try {
+        match effect {
+            .RequestOpenDialog => {
+                let .Some(path) = pick_open_file()? else { return .None }
+                match move load_workbook_file(path) {
+                    .Ok(loaded) => .Some(.FileLoaded { loaded: move loaded })
+                    .Err(msg) => .Some(.FileError { msg })
+                }
+            }
+            .RequestSaveDialog => {
+                let .Some(path) = pick_save_workbook_file(app_suggested_file_name(s, ".pswb"))? else { return .None }
+                // Any other name would later be opened as text
+                if !path_has_ext(path, ".pswb") {
+                    return .Some(.FileError { msg: "Workbooks need a name ending in .pswb" })
+                }
+                .Some(save_to(s, path))
+            }
+            .RequestExportCsvDialog => {
+                let .Some(path) = pick_export_csv_file(app_suggested_file_name(s, ".csv"))? else { return .None }
+                if !path_has_ext(path, ".csv") {
+                    return .Some(.FileError { msg: "Exported sheets need a name ending in .csv" })
+                }
+                .Some(save_to(s, path))
+            }
+            .SaveToCurrentPath { path } => .Some(save_to(s, path))
+            _ => .None
+        }
+    } catch {
+        e => .Some(.FileError { msg: e.message() })
+    }
+}
+
+priv fn save_to(s: DesktopApp, path: str) -> AppMsg needs { std.sys.Fs } {
+    match save_workbook_file(s.wb, s.active_sheet, path) {
+        .Ok(msg) => .FileSaved { path: path.clone(), msg }
+        .Err(msg) => .FileError { msg }
+    }
+}
+
+// ── Main ────────────────────────────────────────────────────────────────────
+
+/// The window's callbacks may not use the OS, so effects wait here until the turn is over.
+priv struct AppHost {
+    app: DesktopApp
+    effects: Vec<AppEffect>
+}
+
+priv fn host_update(mut h: AppHost, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) {
+    let effect = app_update(mut h.app, move msg, mut cmds)
+    if !(effect is .None | .FocusFormulaBar) { h.effects.push(move effect) }
+}
+
+priv fn boot(args: Vec<str>) -> DesktopApp needs { std.sys.Fs } {
+    if args.is_empty() { return desktop_app_new_sample_50k() }
+    match move load_workbook_file(args[0]) {
+        .Ok(loaded) => desktop_app_from_loaded(move loaded)
+        .Err(msg) => {
+            let app = desktop_app_new_blank()
+            let _ = app_apply_msg(mut app, .FileError { msg })
+            app
+        }
+    }
+}
+
+priv fn run_window(move app: DesktopApp) -> u8 needs { ui.WindowHost, FileDialogHost, std.sys.Fs } {
+    let host = AppHost { app: move app, effects: [] }
+    let runner = ui.app.Runner.open<ui.app.Main, AppMsg>()
+    defer runner.close()
+    let spec = ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size { w: APP_DEFAULT_W, h: APP_DEFAULT_H }, min: .Some(ui.Size { w: 480.0, h: 320.0 }) },
+        capacity: 2048,
+    }
+    let started = false
+    while runner.next(
+        mut host,
+        { h, mut sh =>
+            sh.window_with(ui.app.MAIN, app_window_title(h.app), spec)
+            sh.on_change { info => .Resized { w: info.w, h: info.h } }
+        },
+        { _, h, mut v => draw(h.app, mut v) },
+        { mut h, move msg, mut cmds => host_update(mut h, move msg, mut cmds) },
+    ) {
+        if runner.has_open_error(ui.app.MAIN) { return 2 }
+        if !started {
+            started = true
+            // Nothing has the focus in a new window, and typing should reach the active cell
+            let _ = runner.send(mut host, ui.app.MAIN, .CancelEdit, host_update)
+        }
+        let effects = std.mem.replace(mut host.effects, [])
+        for effect in effects {
+            let reply: Option<AppMsg> = .None
+            match effect {
+                .CopyToOsClipboard { text } => {
+                    let copied = false
+                    let _ = runner.with_window(ui.app.MAIN) { mut w => copied = w.clipboard_write(text) }
+                    if !copied { reply = .Some(.FileError { msg: "The Windows clipboard is busy: copied only inside this window" }) }
+                }
+                .RequestPasteFromOsClipboard => {
+                    let text: Option<str> = .None
+                    let _ = runner.with_window(ui.app.MAIN) { mut w => text = w.clipboard_read() }
+                    reply = .Some(.ApplyPaste { text: text ?? host.app.clip_tsv.clone() })
+                }
+                _ => { reply = run_file_effect(host.app, effect) }
+            }
+            if move reply is .Some(msg) { let _ = runner.send(mut host, ui.app.MAIN, move msg, host_update) }
+        }
+    }
+    if runner.open_error_count() > 0 { 2 } else { 0 }
+}
+
 pub fn main() -> u8 {
-    let state = boot()
-    provide { ui.WindowHost } {
-        ui.app.run("Blood Sheets (50k)", 1100.0, 720.0, move state, draw, on)
+    provide { std.sys.Host, ui.WindowHost, WinFileDialogs, FileDialogHost.Live } {
+        run_window(boot(std.os.args()))
     }
 }
