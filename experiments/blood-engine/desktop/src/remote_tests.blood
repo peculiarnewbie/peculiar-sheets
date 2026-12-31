@@ -1,0 +1,495 @@
+/// Live mode against the real `server/out/ps_server.exe`: the window's side runs as in
+/// `desktop_tests.blood`, a second client is the agent, and the shipped watcher runs in between.
+/// Each test has its own server on a free port, with its own state folder.
+namespace desktop
+
+const REMOTE_TOKEN: str = "desktop-test-token"
+/// Far above what a wakeup takes; only a broken one waits this long.
+const NEWS_WAIT_MS: u64 = 5000
+
+/// Counts wakeups in place of the window.
+shareable service WakeCount { fn add() -> u64 }
+
+priv fn drop_count(move count: std.sync.Mutex<u64>) { let _ = std.sync.Mutex.into_inner<u64>(move count) }
+
+layer WakeCount.Live: WakeCount {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0)
+    defer drop_count(move count)
+    /// The wakeups before this one.
+    fn add() -> u64 { std.sync.Mutex.with<u64, u64>(count) { mut n => n = n + 1; n - 1 } }
+}
+
+layer CountedWake: UiWake needs { WakeCount } { fn wake() { let _ = WakeCount.add() } }
+
+linear struct TestServer { child: std.sys.IoChild, client: protocol.Client, dir: str }
+
+/// The tests may run from the workspace, a package, or the repository.
+priv fn server_program() -> str needs { std.sys.Fs } {
+    for up in ["", "../", "../../", "experiments/blood-engine/"] {
+        let path = "${up}server/out/ps_server.exe"
+        if std.sys.Fs.exists(path) ?? false { return std.path.resolve(path) ?? path }
+    }
+    // Starting it fails the test: it has to be built first
+    "server/out/ps_server.exe"
+}
+
+priv fn start_server(name: str) -> TestServer
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, protocol.Transport } fails { std.sys.IoError } {
+    let dir = std.path.join(std.sys.temp_dir(), "ps-desktop-test-$name-${std.sys.Process.pid()}")
+    std.sys.Fs.make_dir_all(dir)?
+    let cmd = std.sys.command(server_program())
+    for word in ["--host", "127.0.0.1", "--port", "0", "--token", REMOTE_TOKEN, "--state-dir", dir.clone()] { std.sys.arg(mut cmd, word) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false })?
+    let client = protocol.Client.new("", "")
+    for _ in 0..400 {
+        if protocol.read_server_info(dir) is .Some(info) {
+            client = protocol.Client.from_info(info)
+            if client.ping().is_ok() { break }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    TestServer { child: move child, client, dir }
+}
+
+/// Whether the server ended by itself after being asked to.
+priv fn stop_server(move srv: TestServer) -> bool needs { std.sys.Fs, std.sys.Process, protocol.Transport } {
+    let TestServer { child, client, dir } = move srv
+    let asked = client.shutdown().is_ok()
+    let ended = (std.sys.IoChild.wait_within(mut child, 5000000000) ?? .None).is_some()
+    std.sys.IoChild.abort(move child)
+    let _ = try std.sys.Fs.remove_tree(dir)
+    asked && ended
+}
+
+/// Without the server this is a local document, which no test takes for a live one.
+priv fn new_doc(client: protocol.Client, mode: str) -> DesktopApp needs { protocol.Transport } {
+    let answer = client.open_doc(protocol.OpenDocReq { mode: mode.clone() })
+    if answer is .Ok(got) {
+        if move desktop_app_attach_remote(client, got.doc.doc_id) is .Ok(app) { return move app }
+    }
+    desktop_app_new_blank()
+}
+
+// ── A Window on the Server ──────────────────────────────────────────────────
+
+/// What the scene works on during one call. It takes no callback that uses services, so its callback
+/// only collects the messages, and what the app then wants from the scene goes in with a second call.
+priv struct LiveTurn {
+    st: UiState
+    sent: Vec<AppMsg>
+    cmds: ui.Cmds<AppMsg>
+}
+
+priv fn turn_draw(t: LiveTurn, mut v: ui.View<AppMsg>) { draw(t.st.app, mut v) }
+
+priv fn turn_collect(mut t: LiveTurn, move msg: AppMsg, move sink: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> {
+    t.sent.push(move msg)
+    move sink
+}
+
+priv fn turn_apply(mut t: LiveTurn, move _msg: AppMsg, move sink: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> {
+    while move t.cmds.pop() is .Some(effect) { sink.push(move effect) }
+    move sink
+}
+
+priv fn start_turn(mut r: Rig) -> LiveTurn {
+    let none = UiState { app: desktop_app_new_blank(), clipboard: "", last_effect: .None }
+    LiveTurn { st: std.mem.replace(mut r.st, move none), sent: Vec.new(), cmds: ui.Cmds.new<AppMsg>() }
+}
+
+/// Gives the messages of the turn.
+priv fn end_turn(mut r: Rig, move t: LiveTurn) -> Vec<AppMsg> {
+    let LiveTurn { st, sent, .. } = move t
+    r.st = move st
+    frame(mut r)
+    move sent
+}
+
+priv fn live_send(mut r: Rig, move msg: AppMsg) needs { protocol.Transport } {
+    let t = start_turn(mut r)
+    t.st.last_effect = app_update_live(mut t.st.app, move msg, mut t.cmds)
+    ui.dispatch_with(mut r.scene, mut t, .CloseOverlays, turn_draw, turn_apply)
+    let _ = end_turn(mut r, move t)
+    let paste = false
+    match r.st.last_effect {
+        .CopyToOsClipboard { text } => { r.st.clipboard = text.clone() }
+        .RequestPasteFromOsClipboard => { paste = true }
+        _ => {}
+    }
+    if paste { live_send(mut r, .ApplyPaste { text: r.st.clipboard.clone() }) }
+}
+
+priv fn live_input(mut r: Rig, ev: ui.Input) needs { protocol.Transport } {
+    let t = start_turn(mut r)
+    r.scene.input_with(mut t, ev, turn_draw, turn_collect)
+    for msg in move end_turn(mut r, move t) { live_send(mut r, move msg) }
+}
+
+priv fn live_ctrl(mut r: Rig, ch: u32) needs { protocol.Transport } {
+    live_input(mut r, .Key { key: .Char { ch }, mods: ui.Mods { cmd: true } })
+}
+
+priv fn live_enter(mut r: Rig, text: str) needs { protocol.Transport } {
+    live_input(mut r, .Commit { text: text.clone() })
+    live_input(mut r, .Key { key: .Enter })
+}
+
+priv fn live_pick(mut r: Rig, row: u32, col: u32) needs { protocol.Transport } { live_send(mut r, .SelectCell { row, col, extend: false }) }
+
+priv fn live_rig(move app: DesktopApp) -> Rig needs { protocol.Transport } {
+    let r = Rig {
+        st: UiState { app: move app, clipboard: "", last_effect: .None },
+        scene: ui.Scene.open<AppMsg>(UI_NODE_CAPACITY, APP_DEFAULT_W, APP_DEFAULT_H),
+        shell: ui.Window.headless(.Dark),
+    }
+    frame(mut r)
+    live_send(mut r, .CancelEdit)
+    r
+}
+
+/// Find a text, or go to an address.
+priv fn live_go(mut r: Rig, query: str) needs { protocol.Transport } {
+    live_send(mut r, .ToggleFind)
+    live_send(mut r, .UpdateFindInput { text: query.clone() })
+    live_send(mut r, .RunFindOrGoto)
+    live_send(mut r, .CloseFind)
+}
+
+/// Carry out what the last message asked of the OS or the server, as `pump_window` does.
+priv fn live_effect(mut r: Rig) needs { FileDialogHost, std.sys.Fs, protocol.Transport } {
+    let reply = run_server_effect(r.st.app, r.st.last_effect, r.st.app.remote.client)
+    if move reply is .Some(msg) { live_send(mut r, move msg) }
+}
+
+/// Take what the watcher brings until the window shows `revision`. False if it never comes.
+priv fn live_until(mut r: Rig, inbox: std.sync.Mutex<LiveInbox>, revision: u64) -> bool needs { protocol.Transport, std.sys.Clock } {
+    for _ in 0..NEWS_WAIT_MS {
+        if move take_live_news(inbox) is .Some(news) { live_send(mut r, move news) }
+        if r.st.app.revision >= revision && r.st.app.remote.lost.is_none() { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// What the watcher brings next, within the time a test waits.
+priv fn next_news(inbox: std.sync.Mutex<LiveInbox>) -> Option<AppMsg> needs { std.sys.Clock } {
+    for _ in 0..NEWS_WAIT_MS {
+        if move take_live_news(inbox) is .Some(news) { return .Some(move news) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+// ── The Agent ───────────────────────────────────────────────────────────────
+
+priv fn agent_does(client: protocol.Client, doc_id: str, summary: str, move ops: Vec<protocol.PatchOp>) -> u64 needs { protocol.Transport } {
+    match client.patch(doc_id, protocol.PatchReq { actor: "agent", summary: .Some(summary.clone()), ops: move ops }) {
+        .Ok(resp) => resp.revision
+        // Never reached, so waiting for it fails the test
+        .Err(_) => 0xffffffff
+    }
+}
+
+priv fn agent_sets(cell: str, value: str) -> protocol.PatchOp { .SetCell { cell: .Some(cell.clone()), value: protocol.CellText.new(value) } }
+
+priv fn agent_sees(client: protocol.Client, doc_id: str, row: u32, col: u32) -> protocol.CellInputResp needs { protocol.Transport } {
+    let state = client.doc_state(doc_id)
+    let sheet: u32 = if state is .Ok(st) { st.sheets[0].id } else { 0 }
+    match client.cell_input(doc_id, protocol.CellInputReq { sheet, row, col }) {
+        .Ok(cell) => cell.clone()
+        .Err(reason) => protocol.CellInputResp {
+            text: "refused: $reason", display: "", is_formula: false, fmt: protocol.cell_format_to_dto(engine.cell_format_default()),
+        }
+    }
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────
+
+test "remote: an agent's edits reach the window through the watcher" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live, WakeCount.Live, CountedWake } {
+        let srv = start_server("agent")?
+        let agent = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        assert r.st.app.wb.sheets.is_empty() && r.st.app.remote.live
+        let inbox = LiveInbox.open()
+        let after = r.st.app.revision
+        scope {
+            let watcher = fork { watch_document(agent, doc, after, inbox) }
+
+            let at = agent_does(agent, doc, "Filled in the cities", [
+                agent_sets("A1", "Oslo"), agent_sets("A2", "Bergen"), agent_sets("A3", "Oslo"),
+                agent_sets("B1", "1250"), agent_sets("C1", "=SORT(UNIQUE(A1:A3))"),
+                .SetFormat { range: "B1:B1", num_fmt: .Some("currency") },
+            ])
+            assert live_until(mut r, inbox, at)
+            assert WakeCount.add() > 0
+            assert drawn(r, 0, 0).contains("Oslo")
+            assert drawn(r, 0, 1).contains("$$1,250.00")
+            assert drawn(r, 0, 2).contains("Bergen")
+            assert drawn(r, 1, 2).contains("Oslo")
+            assert r.st.app.rows[0].cells[1].fmt.num_fmt == .Currency
+            assert r.st.app.status_msg == "Agent: Filled in the cities"
+            assert r.st.app.unsaved && r.st.app.can_undo
+            // The cursor is on A1, whose text and statistics were read again
+            assert r.st.app.formula_input == "Oslo" && r.st.app.sel_stats.count == 1
+
+            // Sheets come and get new names under the window, which stays on its own
+            at = agent_does(agent, doc, "Added a sheet", [.AddSheet { name: .Some("Notes") }])
+            assert live_until(mut r, inbox, at)
+            assert r.st.app.tabs.len() == 2 && r.st.app.tabs[1].name == "Notes"
+            at = agent_does(agent, doc, "Renamed it", [.RenameSheet { sheet: .Some("Notes"), new_name: "Plan" }])
+            assert live_until(mut r, inbox, at)
+            assert r.st.app.tabs[1].name == "Plan" && r.st.app.active_sheet == r.st.app.tabs[0].id
+
+            // What the user does here is not reported as someone else's
+            live_pick(mut r, 9, 0)
+            live_enter(mut r, "mine")
+            assert r.st.app.status_msg.starts_with("Set A10")
+            let news = next_news(inbox)
+            assert news.is_some()
+            if move news is .Some(msg) { live_send(mut r, move msg) }
+            assert r.st.app.status_msg.starts_with("Set A10")
+            std.tasks.Task.cancel(move watcher)
+        }
+        let _ = std.sync.Mutex.into_inner<LiveInbox>(move inbox)
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: news leaves the cursor and a half-typed edit alone" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live, WakeCount.Live, CountedWake } {
+        let srv = start_server("typing")?
+        let agent = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "sample_50k"))
+        let doc = r.st.app.remote.doc_id.clone()
+        assert r.st.app.total_rows >= 50000
+        live_go(mut r, "C40000")
+        let scroll = r.st.app.scroll_row
+        assert scroll > 39000 && label(r) == "C40000"
+        live_input(mut r, .Commit { text: "=SUM(B1:B3" })
+        assert r.st.app.editing && r.st.app.formula_refs.len() == 1
+        let at = agent_does(agent, doc, "Set B1", [agent_sets("C40000", "7")])
+        live_send(mut r, .ServerNews { events: [protocol.DocEvent {
+            doc_id: doc.clone(), revision: at, structural_changed: false, dirty_count: 1, actor: "agent", summary: "Set B1",
+            unsaved: true, path: .None, closed: false,
+        }], lost: .None })
+        assert r.st.app.revision == at && r.st.app.editing
+        assert r.st.app.formula_input == "=SUM(B1:B3" && r.st.app.scroll_row == scroll && label(r) == "C40000"
+        live_input(mut r, .Key { key: .Escape })
+        assert !r.st.app.editing && r.st.app.formula_input == "7"
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: undo takes back what the agent did" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("undo")?
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        let _ = agent_does(srv.client, doc, "Set A1", [agent_sets("A1", "agent")])
+        live_send(mut r, .CloseOverlays)
+        assert drawn(r, 0, 0).contains("agent")
+        live_ctrl(mut r, 'z')
+        assert r.st.app.status_msg == "Undone" && r.st.app.can_redo
+        assert agent_sees(srv.client, doc, 0, 0).text == "" && !drawn(r, 0, 0).contains("agent")
+        live_ctrl(mut r, 'y')
+        assert agent_sees(srv.client, doc, 0, 0).text == "agent" && drawn(r, 0, 0).contains("agent")
+        live_ctrl(mut r, 'z')
+        live_ctrl(mut r, 'z')
+        assert r.st.app.status_msg == "Nothing to undo"
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: every edit of the window reaches the server" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("edits")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        live_enter(mut r, "3")
+        live_enter(mut r, "1")
+        live_enter(mut r, "2")
+        live_pick(mut r, 0, 1)
+        live_enter(mut r, "=A1*2")
+        assert agent_sees(who, doc, 0, 1).display == "6"
+
+        // Formats, of cells and whole columns
+        live_pick(mut r, 0, 0)
+        live_send(mut r, .ToggleBold)
+        assert agent_sees(who, doc, 0, 0).fmt.bold && active_format(r.st.app).bold
+        live_send(mut r, .ToggleBold)
+        assert !agent_sees(who, doc, 0, 0).fmt.bold
+        live_send(mut r, .ApplyNumFormat { fmt: .Currency })
+        live_send(mut r, .SetFill { fill_idx: 3 })
+        assert agent_sees(who, doc, 0, 0).display == "$$3.00" && agent_sees(who, doc, 0, 0).fmt.fill_idx == 3
+        live_send(mut r, .ClearFormat)
+        assert agent_sees(who, doc, 0, 0).display == "3"
+        live_send(mut r, .SelectCol { col: 3, extend: false })
+        live_send(mut r, .ApplyNumFormat { fmt: .Percent })
+        assert agent_sees(who, doc, 500, 3).fmt.num_fmt == "percent"
+
+        // Fill down, copy with moving references, cut
+        live_pick(mut r, 0, 1)
+        live_send(mut r, .SelectCell { row: 2, col: 1, extend: true })
+        live_ctrl(mut r, 'd')
+        assert agent_sees(who, doc, 2, 1).text == "=A3*2"
+        assert r.st.app.sel_stats.sum == 12.0
+        live_ctrl(mut r, 'c')
+        assert r.st.clipboard == "=A1*2\n=A2*2\n=A3*2"
+        live_pick(mut r, 0, 2)
+        live_ctrl(mut r, 'v')
+        assert agent_sees(who, doc, 1, 2).text == "=B2*2" && label(r) == "C1:C3"
+        live_ctrl(mut r, 'x')
+        live_pick(mut r, 0, 4)
+        live_ctrl(mut r, 'v')
+        assert agent_sees(who, doc, 1, 2).text == "" && agent_sees(who, doc, 1, 4).text == "=B2*2"
+        live_input(mut r, .Key { key: .Delete })
+        assert agent_sees(who, doc, 1, 4).text == ""
+
+        // Sorting, rows and columns
+        live_pick(mut r, 0, 0)
+        live_send(mut r, .SortActiveCol { ascending: true })
+        assert agent_sees(who, doc, 0, 0).text == "1" && agent_sees(who, doc, 2, 0).text == "3"
+        live_send(mut r, .InsertRow)
+        assert agent_sees(who, doc, 0, 0).text == "" && agent_sees(who, doc, 1, 0).text == "1"
+        live_send(mut r, .DeleteRow)
+        live_send(mut r, .InsertCol)
+        assert agent_sees(who, doc, 0, 1).text == "1"
+        live_send(mut r, .DeleteCol)
+        assert agent_sees(who, doc, 0, 0).text == "1"
+
+        // Sizes and the frozen row
+        let tall = app_row_height(r.st.app, 0)
+        live_send(mut r, .ToggleRowHeight)
+        assert app_row_height(r.st.app, 0) > tall
+        let wide = app_col_width(r.st.app, 0)
+        live_send(mut r, .AdjustColWidth { delta: 20.0 })
+        assert app_col_width(r.st.app, 0) == wide + 20.0
+        live_send(mut r, .ToggleFreezeRow)
+        assert r.st.app.freeze_top_row
+        live_send(mut r, .ToggleFreezeRow)
+        assert !r.st.app.freeze_top_row
+
+        // Finding and sheets
+        live_go(mut r, "3")
+        assert label(r) == "A3"
+        live_send(mut r, .AddSheet)
+        assert r.st.app.tabs.len() == 2 && app_active_sheet_name(r.st.app) == r.st.app.tabs[1].name
+        live_send(mut r, .SwitchSheet { sheet: r.st.app.tabs[0].id })
+        assert drawn(r, 0, 0).contains("1")
+        live_send(mut r, .SwitchSheet { sheet: r.st.app.tabs[1].id })
+        live_send(mut r, .DeleteActiveSheet)
+        assert r.st.app.tabs.len() == 1
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: save, reopen, and unsaved changes" {
+    provide { std.sys.Host, protocol.Transport.Live, FileDialogHost.Memory } {
+        let srv = start_server("files")?
+        let who = srv.client.clone()
+        let path = std.path.join(srv.dir, "plan.xlsx")
+        let r = live_rig(new_doc(srv.client, "blank"))
+        live_enter(mut r, "21")
+        live_enter(mut r, "=A1*2")
+        FileDialogCtrl.push_reply(.Ok(.Some(path.clone())))
+        live_send(mut r, .TriggerSave)
+        assert r.st.last_effect == .RequestSaveDialog
+        live_effect(mut r)
+        assert !r.st.app.unsaved && app_window_title(r.st.app) == "Blood Sheets — plan.xlsx"
+        assert std.sys.Fs.exists(path) ?? false
+        match load_workbook_file(path) {
+            .Ok(loaded) => assert engine.workbook_format_value(loaded.wb, loaded.wb.sheets[0].id, 1, 0) == "42"
+            .Err(reason) => assert reason == ""
+        }
+
+        // Changes of an agent count as unsaved, and giving them up brings the file back
+        let doc = r.st.app.remote.doc_id.clone()
+        let _ = agent_does(who, doc, "Set A1", [agent_sets("A1", "100")])
+        live_send(mut r, .CloseOverlays)
+        live_send(mut r, .RequestCloseWindow)
+        assert r.st.app.pending_confirm.is_some() && r.st.last_effect == .None
+        live_send(mut r, .CancelConfirm)
+        FileDialogCtrl.push_reply(.Ok(.Some(path.clone())))
+        live_ctrl(mut r, 'o')
+        assert r.st.app.pending_confirm.is_some()
+        live_send(mut r, .ConfirmDiscardAndContinue)
+        assert r.st.last_effect == .RequestOpenDialog
+        live_effect(mut r)
+        assert drawn(r, 0, 0).contains("21") && !r.st.app.unsaved
+
+        // A new document leaves the saved one
+        live_ctrl(mut r, 'n')
+        assert r.st.last_effect == .OpenServerDoc { mode: "blank", note: "" }
+        let old = r.st.app.remote.doc_id.clone()
+        live_effect(mut r)
+        assert r.st.app.remote.doc_id != old && drawn(r, 0, 0) == ""
+        live_send(mut r, .RequestCloseWindow)
+        assert r.st.last_effect == .QuitApp
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: a closed document and a lost server" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live, WakeCount.Live, CountedWake, FileDialogHost.Memory } {
+        let srv = start_server("lost")?
+        let client = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let first = r.st.app.remote.doc_id.clone()
+        let inbox = LiveInbox.open()
+        let after = r.st.app.revision
+        let ended = scope {
+            let watcher = fork { watch_document(client, first, after, inbox) }
+            assert client.close_doc(first, "agent").is_ok()
+            let news = next_news(inbox)
+            assert news.is_some()
+            if move news is .Some(msg) { live_send(mut r, move msg) }
+            // A closed document has nothing more to tell
+            std.tasks.Task.join<(), std.tasks.NoError>(move watcher).is_ok()
+        }
+        assert ended && r.st.last_effect is .OpenServerDoc { .. }
+        live_effect(mut r)
+        let second = r.st.app.remote.doc_id.clone()
+        assert second != first && r.st.app.status_msg.starts_with("Agent: ")
+
+        let revision = r.st.app.revision
+        let stopped = scope {
+            let watcher = fork { watch_document(client, second, revision, inbox) }
+            let stopped = stop_server(move srv)
+            for _ in 0..3 {
+                if r.st.app.remote.lost.is_some() { break }
+                if move next_news(inbox) is .Some(msg) { live_send(mut r, move msg) }
+            }
+            std.tasks.Task.cancel(move watcher)
+            stopped
+        }
+        let _ = std.sync.Mutex.into_inner<LiveInbox>(move inbox)
+        assert stopped
+        assert r.st.app.remote.lost.is_some() && live_badge_text(r.st.app) == "Offline · $second"
+        // Typing is not lost with the server
+        live_enter(mut r, "kept")
+        assert r.st.app.editing && r.st.app.formula_input == "kept"
+    }
+}
+
+test "remote: the command line" {
+    assert parse_launch_args([]) == .Ok(.Sample)
+    assert parse_launch_args(["--blank"]) == .Ok(.Blank)
+    assert parse_launch_args(["a.xlsx"]) == .Ok(.File { path: "a.xlsx" })
+    assert parse_launch_args(["--attach", "doc_1"]) == .Ok(.Attach { doc_id: "doc_1" })
+    assert parse_launch_args(["--attach"]).is_err() && parse_launch_args(["--frob"]).is_err() && parse_launch_args(["a", "b"]).is_err()
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("boot")?
+        match boot_live(srv.client, ["--attach", "doc_nope"]) {
+            .Ok(app) => assert app.remote.live && !app.status_msg.is_empty() && !app.unsaved
+            .Err(reason) => assert reason == ""
+        }
+        match boot_live(srv.client, []) {
+            .Ok(app) => assert app.total_rows >= 50000 && app.remote.created_here
+            .Err(reason) => assert reason == ""
+        }
+        assert stop_server(move srv)
+    }
+}

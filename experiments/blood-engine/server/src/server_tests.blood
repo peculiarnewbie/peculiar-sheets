@@ -1,0 +1,404 @@
+namespace server
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+priv fn blank(mut st: ServerStore) -> str needs { std.sys.Fs } fails { ApiError } {
+    st.open(protocol.OpenDocReq { mode: "blank" })?.doc.doc_id.clone()
+}
+
+/// Patches the first document, with the ops as JSON.
+priv fn patch(mut st: ServerStore, ops: str) -> protocol.PatchResp fails { ApiError } {
+    doc_patch(mut st.docs[0], decode_body<protocol.PatchReq>("{\"ops\":$ops}")?)?
+}
+
+/// Reason why a patch is refused, or "" if it is not.
+priv fn refusal(mut st: ServerStore, ops: str) -> str {
+    match try patch(mut st, ops) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+/// What a range shows: columns split by `|`, rows by `/`.
+priv fn shown(st: ServerStore, range: str) -> str fails { ApiError } {
+    let resp = doc_read(st.docs[0], protocol.ReadRangeReq { range: .Some(range.clone()) })?
+    let rows: Vec<str> = []
+    for r in 0..resp.rows.len() {
+        let line = std.text.join([resp.rows[r][c].display.clone() for c in 0..resp.rows[r].len()], "|")
+        rows.push(move line)
+    }
+    std.text.join(rows, "/")
+}
+
+// ── Store ───────────────────────────────────────────────────────────────────
+
+test "store: blank, 50k sample and list" {
+    provide { std.sys.MemFs } {
+        let st = ServerStore.new("t")
+        let id = blank(mut st)?
+        assert id == "doc_t_1"
+        let sample = st.open(protocol.OpenDocReq { mode: "sample_50k" })?.doc
+        assert sample.sheet_count == 2 && !sample.unsaved && sample.revision == 1
+        assert st.list().docs.len() == 2
+        assert (try st.open(protocol.OpenDocReq { mode: "other" })).is_err()
+        assert (try st.open(protocol.OpenDocReq { mode: "file" })).is_err()
+        assert (try st.open(protocol.OpenDocReq { path: .Some("relative.xlsx") })).is_err()
+        assert (try st.index_of("doc_t_9")).is_err()
+
+        let seen = doc_inspect(st.docs[1])
+        assert seen.sheets.len() == 2 && seen.sheets[0].total_rows == SAMPLE_ROWS
+        assert seen.sheets[0].frozen_top_row && seen.sheets[0].columns[0].header == "ID"
+        assert doc_audit(st.docs[1]).total_errors == 0
+    }
+}
+
+test "store: a patch is one undo step that everyone shares" {
+    provide { std.sys.MemFs } {
+        let st = ServerStore.new("t")
+        let id = blank(mut st)?
+        let done = patch(mut st, """
+            [{"op":"set_table","start":"A1","rows":[["Item","Qty","Price"],["b",2,10],["a",1,20],["c",3,5]]},
+             {"op":"set_cell","cell":"D1","value":"Total"},
+             {"op":"set_cell","cell":"D2","value":"=B2*C2"},
+             {"op":"fill_range","range":"D2:D4"},
+             {"op":"set_format","range":"D2:D4","num_fmt":"currency"},
+             {"op":"set_name","name":"Rate","formula":"=2"},
+             {"op":"set_cell","cell":"E2","value":"=Rate*B4"}]
+            """)?
+        assert done.revision == 2 && done.dirty_count > 0 && done.can_undo && done.unsaved && done.new_errors.is_empty()
+        assert shown(st, "A2:E4")? == "b|2|10|$$20.00|6/a|1|20|$$20.00|/c|3|5|$$15.00|"
+
+        let sorted = patch(mut st, "[{\"op\":\"sort_col\",\"col\":\"A\",\"header_rows\":1}]")?
+        assert sorted.structural_changed
+        assert shown(st, "A1:B4")? == "Item|Qty/a|1/b|2/c|3"
+
+        assert doc_undo_redo(mut st.docs[0], "desktop", true)?.revision == 4
+        assert shown(st, "A1:B4")? == "Item|Qty/b|2/a|1/c|3"
+        let _ = doc_undo_redo(mut st.docs[0], "desktop", true)?
+        assert shown(st, "A1:B4")? == "|/|/|/|"
+        assert doc_state(st.docs[0]).defined_names.is_empty()
+        let nothing = doc_undo_redo(mut st.docs[0], "desktop", true)?
+        assert nothing.revision == 5 && !nothing.can_undo && nothing.can_redo
+        let _ = doc_undo_redo(mut st.docs[0], "agent", false)?
+        assert shown(st, "D2:E2")? == "$$20.00|6"
+
+        // One event covers what a listener missed
+        let missed = st.event_after(id, 2)?
+        assert missed is .Some(_)
+        if missed is .Some(ev) { assert ev.revision == 6 && ev.actor == "agent" && ev.structural_changed }
+        assert st.event_after(id, 6)?.is_none()
+    }
+}
+
+test "store: a refused patch leaves nothing behind" {
+    provide { std.sys.MemFs } {
+        let st = ServerStore.new("t")
+        let _ = blank(mut st)?
+        let _ = patch(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"keep\"}]")?
+        assert refusal(mut st, "[]") != ""
+        assert std.text.contains(refusal(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"x\"},{\"op\":\"clear_range\",\"range\":\"?\"}]"), "op 2")
+        assert refusal(mut st, "[{\"op\":\"add_sheet\",\"name\":\"New\"},{\"op\":\"set_cell\",\"sheet\":\"Missing\",\"cell\":\"A1\",\"value\":1}]") != ""
+        assert refusal(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A99999999\",\"value\":1}]") != ""
+        assert refusal(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"valeu\":1,\"value\":1}]") != ""
+        assert refusal(mut st, "[{\"op\":\"insert_rows\",\"row\":0,\"count\":4294967295}]") != ""
+        assert refusal(mut st, "[{\"op\":\"delete_sheet\"}]") != ""
+        assert shown(st, "A1")? == "keep"
+        assert st.docs[0].revision == 2 && st.docs[0].wb.sheets.len() == 1
+        let _ = doc_undo_redo(mut st.docs[0], "a", true)?
+        assert shown(st, "A1")? == "" && !doc_can_undo(st.docs[0])
+    }
+}
+
+test "store: dry run, eval and what-if change nothing" {
+    provide { std.sys.MemFs } {
+        let st = ServerStore.new("t")
+        let id = blank(mut st)?
+        let _ = patch(mut st, "[{\"op\":\"set_table\",\"start\":\"A1\",\"rows\":[[4],[2],[\"=A1/A2\"]]}]")?
+        let tried = doc_patch(mut st.docs[0], decode_body<protocol.PatchReq>("{\"dry_run\":true,\"ops\":[{\"op\":\"set_cell\",\"cell\":\"A2\",\"value\":0}]}")?)?
+        assert tried.dry_run && tried.revision == 2 && tried.new_error_count == 1 && tried.new_errors[0].a1 == "A3"
+        assert shown(st, "A1:A3")? == "4/2/2"
+
+        let got = doc_eval(st.docs[0], decode_body<protocol.EvalReq>("{\"formulas\":[\"=A3*10\",\"SORT(A1:A2)\",\"=1/0\"],\"whatif\":[{\"cell\":\"A1\",\"value\":8}]}")?)?
+        assert got.results[0].display == "40"
+        assert got.results[1].spill_rows == 2 && got.results[1].spill_values[0][0] == "2" && got.results[1].spill_values[1][0] == "8"
+        assert got.results[2].kind == "error"
+        assert shown(st, "A1:A3")? == "4/2/2"
+        assert st.docs[0].revision == 2 && st.event_after(id, 2)?.is_none()
+
+        // Now for real
+        assert patch(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A2\",\"value\":0}]")?.new_error_count == 1
+        let audit = doc_audit(st.docs[0])
+        assert audit.total_errors == 1 && audit.items[0].a1 == "A3" && audit.items[0].formula is .Some(_)
+    }
+}
+
+test "store: sheets come and go with undo" {
+    provide { std.sys.MemFs } {
+        let st = ServerStore.new("t")
+        let _ = blank(mut st)?
+        let _ = patch(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"one\"}]")?
+        let _ = patch(mut st, "[{\"op\":\"add_sheet\",\"name\":\"R\"},{\"op\":\"set_cell\",\"cell\":\"R!A1\",\"value\":\"=Sheet1!A1\"}]")?
+        assert st.docs[0].wb.sheets.len() == 2 && shown(st, "R!A1")? == "one"
+        let _ = doc_undo_redo(mut st.docs[0], "a", true)?
+        assert st.docs[0].wb.sheets.len() == 1 && shown(st, "Sheet1!A1")? == "one"
+        let _ = doc_undo_redo(mut st.docs[0], "a", true)?
+        assert shown(st, "Sheet1!A1")? == ""
+        let _ = doc_undo_redo(mut st.docs[0], "a", false)?
+        let _ = doc_undo_redo(mut st.docs[0], "a", false)?
+        assert shown(st, "R!A1")? == "one" && !doc_can_redo(st.docs[0])
+    }
+}
+
+test "store: the desktop's queries" {
+    provide { std.sys.MemFs } {
+        let st = ServerStore.new("t")
+        let _ = blank(mut st)?
+        let _ = patch(mut st, """
+            [{"op":"set_table","rows":[["Name","N"],["Bolt",3],["Nut","=B2+1"]]},{"op":"set_freeze","frozen_top_row":true},
+             {"op":"set_col_width","col":"A","width":150},{"op":"set_format","range":"B:B","num_fmt":"decimal2"}]
+            """)?
+        let sheet = st.docs[0].active_sheet.raw
+        let view = doc_viewport(mut st.docs[0], protocol.ViewportReq { sheet, start_row: 1, row_count: 5, include_frozen_row: true })?
+        assert view.rows.len() == 5 && view.rows[0].row == 1 && view.frozen_row is .Some(_)
+        assert view.total_rows == NEW_SHEET_ROWS
+        let far = doc_viewport(mut st.docs[0], protocol.ViewportReq { sheet, start_row: 4294967295, row_count: 4294967295 })?
+        assert far.rows.is_empty()
+        assert (try doc_viewport(mut st.docs[0], protocol.ViewportReq { sheet: 77 })).is_err()
+        assert doc_cell_input(st.docs[0], protocol.CellInputReq { sheet, row: 2, col: 1 })?.text == "=B2+1"
+        let stats = doc_selection_stats(st.docs[0], protocol.SelectionStatsReq { sheet, r0: 0, r1: 2, c0: 0, c1: 1 })?
+        assert stats.count == 6 && stats.num_count == 2 && stats.sum == 7.0
+        assert doc_highlights(st.docs[0], protocol.HighlightsReq { sheet, formula: "=A1+B2:B3" })?.refs.len() == 2
+        assert doc_find(st.docs[0], protocol.FindReq { query: "nut" })?.matches[0].a1 == "A3"
+        let _ = patch(mut st, "[{\"op\":\"set_cell\",\"cell\":\"D1\",\"value\":\"=SORT(A2:A3)\"}]")?
+        // Also in the cells an array fills, in reading order
+        let hits = doc_find(st.docs[0], protocol.FindReq { query: "nut" })?.matches
+        assert hits.len() == 2 && hits[0].a1 == "D2" && hits[1].a1 == "A3"
+        let state = doc_state(st.docs[0])
+        assert state.sheets[0].frozen_top_row && state.sheets[0].col_widths[0].width == 150.0 && state.can_undo
+    }
+}
+
+test "store: save, reload and attach" {
+    provide { std.sys.Host } {
+        let base: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(base, "blood-sheets-test-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let st = ServerStore.new("t")
+        let id = blank(mut st)?
+        let _ = patch(mut st, "[{\"op\":\"set_table\",\"rows\":[[1],[\"=A1+1\"]]},{\"op\":\"set_freeze\",\"frozen_top_row\":true},{\"op\":\"set_format\",\"range\":\"A2\",\"num_fmt\":\"currency\"}]")?
+        assert (try st.save(id, protocol.SaveReq {})).is_err()
+        assert (try st.save(id, protocol.SaveReq { path: .Some(std.path.join(dir, "a.txt")) })).is_err()
+        let saved = st.save(id, protocol.SaveReq { path: .Some(std.path.join(dir, "a.xlsx")) })?
+        assert !saved.unsaved && !st.docs[0].unsaved && st.docs[0].title == "a.xlsx"
+        assert patch(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":5}]")?.unsaved
+
+        // The file is open already
+        assert st.open(protocol.OpenDocReq { path: .Some(saved.path.clone()) })?.doc.doc_id == id
+        st.close(id, "a")?
+        assert st.event_after(id, 0)? is .Some(_)
+        let again = st.open(protocol.OpenDocReq { path: .Some(saved.path) })?.doc
+        assert again.doc_id != id && !again.unsaved
+        assert shown(st, "A1:A2")? == "1/$$2.00"
+        assert st.docs[0].wb.sheets[0].name == "Sheet1" && !doc_can_undo(st.docs[0]) && st.docs[0].frozen.len() == 1
+        assert doc_state(st.docs[0]).sheets[0].rows >= NEW_SHEET_ROWS
+
+        // A CSV copy keeps the document where it is
+        let copy = st.save(again.doc_id, protocol.SaveReq { path: .Some(std.path.join(dir, "a.csv")) })?
+        assert st.docs[0].title == "a.xlsx"
+        assert std.sys.Fs.exists(copy.path)?
+    }
+}
+
+test "main: options" {
+    let words: Vec<str> = ["--port", "8080", "--host", "127.0.0.1", "--token", "abc", "--state-dir", "D:/x", "--no-discovery"]
+    assert parse_options(words) == .Ok(ServerOptions { port: 8080, token: .Some("abc"), state_dir: .Some("D:/x"), discovery: false })
+    let bad: Vec<Vec<str>> = [["--host", "0.0.0.0"], ["--port", "65536"], ["--port"], ["--token", "a b"], ["--token", ""], ["-x"]]
+    for args in bad { assert parse_options(args).is_err() }
+}
+
+// ── Two Clients over HTTP ───────────────────────────────────────────────────
+
+const TEST_TOKEN: str = "test-token"
+
+/// Status and body of a plain request, for what the typed client does not send.
+priv fn raw_request(base: str, post: bool, path: str, token: str, json: Option<str>) -> (u16, str) needs { protocol.Transport } {
+    let call = protocol.TransportCall { post, url: "$base$path", token: token.clone(), json: json.clone(), timeout_ms: 5000 }
+    match protocol.Transport.send(call) {
+        .Ok(answer) => answer.clone()
+        .Err(reason) => (0, reason.clone())
+    }
+}
+
+/// Text that an MCP tool answers with.
+priv fn mcp_tool(base: str, name: str, args: str) -> str needs { protocol.Transport } {
+    let (status, body) = raw_request(base, true, "/mcp", TEST_TOKEN,
+        .Some("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}"))
+    assert status == 200 && std.text.contains(body, "\"id\":7") && std.text.contains(body, "\"isError\":false")
+    let msg: std.json.Value = std.json.Value.parse(body) ?? .Null
+    let text: Option<str> = try { msg.get("result")?.get("content")?.at(0)?.get("text")?.as_str() } catch { NotFound => .None }
+    text ?? ""
+}
+
+/// Client A, which waits for a change, on its own thread.
+priv fn wait_as_desktop(base: str, doc_id: str, after: u64) -> (Option<protocol.DocEvent>, u64)
+    needs { protocol.Transport, std.sys.Clock } {
+    let got = protocol.wait_event(protocol.Client.new(base, TEST_TOKEN), doc_id, after, 5000)
+    (got.ok() ?? .None, std.sys.Clock.now())
+}
+
+/// Everything the clients do. Fails with the message of the call that went wrong.
+priv fn two_clients(base: str) -> Result<(), str>
+    needs { protocol.Transport, std.tasks.Tasks, std.sys.Clock } {
+    let desktop = protocol.Client.new(base, TEST_TOKEN)
+    let agent = protocol.Client.new(base, TEST_TOKEN)
+
+    let health = desktop.health()?
+    assert health.ok && health.version == protocol.PROTOCOL_VERSION && health.pid == 42
+    let (health_status, _) = raw_request(base, false, "/v1/health", "", .None)
+    assert health_status == 200
+    for path in ["/v1/docs", "/v1/shutdown", "/mcp"] {
+        let (none, _) = raw_request(base, path != "/v1/docs", path, "", .None)
+        let (wrong, text) = raw_request(base, path != "/v1/docs", path, "wrong", .None)
+        assert none == 401 && wrong == 401 && std.text.contains(text, "unauthorized")
+    }
+    let (missing, _) = raw_request(base, false, "/v1/nothing", TEST_TOKEN, .None)
+    assert missing == 404
+    let (garbled, _) = raw_request(base, true, "/v1/docs/open", TEST_TOKEN, .Some("{"))
+    assert garbled == 400
+
+    let doc = desktop.open_doc(protocol.OpenDocReq { mode: "blank" })?.doc
+    let id = doc.doc_id.clone()
+    assert agent.list_docs()?.docs[0].doc_id == id
+    let sheet = doc.active_sheet
+
+    // Nothing happens in time
+    assert protocol.wait_event(desktop, id, doc.revision, 150)?.is_none()
+    assert protocol.wait_event(desktop, "doc_none", 0, 150).is_err()
+
+    let ops = """
+        {"actor":"agent","summary":"Unique names","ops":[
+          {"op":"set_table","start":"A1","rows":[["pear"],["apple"],["pear"]]},
+          {"op":"set_cell","cell":"C1","value":"=SORT(UNIQUE(A1:A3))"},
+          {"op":"set_name","name":"Rate","formula":"=12.5"},
+          {"op":"set_cell","cell":"E1","value":"=Rate*2"},
+          {"op":"set_format","range":"E1","num_fmt":"currency"}]}
+        """
+    let req: protocol.PatchReq = std.json.decode<protocol.PatchReq>(ops) ?? return .Err("the test's own patch is wrong")
+    let (woken, sent_at, answer) = scope {
+        let base_a = base.clone()
+        let id_a = id.clone()
+        let rev = doc.revision
+        let waiter = fork { wait_as_desktop(base_a, id_a, rev) }
+        // Let A reach the server first
+        std.sys.Clock.sleep(std.time.millis(300))
+        let sent_at = std.sys.Clock.now()
+        let answer = agent.patch(id, req)
+        let woken = std.tasks.Task.join<(Option<protocol.DocEvent>, u64), std.tasks.NoError>(move waiter).ok() ?? (.None, 0)
+        (woken, sent_at, answer)
+    }
+    let patched = answer?
+    let (event, woken_at) = woken
+    let .Some(ev) = event else { return .Err("the desktop was not woken") }
+    assert woken_at > sent_at && woken_at - sent_at < 500000000
+    assert ev == protocol.DocEvent {
+        doc_id: id.clone(), revision: patched.revision, structural_changed: patched.structural_changed, dirty_count: patched.dirty_count,
+        actor: "agent", summary: "Unique names", unsaved: true, path: .None, closed: false,
+    }
+    assert ev.revision == doc.revision + 1 && ev.dirty_count > 0
+
+    let view = desktop.viewport(id, protocol.ViewportReq { sheet, row_count: 3, col_count: 6 })?
+    assert view.revision == ev.revision
+    assert cell_text(view, 0, 2) == "apple" && cell_text(view, 1, 2) == "pear" && cell_text(view, 0, 4) == "$$25.00"
+
+    // The desktop takes back what the agent did
+    let undone = desktop.undo(id, "desktop")?
+    assert undone.revision == ev.revision + 1 && !undone.can_undo && undone.can_redo
+    let after = desktop.viewport(id, protocol.ViewportReq { sheet, row_count: 3, col_count: 6 })?
+    assert cell_text(after, 0, 0) == "" && cell_text(after, 1, 2) == "" && cell_text(after, 0, 4) == ""
+    assert desktop.doc_state(id)?.defined_names.is_empty()
+    if protocol.wait_event(agent, id, ev.revision, 1000)? is .Some(seen) { assert seen.actor == "desktop" } else { return .Err("no event for the undo") }
+    assert agent.redo(id, "agent")?.revision == undone.revision + 1
+
+    // MCP
+    let (_, hello) = raw_request(base, true, "/mcp", TEST_TOKEN,
+        .Some("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}"))
+    assert std.text.contains(hello, "\"id\":\"a\"") && std.text.contains(hello, "\"protocolVersion\":\"2025-06-18\"")
+    let (noted, empty) = raw_request(base, true, "/mcp", TEST_TOKEN, .Some("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"))
+    assert noted == 202 && empty == ""
+    let (_, tools) = raw_request(base, true, "/mcp", TEST_TOKEN, .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"))
+    let listed: std.json.Value = std.json.Value.parse(tools) ?? .Null
+    for name in ["list", "open", "inspect", "read", "audit", "patch", "eval", "undo", "redo", "save"] {
+        assert std.text.contains(tools, "\"name\":\"sheets_$name\"")
+    }
+    assert listed.is_object()
+    assert std.text.contains(mcp_tool(base, "sheets_inspect", "{}"), id)
+    let edit = mcp_tool(base, "sheets_patch", "{\"doc_id\":\"$id\",\"ops\":[{\"op\":\"set_cell\",\"cell\":\"G1\",\"value\":41}]}")
+    assert std.text.contains(edit, "\"a1\":\"G1\"")
+    assert std.text.contains(mcp_tool(base, "sheets_eval", "{\"formulas\":[\"=G1+1\"]}"), "\"display\":\"42\"")
+    let (_, failed) = raw_request(base, true, "/mcp", TEST_TOKEN,
+        .Some("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sheets_read\",\"arguments\":{\"range\":\"??\"}}}"))
+    assert std.text.contains(failed, "\"isError\":true")
+    .Ok(())
+}
+
+priv fn cell_text(view: protocol.ViewportResp, row: u32, col: u32) -> str {
+    for r in 0..view.rows.len() {
+        if view.rows[r].row != row { continue }
+        for c in 0..view.rows[r].cells.len() { if view.rows[r].cells[c].col == col { return view.rows[r].cells[c].display.clone() } }
+    }
+    ""
+}
+
+test "http: two clients share a workbook, and MCP and shutdown work" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(0)?
+        defer handle.release()
+        let base = "http://127.0.0.1:${srv.port()}"
+        let state = std.sync.Mutex.new<HttpState>(HttpState.new(TEST_TOKEN, "t", 42))
+        let (ran, outcome, stopped) = scope {
+            let clients = fork {
+                let outcome = two_clients(base)
+                let stopped = protocol.Client.new(base, TEST_TOKEN).shutdown()
+                (outcome, stopped.is_ok())
+            }
+            let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
+            let (outcome, stopped) = std.tasks.Task.join<(Result<(), str>, bool), std.tasks.NoError>(move clients).ok() ?? (.Err("the clients crashed"), false)
+            (ran, outcome, stopped)
+        }
+        let _ = std.sync.Mutex.into_inner<HttpState>(move state)
+        assert outcome == .Ok(())
+        assert ran && stopped && handle.is_done()
+    }
+}
+
+/// Serves on `port` until a client of the shared transport has called and stopped it.
+priv fn serve_once(port: u16) -> (u16, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, protocol.Transport }
+    fails { std.sys.IoError } {
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(port)?
+    defer handle.release()
+    let own = srv.port()
+    let state = std.sync.Mutex.new<HttpState>(HttpState.new(TEST_TOKEN, "t", 1))
+    let ok = scope {
+        let calls = fork {
+            let client = protocol.Client.new("http://127.0.0.1:$own", TEST_TOKEN)
+            let fine = client.health().is_ok() && client.list_docs().is_ok()
+            client.shutdown().is_ok() && fine
+        }
+        let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
+        (std.tasks.Task.join<bool, std.tasks.NoError>(move calls).ok() ?? false) && ran
+    }
+    let _ = std.sync.Mutex.into_inner<HttpState>(move state)
+    (own, ok)
+}
+
+test "http: the client notices that a kept connection is dead" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let (port, first) = serve_once(0)?
+        assert first
+        // The same port, so that a connection of the first server would be tried
+        let (_, second) = serve_once(port)?
+        assert second
+    }
+}

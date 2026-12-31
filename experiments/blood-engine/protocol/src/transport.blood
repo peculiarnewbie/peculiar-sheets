@@ -1,0 +1,185 @@
+/// Plain HTTP/1.1 to the daemon, on this machine only. `http.Client`
+/// would do too, but it wants a TLS provider, which no program here needs.
+namespace protocol
+
+/// What carries a request to the daemon and its answer back. A test can provide its own.
+pub shareable service Transport {
+    /// Status and body of the answer. `.Err` when none came.
+    fn send(call: TransportCall) -> Result<(u16, str), str>
+}
+
+pub struct TransportCall {
+    pub post: bool
+    pub url: str
+    pub token: str
+    pub json: Option<str>
+    pub timeout_ms: u64
+}
+
+/// This machine accepts at once or not at all; Windows takes seconds to say that nobody listens.
+const CONNECT_TIMEOUT_NS: i64 = 500000000
+const READ_BYTES: u64 = 262144
+const MAX_HEAD_BYTES: u64 = 65536
+const MAX_ANSWER_BYTES: u64 = 268435456
+/// The server drops a connection after 60 idle seconds; one that is half as old is safe to use.
+const MAX_IDLE_NS: u64 = 30000000000
+const MAX_IDLE_CONNS: u64 = 4
+
+/// A connection that waits for the next request.
+priv struct IdleConn { port: u16, fd: std.os.Fd, since: u64 }
+
+/// Keeps connections open between requests: a window that scrolls sends hundreds a second, and
+/// every closed connection blocks a port of this machine for a minute or more.
+pub layer Transport.Live: Transport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let idle: std.sync.Mutex<Vec<IdleConn>> = std.sync.Mutex.new<Vec<IdleConn>>(Vec.new<IdleConn>())
+    defer close_idle(move idle)
+
+    fn send(call: TransportCall) -> Result<(u16, str), str> {
+        let url = http.parse_url(call.url) ?? return .Err("${call.url} is not an address")
+        if !(url.scheme is .Http) || !(url.host == "127.0.0.1" || url.host == "localhost") {
+            return .Err("the Blood Sheets server must be at http://127.0.0.1, not ${call.url}")
+        }
+        for b in std.bytes.of_str(call.token) { if b <= 32 || b >= 127 { return .Err("the server token has characters that cannot be sent") } }
+        let body: str = call.json ?? ""
+        let headers = "Authorization: Bearer ${call.token}\r\n"
+        if call.json.is_some() { headers.push("Content-Type: application/json\r\n") }
+        let head: str = http.format_request_head(if call.post { .Post } else { .Get }, url, "application/json", headers, body.len(), true)
+            ?? return .Err("${call.url} is not an address")
+        let deadline = std.sys.Clock.now() + call.timeout_ms * 1000000
+        try {
+            .Ok(exchange_bytes(idle, url.port, head, body, deadline)?)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .TimedOut {
+                .Err("the Blood Sheets server did not answer in time")
+            } else {
+                .Err("cannot reach the Blood Sheets server ($kind)")
+            }
+            http.BadReply { .. } | http.BodyTooLarge { .. } | std.Malformed { .. } => .Err("the server's answer cannot be read")
+        }
+    }
+}
+
+priv fn close_idle(move idle: std.sync.Mutex<Vec<IdleConn>>) needs { std.sys.Net } {
+    let conns = std.sync.Mutex.into_inner<Vec<IdleConn>>(move idle)
+    std.Vec.drain_with<IdleConn>(move conns) { move conn => drop_conn(move conn) }
+}
+
+priv fn drop_conn(move conn: IdleConn) needs { std.sys.Net } {
+    let IdleConn { fd, .. } = move conn
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// A connection kept from an earlier request, or a new one.
+priv fn take_conn(idle: std.sync.Mutex<Vec<IdleConn>>, port: u16) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    loop {
+        let kept = std.sync.Mutex.with<Vec<IdleConn>, Option<IdleConn>>(idle) { mut list => (try list.pop()).ok() }
+        match move kept {
+            .None => break
+            .Some(conn) => {
+                if conn.port == port && std.u64.saturating_sub(now, conn.since) < MAX_IDLE_NS && is_quiet(conn.fd) {
+                    let IdleConn { fd, .. } = move conn
+                    return fd
+                }
+                drop_conn(move conn)
+            }
+        }
+    }
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port)
+    std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 0, nsec: CONNECT_TIMEOUT_NS }))?
+}
+
+/// Nothing to read, not even the end that a stopped server leaves behind.
+priv fn is_quiet(fd: std.os.Fd) -> bool needs { std.sys.Poll } {
+    let poll: std.sys.Poller = std.sys.Poll.open() ?? return false
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    let events: Vec<std.sys.PollEvent> = []
+    try {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.wait(mut poll, mut events, .Some(0))? == 0
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn keep_conn(idle: std.sync.Mutex<Vec<IdleConn>>, move conn: IdleConn) needs { std.sys.Net } {
+    let over = std.sync.Mutex.with<Vec<IdleConn>, Option<IdleConn>>(idle) { mut list =>
+        if list.len() < MAX_IDLE_CONNS {
+            list.push(move conn)
+            .None
+        } else { .Some(move conn) }
+    }
+    if move over is .Some(extra) { drop_conn(move extra) }
+}
+
+priv fn exchange_bytes(idle: std.sync.Mutex<Vec<IdleConn>>, port: u16, head: str, body: str, deadline: u64) -> (u16, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.BadReply, http.BodyTooLarge, std.Malformed } {
+    let fd = take_conn(idle, port)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let (status, text, reusable) = answer_on(fd, head, body, deadline)?
+    if reusable { keep_conn(idle, IdleConn { port, fd: move fd, since: std.sys.Clock.now() }) } else { std.sys.Net.close_quiet(move fd) }
+    (status, text)
+}
+
+/// One request and its answer. The flag says whether the connection can carry another one.
+priv fn answer_on(fd: std.os.Fd, head: str, body: str, deadline: u64) -> (u16, str, bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.BadReply, http.BodyTooLarge, std.Malformed } {
+    std.sys.Net.send(fd, std.bytes.of_str(head))?
+    if !body.is_empty() { std.sys.Net.send(fd, std.bytes.of_str(body))? }
+
+    let poll = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+
+    let rx = std.bytes.Bytes.new()
+    while head_end(rx.view_of()).is_none() {
+        if rx.len() > MAX_HEAD_BYTES || !receive(mut poll, fd, mut rx, deadline)? { fail http.BadReply { at: rx.len() } }
+    }
+    let end = head_end(rx.view_of()) ?? 0
+    let reply = http.parse_reply_head(rx.view_of()[0..end], false)?
+    let at = end
+    let open = !std.text.contains(std.text.ascii_lower_str(reply.headers), "connection: close")
+    match reply.framing {
+        .Empty => (reply.status, "", open && rx.len() == end)
+        .Sized { len } => {
+            if len > MAX_ANSWER_BYTES { fail http.BodyTooLarge { len, max: MAX_ANSWER_BYTES } }
+            while rx.len() - at < len { if !receive(mut poll, fd, mut rx, deadline)? { fail http.BadReply { at: rx.len() } } }
+            (reply.status, std.bytes.to_str(rx.view_of()[at..at + len])?, open && rx.len() == at + len)
+        }
+        .Chunked => {
+            let decoder = http.ChunkedDecoder.new()
+            let out = std.bytes.Bytes.new()
+            loop {
+                at = at + decoder.feed_bounded(rx.view_of()[at..rx.len()], mut out, MAX_ANSWER_BYTES)?
+                if decoder.is_done() { break }
+                if !receive(mut poll, fd, mut rx, deadline)? { fail http.BadReply { at: rx.len() } }
+            }
+            (reply.status, std.bytes.to_str(out.view_of())?, false)
+        }
+        .UntilClose => {
+            while receive(mut poll, fd, mut rx, deadline)? {
+                if rx.len() > MAX_ANSWER_BYTES { fail http.BodyTooLarge { len: rx.len(), max: MAX_ANSWER_BYTES } }
+            }
+            (reply.status, std.bytes.to_str(rx.view_of()[at..rx.len()])?, false)
+        }
+    }
+}
+
+/// Length of the answer's head with its blank line, once all of it is there.
+priv fn head_end(rx: [u8]) -> Option<u64> {
+    let i: u64 = 3
+    while i < rx.len() {
+        if rx[i] == 10 && rx[i - 1] == 13 && rx[i - 2] == 10 && rx[i - 3] == 13 { return .Some(i + 1) }
+        i = i + 1
+    }
+    .None
+}
+
+/// Waits for more bytes. False at the end of the answer.
+priv fn receive(mut poll: std.sys.Poller, fd: std.os.Fd, mut rx: std.bytes.Bytes, deadline: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    if !(http.poll.wait_until(mut poll, mut events, .Some(deadline))? is .Ready) { fail std.sys.io(.TimedOut, "the Blood Sheets server") }
+    std.sys.Net.recv_upto(fd, mut rx, READ_BYTES)? > 0
+}

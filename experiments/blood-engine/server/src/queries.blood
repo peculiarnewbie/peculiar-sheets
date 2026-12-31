@@ -1,0 +1,437 @@
+/// Everything that reads a document without changing it.
+namespace server
+
+/// More than a screen shows; a larger request gets its first part.
+const MAX_VIEW_ROWS: u32 = 500
+const MAX_VIEW_COLS: u32 = 200
+const PREVIEW_ROWS: u32 = 5
+const PREVIEW_COLS: u32 = 26
+/// Columns described by `inspect`, and rows looked at to tell the type of each
+const INSPECT_COLS: u32 = 200
+const TYPE_SAMPLE_ROWS: u32 = 1000
+const MAX_AUDIT_LISTED: u64 = 500
+const DEFAULT_READ_ROWS: u32 = 200
+const MAX_READ_CELLS: u64 = 200000
+const DEFAULT_FIND: u32 = 100
+const MAX_FIND: u32 = 5000
+/// Cells of an array sent by `eval`
+const MAX_SPILL_CELLS: u64 = 20000
+
+pub fn value_kind(v: engine.CellValue) -> str {
+    match v {
+        .Empty => "empty"
+        .Int { .. } => "int"
+        .Float { .. } => "float"
+        .Bool { .. } => "bool"
+        .Text { .. } => "text"
+        .Err { .. } => "error"
+    }
+}
+
+// ── State ───────────────────────────────────────────────────────────────────
+
+pub fn doc_state(d: DocSession) -> protocol.DocStateResp {
+    let sheets: Vec<protocol.SheetMetaDto> = Vec.new()
+    for i in 0..d.wb.sheets.len() {
+        let s = d.wb.sheets[i]
+        sheets.push(protocol.SheetMetaDto {
+            id: s.id.raw,
+            name: s.name.clone(),
+            rows: engine.sheet_row_count(s),
+            cols: s.col_count,
+            frozen_top_row: d.frozen.contains(s.id),
+            col_widths: [protocol.ColWidthDto { col, width: s.col_widths.lookup(col) ?? s.default_col_width } for col in s.col_widths.keys_view()],
+            col_formats: [protocol.ColFormatDto { col, fmt: protocol.cell_format_to_dto(engine.sheet_get_col_format(s, col)) } for col in s.col_formats.keys_view()],
+        })
+    }
+    protocol.DocStateResp {
+        doc: doc_summary(d), sheets: move sheets, defined_names: defined_names(d.wb),
+        can_undo: doc_can_undo(d), can_redo: doc_can_redo(d),
+    }
+}
+
+priv fn defined_names(wb: engine.Workbook) -> Vec<protocol.DefinedNameDto> {
+    let out: Vec<protocol.DefinedNameDto> = Vec.new()
+    for i in 0..wb.defined_names.len() {
+        let scope: Option<u32> = match wb.defined_names[i].scope {
+            .Some(sid) => .Some(sid.raw)
+            .None => .None
+        }
+        out.push(protocol.DefinedNameDto { name: wb.defined_names[i].name.clone(), scope, formula: wb.defined_names[i].formula.clone() })
+    }
+    out
+}
+
+// ── Viewport ────────────────────────────────────────────────────────────────
+
+/// Rows below the sheet are left out; columns to its right come as empty cells.
+pub fn doc_viewport(mut d: DocSession, req: protocol.ViewportReq) -> protocol.ViewportResp fails { ApiError } {
+    let sheet = resolve_sheet(d, .None, .Some(req.sheet))?
+    let start_col = std.num.min<u32>(req.start_col, MAX_COLS)
+    let cols = std.num.min<u32>(std.num.min<u32>(req.col_count, MAX_VIEW_COLS), MAX_COLS - start_col)
+    let start_row = std.num.min<u32>(req.start_row, MAX_ROWS)
+    let main = read_view(mut d.wb, sheet, start_row, std.num.min<u32>(req.row_count, MAX_VIEW_ROWS), start_col, cols)?
+    let frozen: Option<protocol.ViewportRowDto> = .None
+    if req.include_frozen_row && d.frozen.contains(sheet) {
+        let top = read_view(mut d.wb, sheet, 0, 1, start_col, cols)?
+        if !top.rows.is_empty() { frozen = .Some(view_row(top.rows[0])) }
+    }
+    protocol.ViewportResp {
+        revision: d.revision,
+        total_rows: main.total_rows,
+        total_cols: main.total_cols,
+        total_height: main.total_height,
+        rows: [view_row(main.rows[i]) for i in 0..main.rows.len()],
+        frozen_row: move frozen,
+    }
+}
+
+priv fn read_view(mut wb: engine.Workbook, sheet: engine.SheetId, row: u32, rows: u32, col: u32, cols: u32) -> engine.ViewportSlice fails { ApiError } {
+    engine.workbook_read_viewport(mut wb, sheet, row, rows, col, cols) ?? fail not_found("there is no sheet with id ${sheet.raw}")
+}
+
+priv fn view_row(row: engine.ViewportRow) -> protocol.ViewportRowDto {
+    protocol.ViewportRowDto {
+        row: row.row, row_id: row.row_id.raw, top: row.top, height: row.height,
+        cells: [view_cell(row.cells[i]) for i in 0..row.cells.len()],
+    }
+}
+
+priv fn view_cell(c: engine.ViewportCell) -> protocol.ViewportCellDto {
+    protocol.ViewportCellDto {
+        col: c.col,
+        kind: value_kind(c.value),
+        display: engine.format_cell_value(c.value, c.fmt),
+        raw: engine.cell_value_to_display(c.value),
+        is_formula: c.is_formula,
+        is_error: c.value is .Err { .. },
+        fmt: protocol.cell_format_to_dto(c.fmt),
+    }
+}
+
+pub fn doc_cell_input(d: DocSession, req: protocol.CellInputReq) -> protocol.CellInputResp fails { ApiError } {
+    let sheet = resolve_sheet(d, .None, .Some(req.sheet))?
+    protocol.CellInputResp {
+        text: protocol.clip_cell_text(d.wb, sheet, req.row, req.col),
+        display: engine.workbook_format_value(d.wb, sheet, req.row, req.col),
+        is_formula: engine.workbook_is_formula(d.wb, sheet, req.row, req.col),
+        fmt: protocol.cell_format_to_dto(engine.workbook_get_cell_format(d.wb, sheet, req.row, req.col)),
+    }
+}
+
+pub fn doc_selection_stats(d: DocSession, req: protocol.SelectionStatsReq) -> protocol.SelectionStatsResp fails { ApiError } {
+    let sheet = resolve_sheet(d, .None, .Some(req.sheet))?
+    let s = protocol.compute_selection_stats(
+        d.wb, sheet, std.num.min<u32>(req.r0, req.r1), std.num.max<u32>(req.r0, req.r1),
+        std.num.min<u32>(req.c0, req.c1), std.num.max<u32>(req.c0, req.c1),
+    )
+    protocol.SelectionStatsResp { count: s.count, num_count: s.num_count, sum: s.sum, avg: s.avg, min: s.min, max: s.max, capped: s.capped }
+}
+
+pub fn doc_highlights(d: DocSession, req: protocol.HighlightsReq) -> protocol.HighlightsResp fails { ApiError } {
+    let sheet = resolve_sheet(d, .None, .Some(req.sheet))?
+    let refs = engine.workbook_extract_formula_highlights(d.wb, sheet, req.formula)
+    protocol.HighlightsResp {
+        refs: [protocol.HighlightDto {
+            r0: refs[i].start_row, c0: refs[i].start_col, r1: refs[i].end_row, c1: refs[i].end_col, color_idx: refs[i].color_idx,
+        } for i in 0..refs.len()],
+    }
+}
+
+// ── Inspect ─────────────────────────────────────────────────────────────────
+
+/// Rows and columns up to the last cell with content, arrays included.
+pub fn used_size(wb: engine.Workbook, sheet: engine.SheetId) -> (u32, u32) {
+    let .Some(at) = wb.sheet_index_by_id.lookup(sheet) else { return (0, 0) }
+    let rows: u32 = 0
+    let cols: u32 = 0
+    for row in 0..engine.sheet_row_count(wb.sheets[at]) {
+        let slot = wb.sheets[at].phys_to_slot[row.to_u64()].to_u64()
+        let width = engine.row_cells_len(wb.sheets[at].row_slots[slot])
+        while width > 0 && engine.row_cells_get(wb.sheets[at].row_slots[slot], width - 1) is .Empty { width = width - 1 }
+        if width > 0 { rows = row + 1 }
+        cols = std.num.max<u32>(cols, width)
+    }
+    for key in wb.formulas.keys_view() {
+        if key.sheet != sheet { continue }
+        let .Some(row) = engine.workbook_get_physical_row(wb, sheet, key.row_id) else { continue }
+        if engine.workbook_get_spill_area(wb, sheet, row, key.col) is .Some(a) {
+            rows = std.num.max<u32>(rows, a.row + a.rows)
+            cols = std.num.max<u32>(cols, a.col + a.cols)
+        }
+    }
+    (rows, cols)
+}
+
+pub fn doc_inspect(d: DocSession) -> protocol.InspectResp {
+    protocol.InspectResp {
+        doc: doc_summary(d),
+        sheets: [inspect_sheet(d, d.wb.sheets[i].id) for i in 0..d.wb.sheets.len()],
+        defined_names: defined_names(d.wb),
+    }
+}
+
+priv fn inspect_sheet(d: DocSession, sheet: engine.SheetId) -> protocol.InspectSheetDto {
+    let (rows, cols) = used_size(d.wb, sheet)
+    let shown = std.num.min<u32>(cols, INSPECT_COLS)
+    let counts: Vec<u64> = Vec.filled(shown.to_u64(), 0)
+    let first: Vec<u32> = Vec.filled(shown.to_u64(), std.u32.MAX)
+    let formulas: u64 = 0
+    let errors: u64 = 0
+    for key in d.wb.formulas.keys_view() {
+        if key.sheet != sheet { continue }
+        formulas = formulas + 1
+        if d.wb.formulas.get_view(key) is .Some(rec) { if rec.cached is .Err { .. } { errors = errors + 1 } }
+        if key.col >= shown { continue }
+        let c = key.col.to_u64()
+        counts[c] = counts[c] + 1
+        if engine.workbook_get_physical_row(d.wb, sheet, key.row_id) is .Some(row) { first[c] = std.num.min<u32>(first[c], row) }
+    }
+
+    let columns: Vec<protocol.InspectColSummary> = Vec.new()
+    for col in 0..shown {
+        let c = col.to_u64()
+        let header: str = ""
+        let from: u32 = 0
+        while from < std.num.min<u32>(rows, TYPE_SAMPLE_ROWS) && engine.workbook_get_value(d.wb, sheet, from, col) is .Empty { from = from + 1 }
+        if engine.workbook_get_value(d.wb, sheet, from, col) is .Text { val } {
+            header = val.clone()
+            from = from + 1
+        }
+        columns.push(protocol.InspectColSummary {
+            col,
+            letter: engine.col_index_to_letters(col),
+            header: move header,
+            inferred_type: infer_type(d.wb, sheet, col, from, std.num.min<u32>(rows, std.u32.saturating_add(from, TYPE_SAMPLE_ROWS))),
+            formula_count: counts[c],
+            sample_formula: if counts[c] > 0 { engine.workbook_get_formula_text(d.wb, sheet, first[c], col) } else { .None },
+        })
+    }
+
+    let preview: Vec<Vec<str>> = Vec.new()
+    for row in 0..std.num.min<u32>(rows, PREVIEW_ROWS) {
+        preview.push([engine.workbook_format_value(d.wb, sheet, row, col) for col in 0..std.num.min<u32>(cols, PREVIEW_COLS)])
+    }
+    protocol.InspectSheetDto {
+        id: sheet.raw,
+        name: sheet_name(d.wb, sheet),
+        total_rows: engine.workbook_sheet_row_count(d.wb, sheet),
+        total_cols: engine.workbook_sheet_col_count(d.wb, sheet),
+        used_rows: rows,
+        used_cols: cols,
+        frozen_top_row: d.frozen.contains(sheet),
+        formula_count: formulas,
+        error_count: errors,
+        columns: move columns,
+        preview_rows: move preview,
+    }
+}
+
+/// The type that all filled cells of `from..end` share.
+priv fn infer_type(wb: engine.Workbook, sheet: engine.SheetId, col: u32, from: u32, end: u32) -> str {
+    let kind: str = "empty"
+    for row in from..end {
+        let value = engine.workbook_get_value(wb, sheet, row, col)
+        if value is .Empty { continue }
+        let one = value_kind(value)
+        if engine.cell_value_is_numeric(value) {
+            if engine.workbook_get_cell_format(wb, sheet, row, col).num_fmt is .DateIso | .DateShort { one = "date" }
+        }
+        if kind == "empty" || kind == one {
+            kind = one
+        } else if (kind == "number" || kind == "int" || kind == "float") && (one == "int" || one == "float") {
+            kind = "number"
+        } else {
+            return "mixed"
+        }
+    }
+    kind
+}
+
+// ── Audit ───────────────────────────────────────────────────────────────────
+
+pub fn audit_item(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32) -> protocol.AuditItemDto {
+    protocol.AuditItemDto {
+        sheet_id: sheet.raw,
+        sheet: sheet_name(wb, sheet),
+        a1: protocol.cell_ref_label(row, col),
+        row,
+        col,
+        error: engine.cell_value_to_display(engine.workbook_get_value(wb, sheet, row, col)),
+        formula: engine.workbook_get_formula_text(wb, sheet, row, col),
+    }
+}
+
+pub fn sort_audit(mut items: Vec<protocol.AuditItemDto>) {
+    items.sort_by { a, b =>
+        if a.sheet_id != b.sheet_id { return if a.sheet_id < b.sheet_id { .Less } else { .Greater } }
+        if a.row != b.row { return if a.row < b.row { .Less } else { .Greater } }
+        if a.col != b.col { return if a.col < b.col { .Less } else { .Greater } }
+        .Equal
+    }
+}
+
+/// Every cell that shows an error, in the cells of arrays too.
+pub fn doc_audit(d: DocSession) -> protocol.AuditResp {
+    let items: Vec<protocol.AuditItemDto> = Vec.new()
+    for key in d.wb.formulas.keys_view() {
+        let .Some(row) = engine.workbook_get_physical_row(d.wb, key.sheet, key.row_id) else { continue }
+        if d.wb.formulas.get_view(key) is .Some(rec) {
+            if rec.cached is .Err { .. } { items.push(audit_item(d.wb, key.sheet, row, key.col)) }
+        }
+        let .Some(a) = engine.workbook_get_spill_area(d.wb, key.sheet, row, key.col) else { continue }
+        for r in a.row..a.row + a.rows {
+            for c in a.col..a.col + a.cols {
+                if r == row && c == key.col { continue }
+                if engine.workbook_get_value(d.wb, key.sheet, r, c) is .Err { .. } { items.push(audit_item(d.wb, key.sheet, r, c)) }
+            }
+        }
+    }
+    sort_audit(mut items)
+    protocol.AuditResp {
+        doc_id: d.doc_id.clone(),
+        revision: d.revision,
+        total_errors: items.len(),
+        items: items.slice(0, std.num.min<u64>(items.len(), MAX_AUDIT_LISTED)),
+    }
+}
+
+// ── Reading & Finding ───────────────────────────────────────────────────────
+
+pub fn doc_read(d: DocSession, req: protocol.ReadRangeReq) -> protocol.ReadRangeResp fails { ApiError } {
+    let asked: Area = match req.range {
+        .Some(text) => resolve_area(d, req.sheet, .None, text)?
+        .None => {
+            let sheet = resolve_sheet(d, req.sheet, .None)?
+            let (rows, cols) = used_size(d.wb, sheet)
+            Area { sheet, r0: 0, r1: std.u32.saturating_sub(rows, 1), c0: 0, c1: std.u32.saturating_sub(cols, 1) }
+        }
+    }
+    // Whole columns and rows end with the used range, not with the sheet
+    if asked.whole_cols {
+        let (rows, _) = used_size(d.wb, asked.sheet)
+        asked.r1 = std.u32.saturating_sub(rows, 1)
+    }
+    let name = sheet_name(d.wb, asked.sheet)
+    let .Some(area) = clip_area(d.wb, asked) else {
+        return protocol.ReadRangeResp {
+            sheet_id: asked.sheet.raw, sheet: name, range: "", start_row: asked.r0, start_col: asked.c0,
+            row_count: 0, col_count: 0, truncated: false, rows: [],
+        }
+    }
+    let cols = area.c1 - area.c0 + 1
+    let fits = std.num.max<u64>(MAX_READ_CELLS / cols.to_u64(), 1)
+    let limit = std.num.min<u64>(std.num.max<u32>(req.max_rows ?? DEFAULT_READ_ROWS, 1).to_u64(), fits)
+    let total = (area.r1 - area.r0 + 1).to_u64()
+    let count = std.num.min<u64>(total, limit).to_u32()
+    let last = area.r0 + count - 1
+
+    let rows: Vec<Vec<protocol.ReadCellDto>> = Vec.new()
+    for row in area.r0..=last {
+        rows.push([read_cell(d.wb, area.sheet, row, col, req.include_formulas) for col in area.c0..=area.c1])
+    }
+    protocol.ReadRangeResp {
+        sheet_id: area.sheet.raw,
+        sheet: name,
+        range: protocol.range_ref_label(area.r0, area.c0, last, area.c1),
+        start_row: area.r0,
+        start_col: area.c0,
+        row_count: count,
+        col_count: cols,
+        truncated: total > count.to_u64(),
+        rows: move rows,
+    }
+}
+
+priv fn read_cell(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32, formulas: bool) -> protocol.ReadCellDto {
+    let value = engine.workbook_get_value(wb, sheet, row, col)
+    let fmt = engine.workbook_get_cell_format(wb, sheet, row, col)
+    protocol.ReadCellDto {
+        a1: protocol.cell_ref_label(row, col),
+        row,
+        col,
+        kind: value_kind(value),
+        display: engine.format_cell_value(value, fmt),
+        raw: engine.cell_value_to_display(value),
+        formula: if formulas { engine.workbook_get_formula_text(wb, sheet, row, col) } else { .None },
+        fmt: protocol.cell_format_to_dto(fmt),
+    }
+}
+
+pub fn doc_find(d: DocSession, req: protocol.FindReq) -> protocol.FindResp fails { ApiError } {
+    if req.query.is_empty() { fail bad_request("the query is empty") }
+    let max = std.num.min<u32>(req.max_results ?? DEFAULT_FIND, MAX_FIND).to_u64()
+    let sheets: Vec<engine.SheetId> = if req.sheet.is_some() {
+        [resolve_sheet(d, req.sheet, .None)?]
+    } else {
+        [d.wb.sheets[i].id for i in 0..d.wb.sheets.len()]
+    }
+    let matches: Vec<protocol.FindMatchDto> = Vec.new()
+    for sheet in sheets {
+        for (row, col) in protocol.find_cells(d.wb, sheet, req.query, max - matches.len()) {
+            matches.push(protocol.FindMatchDto {
+                sheet_id: sheet.raw,
+                sheet: sheet_name(d.wb, sheet),
+                a1: protocol.cell_ref_label(row, col),
+                row,
+                col,
+                display: engine.workbook_format_value(d.wb, sheet, row, col),
+                formula: engine.workbook_get_formula_text(d.wb, sheet, row, col),
+            })
+        }
+    }
+    protocol.FindResp { matches: move matches }
+}
+
+// ── What-if ─────────────────────────────────────────────────────────────────
+
+/// Calculates in a copy, so the document keeps its cells, its history and its revision.
+pub fn doc_eval(d: DocSession, req: protocol.EvalReq) -> protocol.EvalResp fails { ApiError } {
+    if req.formulas.is_empty() { fail bad_request("there are no formulas to calculate") }
+    let sheet = resolve_sheet(d, req.sheet, .None)?
+    let writes: Vec<engine.CellWriteOp> = Vec.new()
+    for i in 0..req.whatif.len() {
+        let w = req.whatif[i]
+        let (sid, row, col) = resolve_cell(d, if w.sheet.is_some() { w.sheet.clone() } else { req.sheet.clone() }, .None, .Some(w.cell.clone()), .None, .None)?
+        writes.push(engine.CellWriteOp { sheet: sid, row, col, input: protocol.parse_user_input(w.value.text) })
+    }
+    let copy = doc_copy(d)?
+    let _ = engine.workbook_set_cells(mut copy.wb, move writes)
+
+    // Below and right of everything, where no reference reaches and an array has room
+    let row = engine.workbook_sheet_row_count(copy.wb, sheet)
+    let col = engine.workbook_sheet_col_count(copy.wb, sheet)
+    let results: Vec<protocol.EvalItemDto> = Vec.new()
+    for i in 0..req.formulas.len() {
+        let source = req.formulas[i].trim()
+        let formula = if source.starts_with("=") { source.clone() } else { "=$source" }
+        let _ = engine.workbook_set_cell(mut copy.wb, sheet, row, col, .Formula { source: formula.clone() })
+        results.push(eval_result(copy.wb, sheet, row, col, move formula))
+        let _ = engine.workbook_set_cell(mut copy.wb, sheet, row, col, .Empty)
+    }
+    protocol.EvalResp { results: move results }
+}
+
+priv fn eval_result(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32, move formula: str) -> protocol.EvalItemDto {
+    let value = engine.workbook_get_value(wb, sheet, row, col)
+    let rows: u32 = 1
+    let cols: u32 = 1
+    let values: Vec<Vec<str>> = Vec.new()
+    if engine.workbook_get_spill_area(wb, sheet, row, col) is .Some(a) {
+        rows = a.rows
+        cols = a.cols
+        let shown = std.num.min<u64>(rows.to_u64(), std.num.max<u64>(MAX_SPILL_CELLS / cols.to_u64(), 1)).to_u32()
+        for r in row..row + shown {
+            values.push([engine.cell_value_to_display(engine.workbook_get_value(wb, sheet, r, c)) for c in col..col + cols])
+        }
+    }
+    protocol.EvalItemDto {
+        formula: move formula,
+        kind: value_kind(value),
+        display: engine.workbook_format_value(wb, sheet, row, col),
+        raw: engine.cell_value_to_display(value),
+        spill_rows: rows,
+        spill_cols: cols,
+        spill_values: move values,
+    }
+}

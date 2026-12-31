@@ -1,6 +1,7 @@
 /// Native desktop spreadsheet window. `draw` shows a `DesktopApp`, `app_update` feeds messages to
 /// `app_apply_msg` and keeps the keyboard focus where typing should go, and `main` owns the OS side:
-/// window, clipboard, dialogs and files.
+/// window, clipboard, dialogs, files, and the connection to
+/// `ps_server.exe`.
 namespace desktop
 
 // ── Layout ──────────────────────────────────────────────────────────────────
@@ -97,7 +98,7 @@ priv fn focus_target_for(msg: AppMsg) -> FocusTarget {
     match msg {
         .Resized { .. } | .Wheel { .. } | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
             | .UpdateFormulaInput { .. } | .UpdateFindInput { .. } | .UpdateRenameInput { .. } | .RunFindOrGoto
-            | .UpdateNameBox { .. } | .ApplyPaste { .. } | .FileSaved { .. } | .FileError { .. } => .Keep
+            | .UpdateNameBox { .. } | .ApplyPaste { .. } | .FileSaved { .. } | .FileError { .. } | .ServerNews { .. } => .Keep
         .ToggleFind => .Find
         .OpenRenameSheet | .CommitRenameSheet => .Rename
         _ => .Grid
@@ -114,8 +115,13 @@ priv fn row_drawn(s: DesktopApp, row: u32) -> bool {
     row >= s.scroll_row && row.to_u64() < s.scroll_row.to_u64() + s.rows.len()
 }
 
-/// Apply one message from the window. The effect is for the caller, which may use the OS.
+/// `app_update_live` for a document in this process.
 pub fn app_update(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) -> AppEffect {
+    provide { NoServer } { app_update_live(mut s, move msg, mut cmds) }
+}
+
+/// Apply one message from the window. The effect is for the caller, which may use the OS.
+pub fn app_update_live(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) -> AppEffect needs { protocol.Transport } {
     let target = focus_target_for(msg)
     let start = std.perf.now_ns()
     let had_editor = s.editing && active_cell_drawn(s)
@@ -124,12 +130,12 @@ pub fn app_update(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>
     let had_find = s.find_open
     let effect: AppEffect = .None
     if msg is .Resized { w, h } {
-        let _ = app_apply_msg(mut s, .Resized { w, h: if had_find { h - FIND_H } else { h } })
+        let _ = app_apply(mut s, .Resized { w, h: if had_find { h - FIND_H } else { h } })
     } else {
-        effect = app_apply_msg(mut s, move msg)
+        effect = app_apply(mut s, move msg)
         if s.find_open != had_find {
             let h = if s.find_open { s.window_h - FIND_H } else { s.window_h + FIND_H }
-            let _ = app_apply_msg(mut s, .Resized { w: s.window_w, h })
+            let _ = app_apply(mut s, .Resized { w: s.window_w, h })
         }
         s.last_op_us = std.u64.saturating_sub(std.perf.now_ns(), start) / 1000
     }
@@ -541,6 +547,9 @@ priv const MENU_TITLES: [(str, OpenMenu, f32); 6] = [
     ("Format", .Format, 58.0), ("Data", .Data, 46.0), ("View", .View, 46.0),
 ]
 
+/// Which document of the server the window shows, by the id that `ps_cli` and agents use for it.
+pub fn live_badge_text(s: DesktopApp) -> str { "${if s.remote.lost.is_some() { "Offline" } else { "Live" }} · ${s.remote.doc_id}" }
+
 priv fn draw_menu_bar(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     let bar = bar_box(mut v, MENU_H, p.chrome)
     let base = ui.Style { font: font_semibold(UI_FONT_PT), ..quiet_button(p, p.text) }
@@ -550,6 +559,11 @@ priv fn draw_menu_bar(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     let state = if s.unsaved { p.unsaved } else { p.formula }
     let badge = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.chrome, state, 0.16)), radius: 9.0, pad: ui.Insets.xy(8.0, 0.0) })
     let badge_ink = ink(mut v, state, font_semibold(11.0))
+    let link = if s.remote.lost.is_some() { p.error } else { p.accent }
+    let live_badge = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(p.chrome, link, 0.2)), border: .Some(link), border_w: 1.0, radius: 9.0, pad: ui.Insets.xy(8.0, 0.0),
+    })
+    let live_ink = ink(mut v, link, font_semibold(11.0))
     let theme = v.style(ui.Style { border: .Some(p.outline), border_w: 1.0, ..quiet_button(p, p.text) })
     v.row("menu_bar", bar) { mut v =>
         paint_bottom_line(mut v, s.window_w, p.divider)
@@ -557,6 +571,12 @@ priv fn draw_menu_bar(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
             v.button_box(title, title, .Fixed(w), .Fixed(22.0), if s.open_menu == menu { open } else { closed }, .ToggleMenu { menu })
         }
         v.space()
+        if s.remote.live {
+            v.row("live", ui.Box { w: .Hug, h: .Fixed(18.0), style: live_badge, align: .Center }) { mut v =>
+                v.text("doc", live_badge_text(s), live_ink)
+            }
+            v.spacer("gap_live", .Fixed(10.0), .Fixed(1.0))
+        }
         v.text("file", match s.file_path { .Some(path) => path_file_name(path), .None => "Untitled" }, name_ink)
         v.spacer("gap_file", .Fixed(10.0), .Fixed(1.0))
         v.row("badge", ui.Box { w: .Hug, h: .Fixed(18.0), style: badge, align: .Center }) { mut v =>
@@ -817,10 +837,6 @@ priv fn draw_confirm(s: DesktopApp, p: Palette, action: PendingDiscardAction, mu
 }
 
 // ── Draw: Bars ──────────────────────────────────────────────────────────────
-
-priv fn active_format(s: DesktopApp) -> engine.CellFormat {
-    engine.workbook_get_cell_format(s.wb, s.active_sheet, s.anchor_row, s.anchor_col)
-}
 
 priv fn draw_ribbon(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     let bar = bar_box(mut v, RIBBON_H, p.ribbon)
@@ -1234,13 +1250,16 @@ priv fn draw_bottom(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     let bar = bar_box(mut v, BOTTOM_H, p.chrome)
     let muted = ink(mut v, p.muted, font_text(11.5))
     let bright = ink(mut v, p.text, font_semibold(11.5))
+    // Someone else's change stands out until the next thing happens
+    let agent = ink(mut v, p.accent, font_semibold(11.5))
+    let by_agent = !s.status_msg.is_empty() && s.status_msg == s.remote.agent_status
     let stats = selection_summary(s)
     let last = s.scroll_row.to_u64() + s.rows.len()
     v.row("bottom", ui.Box { gap: 16.0, ..bar }) { mut v =>
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: s.window_w, h: 1.0 }, fill: p.divider })
         draw_tabs(s, p, mut v)
         v.row("status", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
-            v.text("message", s.status_msg, muted)
+            v.text("message", s.status_msg, if by_agent { agent } else { muted })
             if !stats.is_empty() { v.text("stats", stats, bright) }
             v.text("rows", "rows ${format_stat_num(s.scroll_row.to_f64() + 1.0)}–${format_stat_num(last.to_f64())} of ${format_stat_num(s.total_rows.to_f64())}", muted)
             v.text("rev", "rev ${s.revision} · ${s.last_op_us} µs", muted)
@@ -1325,45 +1344,57 @@ pub fn draw(s: DesktopApp, mut v: ui.View<AppMsg>) {
 
 // ── Effects ─────────────────────────────────────────────────────────────────
 
-/// Run a file effect and give the message that reports it. `.None` means the user cancelled, or
-/// the effect has nothing to do with files.
-pub fn run_file_effect(s: DesktopApp, effect: AppEffect) -> Option<AppMsg> needs { FileDialogHost, std.sys.Fs } {
+/// What a file dialog led to.
+pub enum FileJob { Load { path: str }, Save { path: str } }
+
+/// Ask for the path that an effect needs. `.None` means the user cancelled, or the effect has nothing
+/// to do with files.
+priv fn pick_file_job(s: DesktopApp, effect: AppEffect) -> Option<Result<FileJob, str>> needs { FileDialogHost } {
     try {
         match effect {
             .RequestOpenDialog => {
                 let .Some(path) = pick_open_file()? else { return .None }
-                match move load_workbook_file(path) {
-                    .Ok(loaded) => .Some(.FileLoaded { loaded: move loaded })
-                    .Err(msg) => .Some(.FileError { msg })
-                }
+                .Some(.Ok(.Load { path }))
             }
             .RequestSaveDialog => {
                 let .Some(path) = pick_save_workbook_file(app_suggested_file_name(s, ".xlsx"))? else { return .None }
                 // Any other name would later be opened as text
                 if !path_has_ext(path, ".xlsx") && !path_has_ext(path, ".pswb") && !path_has_ext(path, ".csv") {
-                    return .Some(.FileError { msg: "Workbooks need a name ending in .xlsx, .pswb, or .csv" })
+                    return .Some(.Err("Workbooks need a name ending in .xlsx, .pswb, or .csv"))
                 }
-                .Some(save_to(s, path))
+                .Some(.Ok(.Save { path }))
             }
             .RequestSaveSnapshotDialog => {
                 let .Some(path) = pick_save_snapshot_file(app_suggested_file_name(s, ".pswb"))? else { return .None }
                 if !path_has_ext(path, ".pswb") && !path_has_ext(path, ".xlsx") {
-                    return .Some(.FileError { msg: "Snapshots need a name ending in .pswb or .xlsx" })
+                    return .Some(.Err("Snapshots need a name ending in .pswb or .xlsx"))
                 }
-                .Some(save_to(s, path))
+                .Some(.Ok(.Save { path }))
             }
             .RequestExportCsvDialog => {
                 let .Some(path) = pick_export_csv_file(app_suggested_file_name(s, ".csv"))? else { return .None }
-                if !path_has_ext(path, ".csv") {
-                    return .Some(.FileError { msg: "Exported sheets need a name ending in .csv" })
-                }
-                .Some(save_to(s, path))
+                if !path_has_ext(path, ".csv") { return .Some(.Err("Exported sheets need a name ending in .csv")) }
+                .Some(.Ok(.Save { path }))
             }
-            .SaveToCurrentPath { path } => .Some(save_to(s, path))
+            .SaveToCurrentPath { path } => .Some(.Ok(.Save { path: path.clone() }))
             _ => .None
         }
     } catch {
-        e => .Some(.FileError { msg: e.message() })
+        e => .Some(.Err(e.message()))
+    }
+}
+
+/// Run a file effect on a document in this process and give the message that reports it.
+/// `run_server_effect` is for one on the server.
+pub fn run_file_effect(s: DesktopApp, effect: AppEffect) -> Option<AppMsg> needs { FileDialogHost, std.sys.Fs } {
+    match move pick_file_job(s, effect) {
+        .None => .None
+        .Some(.Err(msg)) => .Some(.FileError { msg })
+        .Some(.Ok(.Save { path })) => .Some(save_to(s, path))
+        .Some(.Ok(.Load { path })) => match move load_workbook_file(path) {
+            .Ok(loaded) => .Some(.FileLoaded { loaded: move loaded })
+            .Err(msg) => .Some(.FileError { msg })
+        }
     }
 }
 
@@ -1376,19 +1407,44 @@ priv fn save_to(s: DesktopApp, path: str) -> AppMsg needs { std.sys.Fs } {
 
 // ── Main ────────────────────────────────────────────────────────────────────
 
-/// The window's callbacks may not use the OS, so effects wait here until the turn is over.
+/// Effects wait here until the window's turn is over: a dialog inside a callback would run a second
+/// turn within the first.
 priv struct AppHost {
     app: DesktopApp
     effects: Vec<AppEffect>
 }
 
-priv fn host_update(mut h: AppHost, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) {
-    let effect = app_update(mut h.app, move msg, mut cmds)
+priv fn host_update(mut h: AppHost, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) needs { protocol.Transport } {
+    let effect = app_update_live(mut h.app, move msg, mut cmds)
     if !(effect is .None | .FocusFormulaBar) { h.effects.push(move effect) }
 }
 
+/// What the command line asks for.
+@derive(Eq, Show)
+pub enum LaunchTarget {
+    Sample
+    Blank
+    File { path: str }
+    /// A document that the server has open already
+    Attach { doc_id: str }
+}
+
+pub fn parse_launch_args(args: [str]) -> Result<LaunchTarget, str> {
+    if args.is_empty() { return .Ok(.Sample) }
+    let first = args[0]
+    if first == "--attach" {
+        return if args.len() == 2 && !args[1].is_empty() { .Ok(.Attach { doc_id: args[1].clone() }) } else { .Err("--attach needs the id of a document") }
+    }
+    if args.len() > 1 { return .Err("Only one file can be opened at a time") }
+    if first == "--blank" { return .Ok(.Blank) }
+    if first.starts_with("--") { return .Err("Unknown option $first") }
+    .Ok(.File { path: first.clone() })
+}
+
+/// The document in this process, without a server.
 priv fn boot(args: Vec<str>) -> DesktopApp needs { std.sys.Fs } {
     if args.is_empty() { return desktop_app_new_sample_50k() }
+    if args[0].starts_with("--") { return desktop_app_new_blank() }
     match move load_workbook_file(args[0]) {
         .Ok(loaded) => desktop_app_from_loaded(move loaded)
         .Err(msg) => {
@@ -1399,16 +1455,106 @@ priv fn boot(args: Vec<str>) -> DesktopApp needs { std.sys.Fs } {
     }
 }
 
-priv fn run_window(move app: DesktopApp) -> u8 needs { ui.WindowHost, FileDialogHost, std.sys.Fs } {
+priv fn host_parent(path: str) -> str {
+    std.path.parent_in(std.path.host_flavor(), path) ?? "."
+}
+
+/// `protocol.connect_or_spawn` looks beside this program and where a build of the workspace puts the
+/// server. This adds the place where a package that keeps each program in its own folder has it.
+priv fn connect_server() -> Result<protocol.Client, str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let hint: Option<str> = .None
+    let own: str = std.sys.Process.self_path() ?? ""
+    let folder = host_parent(own)
+    let beside = std.path.join(folder, "ps_server.exe")
+    let workspace_built = std.path.join(host_parent(host_parent(folder)), "server/out/ps_server.exe")
+    let sibling_built = std.path.join(host_parent(folder), "server/out/ps_server.exe")
+    if !(std.sys.Fs.exists(beside) ?? false) && !(std.sys.Fs.exists(workspace_built) ?? false)
+        && (std.sys.Fs.exists(sibling_built) ?? false) {
+        hint = .Some(sibling_built)
+    }
+    protocol.connect_or_spawn(hint)
+}
+
+/// The document that the command line asks for, open on the server. If only that one fails, a blank
+/// document says why.
+pub fn boot_live(client: protocol.Client, args: [str]) -> Result<DesktopApp, str> needs { protocol.Transport, std.sys.Fs } {
+    let asked: Result<DesktopApp, str> = match parse_launch_args(args) {
+        .Err(reason) => .Err(reason.clone())
+        .Ok(.Attach { doc_id }) => desktop_app_attach_remote(client, doc_id)
+        .Ok(.File { path }) => boot_opened(client, client.open_file(path), false)
+        .Ok(.Blank) => boot_opened(client, client.open_doc(protocol.OpenDocReq { mode: "blank" }), true)
+        .Ok(.Sample) => boot_opened(client, client.open_doc(protocol.OpenDocReq { mode: "sample_50k" }), true)
+    }
+    match move asked {
+        .Ok(app) => .Ok(move app)
+        .Err(reason) => {
+            let app = boot_opened(client, client.open_doc(protocol.OpenDocReq { mode: "blank" }), true)?
+            app.status_msg = move reason
+            .Ok(move app)
+        }
+    }
+}
+
+priv fn boot_opened(client: protocol.Client, answer: Result<protocol.OpenDocResp, str>, created: bool) -> Result<DesktopApp, str>
+    needs { protocol.Transport } {
+    match answer {
+        .Err(reason) => .Err(reason.clone())
+        .Ok(got) => {
+            let app = desktop_app_attach_remote(client, got.doc.doc_id)?
+            app.remote.created_here = created
+            .Ok(move app)
+        }
+    }
+}
+
+/// Why `pump_window` returned.
+@derive(Copy, Eq)
+priv enum PumpEnd {
+    Quit { status: u8 }
+    /// The window shows another document now, which needs its own watcher.
+    Switched
+}
+
+priv fn run_window(move app: DesktopApp) -> u8
+    needs { ui.WindowHost, FileDialogHost, UiWake, protocol.Transport, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let host = AppHost { app: move app, effects: [] }
     let runner = ui.app.Runner.open<ui.app.Main, AppMsg>()
     defer runner.close()
     runner.font(FACE_ICONS, "Segoe MDL2 Assets")
+    loop {
+        let inbox = LiveInbox.open()
+        let end: PumpEnd = if host.app.remote.live {
+            let client = host.app.remote.client.clone()
+            let doc_id = host.app.remote.doc_id.clone()
+            let after = host.app.revision
+            scope {
+                let watcher = fork { watch_document(client, doc_id, after, inbox) }
+                let end = pump_window(mut runner, mut host, inbox)
+                // Interrupts the request it waits in, so the scope ends at once
+                std.tasks.Task.cancel(move watcher)
+                end
+            }
+        } else {
+            pump_window(mut runner, mut host, inbox)
+        }
+        let _ = std.sync.Mutex.into_inner<LiveInbox>(move inbox)
+        if end is .Quit { status } {
+            remote_leave(host.app)
+            break status
+        }
+    }
+}
+
+/// Runs the window until it closes or shows another document of the server.
+priv fn pump_window(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, mut host: AppHost, inbox: std.sync.Mutex<LiveInbox>) -> PumpEnd
+    needs { ui.WindowHost, FileDialogHost, protocol.Transport, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     // Closing is up to the app, which may have to ask about unsaved changes
     let kind: ui.app.WindowKind = .Standard {
         initial_size: ui.Size { w: APP_DEFAULT_W, h: APP_DEFAULT_H }, min: .Some(ui.Size { w: 760.0, h: 460.0 }), close: .Ask,
     }
-    let started = false
+    let doc_id = host.app.remote.doc_id.clone()
+    let started = runner.is_open(ui.app.MAIN)
     while runner.next(
         mut host,
         { h, mut sh =>
@@ -1421,19 +1567,20 @@ priv fn run_window(move app: DesktopApp) -> u8 needs { ui.WindowHost, FileDialog
         { _, h, mut v => draw(h.app, mut v) },
         { mut h, move msg, mut cmds => host_update(mut h, move msg, mut cmds) },
     ) {
-        if runner.has_open_error(ui.app.MAIN) { return 2 }
+        if runner.has_open_error(ui.app.MAIN) { return .Quit { status: 2 } }
         if !started {
             started = true
             // Nothing has the focus in a new window, and typing should reach the active cell
-            let _ = runner.send(mut host, ui.app.MAIN, .CancelEdit, host_update)
+            tell(mut runner, mut host, .CancelEdit)
         }
+        if move take_live_news(inbox) is .Some(news) { tell(mut runner, mut host, move news) }
         // The answer to one effect can ask for the next: a save before closing ends in `QuitApp`
         while !host.effects.is_empty() {
             let effects = std.mem.replace(mut host.effects, [])
             for effect in effects {
                 let reply: Option<AppMsg> = .None
                 match effect {
-                    .QuitApp => { return 0 }
+                    .QuitApp => { return .Quit { status: 0 } }
                     .CopyToOsClipboard { text } => {
                         let copied = false
                         let _ = runner.with_window(ui.app.MAIN) { mut w => copied = w.clipboard_write(text) }
@@ -1444,17 +1591,48 @@ priv fn run_window(move app: DesktopApp) -> u8 needs { ui.WindowHost, FileDialog
                         let _ = runner.with_window(ui.app.MAIN) { mut w => text = w.clipboard_read() }
                         reply = .Some(.ApplyPaste { text: text ?? host.app.clip_tsv.clone() })
                     }
-                    _ => { reply = run_file_effect(host.app, effect) }
+                    _ => { reply = if host.app.remote.live { run_server_effect(host.app, effect, reachable_client(host.app, effect)) } else { run_file_effect(host.app, effect) } }
                 }
-                if move reply is .Some(msg) { let _ = runner.send(mut host, ui.app.MAIN, move msg, host_update) }
+                if move reply is .Some(msg) { tell(mut runner, mut host, move msg) }
             }
         }
+        if host.app.remote.doc_id != doc_id { return .Switched }
     }
-    if runner.open_error_count() > 0 { 2 } else { 0 }
+    .Quit { status: if runner.open_error_count() > 0 { 2 } else { 0 } }
+}
+
+/// Send the app a message that does not come from the window.
+priv fn tell(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, mut host: AppHost, move msg: AppMsg) needs { ui.WindowHost, protocol.Transport } {
+    let _ = runner.send(mut host, ui.app.MAIN, move msg) { mut h, move msg, mut cmds => host_update(mut h, move msg, mut cmds) }
+}
+
+/// The server to open a document on: the current one, or a new one if that is gone.
+priv fn reachable_client(s: DesktopApp, effect: AppEffect) -> protocol.Client
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !(effect is .OpenServerDoc { .. } | .RequestOpenDialog) || s.remote.client.ping().is_ok() { return s.remote.client.clone() }
+    // If that fails as well, opening with the old address reports it
+    connect_server().ok() ?? s.remote.client.clone()
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, WinFileDialogs, FileDialogHost.Live } {
-        run_window(boot(std.os.args()))
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, WinFileDialogs, FileDialogHost.Live,
+        WinUiWake, UiWake.Live, protocol.Transport.Live,
+    } {
+        let args = std.os.args()
+        let live: Result<DesktopApp, str> = match connect_server() {
+            .Ok(client) => boot_live(client, args)
+            .Err(reason) => .Err(reason.clone())
+        }
+        let app: DesktopApp = match move live {
+            .Ok(app) => move app
+            .Err(reason) => {
+                // Better a window that works alone than none
+                let alone = boot(args)
+                alone.status_msg = "Not live, agents cannot see this document: $reason"
+                move alone
+            }
+        }
+        run_window(move app)
     }
 }

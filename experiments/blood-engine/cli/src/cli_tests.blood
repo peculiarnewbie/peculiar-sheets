@@ -1,0 +1,502 @@
+namespace cli
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+/// Reason why a command line is refused, or "" if it is not.
+priv fn args_refusal(args: Vec<str>) -> str {
+    match parse_args(args) {
+        .Ok(_) => ""
+        .Err(reason) => reason.clone()
+    }
+}
+
+priv fn doc_with(id: str, path: Option<str>) -> protocol.DocSummary {
+    protocol.DocSummary {
+        doc_id: id.clone(), path: path.clone(), title: "T", revision: 1, unsaved: false, sheet_count: 1, active_sheet: 1,
+        last_actor: "", last_summary: "",
+    }
+}
+
+/// `target|word|word`, with `-` for no target.
+priv fn split_of(args: Vec<str>) -> str needs { std.sys.Fs } {
+    let o: CliArgs = match parse_args(args) {
+        .Ok(parsed) => move parsed
+        .Err(reason) => return "refused: $reason"
+    }
+    let (target, rest) = split_target(o, [doc_with("doc_1", .None)])
+    let parts: Vec<str> = [target ?? "-"]
+    for word in rest { parts.push(word.clone()) }
+    std.text.join(parts, "|")
+}
+
+/// A folder for one test, below the system's.
+priv fn test_dir(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = std.path.join(std.sys.temp_dir(), "ps-cli-test-$name-${std.sys.Process.pid()}")
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+// ── Command Line ────────────────────────────────────────────────────────────
+
+test "args: options in any place and both spellings" {
+    match parse_args(["--json", "read", "--max-rows=7", "a.xlsx", "--sheet", "My Data", "A1:B2", "--formulas"]) {
+        .Ok(o) => {
+            assert o.command == "read" && o.json && o.formulas && !o.csv && !o.help
+            assert o.max_rows == .Some(7) && o.sheet == .Some("My Data") && o.words == ["a.xlsx", "A1:B2"]
+            assert o.actor_name() == "cli"
+        }
+        .Err(reason) => assert reason == ""
+    }
+    match parse_args(["eval", "=A1=2", "-5", "--whatif", "A1=2", "--whatif=B1==A1", "--", "--x"]) {
+        .Ok(o) => assert o.words == ["=A1=2", "-5", "--x"] && o.whatif == ["A1=2", "B1==A1"]
+        .Err(reason) => assert reason == ""
+    }
+    match parse_args(["set", "-h"]) { .Ok(o) => assert o.help && o.command == "set", .Err(_) => assert false }
+    match parse_args(["help", "fill"]) { .Ok(o) => assert o.help && o.command == "fill", .Err(_) => assert false }
+    match parse_args(["--help"]) { .Ok(o) => assert o.help && o.command == "", .Err(_) => assert false }
+}
+
+test "args: mistakes are refused" {
+    assert args_refusal([]) == "give a command"
+    assert args_refusal(["frob"]).contains("frob")
+    assert args_refusal(["read", "--frob"]).contains("--frob")
+    assert args_refusal(["read", "--max-rows"]).contains("needs a value")
+    assert args_refusal(["read", "--max-rows", "0"]).contains("above 0")
+    assert args_refusal(["read", "--csv=1"]).contains("no value")
+    assert args_refusal(["undo", "--dry-run"]) == "undo has no option --dry-run"
+    assert args_refusal(["set", "A1=1", "--dry-run", "--save"]).contains("--save")
+}
+
+test "args: every command has help" {
+    for name in ["docs", "open", "close", "inspect", "audit", "read", "set", "fill", "patch", "eval", "find", "undo", "redo", "save", "convert", "server", "mcp"] {
+        assert own_flags(name).is_some()
+        assert help_text(name).starts_with("Usage: ps_cli $name")
+        assert help_text("").contains(name)
+    }
+}
+
+test "args: CELL=VALUE" {
+    assert parse_assignment("A1=5") == .Some(("A1", "5"))
+    assert parse_assignment("A1=") == .Some(("A1", ""))
+    assert parse_assignment("Sheet!B2==A1*10%") == .Some(("Sheet!B2", "=A1*10%"))
+    assert parse_assignment("B2=wow! a=b") == .Some(("B2", "wow! a=b"))
+    assert parse_assignment("'It''s=1!'!C3=x") == .Some(("'It''s=1!'!C3", "x"))
+    for bad in ["A1", "=A1", "foo=5", "C:/a/b.xlsx", "D:/A1=B2/x.xlsx", "'open!A1=2"] { assert parse_assignment(bad).is_none() }
+}
+
+test "args: ranges" {
+    for good in ["A1", "Data!A1:F20", "'My Data'!B2", "C:E", "5:7", "$$A$$1:B2"] { assert is_range_word(good) }
+    for bad in ["budget.xlsx", "C:/x", "doc_ab_1", "Sheet1", "0:3", "A1:B2:C3"] { assert !is_range_word(bad) }
+}
+
+test "args: which word is the workbook" {
+    provide { std.sys.MemFs } {
+        assert split_of(["read"]) == "-"
+        assert split_of(["read", "Data!A1:B2"]) == "-|Data!A1:B2"
+        assert split_of(["read", "b.xlsx"]) == "b.xlsx"
+        assert split_of(["read", "doc_1", "A1"]) == "doc_1|A1"
+        assert split_of(["set", "A1=1", "B1=2"]) == "-|A1=1|B1=2"
+        assert split_of(["set", "doc_1", "A1=1"]) == "doc_1|A1=1"
+        assert split_of(["fill", "E2:E9"]) == "-|E2:E9"
+        assert split_of(["eval", "SUM(A1:A2)", "=1"]) == "-|SUM(A1:A2)|=1"
+        assert split_of(["eval", "A1/B1"]) == "-|A1/B1"
+        assert split_of(["eval", "x/b.xlsx", "A1/B1"]) == "x/b.xlsx|A1/B1"
+        assert split_of(["eval", "doc_1", "A1"]) == "doc_1|A1"
+        assert split_of(["find", "a.xlsx"]) == "-|a.xlsx"
+        assert split_of(["find", "doc_1", "bolt"]) == "doc_1|bolt"
+        assert split_of(["save", "new.xlsx"]) == "-|new.xlsx"
+        assert split_of(["save", "doc_1"]) == "doc_1"
+        assert split_of(["inspect", "--active"]) == "-"
+        assert split_of(["find", "--target", "doc_1", "bolt"]) == "doc_1|bolt"
+    }
+}
+
+test "args: patches as a request, a list and a single op" {
+    let o = CliArgs { command: "patch", dry_run: true }
+    let op = "{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":1}"
+    match parse_patch(o, "\u{FEFF}[$op,$op]") { .Ok(r) => assert r.ops.len() == 2 && r.dry_run && r.actor == "cli", .Err(e) => assert e == "" }
+    match parse_patch(o, op) { .Ok(r) => assert r.ops.len() == 1, .Err(e) => assert e == "" }
+    match parse_patch(o, "{\"actor\":\"bot\",\"summary\":\"s\",\"ops\":[$op]}") {
+        .Ok(r) => assert r.actor == "bot" && r.summary == .Some("s")
+        .Err(e) => assert e == ""
+    }
+    let named = CliArgs { command: "patch", actor: .Some("me"), summary: .Some("mine") }
+    match parse_patch(named, "{\"actor\":\"bot\",\"summary\":\"s\",\"ops\":[$op]}") {
+        .Ok(r) => assert r.actor == "me" && r.summary == .Some("mine") && !r.dry_run
+        .Err(e) => assert e == ""
+    }
+    for bad in ["", "{", "{}", "[{\"op\":\"nope\"}]"] { assert parse_patch(o, bad).is_err() }
+}
+
+// ── Output ──────────────────────────────────────────────────────────────────
+
+test "render: Markdown and CSV" {
+    assert md_table(["a", "b"], [["1|2", "x\r\ny"], ["\u{1B}[31m", "é"]]) == "| a | b |\n| --- | --- |\n| 1\\|2 | x<br>y |\n|  [31m | é |\n"
+    assert csv_line(["a", "b,c", "say \"hi\"", "", " x"]) == "a,\"b,c\",\"say \"\"hi\"\"\",,\" x\"\n"
+    assert sheet_ref("Data", "B2") == "Data!B2"
+    assert sheet_ref("My Data", "B2") == "'My Data'!B2"
+    assert sheet_ref("It's", "B2") == "'It''s'!B2"
+    assert plural(1, "cell") == "1 cell" && plural(0, "cell") == "0 cells"
+}
+
+priv fn read_cell_of(a1: str, col: u32, display: str, raw: str, formula: Option<str>) -> protocol.ReadCellDto {
+    protocol.ReadCellDto {
+        a1: a1.clone(), row: 1, col, kind: "float", display: display.clone(), raw: raw.clone(), formula: formula.clone(), fmt: protocol.CellFormatDto {},
+    }
+}
+
+test "render: a range" {
+    let r = protocol.ReadRangeResp {
+        sheet_id: 1, sheet: "Data", range: "B2:C2", start_row: 1, start_col: 1, row_count: 1, col_count: 2, truncated: true,
+        rows: [[read_cell_of("B2", 1, "$$1,200.00", "1200", .None), read_cell_of("C2", 2, "5", "5", .Some("=B2/240"))]],
+    }
+    let text = read_text(r, false)
+    assert text.starts_with("Data!B2:C2\n\n|  | B | C |\n") && text.contains("| 2 | $$1,200.00 | 5 |") && text.contains("--max-rows")
+    assert read_text(r, true).contains("5 (`=B2/240`)")
+    assert read_csv(r, false) == "1200,5\n"
+    assert read_csv(r, true) == "1200,=B2/240\n"
+}
+
+test "render: failures as text and as JSON" {
+    assert failed(false, "failed", "no").err == "ps_cli: no\n"
+    let done = failed(true, "usage", "a \"b\"")
+    assert done.code == 1 && done.out == "" && done.err == "{\"error\":{\"code\":\"usage\",\"message\":\"a \\\"b\\\"\"}}\n"
+}
+
+// ── Convert ─────────────────────────────────────────────────────────────────
+
+/// Runs a command that needs no daemon.
+priv fn run_offline(args: Vec<str>) -> Outcome
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    match parse_args(args) {
+        .Ok(o) => run_command(o)
+        .Err(reason) => failed(false, "usage", reason)
+    }
+}
+
+test "convert: csv to xlsx to pswb to xlsx to csv" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let dir = test_dir("convert")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        // As Windows writes it: the sheet still gets the file's name only
+        let csv = if std.os.target() is .Windows { std.path.join(dir, "Parts.csv").replace("/", "\\") } else { std.path.join(dir, "Parts.csv") }
+        let one = std.path.join(dir, "one.xlsx")
+        let two = std.path.join(dir, "two.pswb")
+        let three = std.path.join(dir, "three.xlsx")
+        let last = std.path.join(dir, "last.csv")
+        std.sys.write_text(csv, "Item,Qty,Twice\nBolt,5,=B2*2\n\"Nut, big\",7,=B3*2\n")?
+        let files = [csv.clone(), one.clone(), two.clone(), three.clone()]
+        for i in 0..3 {
+            let done = run_offline(["convert", files[i].clone(), files[i + 1].clone()])
+            assert done.err == "" && done.code == 0
+        }
+        let done = run_offline(["convert", three.clone(), last.clone(), "--json"])
+        assert done.code == 0 && done.out.contains("formulas were replaced") && done.out.contains("\"sheets\":1")
+        assert std.sys.Fs.read_text(last)?.replace("\r", "").trim() == "Item,Qty,Twice\nBolt,5,10\n\"Nut, big\",7,14"
+
+        match load_book(three) {
+            .Ok(book) => {
+                assert book.wb.sheets[0].name == "Parts"
+                assert engine.workbook_get_formula_text(book.wb, book.wb.sheets[0].id, 2, 2) == .Some("=B3*2")
+                assert engine.workbook_format_value(book.wb, book.wb.sheets[0].id, 2, 2) == "14"
+            }
+            .Err(reason) => assert reason == ""
+        }
+        match load_book(two) {
+            .Ok(book) => assert engine.sheet_row_count(book.wb.sheets[0]) >= SHEET_ROWS
+            .Err(reason) => assert reason == ""
+        }
+    }
+}
+
+test "convert: tsv in, a chosen sheet out, and refusals" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.tsv", "a\tb,c\n1\t2\n")?
+        assert convert_file("/w/a.tsv", "/w/a.csv", .None).is_ok()
+        assert std.sys.Fs.read_text("/w/a.csv")?.replace("\r", "").trim() == "a,\"b,c\"\n1,2"
+
+        let book: FileBook = match move load_book("/w/a.tsv") { .Ok(b) => move b, .Err(_) => FileBook { wb: engine.workbook_new() } }
+        let second = engine.workbook_create_sheet(mut book.wb, "Second", 10, 5)
+        let _ = engine.workbook_set_cell(mut book.wb, second, 0, 0, protocol.parse_user_input("here"))
+        match store_book(mut book, "/w/first.csv", .None) { .Ok(lost) => assert lost.len() == 1, .Err(e) => assert e == "" }
+        assert store_book(mut book, "/w/second.csv", .Some("second")).is_ok()
+        assert std.sys.Fs.read_text("/w/second.csv")?.starts_with("here")
+        assert store_book(mut book, "/w/x.csv", .Some("Third")).is_err()
+        assert store_book(mut book, "/w/x.xlsx", .Some("Second")).is_err()
+
+        assert convert_file("/w/none.csv", "/w/b.xlsx", .None).is_err()
+        assert convert_file("/w/a.csv", "/w/b.pdf", .None).is_err()
+        assert convert_file("/w/a.pdf", "/w/b.csv", .None).is_err()
+    }
+}
+
+test "connect: the server program beside this one, or in the workspace" {
+    provide { std.sys.Host } {
+        let dir = test_dir("near")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let out = std.path.join(std.path.join(dir, "cli"), "out")
+        let built = std.path.join(std.path.join(dir, "server"), "out")
+        std.sys.Fs.make_dir_all(out)?
+        std.sys.Fs.make_dir_all(built)?
+        let program = std.path.join(out, "ps_cli.exe")
+        if std.os.target() is .Windows { program = program.replace("/", "\\") }
+        assert server_near(program).is_none()
+        std.sys.write_text(std.path.join(built, "ps_server.exe"), "x")?
+        let found = server_near(program) ?? ""
+        assert same_path(found, std.path.join(built, "ps_server.exe")) && std.sys.Fs.exists(found)?
+        std.sys.write_text(std.path.join(out, "ps_server.exe"), "x")?
+        assert same_path(server_near(program) ?? "", std.path.join(out, "ps_server.exe"))
+    }
+}
+
+// ── With the Real Daemon ────────────────────────────────────────────────────
+//
+// A failed `assert` would skip the cleanup and leave a daemon behind, so these give a reason instead.
+
+/// Runs commands against the daemon of one folder.
+struct Rig { dir: str, exe: str }
+
+priv fn Rig.args(rig: Rig, words: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = ["--state-dir", std.path.join(rig.dir, "state"), "--server-exe", rig.exe.clone()]
+    for w in words { all.push(w.clone()) }
+    all
+}
+
+priv fn Rig.run(rig: Rig, words: Vec<str>) -> Outcome
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    run_offline(rig.args(words))
+}
+
+/// The output of a command that has to work.
+priv fn Rig.ok(rig: Rig, words: Vec<str>) -> Result<str, str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let done = rig.run(words)
+    if done.code != 0 || !done.err.is_empty() { return .Err("${std.text.join(words, " ")} -> ${done.code}: ${done.err}") }
+    .Ok(done.out.clone())
+}
+
+/// The message of a command that has to fail.
+priv fn Rig.refused(rig: Rig, words: Vec<str>) -> Result<str, str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let done = rig.run(words)
+    if done.code != 1 || !done.out.is_empty() { return .Err("${std.text.join(words, " ")} -> ${done.code} instead of a refusal: ${done.out}") }
+    .Ok(done.err.clone())
+}
+
+priv fn want(text: str, part: str) -> Result<(), str> {
+    if text.contains(part) { .Ok(()) } else { .Err("no \"$part\" in: $text") }
+}
+
+priv fn same(text: str, whole: str) -> Result<(), str> {
+    if text == whole { .Ok(()) } else { .Err("wanted \"$whole\", got: $text") }
+}
+
+/// A field of a JSON object, as text.
+priv fn json_field(text: str, key: str) -> str {
+    let v: std.json.Value = std.json.Value.parse(text) ?? .Null
+    let got: std.json.Value = v.get(key) ?? .Null
+    got.as_str() ?? got.encode()
+}
+
+/// A daemon program and a folder of its own. Build the program first:
+/// `blood build server.main --release -o server/out/ps_server.exe`
+priv fn new_rig(name: str) -> Rig needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let exe: str = ""
+    for path in ["server/out/ps_server.exe", "../server/out/ps_server.exe", "../../server/out/ps_server.exe"] {
+        if exe.is_empty() && (std.sys.Fs.exists(path) ?? false) { exe = std.path.resolve(path) ?? "" }
+    }
+    assert exe != ""
+    Rig { dir: test_dir(name)?, exe: move exe }
+}
+
+/// Stops the daemon and deletes its folder, whatever the test found.
+priv fn Rig.finish(rig: Rig)
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let _ = rig.run(["server", "stop", "--force"])
+    let _ = try std.sys.Fs.remove_tree(rig.dir)
+}
+
+/// Opens a small table and gives its file and document id.
+priv fn open_parts(rig: Rig) -> Result<(str, str), str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let csv = std.path.join(rig.dir, "Parts.csv")
+    if (try std.sys.write_text(csv, "Item,Qty,Price\nBolt,5,2.5\nNut,7,1\nGear,2,30\n")).is_err() { return .Err("cannot write $csv") }
+    let id = json_field(json_field(rig.ok(["open", csv.clone(), "--json"])?, "doc"), "doc_id")
+    want(id, "doc_")?
+    .Ok((csv, id))
+}
+
+priv fn check_looking(rig: Rig) -> Result<(), str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    // Neither of these starts a daemon
+    want(rig.ok(["server", "status"])?, "not running")?
+    want(rig.ok(["server", "stop"])?, "not running")?
+    want(rig.ok(["server", "status", "--json"])?, "\"running\":false")?
+
+    let (csv, id) = open_parts(rig)?
+    want(rig.ok(["server", "start"])?, id)?
+    // Attached to, not opened twice
+    want(rig.ok(["open", csv.clone()])?, id)?
+    want(rig.ok(["docs"])?, "| $id | Parts.csv |")?
+    let seen = rig.ok(["inspect", csv.clone()])?
+    want(seen, "## Sheet: Parts")?
+    want(seen, "| B | Qty | int |")?
+    want(seen, "| 2 | Bolt | 5 | 2.5 |")?
+    want(rig.ok(["inspect", "--json"])?, "\"used_rows\":4")?
+    want(rig.ok(["read"])?, "Parts!A1:C4\n\n|  | A | B | C |")?
+    want(rig.ok(["read", "Parts!A1:B4", "--max-rows", "2"])?, "raise --max-rows")?
+    same(rig.ok(["read", id.clone(), "A2:C2", "--csv"])?, "Bolt,5,2.5\n")?
+    let cut = rig.run(["read", "A:C", "--csv", "--max-rows", "1"])
+    same(cut.out, "Item,Qty,Price\n")?
+    want(cut.err, "only 1 rows")?
+    want(rig.ok(["find", "gea"])?, "| Parts!A4 | Gear |")?
+    same(rig.ok(["find", id.clone(), "zzz"])?, "No matches.\n")?
+
+    same(rig.ok(["eval", "=SUM(B2:B4)"])?, "14\n")?
+    same(rig.ok(["eval", "SUM(B2:B4)", "--whatif", "B2=100", "--whatif", "Parts!B3=0"])?, "102\n")?
+    want(rig.ok(["eval", csv.clone(), "=SORT(A2:A4)", "=1+1"])?, "3 rows x 1 column\n\n|  | 1 |\n| --- | --- |\n| 1 | Bolt |\n| 2 | Gear |\n| 3 | Nut |\n=1+1  ->  2")?
+    want(rig.ok(["eval", "=B2*2", "--json"])?, "\"display\":\"10\"")?
+    same(rig.ok(["read", "B2", "--csv"])?, "5\n")?
+
+    // Which workbook?
+    let other = json_field(json_field(rig.ok(["open", "--blank", "--json"])?, "doc"), "doc_id")
+    let unclear = rig.refused(["inspect"])?
+    want(unclear, id)?
+    want(unclear, other)?
+    want(rig.refused(["inspect", "nonsense"])?, "neither a file")?
+    want(rig.refused(["inspect", std.path.join(rig.dir, "none.xlsx")])?, "ps_cli: ")?
+    want(rig.ok(["close", other.clone()])?, "Closed $other")?
+    want(rig.refused(["close", other])?, "neither a file")?
+    want(rig.refused(["read", "Nope!A1"])?, "no sheet")?
+    want(rig.ok(["server", "stop"])?, "has stopped")?
+    want(rig.ok(["server", "status"])?, "not running")
+}
+
+@timeout(ms: 60000)
+test "daemon: status, open, inspect, read, find, eval, close and stop" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let rig = new_rig("look")?
+        let outcome = check_looking(rig)
+        rig.finish()
+        assert outcome == .Ok(())
+    }
+}
+
+priv fn check_editing(rig: Rig) -> Result<(), str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let (csv, id) = open_parts(rig)?
+    want(rig.ok(["set", "D1=Total", "D2==B2*C2", "--dry-run"])?, "Dry run, nothing changed")?
+    same(rig.ok(["read", "D1:D2", "--csv"])?, "\n\n")?
+    want(rig.ok(["set", csv.clone(), "D1=Total", "Parts!D2==B2*C2", "--summary", "Totals", "--actor", "bot"])?, "Totals\n$id: revision 2, 2 cells changed")?
+    want(rig.ok(["docs"])?, "bot: Totals")?
+    want(rig.ok(["fill", "D2:D4", "--dry-run"])?, "Dry run")?
+    let _ = rig.ok(["fill", "Parts!D2:D4"])?
+    same(rig.ok(["read", "D1:D4", "--csv"])?, "Total\n12.5\n7\n60\n")?
+    want(rig.ok(["read", "D4", "--formulas"])?, "60 (`=B4*C4`)")?
+    same(rig.ok(["audit", "--strict"])?, "No errors in $id (revision 3).\n")?
+
+    // A patch from a file, first dry
+    let file = std.path.join(rig.dir, "patch.json")
+    if (try std.sys.write_text(file, "[{\"op\":\"set_cell\",\"cell\":\"E1\",\"value\":\"=1/0\"},{\"op\":\"set_cell\",\"cell\":\"E2\",\"value\":3}]")).is_err() { return .Err("cannot write $file") }
+    let dry = rig.ok(["patch", "--file", file.clone(), "--dry-run", "--json"])?
+    same(json_field(dry, "dry_run"), "true")?
+    same(json_field(dry, "new_error_count"), "1")?
+    same(json_field(dry, "revision"), "3")?
+    let made = rig.ok(["patch", id.clone(), "--file", file])?
+    want(made, "1 new error:")?
+    want(made, "| Parts!E1 | #DIV/0! | =1/0 |")?
+    want(rig.ok(["audit"])?, "1 error in $id")?
+    let strict = rig.run(["audit", "--strict", "--json"])
+    if strict.code != 2 { return .Err("audit --strict gave ${strict.code}") }
+    same(json_field(strict.out, "total_errors"), "1")?
+
+    // One patch is one step
+    let _ = rig.ok(["undo"])?
+    same(rig.ok(["read", "E1:E2", "--csv"])?, "\n\n")?
+    let _ = rig.ok(["redo", id.clone()])?
+    same(rig.ok(["read", "E2", "--csv"])?, "3\n")?
+    let _ = rig.ok(["undo"])?
+    want(rig.refused(["set", "Nope!A1=1"])?, "no sheet")?
+    want(rig.refused(["set", "A1=1", "loose"])?, "not CELL=VALUE")?
+
+    // Unsaved work is kept
+    want(rig.refused(["close"])?, "unsaved changes")?
+    want(rig.refused(["server", "stop"])?, "unsaved changes")?
+    let book = std.path.join(rig.dir, "Parts.xlsx")
+    want(rig.ok(["save", book.clone()])?, "Saved Parts.xlsx")?
+    want(rig.ok(["set", "A5=Pin", "B5=1", "--save"])?, "Saved Parts.xlsx")?
+    let both = rig.ok(["set", "C5=4", "--save", "--json"])?
+    same(json_field(json_field(both, "saved"), "unsaved"), "false")?
+    match load_book(book) {
+        .Ok(got) => {
+            let sheet = got.wb.sheets[0].id
+            same(engine.workbook_format_value(got.wb, sheet, 4, 2), "4")?
+            same(engine.workbook_get_formula_text(got.wb, sheet, 3, 3) ?? "", "=B4*C4")?
+        }
+        .Err(reason) => return .Err(reason.clone())
+    }
+    // An existing file that is not open is not replaced by a slip
+    want(rig.refused(["save", csv.clone()])?, "exists and is not open")?
+    want(rig.ok(["save", id.clone(), csv])?, "Saved Parts.csv")?
+
+    let fresh = json_field(json_field(rig.ok(["open", "--blank", "--json"])?, "doc"), "doc_id")
+    want(rig.refused(["set", fresh.clone(), "A1=1", "--save"])?, "nothing was changed")?
+    same(rig.ok(["read", fresh, "A1", "--csv"])?, "\n")
+}
+
+@timeout(ms: 60000)
+test "daemon: set, fill, patch, audit, undo, redo and save" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let rig = new_rig("edit")?
+        let outcome = check_editing(rig)
+        rig.finish()
+        assert outcome == .Ok(())
+    }
+}
+
+priv fn check_mcp(rig: Rig) -> Result<(), str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let o: CliArgs = match parse_args(rig.args(["mcp"])) { .Ok(parsed) => move parsed, .Err(reason) => return .Err(reason.clone()) }
+    let bridge = McpBridge {}
+    // The first message starts the daemon
+    let hello = mcp_answer(mut bridge, o, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\r") ?? ""
+    want(hello, "\"id\":1,")?
+    want(hello, "\"protocolVersion\":\"2025-06-18\"")?
+    if mcp_answer(mut bridge, o, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").is_some() { return .Err("a notification got an answer") }
+    if mcp_answer(mut bridge, o, "  ").is_some() { return .Err("an empty line got an answer") }
+    let tools = mcp_answer(mut bridge, o, "{\"jsonrpc\":\"2.0\",\"id\":\"t\",\"method\":\"tools/list\"}") ?? ""
+    want(tools, "\"sheets_patch\"")?
+    if tools.contains("\n") { return .Err("the answer has more than one line") }
+    want(mcp_answer(mut bridge, o, "{nope") ?? "", "-32700")?
+
+    // The same workbook as the other commands
+    let (_, id) = open_parts(rig)?
+    let call = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sheets_patch\",\"arguments\":{\"doc_id\":\"$id\",\"ops\":[{\"op\":\"set_cell\",\"cell\":\"A9\",\"value\":\"from mcp\"}]}}}"
+    want(mcp_answer(mut bridge, o, call) ?? "", "\"isError\":false")?
+    same(rig.ok(["read", "A9", "--csv"])?, "from mcp\n")?
+    let _ = rig.ok(["undo"])?
+    same(rig.ok(["read", "A9", "--csv"])?, "\n")?
+
+    // A daemon that went away is replaced
+    let _ = rig.ok(["server", "stop", "--force"])?
+    want(mcp_answer(mut bridge, o, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}") ?? "", "\"result\":{}")?
+    want(rig.ok(["docs"])?, "No open workbooks")?
+
+    // Without any daemon to reach, the caller still gets an answer
+    let nowhere = CliArgs { command: "mcp", url: .Some("http://127.0.0.1:1"), token: .Some("x") }
+    let lost = McpBridge {}
+    want(mcp_answer(mut lost, nowhere, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}") ?? "", "\"id\":5,\"error\":{\"code\":-32000")?
+    if mcp_answer(mut lost, nowhere, "{\"jsonrpc\":\"2.0\",\"method\":\"x\"}").is_some() { return .Err("a lost notification got an answer") }
+    .Ok(())
+}
+
+@timeout(ms: 60000)
+test "daemon: MCP messages" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let rig = new_rig("mcp")?
+        let outcome = check_mcp(rig)
+        rig.finish()
+        assert outcome == .Ok(())
+    }
+}

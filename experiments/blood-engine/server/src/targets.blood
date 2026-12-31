@@ -1,0 +1,127 @@
+/// Which sheet and cells a request means.
+namespace server
+
+/// Rows `r0..=r1` and columns `c0..=c1` of a sheet.
+@derive(Copy)
+pub struct Area {
+    pub sheet: engine.SheetId
+    pub r0: u32
+    pub r1: u32
+    pub c0: u32
+    pub c1: u32
+    /// Written without row numbers: `C:E`
+    pub whole_cols: bool = false
+}
+
+pub fn sheet_name(wb: engine.Workbook, sheet: engine.SheetId) -> str {
+    engine.workbook_find_sheet_name(wb, sheet) ?? ""
+}
+
+/// The sheet with a name, or an id, or neither: the active one.
+pub fn resolve_sheet(d: DocSession, name: Option<str>, id: Option<u32>) -> engine.SheetId fails { ApiError } {
+    if name is .Some(text) {
+        return engine.workbook_find_sheet_id(d.wb, text) ?? fail not_found("there is no sheet \"$text\"; the sheets are ${sheet_list(d.wb)}")
+    }
+    if id is .Some(raw) {
+        let sheet = engine.SheetId { raw }
+        if !d.wb.sheet_index_by_id.contains(sheet) { fail not_found("there is no sheet with id $raw; the sheets are ${sheet_list(d.wb)}") }
+        return sheet
+    }
+    d.active_sheet
+}
+
+priv fn sheet_list(wb: engine.Workbook) -> str {
+    std.text.join(["\"${wb.sheets[i].name}\" (${wb.sheets[i].id.raw})" for i in 0..wb.sheets.len()], ", ")
+}
+
+/// `Data!B2` and `'My Data'!B2` as the sheet name and the rest.
+priv fn split_sheet(text: str) -> (Option<str>, str) {
+    let trimmed = text.trim()
+    let at: Option<u64> = .None
+    for i in 0..trimmed.len() { if trimmed.byte(i) == 33 { at = .Some(i) } }
+    let .Some(bang) = at else { return (.None, trimmed.clone()) }
+    let name = trimmed[0..bang].clone()
+    if name.len() >= 2 && name.starts_with("'") && name.ends_with("'") {
+        let inner = std.text.replace(name[1..name.len() - 1].clone(), "''", "'")
+        return (.Some(move inner), trimmed[bang + 1..trimmed.len()].clone())
+    }
+    (.Some(move name), trimmed[bang + 1..trimmed.len()].clone())
+}
+
+/// A cell given as A1 text or as zero-based numbers.
+pub fn resolve_cell(
+    d: DocSession, sheet: Option<str>, sheet_id: Option<u32>, a1: Option<str>, row: Option<u32>, col: Option<u32>,
+) -> (engine.SheetId, u32, u32) fails { ApiError } {
+    if a1 is .Some(text) {
+        let (named, rest) = split_sheet(text)
+        let .Some((r, c)) = protocol.parse_goto_address(rest) else { fail bad_request("\"$text\" is not a cell address such as B2") }
+        check_cell(r, c)?
+        let sid = if named.is_some() { resolve_sheet(d, named, .None)? } else { resolve_sheet(d, sheet, sheet_id)? }
+        return (sid, r, c)
+    }
+    let .Some(r) = row else { fail bad_request("give the cell as A1 text, or as both row and col") }
+    let .Some(c) = col else { fail bad_request("give the cell as A1 text, or as both row and col") }
+    check_cell(r, c)?
+    (resolve_sheet(d, sheet, sheet_id)?, r, c)
+}
+
+pub fn check_cell(row: u32, col: u32) fails { ApiError } {
+    if row >= MAX_ROWS { fail bad_request("row ${row.to_u64() + 1} is past the last possible row, $MAX_ROWS") }
+    if col >= MAX_COLS { fail bad_request("column ${col.to_u64() + 1} is past the last possible column, $MAX_COLS") }
+}
+
+/// `A1:C5`, `B2`, whole columns `C:E` and whole rows `5:7`.
+pub fn resolve_area(d: DocSession, sheet: Option<str>, sheet_id: Option<u32>, text: str) -> Area fails { ApiError } {
+    let (named, rest) = split_sheet(text)
+    let sid = if named.is_some() { resolve_sheet(d, named, .None)? } else { resolve_sheet(d, sheet, sheet_id)? }
+    if protocol.parse_goto_range(rest) is .Some((r0, c0, r1, c1)) {
+        check_cell(r1, c1)?
+        return Area { sheet: sid, r0, r1, c0, c1 }
+    }
+    let last_row = std.u32.saturating_sub(engine.workbook_sheet_row_count(d.wb, sid), 1)
+    let last_col = std.u32.saturating_sub(engine.workbook_sheet_col_count(d.wb, sid), 1)
+    let ends = rest.replace("$$", "").split(":")
+    if ends.len() == 2 {
+        let first = ends[0].trim()
+        let second = ends[1].trim()
+        if engine.letters_to_col_index(first) is .Some(a) {
+            if engine.letters_to_col_index(second) is .Some(b) {
+                check_cell(0, std.num.max<u32>(a, b))?
+                return Area {
+                    sheet: sid, r0: 0, r1: last_row, c0: std.num.min<u32>(a, b), c1: std.num.max<u32>(a, b), whole_cols: true,
+                }
+            }
+        }
+        if row_number(first) is .Some(a) {
+            if row_number(second) is .Some(b) {
+                return Area { sheet: sid, r0: std.num.min<u32>(a, b), r1: std.num.max<u32>(a, b), c0: 0, c1: last_col }
+            }
+        }
+    }
+    fail bad_request("\"$text\" is not a range such as A1:C5, C:E or 5:7")
+}
+
+/// Zero-based row of a number such as `5`.
+priv fn row_number(text: str) -> Option<u32> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    let row = n?
+    if row == 0 || row > MAX_ROWS.to_u64() { .None } else { .Some((row - 1).to_u32()) }
+}
+
+/// The part of an area inside its sheet; `.None` when there is none.
+pub fn clip_area(wb: engine.Workbook, a: Area) -> Option<Area> {
+    let rows = engine.workbook_sheet_row_count(wb, a.sheet)
+    let cols = engine.workbook_sheet_col_count(wb, a.sheet)
+    if a.r0 >= rows || a.c0 >= cols { return .None }
+    .Some(Area { r1: std.num.min<u32>(a.r1, rows - 1), c1: std.num.min<u32>(a.c1, cols - 1), ..a })
+}
+
+pub fn area_cells(a: Area) -> u64 { (a.r1 - a.r0 + 1).to_u64() * (a.c1 - a.c0 + 1).to_u64() }
+
+/// The column after the last stored cell of a row. The rest of the row is empty, or shows the array
+/// of another cell, which saves looping over 16,384 columns.
+pub fn stored_width(wb: engine.Workbook, sheet: engine.SheetId, row: u32) -> u32 {
+    let .Some(at) = wb.sheet_index_by_id.lookup(sheet) else { return 0 }
+    if row >= engine.sheet_row_count(wb.sheets[at]) { return 0 }
+    engine.row_cells_len(wb.sheets[at].row_slots[wb.sheets[at].phys_to_slot[row.to_u64()].to_u64()])
+}

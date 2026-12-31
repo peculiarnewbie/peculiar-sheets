@@ -1,0 +1,103 @@
+/// Finding the daemon, starting it, and finding the workbook a command means.
+namespace cli
+
+/// Environment that `protocol` reads: a given `--state-dir` wins over a daemon named by variables.
+priv fn env_patch(o: CliArgs) -> std.sys.EnvPatch {
+    let patch = std.sys.EnvPatch.new()
+    if o.state_dir is .Some(dir) {
+        patch = (move patch).set(protocol.ENV_STATE_DIR, dir) ?? std.sys.EnvPatch.new()
+        patch = (move patch).unset(protocol.ENV_URL).unset(protocol.ENV_TOKEN)
+    }
+    patch
+}
+
+/// `std.path.parent` knows only `/`, also on Windows.
+priv fn folder_of(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "." }
+
+/// The server beside a program, else where a build of the workspace puts it. `protocol` means to
+/// look there too, but it takes the folder with `std.path.parent`, which misses a path with `\`.
+pub fn server_near(program: str) -> Option<str> needs { std.sys.Fs } {
+    let folder = folder_of(program)
+    let beside = std.path.join(folder, "ps_server.exe")
+    if std.sys.Fs.exists(beside) ?? false { return .Some(beside) }
+    let built = std.path.join(folder_of(folder_of(folder)), "server/out/ps_server.exe")
+    if std.sys.Fs.exists(built) ?? false { return .Some(built) }
+    .None
+}
+
+/// The program to start: `--server-exe`, else one near this program, else one on the PATH. Without
+/// any, the place beside this program, for the error: `protocol` alone would try the working
+/// directory, and a stranger's program could be there.
+priv fn server_exe(o: CliArgs) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if o.server_exe is .Some(path) { return path.clone() }
+    let own: str = std.sys.Process.self_path() ?? ""
+    if server_near(own) is .Some(path) { return path }
+    std.sys.which("ps_server", .BinaryOnly) ?? std.path.join(folder_of(own), "ps_server.exe")
+}
+
+/// A daemon given by `--url`. The token may also come from the environment or, when it is the
+/// daemon of this user after all, from its discovery file.
+priv fn client_from_url(o: CliArgs, url: str) -> Result<protocol.Client, str> needs { std.sys.Env, std.sys.Fs } {
+    let base = if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() }
+    if o.token is .Some(token) { return .Ok(protocol.Client.new(base, token)) }
+    if std.sys.Env.var_non_empty(protocol.ENV_TOKEN) is .Some(token) { return .Ok(protocol.Client.new(base, token)) }
+    if known_server(o) is .Some(info) { if info.url == base { return .Ok(protocol.Client.from_info(info)) } }
+    .Err("--url needs --token too")
+}
+
+priv fn known_server(o: CliArgs) -> Option<protocol.ServerInfo> needs { std.sys.Env, std.sys.Fs } {
+    if o.state_dir is .Some(dir) { return protocol.read_server_info(dir) }
+    protocol.resolve_server_info()
+}
+
+/// The running daemon, or a new one.
+pub fn connect(o: CliArgs) -> Result<protocol.Client, str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if o.url is .Some(url) {
+        let client = client_from_url(o, url)?
+        client.ping()?
+        return .Ok(client)
+    }
+    if o.token.is_some() { return .Err("--token goes with --url") }
+    let hint = server_exe(o)
+    let patch = env_patch(o)
+    provide { std.sys.Env.Overlay(move patch) } { protocol.connect_or_spawn(.Some(hint)) }
+}
+
+/// The daemon if it runs already. Never starts one.
+pub fn find_running(o: CliArgs) -> Result<Option<(protocol.Client, protocol.HealthResp)>, str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs } {
+    let pid: u64 = 0
+    let client = if o.url is .Some(url) { client_from_url(o, url)? } else {
+        let .Some(info) = known_server(o) else { return .Ok(.None) }
+        pid = info.pid
+        protocol.Client.from_info(info)
+    }
+    match client.health() {
+        // A discovery file left behind can point at a port that another program has now
+        .Ok(health) => if pid != 0 && health.pid != pid { .Ok(.None) } else { .Ok(.Some((client, health.clone()))) }
+        .Err(_) => .Ok(.None)
+    }
+}
+
+// ── The Workbook ────────────────────────────────────────────────────────────
+
+/// A document id, a file (opened if it is not open yet), or nothing: the only open workbook.
+pub fn resolve_target(client: protocol.Client, docs: Vec<protocol.DocSummary>, word: Option<str>) -> Result<protocol.DocSummary, str>
+    needs { protocol.Transport, std.sys.Fs } {
+    if word is .Some(text) {
+        if find_doc(docs, text) is .Some(doc) { return .Ok(doc) }
+        if is_path_word(text) { return .Ok(client.open_file(text)?.doc.clone()) }
+        return .Err("\"$text\" is neither a file nor an open workbook\n${open_list(docs)}")
+    }
+    if docs.len() == 1 { return .Ok(docs[0].clone()) }
+    if docs.is_empty() { return .Err("no workbook is open; name a file, or use the open command") }
+    .Err("${docs.len()} workbooks are open; say which one\n${open_list(docs)}")
+}
+
+priv fn open_list(docs: Vec<protocol.DocSummary>) -> str {
+    if docs.is_empty() { return "No workbooks are open." }
+    let out: str = "Open workbooks:"
+    for i in 0..docs.len() { out.push("\n  ${doc_line(docs[i])}") }
+    out
+}

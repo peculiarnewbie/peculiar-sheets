@@ -1,0 +1,100 @@
+/// `mcp`: Model Context Protocol on stdin and stdout, passed on to the daemon's `POST /mcp`.
+namespace cli
+
+const MCP_TIMEOUT_MS: u64 = 120000
+/// As much as the daemon takes in one request
+const MCP_MAX_LINE: u64 = 67108864
+
+const RPC_PARSE_ERROR: i64 = -32700
+const RPC_SERVER_ERROR: i64 = -32000
+
+/// Keeps the daemon's address between messages.
+pub struct McpBridge { pub client: Option<protocol.Client> = .None }
+
+priv fn bridge_error(id: std.json.Value, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}"
+}
+
+priv fn post_mcp(client: protocol.Client, line: str) -> Result<str, str> needs { protocol.Transport } {
+    let call = protocol.TransportCall {
+        post: true, url: "${client.base_url}/mcp", token: client.token.clone(), json: .Some(line.clone()), timeout_ms: MCP_TIMEOUT_MS,
+    }
+    let (status, body) = protocol.Transport.send(call)?
+    if status == 200 || status == 202 { return .Ok(body) }
+    let refused: Option<protocol.ErrorResp> = (try std.json.decode<protocol.ErrorResp>(body)).ok()
+    if refused is .Some(e) { return .Err(e.error.message.clone()) }
+    .Err("the server answered with status $status")
+}
+
+/// Sends a message. When the daemon is gone, it goes to a new one; the workbooks went with the old
+/// one, so nothing can happen twice. When the same daemon still runs, it is not sent again, as the
+/// first try may have worked.
+priv fn forward(mut bridge: McpBridge, o: CliArgs, line: str) -> Result<str, str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let known = bridge.client.clone()
+    let .Some(client) = known else {
+        let fresh = connect(o)?
+        bridge.client = .Some(fresh.clone())
+        return post_mcp(fresh, line)
+    }
+    let sent = post_mcp(client, line)
+    if sent.is_ok() || client.ping().is_ok() { return sent }
+    bridge.client = .None
+    let fresh = connect(o)?
+    bridge.client = .Some(fresh.clone())
+    if fresh == client { return sent }
+    post_mcp(fresh, line)
+}
+
+/// The line to write for one line read, or `.None` for a notification.
+pub fn mcp_answer(mut bridge: McpBridge, o: CliArgs, line: str) -> Option<str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let text = line.trim()
+    if text.is_empty() { return .None }
+    let msg: std.json.Value = match try std.json.Value.parse(text) {
+        .Ok(value) => value
+        .Err(bad) => return .Some(bridge_error(.Null, RPC_PARSE_ERROR, "not JSON: ${bad.format()}"))
+    }
+    match forward(mut bridge, o, text) {
+        // An answer is one line
+        .Ok(body) => if body.trim().is_empty() { .None } else { .Some(body.replace("\r", "").replace("\n", " ")) }
+        .Err(reason) => {
+            let id: std.json.Value = msg.get("id") ?? return .None
+            .Some(bridge_error(id, RPC_SERVER_ERROR, reason))
+        }
+    }
+}
+
+/// Answers until stdin ends. The daemon runs on, with the workbooks.
+pub fn serve_stdio(o: CliArgs) -> u8
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    try {
+        answer_lines(o)?
+        0
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .BrokenPipe { 0 } else {
+            std.sys.Stdio.eprintln("ps_cli mcp: $kind")
+            1
+        }
+        std.io.TooLong { .. } => {
+            std.sys.Stdio.eprintln("ps_cli mcp: a message is longer than $MCP_MAX_LINE bytes")
+            1
+        }
+    }
+}
+
+priv fn answer_lines(o: CliArgs)
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError, std.io.TooLong } {
+    let bridge = McpBridge {}
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(MCP_MAX_LINE))
+    loop {
+        let .Some(bytes) = reader.next_line_bytes()? else { return }
+        let line: Option<str> = (try std.bytes.to_str(bytes.view_of())).ok()
+        let answer: Option<str> = match line {
+            .Some(text) => mcp_answer(mut bridge, o, text)
+            .None => .Some(bridge_error(.Null, RPC_PARSE_ERROR, "the message is not UTF-8"))
+        }
+        if answer is .Some(text) { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? }
+    }
+}

@@ -1,0 +1,730 @@
+/// Live mode: the document is in `ps_server.exe`, and this window only keeps what it shows.
+/// `DesktopApp.wb` stays without sheets. Each edit goes to the server as a patch, and what the window
+/// shows is read back, so agents, the command line and other windows all work on the same document.
+///
+/// The rest of the app calls into here where `DesktopApp.remote.live` is set. Without it, as in the
+/// headless tests and when no server can be started, the document is in `DesktopApp.wb`.
+namespace desktop
+
+/// Who the server and everyone else on the document see as the author of this window's edits.
+pub const LIVE_ACTOR: str = "desktop"
+
+/// Rows whose heights are fetched together.
+const HEIGHT_CHUNK: u32 = 200
+/// The server sends no more than this many rows at once.
+const MAX_VIEW_ROWS: u32 = 500
+/// Reads of a view that the document changes under, before showing it as it is.
+const VIEW_TRIES: u32 = 3
+/// The most matches the server gives.
+const MAX_FIND: u32 = 5000
+/// Rows asked for at once when copying. The server sends fewer of wide ranges.
+const COPY_ROWS: u32 = 20000
+/// Longest part of someone's summary that the status bar shows.
+const NOTE_BYTES: u64 = 96
+
+/// The open document as this window last read it. The rest is in the caches of `DesktopApp`.
+pub struct RemoteDoc {
+    pub live: bool
+    pub client: protocol.Client
+    pub doc_id: str
+    /// Opened by this window as a new document or sample, not from a file or by someone else.
+    pub created_here: bool
+    /// The user gave up the unsaved changes, so the server should forget them as well.
+    pub discard: bool
+    /// Why the server cannot be reached. The window then shows what it last read.
+    pub lost: Option<str>
+    pub sheets: Vec<protocol.SheetMetaDto>
+    /// What the active cell held when it was last read while not being edited.
+    pub cell_text: str
+    pub cell_fmt: engine.CellFormat
+    /// Status line about someone else's change, drawn in the accent color while it is there.
+    pub agent_status: str
+    pub last_summary: str
+    /// Revision of this window's last save, which the server enters under the last editor's name.
+    pub own_save: u64
+    /// Heights of rows of `heights_sheet`, as far as they were needed.
+    pub row_heights: Map<u32, f32>
+    pub heights_sheet: engine.SheetId
+}
+
+pub fn RemoteDoc.none() -> RemoteDoc {
+    RemoteDoc {
+        live: false, client: protocol.Client.new("", ""), doc_id: "", created_here: false, discard: false, lost: .None,
+        sheets: Vec.new(), cell_text: "", cell_fmt: engine.cell_format_default(), agent_status: "", last_summary: "",
+        own_save: 0, row_heights: Map.new(), heights_sheet: engine.SheetId { raw: 0 },
+    }
+}
+
+/// For documents in this process: nothing here sends requests.
+pub layer NoServer: protocol.Transport {
+    fn send(_call: protocol.TransportCall) -> Result<(u16, str), str> { .Err("this window works without a server") }
+}
+
+// ── Attaching ───────────────────────────────────────────────────────────────
+
+/// A window on a document that is open in the server.
+pub fn desktop_app_attach_remote(client: protocol.Client, doc_id: str) -> Result<DesktopApp, str> needs { protocol.Transport } {
+    let state = client.doc_state(doc_id)?
+    let first = engine.SheetId { raw: state.doc.active_sheet }
+    let status = if state.doc.last_summary.is_empty() { "Attached to ${state.doc.title}" } else { live_note_text(state.doc.last_summary) }
+    let app = app_with(engine.workbook_new(), first, .None, move status)
+    app.remote.live = true
+    app.remote.client = client.clone()
+    app.remote.doc_id = doc_id.clone()
+    remote_take_state(mut app, move state)
+    app_refresh_all(mut app)
+    .Ok(move app)
+}
+
+/// Called before the window goes on to something else. The server keeps documents without a window,
+/// so that agents can go on; only what nobody can miss is closed.
+pub fn remote_leave(s: DesktopApp) needs { protocol.Transport } {
+    if !s.remote.live { return }
+    let forget = s.remote.discard
+    if !forget && s.remote.created_here {
+        // Asked now, as an agent may have begun to use it
+        if s.remote.client.doc_state(s.remote.doc_id) is .Ok(state) { forget = state.doc.revision == 1 && state.doc.path.is_none() }
+    }
+    // If it fails, the document only stays open for longer
+    if forget { let _ = s.remote.client.close_doc(s.remote.doc_id, LIVE_ACTOR) }
+}
+
+// ── Reading State ───────────────────────────────────────────────────────────
+
+priv fn remote_lost(mut s: DesktopApp, reason: str) {
+    if s.remote.lost.is_none() { s.status_msg = "Not connected: $reason" }
+    s.remote.lost = .Some(reason.clone())
+}
+
+/// Read everything about the document but its cells. False when the server does not answer.
+pub fn remote_pull(mut s: DesktopApp) -> bool needs { protocol.Transport } {
+    match move s.remote.client.doc_state(s.remote.doc_id) {
+        .Ok(state) => {
+            remote_take_state(mut s, move state)
+            true
+        }
+        .Err(reason) => {
+            remote_lost(mut s, reason)
+            false
+        }
+    }
+}
+
+priv fn remote_take_state(mut s: DesktopApp, move state: protocol.DocStateResp) {
+    let protocol.DocStateResp { doc, sheets, can_undo, can_redo, .. } = move state
+    if doc.revision != s.revision { s.remote.row_heights = Map.new() }
+    s.remote.lost = .None
+    s.remote.sheets = move sheets
+    s.remote.last_summary = doc.last_summary.clone()
+    s.file_path = doc.path.clone()
+    s.unsaved = doc.unsaved
+    s.revision = doc.revision
+    s.can_undo = can_undo
+    s.can_redo = can_redo
+}
+
+priv fn remote_sheet_at(s: DesktopApp, sheet: engine.SheetId) -> Option<u64> {
+    for i in 0..s.remote.sheets.len() { if s.remote.sheets[i].id == sheet.raw { return .Some(i) } }
+    .None
+}
+
+priv fn remote_sheet_name(s: DesktopApp, sheet: engine.SheetId) -> str {
+    match remote_sheet_at(s, sheet) {
+        .Some(at) => s.remote.sheets[at].name.clone()
+        .None => ""
+    }
+}
+
+/// Size, widths and frozen row of the active sheet, from the last `remote_pull`.
+priv fn remote_sync_sheet(mut s: DesktopApp) {
+    let at: u64 = remote_sheet_at(s, s.active_sheet) ?? 0
+    if at >= s.remote.sheets.len() { return }
+    s.active_sheet = engine.SheetId { raw: s.remote.sheets[at].id }
+    s.total_rows = s.remote.sheets[at].rows
+    s.total_cols = s.remote.sheets[at].cols
+    s.freeze_top_row = s.remote.sheets[at].frozen_top_row
+    let widths: Map<u32, f32> = Map.new()
+    for w in s.remote.sheets[at].col_widths { widths.insert(w.col, w.width.to_f32()) }
+    s.col_widths = move widths
+    if s.remote.heights_sheet != s.active_sheet {
+        s.remote.heights_sheet = s.active_sheet
+        s.remote.row_heights = Map.new()
+    }
+}
+
+priv fn remote_format(dto: protocol.CellFormatDto) -> engine.CellFormat {
+    protocol.cell_format_from_dto(dto).ok() ?? engine.cell_format_default()
+}
+
+priv fn remote_error(code: str) -> engine.CellError {
+    let known: [engine.CellError; 10] = [.Ref, .Cycle, .DivZero, .Value, .Name, .Na, .Parse, .Num, .Spill, .Calc]
+    for err in known { if engine.cell_error_code(err) == code { return err } }
+    .Value
+}
+
+priv fn remote_value(c: protocol.ViewportCellDto) -> engine.CellValue {
+    match c.kind {
+        "empty" => .Empty
+        "int" => {
+            let parsed: Option<i64> = try std.num.parse_i64(c.raw)
+            if parsed is .Some(val) { .Int { val } } else { .Text { val: c.raw.clone() } }
+        }
+        "float" => {
+            let parsed: Option<f64> = try std.num.parse_f64(c.raw)
+            if parsed is .Some(val) { .Float { val } } else { .Text { val: c.raw.clone() } }
+        }
+        "bool" => .Bool { val: c.raw == "TRUE" }
+        "error" => .Err { err: remote_error(c.raw) }
+        _ => .Text { val: c.raw.clone() }
+    }
+}
+
+priv fn remote_row(r: protocol.ViewportRowDto) -> engine.ViewportRow {
+    engine.ViewportRow {
+        row: r.row, row_id: engine.RowId { raw: r.row_id }, top: r.top, height: r.height,
+        cells: [engine.ViewportCell {
+            col: r.cells[i].col, value: remote_value(r.cells[i]), is_formula: r.cells[i].is_formula, fmt: remote_format(r.cells[i].fmt),
+        } for i in 0..r.cells.len()],
+    }
+}
+
+// ── Row Heights ─────────────────────────────────────────────────────────────
+
+priv fn remote_load_heights(mut s: DesktopApp, from: u32) needs { protocol.Transport } {
+    let req = protocol.ViewportReq { sheet: s.active_sheet.raw, start_row: from, row_count: HEIGHT_CHUNK, col_count: 0 }
+    if s.remote.lost.is_none() {
+        match s.remote.client.viewport(s.remote.doc_id, req) {
+            .Ok(view) => for r in view.rows { s.remote.row_heights.insert(r.row, r.height.to_f32()) }
+            .Err(reason) => remote_lost(mut s, reason)
+        }
+    }
+    // Rows the server did not send must not be asked for again and again
+    for row in from..from + HEIGHT_CHUNK {
+        if !s.remote.row_heights.contains(row) { s.remote.row_heights.insert(row, engine.DEFAULT_ROW_HEIGHT.to_f32()) }
+    }
+}
+
+/// Fetch the heights of a window full of rows that ends (`up`) or begins with `row`.
+/// Does nothing without a server: the workbook has them.
+priv fn app_need_heights(mut s: DesktopApp, row: u32, up: bool) needs { protocol.Transport } {
+    if !s.remote.live || s.total_rows == 0 { return }
+    let at = std.num.min<u32>(row, s.total_rows - 1)
+    let used: f32 = 0.0
+    while used <= app_grid_h(s) {
+        if !s.remote.row_heights.contains(at) { remote_load_heights(mut s, if up { std.u32.saturating_sub(at, HEIGHT_CHUNK - 1) } else { at }) }
+        used = used + (s.remote.row_heights.lookup(at) ?? 0.0)
+        if up {
+            if at == 0 { break }
+            at = at - 1
+        } else {
+            at = at + 1
+            if at >= s.total_rows { break }
+        }
+    }
+}
+
+// ── Refresh ─────────────────────────────────────────────────────────────────
+
+/// Read the visible cells. False when the document has changed since the last `remote_pull`: what is
+/// visible may be different now, so the caller lays out again. `last` takes the cells anyway.
+priv fn remote_read_view(mut s: DesktopApp, last: bool) -> bool needs { protocol.Transport } {
+    if s.remote.lost.is_some() { return true }
+    let frozen = s.freeze_top_row && s.scroll_row > 0
+    let req = protocol.ViewportReq {
+        sheet: s.active_sheet.raw, start_row: s.scroll_row, row_count: std.num.min<u32>(s.visible_rows, MAX_VIEW_ROWS),
+        start_col: s.scroll_col, col_count: s.visible_cols, include_frozen_row: frozen,
+    }
+    match s.remote.client.viewport(s.remote.doc_id, req) {
+        .Err(reason) => {
+            // The sheet may just have been deleted
+            if last {
+                remote_lost(mut s, reason)
+                return true
+            }
+            if !remote_pull(mut s) { return true }
+            app_sync_sheet(mut s)
+            false
+        }
+        .Ok(view) => {
+            if view.revision != s.revision && !last {
+                if !remote_pull(mut s) { return true }
+                app_sync_sheet(mut s)
+                return false
+            }
+            s.rows = app_preview_heights(s, [remote_row(view.rows[i]) for i in 0..view.rows.len()])
+            s.frozen_row = .None
+            if frozen { if view.frozen_row is .Some(top) { s.frozen_row = .Some(remote_row(top)) } }
+            true
+        }
+    }
+}
+
+/// What the server knows about the selection. Each part keeps its old value if the call fails, which
+/// happens when the sheet was just deleted; the event about that brings the next refresh.
+priv fn remote_refresh_selection(mut s: DesktopApp) needs { protocol.Transport } {
+    if s.remote.lost.is_some() { return }
+    let sheet = s.active_sheet.raw
+    let (r0, r1, c0, c1) = app_selection(s)
+    if s.remote.client.selection_stats(s.remote.doc_id, protocol.SelectionStatsReq { sheet, r0, r1, c0, c1 }) is .Ok(st) {
+        s.sel_stats = SelectionStats {
+            count: st.count, num_count: st.num_count, sum: st.sum, avg: st.avg, min: st.min, max: st.max, capped: st.capped,
+        }
+    }
+    let at = protocol.CellInputReq { sheet, row: s.anchor_row, col: s.anchor_col }
+    if s.remote.client.cell_input(s.remote.doc_id, at) is .Ok(cell) {
+        s.remote.cell_fmt = remote_format(cell.fmt)
+        // Someone else may change the cell while it is edited here. The old text still tells whether
+        // the user has changed anything.
+        if !s.editing {
+            s.remote.cell_text = cell.text.clone()
+            s.formula_input = cell.text.clone()
+        }
+    }
+    s.formula_refs = Vec.new()
+    if s.editing && s.formula_input.starts_with("=") {
+        if s.remote.client.highlights(s.remote.doc_id, protocol.HighlightsReq { sheet, formula: s.formula_input.clone() }) is .Ok(found) {
+            s.formula_refs = [engine.FormulaRefHighlight {
+                start_row: found.refs[i].r0, end_row: found.refs[i].r1, start_col: found.refs[i].c0, end_col: found.refs[i].c1,
+                color_idx: found.refs[i].color_idx,
+            } for i in 0..found.refs.len()]
+        }
+    }
+}
+
+// ── News from the Server ────────────────────────────────────────────────────
+
+/// One line, cut to what the status bar has room for.
+priv fn live_note_text(text: str) -> str {
+    let line = text.replace("\r", " ").replace("\n", " ")
+    if line.len() <= NOTE_BYTES { return line }
+    "${line[0..line.floor_char_boundary(NOTE_BYTES)]}…"
+}
+
+priv fn live_event_text(ev: protocol.DocEvent) -> str {
+    let who = match ev.actor {
+        "agent" | "" => "Agent"
+        "desktop" => "Another window"
+        other => other.clone()
+    }
+    live_note_text("$who: ${ev.summary}")
+}
+
+/// Show what others did to the document. The cursor, the scroll position, a half-typed edit, open
+/// menus and drags stay, unless they are no longer inside the sheet.
+priv fn app_server_news(mut s: DesktopApp, events: Vec<protocol.DocEvent>, lost: Option<str>) -> AppEffect needs { protocol.Transport } {
+    if !s.remote.live { return .None }
+    if lost is .Some(reason) {
+        remote_lost(mut s, reason)
+        return .None
+    }
+    let was_lost = s.remote.lost.is_some()
+    let note: str = ""
+    for ev in events {
+        if ev.doc_id != s.remote.doc_id { continue }
+        if ev.closed { return .OpenServerDoc { mode: "blank", note: live_event_text(ev) } }
+        // An edit made here has been read already by the time its event comes
+        let own = ev.revision == s.remote.own_save || (ev.actor == LIVE_ACTOR && ev.revision <= s.revision)
+        if !own { note = live_event_text(ev) }
+    }
+    if !note.is_empty() {
+        // The cells to be moved may be elsewhere by now
+        s.clip_is_cut = false
+        s.clip_cut_bounds = .None
+    }
+    if remote_pull(mut s) {
+        if !note.is_empty() {
+            s.status_msg = note.clone()
+            s.remote.agent_status = move note
+        } else if was_lost { s.status_msg = "Connected again" }
+        app_refresh_all(mut s)
+    }
+    .None
+}
+
+// ── Editing ─────────────────────────────────────────────────────────────────
+
+/// What became of an edit. When `ok` is false, the status bar has the reason.
+@derive(Copy)
+priv struct EditOutcome { ok: bool, changed: bool = false, cells: u64 = 0 }
+
+/// Send edits as one undo step.
+priv fn remote_patch(mut s: DesktopApp, move ops: Vec<protocol.PatchOp>, move summary: str) -> EditOutcome needs { protocol.Transport } {
+    if ops.is_empty() { return EditOutcome { ok: true } }
+    let req = protocol.PatchReq { actor: LIVE_ACTOR, summary: .Some(move summary), ops: move ops }
+    remote_edited(mut s, s.remote.client.patch(s.remote.doc_id, req))
+}
+
+priv fn remote_edited(mut s: DesktopApp, move answer: Result<protocol.PatchResp, str>) -> EditOutcome needs { protocol.Transport } {
+    match answer {
+        .Err(reason) => {
+            s.status_msg = reason.clone()
+            EditOutcome { ok: false }
+        }
+        .Ok(resp) => {
+            // Someone else's edit may lie between, which also counts as a change
+            let changed = resp.revision != s.revision
+            if changed {
+                s.clip_is_cut = false
+                s.clip_cut_bounds = .None
+                // What follows an edit relies on the new size of the sheet
+                if remote_pull(mut s) { app_sync_sheet(mut s) }
+            }
+            EditOutcome { ok: true, changed, cells: resp.dirty_count }
+        }
+    }
+}
+
+/// Edits the active sheet, then says `done`, or that nothing changed.
+priv fn remote_edit(mut s: DesktopApp, move ops: Vec<protocol.PatchOp>, move done: str, same: str) -> bool needs { protocol.Transport } {
+    let out = remote_patch(mut s, move ops, done.clone())
+    if out.ok { s.status_msg = if out.changed { move done } else { same.clone() } }
+    out.ok
+}
+
+priv fn remote_sheet_id(s: DesktopApp) -> Option<u32> { .Some(s.active_sheet.raw) }
+
+priv fn remote_col(col: u32) -> protocol.ColRef { protocol.ColRef { index: col } }
+
+/// The selection as the server reads it: `A:C` for whole columns, which get a column format.
+priv fn remote_format_range(s: DesktopApp) -> str {
+    let (r0, r1, c0, c1) = app_selection(s)
+    if app_selects_whole_cols(s) { return "${engine.col_index_to_letters(c0)}:${engine.col_index_to_letters(c1)}" }
+    range_ref_label(r0, c0, r1, c1)
+}
+
+/// False when the server did not take the text. It is then still being edited, so it is not lost.
+priv fn remote_commit(mut s: DesktopApp) -> bool needs { protocol.Transport } {
+    if s.formula_input == s.remote.cell_text { return true }
+    let label = cell_ref_label(s.anchor_row, s.anchor_col)
+    let op = protocol.PatchOp.SetCell {
+        sheet_id: remote_sheet_id(s), row: .Some(s.anchor_row), col: .Some(remote_col(s.anchor_col)), value: protocol.CellText.new(s.formula_input),
+    }
+    let out = remote_patch(mut s, [move op], "Set $label")
+    if !out.ok {
+        s.editing = true
+        return false
+    }
+    s.status_msg = "Set $label: ${app_count(out.cells, "cell")} updated"
+    true
+}
+
+priv fn remote_clear(mut s: DesktopApp) needs { protocol.Transport } {
+    let label = app_selection_label(s)
+    let _ = remote_edit(mut s, [.ClearRange { sheet_id: remote_sheet_id(s), range: label.clone() }], "Cleared $label", "Nothing to clear")
+}
+
+/// The selection as text, like `encode_range_tsv`.
+priv fn remote_selection_tsv(s: DesktopApp) -> Result<str, str> needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = app_selection(s)
+    let out = std.bytes.Bytes.new()
+    let row = r0
+    while row <= r1 {
+        let part = s.remote.client.read_range(s.remote.doc_id, protocol.ReadRangeReq {
+            sheet: .Some(remote_sheet_name(s, s.active_sheet)), range: .Some(range_ref_label(row, c0, r1, c1)), max_rows: .Some(COPY_ROWS),
+        })?
+        if part.row_count == 0 { break }
+        for r in 0..part.rows.len() {
+            if row > r0 || r > 0 { out.push_byte(LF) }
+            for c in 0..part.rows[r].len() {
+                if c > 0 { out.push_byte(TAB) }
+                let text = if part.rows[r][c].formula is .Some(source) { source.clone() } else { part.rows[r][c].raw.clone() }
+                clip_push_field(mut out, text)
+            }
+        }
+        if !part.truncated { break }
+        row = row + part.row_count
+    }
+    // A last row that is one empty cell would read as a trailing newline, which paste ignores
+    let n = out.len()
+    if n > 0 && out.view_of()[n - 1] == LF { out.push_byte(LF) }
+    .Ok(out.to_str() ?? "")
+}
+
+/// Paste at the top left of the selection. `moving` empties the cells that were cut.
+priv fn remote_paste(mut s: DesktopApp, text: str, own: bool, moving: bool) -> bool needs { protocol.Transport } {
+    let (r0, _, c0, _) = app_selection(s)
+    let origin_row: Option<u32> = .None
+    let origin_col: Option<u32> = .None
+    let cut: Option<protocol.CutBoundsDto> = .None
+    if moving {
+        if s.clip_cut_bounds is .Some((sheet, fr0, fr1, fc0, fc1)) {
+            cut = .Some(protocol.CutBoundsDto { sheet: sheet.raw, r0: fr0, r1: fr1, c0: fc0, c1: fc1 })
+        }
+    } else if own {
+        if s.clip_origin is .Some((_, row, col)) {
+            origin_row = .Some(row)
+            origin_col = .Some(col)
+        }
+    }
+    let op = protocol.PatchOp.PasteTsv {
+        sheet_id: remote_sheet_id(s), row: .Some(r0), col: .Some(remote_col(c0)), tsv: text.clone(), origin_row, origin_col, cut_bounds: move cut,
+    }
+    remote_patch(mut s, [move op], "Pasted at ${cell_ref_label(r0, c0)}").ok
+}
+
+/// Fill `range` from `source`, both on the active sheet.
+priv fn remote_fill(mut s: DesktopApp, range: str, source: str) -> bool needs { protocol.Transport } {
+    let op = protocol.PatchOp.FillRange { sheet_id: remote_sheet_id(s), range: range.clone(), source: .Some(source.clone()) }
+    remote_edit(mut s, [move op], "Filled $range", "$range is filled already")
+}
+
+priv fn remote_format_selection(mut s: DesktopApp, patch: FormatPatch) needs { protocol.Transport } {
+    let sheet_id = remote_sheet_id(s)
+    let range = remote_format_range(s)
+    let op: protocol.PatchOp = match patch {
+        .Num { fmt } => .SetFormat { sheet_id, range, num_fmt: .Some(protocol.num_fmt_name(fmt)) }
+        .Bold { on } => .SetFormat { sheet_id, range, bold: .Some(on) }
+        .Align { align } => .SetFormat { sheet_id, range, align: .Some(protocol.align_name(align)) }
+        .Fill { fill_idx } => .SetFormat { sheet_id, range, fill_idx: .Some(fill_idx) }
+        .Clear => .SetFormat { sheet_id, range, clear: true }
+    }
+    let label = app_selection_label(s)
+    let _ = remote_edit(mut s, [move op], "Formatted $label", "$label already has this format")
+}
+
+priv fn remote_sort(mut s: DesktopApp, ascending: bool) needs { protocol.Transport } {
+    let letter = engine.col_index_to_letters(s.anchor_col)
+    let op = protocol.PatchOp.SortCol { sheet_id: remote_sheet_id(s), col: remote_col(s.anchor_col), ascending }
+    let done = "Sorted by column $letter, ${if ascending { "ascending" } else { "descending" }}"
+    let _ = remote_edit(mut s, [move op], move done, "Column $letter is already sorted")
+}
+
+priv fn remote_size_rows(mut s: DesktopApp, first: u32, last: u32, height: Option<f64>) needs { protocol.Transport } {
+    let sheet_id = remote_sheet_id(s)
+    let ops: Vec<protocol.PatchOp> = Vec.new()
+    for row in first..=std.num.min<u32>(last, s.total_rows - 1) { ops.push(.SetRowHeight { sheet_id, row, height }) }
+    let done = "Resized ${app_count(ops.len(), "row")}"
+    let _ = remote_edit(mut s, move ops, done.clone(), done)
+}
+
+priv fn remote_size_cols(mut s: DesktopApp, widths: Vec<(u32, f32)>) needs { protocol.Transport } {
+    let sheet_id = remote_sheet_id(s)
+    let ops: Vec<protocol.PatchOp> = Vec.new()
+    for (col, width) in widths { ops.push(.SetColWidth { sheet_id, col: remote_col(col), width: .Some(width.to_f64()) }) }
+    let done = "Resized ${app_count(ops.len(), "column")}"
+    let _ = remote_edit(mut s, move ops, done.clone(), done)
+}
+
+/// Insert or delete whole rows or columns.
+priv fn remote_structure(mut s: DesktopApp, move op: protocol.PatchOp, move done: str) needs { protocol.Transport } {
+    let _ = remote_edit(mut s, [move op], done.clone(), done)
+}
+
+priv fn remote_freeze(mut s: DesktopApp, on: bool) needs { protocol.Transport } {
+    let done = if on { "Top row frozen" } else { "Top row unfrozen" }
+    let _ = remote_edit(mut s, [.SetFreeze { sheet_id: remote_sheet_id(s), frozen_top_row: on }], done.clone(), done)
+}
+
+/// `undo` reverts the last change of the document, also one that an agent made.
+priv fn remote_undo_redo(mut s: DesktopApp, undo: bool) needs { protocol.Transport } {
+    let answer = if undo { s.remote.client.undo(s.remote.doc_id, LIVE_ACTOR) } else { s.remote.client.redo(s.remote.doc_id, LIVE_ACTOR) }
+    let out = remote_edited(mut s, move answer)
+    if !out.ok { return }
+    s.status_msg = match (undo, out.changed) {
+        (true, true) => "Undone"
+        (true, false) => "Nothing to undo"
+        (false, true) => "Redone"
+        (false, false) => "Nothing to redo"
+    }
+}
+
+// ── Sheets & Find ───────────────────────────────────────────────────────────
+
+priv fn remote_add_sheet(mut s: DesktopApp) needs { protocol.Transport } {
+    let n = s.remote.sheets.len() + 1
+    let name = "Sheet$n"
+    while remote_has_name(s, name) {
+        n = n + 1
+        name = "Sheet$n"
+    }
+    let out = remote_patch(mut s, [.AddSheet { name: .Some(name.clone()) }], "Added $name")
+    if !out.ok { return }
+    for i in 0..s.remote.sheets.len() {
+        if s.remote.sheets[i].name == name {
+            app_open_sheet(mut s, engine.SheetId { raw: s.remote.sheets[i].id })
+            break
+        }
+    }
+    s.status_msg = "Added $name"
+}
+
+priv fn remote_has_name(s: DesktopApp, name: str) -> bool {
+    for i in 0..s.remote.sheets.len() { if std.text.eq_ignore_ascii_case(s.remote.sheets[i].name, name) { return true } }
+    false
+}
+
+/// False when the server refused the name.
+priv fn remote_rename_sheet(mut s: DesktopApp, name: str) -> bool needs { protocol.Transport } {
+    let done = "Renamed sheet to $name"
+    remote_edit(mut s, [.RenameSheet { sheet_id: remote_sheet_id(s), new_name: name.clone() }], done.clone(), done)
+}
+
+priv fn remote_delete_sheet(mut s: DesktopApp) needs { protocol.Transport } {
+    let name = remote_sheet_name(s, s.active_sheet)
+    let at: u64 = remote_sheet_at(s, s.active_sheet) ?? 0
+    let out = remote_patch(mut s, [.DeleteSheet { sheet_id: remote_sheet_id(s) }], "Deleted $name")
+    if !out.ok || s.remote.sheets.is_empty() { return }
+    let next = s.remote.sheets[std.num.min<u64>(at, s.remote.sheets.len() - 1)].id
+    app_open_sheet(mut s, engine.SheetId { raw: next })
+    s.status_msg = "Deleted $name"
+}
+
+/// Like `find_next_cell`, among the first `MAX_FIND` matches of the sheet.
+priv fn remote_find_next(s: DesktopApp, query: str) -> Result<Option<(u32, u32)>, str> needs { protocol.Transport } {
+    let found = s.remote.client.find(s.remote.doc_id, protocol.FindReq {
+        sheet: .Some(remote_sheet_name(s, s.active_sheet)), query: query.clone(), max_results: .Some(MAX_FIND),
+    })?
+    for i in 0..found.matches.len() {
+        let (row, col) = (found.matches[i].row, found.matches[i].col)
+        if row > s.anchor_row || (row == s.anchor_row && col > s.anchor_col) { return .Ok(.Some((row, col))) }
+    }
+    if found.matches.is_empty() { return .Ok(.None) }
+    .Ok(.Some((found.matches[0].row, found.matches[0].col)))
+}
+
+// ── Files ───────────────────────────────────────────────────────────────────
+
+/// CSV keeps neither formulas nor other sheets. If the server cannot say, the answer is the safe one.
+priv fn remote_csv_lossy(s: DesktopApp) -> bool needs { protocol.Transport } {
+    if s.remote.sheets.len() > 1 { return true }
+    match s.remote.client.inspect(s.remote.doc_id) {
+        .Ok(seen) => {
+            for i in 0..seen.sheets.len() { if seen.sheets[i].formula_count > 0 { return true } }
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+/// The server has the new path and whether anything is unsaved; an exported CSV changes neither.
+priv fn remote_saved(mut s: DesktopApp, move msg: str) needs { protocol.Transport } {
+    if remote_pull(mut s) {
+        if s.remote.last_summary == msg { s.remote.own_save = s.revision }
+        s.status_msg = move msg
+    }
+}
+
+priv fn remote_save_to(s: DesktopApp, path: str) -> AppMsg needs { protocol.Transport } {
+    match s.remote.client.save(s.remote.doc_id, protocol.SaveReq { path: .Some(path.clone()), active_sheet: remote_sheet_id(s) }) {
+        .Ok(saved) => .FileSaved { path: saved.path.clone(), msg: saved.msg.clone() }
+        .Err(reason) => .FileError { msg: reason.clone() }
+    }
+}
+
+/// Open a document on the server of `client`, which may be a new one if the old one is gone.
+pub fn remote_open(s: DesktopApp, client: protocol.Client, req: protocol.OpenDocReq, note: str) -> AppMsg needs { protocol.Transport } {
+    let created = req.mode != "file"
+    let answer = client.open_doc(req)
+    if answer is .Ok(got) {
+        // The same file again after "Don't Save" means the one on disk
+        if s.remote.live && s.remote.discard && got.doc.doc_id == s.remote.doc_id {
+            if client.close_doc(got.doc.doc_id, LIVE_ACTOR) is .Err(reason) { return .FileError { msg: reason.clone() } }
+            answer = client.open_doc(req)
+        }
+    }
+    match answer {
+        .Ok(got) => .ServerDocOpened { client: client.clone(), doc_id: got.doc.doc_id.clone(), created, note: note.clone() }
+        .Err(reason) => .FileError { msg: reason.clone() }
+    }
+}
+
+/// `run_file_effect` for a document on the server: the same dialogs, but the server reads and writes.
+pub fn run_server_effect(s: DesktopApp, effect: AppEffect, client: protocol.Client) -> Option<AppMsg>
+    needs { FileDialogHost, std.sys.Fs, protocol.Transport } {
+    if effect is .OpenServerDoc { mode, note } {
+        return .Some(remote_open(s, client, protocol.OpenDocReq { mode: mode.clone() }, note))
+    }
+    match pick_file_job(s, effect) {
+        .None => .None
+        .Some(.Err(msg)) => .Some(.FileError { msg: msg.clone() })
+        .Some(.Ok(.Save { path })) => .Some(remote_save_to(s, path))
+        .Some(.Ok(.Load { path })) => {
+            let full: str = std.path.resolve(path) ?? return .Some(.FileError { msg: "Cannot find the file $path" })
+            .Some(remote_open(s, client, protocol.OpenDocReq { mode: "file", path: .Some(full), reuse_existing: true }, ""))
+        }
+    }
+}
+
+// ── The Watcher ─────────────────────────────────────────────────────────────
+
+/// Makes a window that waits for input look at its inbox. Any thread may call it.
+pub shareable service UiWake { fn wake() }
+
+/// Of the ui package's Windows host: signals an event that the idle window waits on beside its input.
+/// The signal stays until the window waits again, so none is missed.
+pub shareable extern service WinUiWake { fn wake() = "blood_win_wake_ui" }
+
+pub layer UiWake.Live: UiWake needs { WinUiWake } { fn wake() { WinUiWake.wake() } }
+
+/// How long the server holds a request while nothing happens.
+const WATCH_POLL_MS: u64 = 25000
+/// Pause before asking a server again that failed or sent nothing at once, as it does while stopping.
+const WATCH_RETRY_MS: i64 = 500
+/// Unread events kept. The last one is enough to know that the document changed.
+const WATCH_MAX_EVENTS: u64 = 64
+
+/// Where the watcher leaves what the window has yet to see.
+pub struct LiveInbox {
+    pub events: Vec<protocol.DocEvent> = []
+    pub lost: Option<str> = .None
+    pub news: bool = false
+}
+
+pub fn LiveInbox.open() -> std.sync.Mutex<LiveInbox> { std.sync.Mutex.new<LiveInbox>(LiveInbox {}) }
+
+/// The message that tells the app what came in, if anything did.
+pub fn take_live_news(inbox: std.sync.Mutex<LiveInbox>) -> Option<AppMsg> {
+    std.sync.Mutex.with<LiveInbox, Option<AppMsg>>(inbox) { mut box =>
+        if !box.news { .None } else {
+            box.news = false
+            .Some(AppMsg.ServerNews { events: std.mem.replace(mut box.events, Vec.new()), lost: box.lost.clone() })
+        }
+    }
+}
+
+/// Runs on its own thread: waits for changes of a document after `after` and wakes the window for
+/// each. Ends when its scope is cancelled, which also interrupts the waiting, or the document is closed.
+pub fn watch_document(client: protocol.Client, doc_id: str, after: u64, inbox: std.sync.Mutex<LiveInbox>)
+    needs { protocol.Transport, UiWake, std.sys.Clock, std.tasks.Tasks } {
+    let seen = after
+    let lost = false
+    while !std.tasks.scope_cancelled() {
+        let asked_at = std.sys.Clock.now()
+        // After a failure, first find out whether the server is back
+        let answer = protocol.wait_event(client, doc_id, seen, if lost { 0 } else { WATCH_POLL_MS })
+        if std.tasks.scope_cancelled() { return }
+        let pause = false
+        match answer {
+            .Ok(event) => {
+                if lost || event.is_some() {
+                    std.sync.Mutex.with<LiveInbox, ()>(inbox) { mut box =>
+                        box.lost = .None
+                        box.news = true
+                        if event is .Some(ev) {
+                            if box.events.len() >= WATCH_MAX_EVENTS { box.events.clear() }
+                            box.events.push(ev.clone())
+                        }
+                    }
+                    UiWake.wake()
+                }
+                if event is .Some(ev) {
+                    if ev.closed { return }
+                    seen = ev.revision
+                } else { pause = !lost && std.sys.Clock.now() - asked_at < 100000000 }
+                lost = false
+            }
+            .Err(reason) => {
+                if !lost {
+                    std.sync.Mutex.with<LiveInbox, ()>(inbox) { mut box =>
+                        box.lost = .Some(reason.clone())
+                        box.news = true
+                    }
+                    UiWake.wake()
+                }
+                lost = true
+                pause = true
+            }
+        }
+        if pause { let _ = try std.tasks.sleep(std.time.millis(WATCH_RETRY_MS)) }
+    }
+}

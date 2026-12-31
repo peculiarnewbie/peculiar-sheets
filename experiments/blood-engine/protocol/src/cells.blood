@@ -1,0 +1,622 @@
+/// Pure sheet helpers shared by the daemon and its clients: input typing, addresses, TSV, paste, fill,
+/// sort, find, statistics. No UI, file or network dependencies.
+namespace protocol
+
+// ── Input & Addresses ───────────────────────────────────────────────────────
+
+/// What typing `text` into a cell means. `engine.cell_input_from_str` keeps numbers as text.
+pub fn parse_user_input(text: str) -> engine.CellInput {
+    if text.starts_with("=") { return engine.CellInput.Formula { source: text.clone() } }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return engine.CellInput.Empty }
+    if std.text.eq_ignore_ascii_case(trimmed, "TRUE") { return engine.CellInput.Bool { val: true } }
+    if std.text.eq_ignore_ascii_case(trimmed, "FALSE") { return engine.CellInput.Bool { val: false } }
+    // An integer too large for i64 falls through to a float
+    let whole: Option<i64> = try std.num.parse_i64(trimmed)
+    if whole is .Some(val) { return engine.CellInput.Int { val } }
+    if engine.criteria_parse_number(trimmed) is .Some(val) { return engine.CellInput.Float { val } }
+    engine.CellInput.Text { val: text.clone() }
+}
+
+pub fn cell_ref_label(row: u32, col: u32) -> str {
+    "${engine.col_index_to_letters(col)}${row.to_u64() + 1}"
+}
+
+/// `A1` for one cell, else `A1:C5`. The corners may come in any order.
+pub fn range_ref_label(r0: u32, c0: u32, r1: u32, c1: u32) -> str {
+    let first = cell_ref_label(std.num.min<u32>(r0, r1), std.num.min<u32>(c0, c1))
+    if r0 == r1 && c0 == c1 { return first }
+    "$first:${cell_ref_label(std.num.max<u32>(r0, r1), std.num.max<u32>(c0, c1))}"
+}
+
+/// `(row, col)` of an A1 address, zero-based.
+pub fn parse_goto_address(text: str) -> Option<(u32, u32)> {
+    let trimmed = text.trim()
+    match engine.parse_a1_ref(trimmed) {
+        .Some(at) => .Some((at.row, at.col))
+        .None => .None
+    }
+}
+
+/// `(first row, first column, last row, last column)` of an address such as `A25000` or a range
+/// such as `A1:D10`, zero-based. The corners of a range may come in any order.
+pub fn parse_goto_range(text: str) -> Option<(u32, u32, u32, u32)> {
+    let corners = text.split(":")
+    if corners.len() > 2 { return .None }
+    let (row_a, col_a) = parse_goto_address(corners[0])?
+    let (row_b, col_b) = parse_goto_address(corners[corners.len() - 1])?
+    .Some((
+        std.num.min<u32>(row_a, row_b),
+        std.num.min<u32>(col_a, col_b),
+        std.num.max<u32>(row_a, row_b),
+        std.num.max<u32>(col_a, col_b),
+    ))
+}
+
+// ── TSV ─────────────────────────────────────────────────────────────────────
+//
+// Like Excel, a field holding a tab, line break or leading quote is wrapped in quotes with inner
+// quotes doubled; every other field is written as it is.
+
+const TAB: u8 = 9
+const LF: u8 = 10
+const CR: u8 = 13
+const QUOTE: u8 = 34
+
+/// Formula text of formula cells and display values of the rest. The rectangle is cut to the sheet.
+pub fn encode_range_tsv(wb: engine.Workbook, sheet: engine.SheetId, min_r: u32, max_r: u32, min_c: u32, max_c: u32) -> str {
+    let (end_r, end_c) = clip_range_ends(wb, sheet, max_r, max_c)
+    let out = std.bytes.Bytes.new()
+    for r in min_r..end_r {
+        if r > min_r { out.push_byte(LF) }
+        for c in min_c..end_c {
+            if c > min_c { out.push_byte(TAB) }
+            clip_push_field(mut out, clip_cell_text(wb, sheet, r, c))
+        }
+    }
+    // A last row that is one empty cell would read as a trailing newline, which paste ignores
+    let n = out.len()
+    if n > 0 && out.view_of()[n - 1] == LF { out.push_byte(LF) }
+    out.to_str() ?? ""
+}
+
+/// Exclusive ends of a range after cutting it to the sheet.
+priv fn clip_range_ends(wb: engine.Workbook, sheet: engine.SheetId, max_r: u32, max_c: u32) -> (u32, u32) {
+    (
+        std.num.min<u32>(std.u32.saturating_add(max_r, 1), engine.workbook_sheet_row_count(wb, sheet)),
+        std.num.min<u32>(std.u32.saturating_add(max_c, 1), engine.workbook_sheet_col_count(wb, sheet)),
+    )
+}
+
+/// Text that reproduces a cell when typed in: its formula, or its display value.
+pub fn clip_cell_text(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32) -> str {
+    match engine.workbook_get_formula_text(wb, sheet, row, col) {
+        .Some(source) => source
+        .None => engine.cell_value_to_display(engine.workbook_get_value(wb, sheet, row, col))
+    }
+}
+
+priv fn clip_push_field(mut out: std.bytes.Bytes, field: str) {
+    let quote = field.starts_with("\"")
+    for i in 0..field.len() {
+        let b = field.byte(i)
+        if b == TAB || b == LF || b == CR { quote = true }
+    }
+    if !quote {
+        out.push_str(field)
+        return
+    }
+    out.push_byte(QUOTE)
+    for i in 0..field.len() {
+        if field.byte(i) == QUOTE { out.push_byte(QUOTE) }
+        out.push_byte(field.byte(i))
+    }
+    out.push_byte(QUOTE)
+}
+
+/// Rows of tab-separated fields. Lines end with CRLF or LF; one trailing line end is ignored.
+pub fn parse_tsv_rows(tsv: str) -> Vec<Vec<str>> {
+    let end = tsv.len()
+    if tsv.ends_with("\r\n") { end = end - 2 } else if tsv.ends_with("\n") { end = end - 1 }
+
+    let rows: Vec<Vec<str>> = Vec.new()
+    let row: Vec<str> = Vec.new()
+    let at: u64 = 0
+    while true {
+        if clip_quoted_field(tsv, at, end) is .Some((field, next)) {
+            row.push(field.clone())
+            at = next
+        } else {
+            let start = at
+            while at < end && tsv.byte(at) != TAB && tsv.byte(at) != LF { at = at + 1 }
+            let stop = if at > start && at < end && tsv.byte(at) == LF && tsv.byte(at - 1) == CR { at - 1 } else { at }
+            row.push(tsv[start..stop].clone())
+        }
+        if at >= end { break }
+        if tsv.byte(at) == CR { at = at + 1 }
+        if tsv.byte(at) == LF { rows.push(std.mem.replace(mut row, Vec.new())) }
+        at = at + 1
+    }
+    rows.push(move row)
+    rows
+}
+
+/// The quoted field starting at `start` and the position of the separator after it. `.None` when
+/// the quotes are ordinary text: they do not wrap the whole field, or nothing in it needs them.
+priv fn clip_quoted_field(tsv: str, start: u64, end: u64) -> Option<(str, u64)> {
+    if start >= end || tsv.byte(start) != QUOTE { return .None }
+    let out = std.bytes.Bytes.new()
+    let needed = false
+    let at = start + 1
+    while at < end {
+        let b = tsv.byte(at)
+        at = at + 1
+        if b == QUOTE {
+            if at < end && tsv.byte(at) == QUOTE {
+                at = at + 1
+                needed = true
+            } else {
+                let closed = at == end || tsv.byte(at) == TAB || tsv.byte(at) == LF
+                    || (tsv.byte(at) == CR && at + 1 < end && tsv.byte(at + 1) == LF)
+                if !closed || !needed { return .None }
+                return .Some((out.to_str() ?? "", at))
+            }
+        } else if b == TAB || b == LF || b == CR {
+            needed = true
+        }
+        out.push_byte(b)
+    }
+    .None
+}
+
+// ── Paste & Fill ────────────────────────────────────────────────────────────
+
+/// Writes that paste `tsv` with its top-left cell at `(dst_row, dst_col)`. With `origin`, the cell
+/// the text was copied from, relative references in formulas move along; without it they are kept.
+pub fn build_paste_commands(
+    wb: engine.Workbook,
+    target_sheet: engine.SheetId,
+    dst_row: u32,
+    dst_col: u32,
+    tsv: str,
+    origin: Option<(u32, u32)>,
+) -> Vec<engine.Command> {
+    let cmds: Vec<engine.Command> = Vec.new()
+    let total_rows = engine.workbook_sheet_row_count(wb, target_sheet).to_u64()
+    let total_cols = engine.workbook_sheet_col_count(wb, target_sheet).to_u64()
+    let rows = parse_tsv_rows(tsv)
+    for dr in 0..rows.len() {
+        let row = dst_row.to_u64() + dr
+        if row >= engine.MAX_REF_ROWS { break }
+        for dc in 0..rows[dr].len() {
+            let col = dst_col.to_u64() + dc
+            if col >= engine.MAX_REF_COLS { break }
+            let input = clip_paste_input(wb, rows[dr][dc], dst_row, dst_col, origin)
+            // Clearing a cell outside the sheet would only grow it
+            if input is .Empty && (row >= total_rows || col >= total_cols) { continue }
+            cmds.push(.SetCell { sheet: target_sheet, row: row.to_u32(), col: col.to_u32(), input: move input })
+        }
+    }
+    cmds
+}
+
+priv fn clip_paste_input(wb: engine.Workbook, text: str, dst_row: u32, dst_col: u32, origin: Option<(u32, u32)>) -> engine.CellInput {
+    if text.starts_with("=") {
+        if origin is .Some((src_r, src_c)) {
+            let source = engine.workbook_shift_formula_text(
+                wb, text, dst_row.to_i64() - src_r.to_i64(), dst_col.to_i64() - src_c.to_i64()
+            )
+            return engine.CellInput.Formula { source: move source }
+        }
+    }
+    parse_user_input(text)
+}
+
+/// Writes that copy row `min_r` down to `max_r`, moving relative references along.
+pub fn build_fill_down_commands(
+    wb: engine.Workbook,
+    sheet: engine.SheetId,
+    min_r: u32,
+    max_r: u32,
+    min_c: u32,
+    max_c: u32,
+) -> Vec<engine.Command> {
+    let cmds: Vec<engine.Command> = Vec.new()
+    let (end_r, end_c) = clip_range_ends(wb, sheet, max_r, max_c)
+    for c in min_c..end_c {
+        let formula = engine.workbook_get_formula_text(wb, sheet, min_r, c)
+        let value = engine.workbook_get_value(wb, sheet, min_r, c)
+        for r in std.u32.saturating_add(min_r, 1)..end_r {
+            let input: engine.CellInput = match formula {
+                .Some(source) => .Formula {
+                    source: engine.workbook_shift_formula_text(wb, source, (r - min_r).to_i64(), 0)
+                }
+                .None => clip_literal_input(value)
+            }
+            cmds.push(.SetCell { sheet, row: r, col: c, input: move input })
+        }
+    }
+    cmds
+}
+
+priv fn clip_literal_input(v: engine.CellValue) -> engine.CellInput {
+    match v {
+        .Empty => .Empty
+        .Int { val } => .Int { val }
+        .Float { val } => .Float { val }
+        .Bool { val } => .Bool { val }
+        .Text { val } => .Text { val: val.clone() }
+        .Err { err } => .Text { val: engine.cell_error_code(err) }
+    }
+}
+
+// ── Autofill ────────────────────────────────────────────────────────────────
+
+/// Steps of a series may differ by this much, so that 0.1, 0.2, 0.3 counts as one.
+const SERIES_TOLERANCE: f64 = 0.000000001
+
+/// Source row that a fill repeats at `row`, which lies outside `src_r0..=src_r1`. Filling down
+/// starts over from the first row; filling up counts back from the last.
+pub fn autofill_source_row(src_r0: u32, src_r1: u32, row: u32) -> u32 {
+    let count = src_r1 - src_r0 + 1
+    if row > src_r1 { src_r0 + (row - src_r1 - 1) % count } else { src_r1 - (src_r0 - row - 1) % count }
+}
+
+/// Writes for dragging the fill handle of a selection down or up to `target_end_row`. Each column
+/// fills on its own: one with formulas repeats them with their relative references moved along, one
+/// with evenly spaced numbers continues the series, and any other repeats its values.
+pub fn build_autofill_commands(
+    wb: engine.Workbook,
+    sheet: engine.SheetId,
+    src_r0: u32,
+    src_r1: u32,
+    src_c0: u32,
+    src_c1: u32,
+    target_end_row: u32,
+) -> Vec<engine.Command> {
+    let cmds: Vec<engine.Command> = Vec.new()
+    if src_r1 < src_r0 || (target_end_row >= src_r0 && target_end_row <= src_r1) { return cmds }
+    let down = target_end_row > src_r1
+    let first = if down { src_r1 + 1 } else { target_end_row }
+    let end = if down {
+        std.num.min<u64>(target_end_row.to_u64() + 1, engine.MAX_REF_ROWS).to_u32()
+    } else {
+        src_r0
+    }
+    let (_, end_c) = clip_range_ends(wb, sheet, src_r1, src_c1)
+    for c in src_c0..end_c {
+        let formulas = [engine.workbook_get_formula_text(wb, sheet, r, c) for r in src_r0..=src_r1]
+        let values = [engine.workbook_get_value(wb, sheet, r, c) for r in src_r0..=src_r1]
+        let has_formula = false
+        for i in 0..formulas.len() { if formulas[i].is_some() { has_formula = true } }
+        let series: Option<ClipSeries> = if has_formula { .None } else { clip_series_of(values) }
+
+        for r in first..end {
+            let from = autofill_source_row(src_r0, src_r1, r)
+            let at = (from - src_r0).to_u64()
+            let input: engine.CellInput = if series is .Some(line) {
+                clip_literal_input(clip_series_value(line, r.to_i64() - src_r0.to_i64()))
+            } else {
+                match formulas[at] {
+                    .Some(source) => .Formula {
+                        source: engine.workbook_shift_formula_text(wb, source, r.to_i64() - from.to_i64(), 0)
+                    }
+                    .None => clip_literal_input(values[at])
+                }
+            }
+            // Clearing a row below the sheet would only grow it
+            if input is .Empty && r >= engine.workbook_sheet_row_count(wb, sheet) { continue }
+            cmds.push(.SetCell { sheet, row: r, col: c, input: move input })
+        }
+    }
+    cmds
+}
+
+/// Like `build_autofill_commands`, from columns `src_c0..=src_c1` to the right up to `target_end_col`.
+pub fn build_autofill_right_commands(
+    wb: engine.Workbook,
+    sheet: engine.SheetId,
+    src_r0: u32,
+    src_r1: u32,
+    src_c0: u32,
+    src_c1: u32,
+    target_end_col: u32,
+) -> Vec<engine.Command> {
+    let cmds: Vec<engine.Command> = Vec.new()
+    if src_c1 < src_c0 || target_end_col <= src_c1 { return cmds }
+    let (end_r, _) = clip_range_ends(wb, sheet, src_r1, src_c1)
+    let end = std.num.min<u64>(target_end_col.to_u64() + 1, engine.MAX_REF_COLS).to_u32()
+    for r in src_r0..end_r {
+        let formulas = [engine.workbook_get_formula_text(wb, sheet, r, c) for c in src_c0..=src_c1]
+        let values = [engine.workbook_get_value(wb, sheet, r, c) for c in src_c0..=src_c1]
+        let has_formula = false
+        for i in 0..formulas.len() { if formulas[i].is_some() { has_formula = true } }
+        let series: Option<ClipSeries> = if has_formula { .None } else { clip_series_of(values) }
+        for c in src_c1 + 1..end {
+            let from = autofill_source_row(src_c0, src_c1, c)
+            let at = (from - src_c0).to_u64()
+            let input: engine.CellInput = if series is .Some(line) {
+                clip_literal_input(clip_series_value(line, c.to_i64() - src_c0.to_i64()))
+            } else {
+                match formulas[at] {
+                    .Some(source) => .Formula {
+                        source: engine.workbook_shift_formula_text(wb, source, 0, c.to_i64() - from.to_i64())
+                    }
+                    .None => clip_literal_input(values[at])
+                }
+            }
+            if input is .Empty && c >= engine.workbook_sheet_col_count(wb, sheet) { continue }
+            cmds.push(.SetCell { sheet, row: r, col: c, input: move input })
+        }
+    }
+    cmds
+}
+
+/// Evenly spaced numbers. Whole ones are kept apart because an f64 cannot hold every i64.
+@derive(Copy)
+priv enum ClipSeries {
+    Whole { first: i64, step: i64 }
+    Real { first: f64, step: f64 }
+}
+
+/// Integers up to here can be added and subtracted without leaving i64.
+const SERIES_MAX_WHOLE: f64 = 4000000000000000000.0
+
+priv fn clip_series_of(values: Vec<engine.CellValue>) -> Option<ClipSeries> {
+    if values.len() < 2 { return .None }
+    let whole = true
+    let nums: Vec<f64> = Vec.with_capacity(values.len())
+    for i in 0..values.len() {
+        match values[i] {
+            .Int { val } => {
+                nums.push(val.to_f64())
+                if std.f64.abs(val.to_f64()) > SERIES_MAX_WHOLE { whole = false }
+            }
+            .Float { val } => {
+                nums.push(val)
+                whole = false
+            }
+            _ => { return .None }
+        }
+    }
+    if whole {
+        let ints: Vec<i64> = Vec.with_capacity(values.len())
+        for i in 0..values.len() { if values[i] is .Int { val } { ints.push(val) } }
+        let step = ints[1] - ints[0]
+        for i in 2..ints.len() { if ints[i] - ints[i - 1] != step { return .None } }
+        return .Some(.Whole { first: ints[0], step })
+    }
+    let step = nums[1] - nums[0]
+    for i in 2..nums.len() {
+        // Written this way round, an infinite or undefined step is refused too
+        if !(std.f64.abs(nums[i] - nums[i - 1] - step) <= SERIES_TOLERANCE) { return .None }
+    }
+    // The average step carries less rounding error than any single one
+    let last = nums.len() - 1
+    .Some(.Real { first: nums[0], step: (nums[last] - nums[0]) / last.to_f64() })
+}
+
+/// Number `offset` steps after the first one of a series.
+priv fn clip_series_value(series: ClipSeries, offset: i64) -> engine.CellValue {
+    match series {
+        .Whole { first, step } => {
+            let far = first.to_f64() + step.to_f64() * offset.to_f64()
+            if std.f64.abs(far) > SERIES_MAX_WHOLE || std.f64.abs(step.to_f64() * offset.to_f64()) > SERIES_MAX_WHOLE {
+                return .Float { val: far }
+            }
+            .Int { val: first + step * offset }
+        }
+        .Real { first, step } => {
+            let exact = first + step * offset.to_f64()
+            // 0.30000000000000004 is noise, 1.3333333333333333 is not
+            let short = std.f64.round(exact * 1000000000.0) / 1000000000.0
+            let noise = std.f64.abs(short - exact) <= std.num.max(std.f64.abs(exact), std.f64.abs(first)) * 0.00000000000001
+            engine.workbook_normalize_num(if noise { short } else { exact })
+        }
+    }
+}
+
+// ── Selection Statistics ────────────────────────────────────────────────────
+
+/// Most cells `compute_selection_stats` looks at.
+pub const STATS_CELL_CAP: u64 = 50000
+
+/// `count` is every non-empty cell; the rest cover numbers only and are 0 when there are none.
+@derive(Copy)
+pub struct SelectionStats {
+    pub count: u64
+    pub num_count: u64
+    pub sum: f64
+    pub avg: f64
+    pub min: f64
+    pub max: f64
+    /// The selection was too large, so only its first `STATS_CELL_CAP` cells are included.
+    pub capped: bool
+}
+
+pub fn compute_selection_stats(
+    wb: engine.Workbook,
+    sheet: engine.SheetId,
+    min_r: u32,
+    max_r: u32,
+    min_c: u32,
+    max_c: u32,
+) -> SelectionStats {
+    let st = SelectionStats { count: 0, num_count: 0, sum: 0.0, avg: 0.0, min: 0.0, max: 0.0, capped: false }
+    let (end_r, end_c) = clip_range_ends(wb, sheet, max_r, max_c)
+    let seen: u64 = 0
+    for r in min_r..end_r {
+        for c in min_c..end_c {
+            if seen == STATS_CELL_CAP {
+                st.capped = true
+                break
+            }
+            seen = seen + 1
+            let num: Option<f64> = match engine.workbook_get_value(wb, sheet, r, c) {
+                .Empty => { continue }
+                .Int { val } => .Some(val.to_f64())
+                .Float { val } => .Some(val)
+                _ => .None
+            }
+            st.count = st.count + 1
+            let .Some(n) = num else { continue }
+            if st.num_count == 0 || n < st.min { st.min = n }
+            if st.num_count == 0 || n > st.max { st.max = n }
+            st.num_count = st.num_count + 1
+            st.sum = st.sum + n
+        }
+        if st.capped { break }
+    }
+    if st.num_count > 0 { st.avg = st.sum / st.num_count.to_f64() }
+    st
+}
+
+/// A sum, average, minimum or maximum for the status bar: `1,250,025` or `1,234.56`. Numbers too
+/// small for two decimals or too long to read in groups show as they are.
+pub fn format_stat_num(n: f64) -> str {
+    let size = std.f64.abs(n)
+    let num_fmt: engine.NumberFormat = if size >= 1000000000000000.0 || (size < 0.01 && n != 0.0) {
+        .General
+    } else if std.f64.floor(n) == n {
+        .Integer
+    } else {
+        .Decimal2
+    }
+    engine.format_cell_value(engine.workbook_normalize_num(n), engine.CellFormat { num_fmt })
+}
+
+// ── Sort ────────────────────────────────────────────────────────────────────
+
+priv struct ClipSortKey {
+    /// 0 number, 1 text, 2 bool, 3 error, 4 empty
+    rank: u8
+    num: f64
+    text: str
+    id: engine.RowId
+}
+
+priv fn clip_sort_key(v: engine.CellValue, id: engine.RowId) -> ClipSortKey {
+    match v {
+        .Int { val } => ClipSortKey { rank: 0, num: val.to_f64(), text: "", id }
+        .Float { val } => ClipSortKey { rank: 0, num: val, text: "", id }
+        .Text { val } => ClipSortKey { rank: 1, num: 0.0, text: std.text.ascii_lower_str(val), id }
+        .Bool { val } => ClipSortKey { rank: 2, num: if val { 1.0 } else { 0.0 }, text: "", id }
+        .Err { err } => ClipSortKey { rank: 3, num: 0.0, text: engine.cell_error_code(err), id }
+        .Empty => ClipSortKey { rank: 4, num: 0.0, text: "", id }
+    }
+}
+
+priv fn clip_sort_compare(a: ClipSortKey, b: ClipSortKey, ascending: bool) -> std.Ordering {
+    // The kinds keep their order in both directions, so empty rows always end up last
+    if a.rank != b.rank { return if a.rank < b.rank { .Less } else { .Greater } }
+    let less = a.num < b.num || (a.num == b.num && a.text < b.text)
+    let greater = a.num > b.num || (a.num == b.num && a.text > b.text)
+    if less { return if ascending { .Less } else { .Greater } }
+    if greater { return if ascending { .Greater } else { .Less } }
+    .Equal
+}
+
+/// Every row of the sheet ordered by its value in `col`: numbers, text (ignoring case), booleans,
+/// errors, empty. `ascending` applies within each kind; equal rows keep their order.
+pub fn build_sort_row_order(wb: engine.Workbook, sheet: engine.SheetId, col: u32, ascending: bool) -> Vec<engine.RowId> {
+    build_sort_row_order_from(wb, sheet, col, ascending, 0)
+}
+
+/// Like `build_sort_row_order`, with the rows above `start_row` left in place as headers.
+pub fn build_sort_row_order_from(
+    wb: engine.Workbook,
+    sheet: engine.SheetId,
+    col: u32,
+    ascending: bool,
+    start_row: u32,
+) -> Vec<engine.RowId> {
+    let total = engine.workbook_sheet_row_count(wb, sheet)
+    let order: Vec<engine.RowId> = Vec.with_capacity(total.to_u64())
+    let keys: Vec<ClipSortKey> = Vec.with_capacity(total.to_u64())
+    for r in 0..total {
+        let .Some(id) = engine.workbook_get_row_id(wb, sheet, r) else { continue }
+        if r < start_row {
+            order.push(id)
+            continue
+        }
+        keys.push(clip_sort_key(engine.workbook_get_value(wb, sheet, r, col), id))
+    }
+    keys.sort_by { a, b => clip_sort_compare(a, b, ascending) }
+    for i in 0..keys.len() { order.push(keys[i].id) }
+    order
+}
+
+// ── Find ────────────────────────────────────────────────────────────────────
+
+/// Next cell in reading order after the start whose display value or formula contains `query`,
+/// ignoring case. Wraps around, so the start cell itself is checked last.
+pub fn find_next_cell(wb: engine.Workbook, sheet: engine.SheetId, query: str, start_row: u32, start_col: u32) -> Option<(u32, u32)> {
+    let rows = engine.workbook_sheet_row_count(wb, sheet).to_u64()
+    let cols = engine.workbook_sheet_col_count(wb, sheet).to_u64()
+    if query.is_empty() || rows == 0 || cols == 0 { return .None }
+
+    // The engine's matcher folds Unicode case; `~` takes the special meaning from its wildcards
+    let pattern = engine.wildcard_compile(query.replace("~", "~~").replace("*", "~*").replace("?", "~?"))
+    let total = rows * cols
+    let start = if start_row.to_u64() >= rows {
+        total - 1
+    } else {
+        start_row.to_u64() * cols + std.num.min<u64>(start_col.to_u64(), cols - 1)
+    }
+    for step in 1..=total {
+        let at = (start + step) % total
+        let row = (at / cols).to_u32()
+        let col = (at % cols).to_u32()
+        let value = engine.workbook_get_value(wb, sheet, row, col)
+        if !(value is .Empty) && clip_text_matches(pattern, engine.cell_value_to_display(value)) { return .Some((row, col)) }
+        if engine.workbook_get_formula_text(wb, sheet, row, col) is .Some(source) {
+            if clip_text_matches(pattern, source) { return .Some((row, col)) }
+        }
+    }
+    .None
+}
+
+/// The first `max` cells of a sheet in reading order that `find_next_cell` would stop at.
+pub fn find_cells(wb: engine.Workbook, sheet: engine.SheetId, query: str, max: u64) -> Vec<(u32, u32)> {
+    let found: Vec<(u32, u32)> = Vec.new()
+    if query.is_empty() { return found }
+    let pattern = engine.wildcard_compile(query.replace("~", "~~").replace("*", "~*").replace("?", "~?"))
+    // Only as wide as each row is filled: a sheet can be a million rows by 16,384 columns
+    let widths = filled_widths(wb, sheet)
+    for i in 0..widths.len() {
+        let row = i.to_u32()
+        for col in 0..widths[i] {
+            if found.len() >= max { return found }
+            let value = engine.workbook_get_value(wb, sheet, row, col)
+            let hit = !(value is .Empty) && clip_text_matches(pattern, engine.cell_value_to_display(value))
+            if !hit && engine.workbook_is_formula(wb, sheet, row, col) {
+                hit = clip_text_matches(pattern, engine.workbook_get_formula_text(wb, sheet, row, col) ?? "")
+            }
+            if hit { found.push((row, col)) }
+        }
+    }
+    found
+}
+
+/// Per row, the column after its last stored cell, arrays included.
+priv fn filled_widths(wb: engine.Workbook, sheet: engine.SheetId) -> Vec<u32> {
+    let widths: Vec<u32> = []
+    let .Some(at) = wb.sheet_index_by_id.lookup(sheet) else { return widths }
+    for row in 0..engine.sheet_row_count(wb.sheets[at]) {
+        let slot = wb.sheets[at].phys_to_slot[row.to_u64()].to_u64()
+        widths.push(engine.row_cells_len(wb.sheets[at].row_slots[slot]))
+    }
+    for key in wb.formulas.keys_view() {
+        if key.sheet != sheet { continue }
+        let .Some(row) = engine.workbook_get_physical_row(wb, sheet, key.row_id) else { continue }
+        let .Some(a) = engine.workbook_get_spill_area(wb, sheet, row, key.col) else { continue }
+        for r in a.row..a.row + a.rows {
+            if r.to_u64() < widths.len() { widths[r.to_u64()] = std.num.max<u32>(widths[r.to_u64()], a.col + a.cols) }
+        }
+    }
+    widths
+}
+
+priv fn clip_text_matches(pattern: engine.WildcardPattern, text: str) -> bool {
+    engine.wildcard_find(pattern, text, 0).is_some()
+}

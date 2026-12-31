@@ -1,0 +1,350 @@
+/// The open documents. Everything here runs on the server's one thread, under the store's lock.
+namespace server
+
+/// A request that cannot be served: the HTTP status and what to tell the caller.
+@derive(Eq, Show)
+pub struct ApiError {
+    pub status: u16
+    pub code: str
+    pub message: str
+}
+
+pub fn bad_request(message: str) -> ApiError { ApiError { status: 400, code: "bad_request", message: message.clone() } }
+pub fn not_found(message: str) -> ApiError { ApiError { status: 404, code: "not_found", message: message.clone() } }
+pub fn conflict(message: str) -> ApiError { ApiError { status: 409, code: "conflict", message: message.clone() } }
+
+/// The largest grid an `.xlsx` file can hold. Edits outside it are refused, so that a typo such as
+/// `A9999999` does not allocate millions of rows.
+pub const MAX_ROWS: u32 = 1048576
+pub const MAX_COLS: u32 = 16384
+
+/// Events kept for listeners that lag behind; older ones reach them merged.
+const MAX_EVENTS: u64 = 256
+/// Closed documents remembered, so that whoever still waits for one learns of the close.
+const MAX_CLOSED: u64 = 64
+/// Undo steps across an added or deleted sheet, each of which keeps a copy of the workbook.
+const MAX_CHECKPOINTS: u64 = 8
+
+/// The workbook on the other side of a change that the engine cannot undo, with the undo and redo
+/// steps that belong to it.
+pub struct Checkpoint {
+    pub snapshot: Vec<u8>
+    pub undo: Vec<engine.HistoryEntry>
+    pub redo: Vec<engine.HistoryEntry>
+    pub frozen: Vec<engine.SheetId>
+    pub active_sheet: engine.SheetId
+}
+
+pub struct DocSession {
+    pub doc_id: str
+    pub wb: engine.Workbook
+    /// As the user sees it; `path_key` compares paths.
+    pub path: Option<str>
+    pub title: str
+    pub revision: u64
+    pub unsaved: bool
+    pub active_sheet: engine.SheetId
+    /// Sheets whose top row is frozen
+    pub frozen: Vec<engine.SheetId>
+    pub last_actor: str
+    pub last_summary: str
+    /// Undo beyond the first step of the engine's history, and redo beyond its last
+    pub past: Vec<Checkpoint> = []
+    pub future: Vec<Checkpoint> = []
+    pub events: Vec<protocol.DocEvent> = []
+}
+
+pub struct ServerStore {
+    pub docs: Vec<DocSession> = []
+    pub closed: Vec<protocol.DocEvent> = []
+    /// Part of every document id, so that ids of an earlier server are never mistaken for new ones
+    pub seed: str
+    pub next_doc: u64 = 1
+    pub stopping: bool = false
+}
+
+pub fn ServerStore.new(seed: str) -> ServerStore { ServerStore { seed: seed.clone() } }
+
+/// Position of a document in `docs`.
+pub fn ServerStore.index_of(st: ServerStore, doc_id: str) -> u64 fails { ApiError } {
+    for i in 0..st.docs.len() { if st.docs[i].doc_id == doc_id { return i } }
+    fail not_found("there is no open document \"$doc_id\"")
+}
+
+// ── Summaries ───────────────────────────────────────────────────────────────
+
+pub fn doc_summary(d: DocSession) -> protocol.DocSummary {
+    protocol.DocSummary {
+        doc_id: d.doc_id.clone(),
+        path: d.path.clone(),
+        title: d.title.clone(),
+        revision: d.revision,
+        unsaved: d.unsaved,
+        sheet_count: d.wb.sheets.len(),
+        active_sheet: d.active_sheet.raw,
+        last_actor: d.last_actor.clone(),
+        last_summary: d.last_summary.clone(),
+    }
+}
+
+pub fn ServerStore.list(st: ServerStore) -> protocol.ListDocsResp {
+    protocol.ListDocsResp { docs: [doc_summary(st.docs[i]) for i in 0..st.docs.len()] }
+}
+
+// ── Opening ─────────────────────────────────────────────────────────────────
+
+pub fn ServerStore.open(mut st: ServerStore, req: protocol.OpenDocReq) -> protocol.OpenDocResp
+    needs { std.sys.Fs } fails { ApiError } {
+    match req.mode {
+        "blank" => {
+            let wb = engine.workbook_new()
+            let _ = engine.workbook_create_sheet(mut wb, "Sheet1", NEW_SHEET_ROWS, NEW_SHEET_COLS)
+            st.add(LoadedWorkbook { wb: move wb, summary: "New workbook" }, .None, "Untitled")
+        }
+        "sample_50k" => st.add(sample_50k_workbook(), .None, "Sample 50k")
+        "file" => {
+            let .Some(raw) = req.path else { fail bad_request("mode \"file\" needs a path") }
+            let path = canonical_path(raw)?
+            if req.reuse_existing {
+                if st.find_path(path) is .Some(at) { return protocol.OpenDocResp { doc: doc_summary(st.docs[at]) } }
+            }
+            match move load_workbook_file(path) {
+                .Ok(loaded) => {
+                    let title = path_file_name(path)
+                    st.add(move loaded, .Some(path), title)
+                }
+                .Err(reason) => { fail ApiError { status: 422, code: "cannot_open", message: reason } }
+            }
+        }
+        _ => { fail bad_request("unknown mode \"${req.mode}\": use blank, sample_50k or file") }
+    }
+}
+
+priv fn ServerStore.add(mut st: ServerStore, move loaded: LoadedWorkbook, path: Option<str>, title: str) -> protocol.OpenDocResp {
+    let LoadedWorkbook { wb, summary, frozen_sheets } = move loaded
+    let first = if wb.sheets.is_empty() {
+        engine.workbook_create_sheet(mut wb, "Sheet1", NEW_SHEET_ROWS, NEW_SHEET_COLS)
+    } else {
+        wb.sheets[0].id
+    }
+    let doc = DocSession {
+        doc_id: "doc_${st.seed}_${st.next_doc}",
+        wb: move wb,
+        path: path.clone(),
+        title: title.clone(),
+        revision: 1,
+        unsaved: false,
+        active_sheet: first,
+        frozen: move frozen_sheets,
+        last_actor: "",
+        last_summary: move summary,
+    }
+    st.next_doc = st.next_doc + 1
+    let resp = protocol.OpenDocResp { doc: doc_summary(doc) }
+    st.docs.push(move doc)
+    resp
+}
+
+/// The document that has a file open. `path` is canonical.
+pub fn ServerStore.find_path(st: ServerStore, path: str) -> Option<u64> {
+    for i in 0..st.docs.len() {
+        if st.docs[i].path is .Some(own) { if path_key(own) == path_key(path) { return .Some(i) } }
+    }
+    .None
+}
+
+/// Links, `.` and `..` resolved. The file need not exist, but its folder must.
+pub fn canonical_path(path: str) -> str needs { std.sys.Fs } fails { ApiError } {
+    let windows = std.os.target() is .Windows
+    if !(if windows { std.path.is_fully_qualified_win(path) } else { path.starts_with("/") }) {
+        fail bad_request("the path \"$path\" is not absolute; the server does not know your working directory")
+    }
+    std.sys.Fs.resolve(path) ?? fail not_found("there is no such folder or file: $path")
+}
+
+/// Windows ignores the case of paths and takes both slashes.
+priv fn path_key(path: str) -> str {
+    if std.os.target() is .Windows { std.text.ascii_lower_str(path).replace("/", "\\") } else { path.clone() }
+}
+
+// ── Changes & Events ────────────────────────────────────────────────────────
+
+/// Enter a change: a new revision, and an event for whoever waits.
+pub fn doc_commit(mut d: DocSession, actor: str, summary: str, structural_changed: bool, dirty_count: u64) {
+    d.revision = d.revision + 1
+    d.last_actor = actor.clone()
+    d.last_summary = summary.clone()
+    if d.events.len() >= MAX_EVENTS { let _ = try d.events.remove(0) }
+    d.events.push(doc_event(d, structural_changed, dirty_count))
+}
+
+priv fn doc_event(d: DocSession, structural_changed: bool, dirty_count: u64) -> protocol.DocEvent {
+    protocol.DocEvent {
+        doc_id: d.doc_id.clone(),
+        revision: d.revision,
+        structural_changed,
+        dirty_count,
+        actor: d.last_actor.clone(),
+        summary: d.last_summary.clone(),
+        unsaved: d.unsaved,
+        path: d.path.clone(),
+        closed: false,
+    }
+}
+
+/// What happened after a revision, merged into the last event. `.None` when nothing did.
+pub fn ServerStore.event_after(st: ServerStore, doc_id: str, after: u64) -> Option<protocol.DocEvent> fails { ApiError } {
+    for i in 0..st.closed.len() { if st.closed[i].doc_id == doc_id { return .Some(st.closed[i].clone()) } }
+    let d = st.index_of(doc_id)?
+    if st.docs[d].revision <= after || st.docs[d].events.is_empty() { return .None }
+    let events = st.docs[d].events.view_of()
+    let merged = events[events.len() - 1].clone()
+    // Some of the changes may be forgotten already
+    if events[0].revision > after + 1 { merged.structural_changed = true }
+    for i in 0..events.len() - 1 {
+        if events[i].revision <= after { continue }
+        merged.dirty_count = merged.dirty_count + events[i].dirty_count
+        if events[i].structural_changed { merged.structural_changed = true }
+    }
+    .Some(move merged)
+}
+
+/// The first single event after a revision, for streams.
+pub fn ServerStore.next_event(st: ServerStore, doc_id: str, after: u64) -> Option<protocol.DocEvent> {
+    for i in 0..st.closed.len() { if st.closed[i].doc_id == doc_id { return .Some(st.closed[i].clone()) } }
+    let d: u64 = st.index_of(doc_id) ?? return .None
+    for i in 0..st.docs[d].events.len() {
+        if st.docs[d].events[i].revision > after { return .Some(st.docs[d].events[i].clone()) }
+    }
+    .None
+}
+
+pub fn ServerStore.close(mut st: ServerStore, doc_id: str, actor: str) fails { ApiError } {
+    let at = st.index_of(doc_id)?
+    doc_commit(mut st.docs[at], actor, "Closed ${st.docs[at].title}", true, 0)
+    let last = doc_event(st.docs[at], true, 0)
+    last.closed = true
+    if st.closed.len() >= MAX_CLOSED { let _ = try st.closed.remove(0) }
+    st.closed.push(move last)
+    let _ = try st.docs.remove(at)
+}
+
+// ── Undo & Redo ─────────────────────────────────────────────────────────────
+
+pub fn doc_can_undo(d: DocSession) -> bool { engine.workbook_can_undo(d.wb) || !d.past.is_empty() }
+pub fn doc_can_redo(d: DocSession) -> bool { engine.workbook_can_redo(d.wb) || !d.future.is_empty() }
+
+pub fn load_snapshot(bytes: [u8]) -> engine.Workbook fails { ApiError } {
+    match move engine.workbook_load_snapshot(bytes) {
+        .Ok(wb) => wb
+        .Err(reason) => { fail ApiError { status: 500, code: "internal", message: "cannot copy the workbook: $reason" } }
+    }
+}
+
+/// Go to the workbook of a checkpoint. Gives the checkpoint that leads back.
+priv fn doc_swap_checkpoint(mut d: DocSession, move to: Checkpoint) -> Checkpoint fails { ApiError } {
+    let Checkpoint { snapshot, undo, redo, frozen, active_sheet } = move to
+    let wb = load_snapshot(snapshot.view_of())?
+    wb.history.undo_stack = move undo
+    wb.history.redo_stack = move redo
+    let back = Checkpoint {
+        snapshot: engine.workbook_save_snapshot(d.wb),
+        undo: std.mem.replace(mut d.wb.history.undo_stack, Vec.new()),
+        redo: std.mem.replace(mut d.wb.history.redo_stack, Vec.new()),
+        frozen: std.mem.replace(mut d.frozen, move frozen),
+        active_sheet: d.active_sheet,
+    }
+    d.wb = move wb
+    d.active_sheet = active_sheet
+    doc_fix_active(mut d)
+    back
+}
+
+/// The active sheet may be gone.
+pub fn doc_fix_active(mut d: DocSession) {
+    if !d.wb.sheet_index_by_id.contains(d.active_sheet) && !d.wb.sheets.is_empty() {
+        d.active_sheet = d.wb.sheets[0].id
+    }
+}
+
+pub fn push_checkpoint(mut list: Vec<Checkpoint>, move cp: Checkpoint) {
+    if list.len() >= MAX_CHECKPOINTS { let _ = try list.remove(0) }
+    list.push(move cp)
+}
+
+/// Revert or repeat the last change, whoever made it.
+pub fn doc_undo_redo(mut d: DocSession, actor: str, undo: bool) -> protocol.PatchResp fails { ApiError } {
+    let run = PatchRun.new()
+    let step = if undo { engine.workbook_undo(mut d.wb) } else { engine.workbook_redo(mut d.wb) }
+    let done = true
+    if step is .Some(cs) {
+        run.note(cs)
+    } else {
+        let popped: Option<Checkpoint> = if undo { (try d.past.pop()).ok() } else { (try d.future.pop()).ok() }
+        match move popped {
+            .Some(cp) => {
+                let back = doc_swap_checkpoint(mut d, move cp)?
+                if undo { push_checkpoint(mut d.future, move back) } else { push_checkpoint(mut d.past, move back) }
+                run.structural = true
+            }
+            .None => { done = false }
+        }
+    }
+    let summary = match (undo, done) {
+        (true, true) => "Undid the last change"
+        (true, false) => "Nothing to undo"
+        (false, true) => "Redid the last undone change"
+        (false, false) => "Nothing to redo"
+    }
+    if done {
+        d.unsaved = true
+        doc_commit(mut d, actor, summary, run.structural, run.dirty.len())
+    }
+    patch_response(d, run, [], summary, false)
+}
+
+// ── Saving ──────────────────────────────────────────────────────────────────
+
+pub fn ServerStore.save(mut st: ServerStore, doc_id: str, req: protocol.SaveReq) -> protocol.SaveResp
+    needs { std.sys.Fs } fails { ApiError } {
+    let at = st.index_of(doc_id)?
+    let asked: Option<str> = match req.path {
+        .Some(path) => .Some(canonical_path(path)?)
+        .None => st.docs[at].path.clone()
+    }
+    let .Some(path) = asked else { fail bad_request("the document has no file yet: give a path to save to") }
+    if !(path_has_ext(path, ".xlsx") || path_has_ext(path, ".pswb") || path_has_ext(path, ".csv")) {
+        fail bad_request("cannot save as ${path_file_name(path)}: use .xlsx, .pswb or .csv")
+    }
+    if st.find_path(path) is .Some(owner) {
+        if owner != at { fail conflict("$path is open as ${st.docs[owner].doc_id}; save to another file") }
+    }
+    let sheet = st.docs[at].active_sheet
+    if req.active_sheet is .Some(raw) {
+        sheet = engine.SheetId { raw }
+        if !st.docs[at].wb.sheet_index_by_id.contains(sheet) { fail not_found("there is no sheet with id $raw") }
+    }
+    let csv = path_has_ext(path, ".csv")
+    let lossy = csv && (st.docs[at].wb.sheets.len() > 1 || st.docs[at].wb.formulas.len() > 0)
+    let is_own = match st.docs[at].path {
+        .Some(own) => path_key(own) == path_key(path)
+        .None => false
+    }
+    if lossy && req.path.is_none() {
+        fail conflict("CSV cannot keep formulas or more than one sheet: give a path ending in .xlsx or .pswb")
+    }
+
+    let msg: str = match save_workbook_file(st.docs[at].wb, sheet, st.docs[at].frozen, path) {
+        .Ok(line) => line.clone()
+        .Err(reason) => { fail ApiError { status: 422, code: "cannot_save", message: reason.clone() } }
+    }
+    st.docs[at].active_sheet = sheet
+    // An exported CSV is a copy: the document keeps its own path and its unsaved changes
+    if !csv || (is_own && !lossy) {
+        st.docs[at].title = path_file_name(path)
+        st.docs[at].path = .Some(path.clone())
+        st.docs[at].unsaved = false
+        doc_commit(mut st.docs[at], if st.docs[at].last_actor.is_empty() { "server" } else { st.docs[at].last_actor.clone() }, msg, false, 0)
+    }
+    protocol.SaveResp { path, msg, unsaved: st.docs[at].unsaved, revision: st.docs[at].revision }
+}

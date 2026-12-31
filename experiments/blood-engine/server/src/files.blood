@@ -1,0 +1,151 @@
+/// Reading and writing workbook files through `std.sys.Fs`.
+namespace server
+
+pub struct LoadedWorkbook {
+    pub wb: engine.Workbook
+    /// One line for the event and the status bar
+    pub summary: str
+    /// Sheets whose top row is frozen. Only `.xlsx` files keep this.
+    pub frozen_sheets: Vec<engine.SheetId> = []
+}
+
+/// Size of a new sheet. An imported file gets at least this much room.
+pub const NEW_SHEET_ROWS: u32 = 1000
+pub const NEW_SHEET_COLS: u32 = 26
+
+// ── Paths ───────────────────────────────────────────────────────────────────
+
+/// Last part of a path, with `/` or `\` separators.
+pub fn path_file_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 { start = i + 1 }
+    }
+    path[start..path.len()].clone()
+}
+
+/// File name without its extension.
+pub fn path_file_stem(path: str) -> str {
+    let name = path_file_name(path)
+    let end = name.len()
+    for i in 0..name.len() { if name.byte(i) == 46 { end = i } }
+    name[0..end].clone()
+}
+
+/// `ext` includes the dot, in lower case.
+pub fn path_has_ext(path: str, ext: str) -> bool {
+    std.text.ascii_lower_str(path).ends_with(ext)
+}
+
+priv fn io_error_text(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "file not found"
+        .Denied | .NotPermitted => "permission denied"
+        .Exists => "file already exists"
+        .IsDir => "it is a folder"
+        .NotDir => "part of the path is not a folder"
+        .Other { code } => "system error $code"
+        _ => "the file could not be accessed"
+    }
+}
+
+// ── Load & Save ─────────────────────────────────────────────────────────────
+
+/// Open an `.xlsx` or `.pswb` workbook, or import any other file as delimited text. The result has
+/// no undo history, so the first Undo cannot empty it.
+pub fn load_workbook_file(path: str) -> Result<LoadedWorkbook, str> needs { std.sys.Fs } {
+    let name = path_file_name(path)
+    if path_has_ext(path, ".xlsx") {
+        let bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind, .. } => { return .Err("Cannot open $name: ${io_error_text(kind)}") }
+        }
+        return match move engine.workbook_load_xlsx(bytes.view_of()) {
+            .Ok(loaded) => {
+                let engine.LoadedXlsx { wb, frozen_sheets } = move loaded
+                pad_sheets(mut wb)
+                engine.history_clear(mut wb.history)
+                let summary = "Opened $name (${wb.sheets.len()} sheets)"
+                .Ok(LoadedWorkbook { wb: move wb, summary: move summary, frozen_sheets: move frozen_sheets })
+            }
+            .Err(reason) => .Err("Cannot open $name: $reason")
+        }
+    }
+    if path_has_ext(path, ".pswb") {
+        let bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind, .. } => { return .Err("Cannot open $name: ${io_error_text(kind)}") }
+        }
+        return match move engine.workbook_load_snapshot(bytes.view_of()) {
+            .Ok(wb) => {
+                let summary = "Opened $name (${wb.sheets.len()} sheets)"
+                .Ok(LoadedWorkbook { wb: move wb, summary: move summary })
+            }
+            .Err(reason) => .Err("Cannot open $name: $reason")
+        }
+    }
+
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => { return .Err("Cannot open $name: ${io_error_text(kind)}") }
+        std.Malformed { .. } => { return .Err("Cannot open $name: it is not UTF-8 text") }
+    }
+    let stem = path_file_stem(path)
+    let sheet_name = if stem.trim().is_empty() { "Sheet1" } else { move stem }
+    let wb = engine.workbook_new()
+    let sheet = engine.workbook_create_sheet(mut wb, move sheet_name, NEW_SHEET_ROWS, NEW_SHEET_COLS)
+    let tabbed = path_has_ext(path, ".tsv") || (path_has_ext(path, ".txt") && text.contains("\t"))
+    let _ = engine.workbook_import_csv(mut wb, sheet, if tabbed { tsv_to_csv(text) } else { move text })
+    engine.history_clear(mut wb.history)
+    .Ok(LoadedWorkbook { wb: move wb, summary: "Imported $name" })
+}
+
+/// Give every sheet at least `NEW_SHEET_ROWS` rows; an `.xlsx` file only has its used range. Writing
+/// nothing into the last row grows the sheet. Inserting rows would instead move references to cells
+/// below the used range: `=A10` in a sheet of 5 rows would become `=A1005`.
+priv fn pad_sheets(mut wb: engine.Workbook) {
+    let writes: Vec<engine.CellWriteOp> = Vec.new()
+    for i in 0..wb.sheets.len() {
+        if engine.sheet_row_count(wb.sheets[i]) < NEW_SHEET_ROWS {
+            writes.push(engine.CellWriteOp { sheet: wb.sheets[i].id, row: NEW_SHEET_ROWS - 1, col: 0, input: .Empty })
+        }
+    }
+    let _ = engine.workbook_set_cells(mut wb, move writes)
+}
+
+/// The CSV importer splits on commas only.
+priv fn tsv_to_csv(tsv: str) -> str {
+    let start: u64 = if tsv.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let out = std.bytes.Bytes.new()
+    for row in protocol.parse_tsv_rows(tsv[start..tsv.len()]) {
+        for i in 0..row.len() {
+            if i > 0 { out.push_byte(44) }
+            out.push_byte(34)
+            out.push_str(row[i].replace("\"", "\"\""))
+            out.push_byte(34)
+        }
+        out.push_byte(10)
+    }
+    out.to_str() ?? ""
+}
+
+/// Write `active_sheet` as CSV values to a `.csv` path, or the whole workbook: as a snapshot to a
+/// `.pswb` path, as `.xlsx` to any other. Only `.xlsx` keeps `frozen_sheets`. Gives a status line.
+pub fn save_workbook_file(
+    wb: engine.Workbook, active_sheet: engine.SheetId, frozen_sheets: [engine.SheetId], path: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let name = path_file_name(path)
+    try {
+        if path_has_ext(path, ".csv") {
+            std.sys.write_text(path, engine.workbook_export_csv(wb, active_sheet))?
+        } else if path_has_ext(path, ".pswb") {
+            std.sys.Fs.write(path, engine.workbook_save_snapshot(wb))?
+        } else {
+            match move engine.workbook_save_xlsx_with_frozen(wb, frozen_sheets) {
+                .Ok(data) => std.sys.Fs.write(path, data)?
+                .Err(reason) => { return .Err("Cannot save $name: $reason") }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err("Cannot save $name: ${io_error_text(kind)}") }
+    }
+    .Ok("Saved $name")
+}

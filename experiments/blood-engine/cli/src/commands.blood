@@ -1,0 +1,328 @@
+/// The commands. Each gives its output as text, so that tests can look at it.
+namespace cli
+
+pub struct Outcome {
+    pub code: u8 = 0
+    pub out: str = ""
+    pub err: str = ""
+}
+
+const DEFAULT_MAX_ROWS: u32 = 50
+const DEFAULT_MAX_FOUND: u32 = 100
+const STOP_WAIT_NS: u64 = 5000000000
+
+priv fn printed(text: str) -> Outcome { Outcome { out: text.clone() } }
+priv fn printed_json<T: std.Json>(value: T) -> Outcome { Outcome { out: "${std.json.encode(value)}\n" } }
+
+/// Runs any command but `mcp`, which talks on instead of giving one answer.
+pub fn run_command(o: CliArgs) -> Outcome
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if o.help { return printed("${std.text.trim_end(help_text(o.command))}\n") }
+    match dispatch(o) {
+        .Ok(done) => Outcome { code: done.code, out: done.out.clone(), err: done.err.clone() }
+        .Err(reason) => failed(o.json, "failed", reason)
+    }
+}
+
+pub fn failed(json: bool, code: str, reason: str) -> Outcome {
+    let err = if json {
+        "${std.json.encode(protocol.ErrorResp { error: protocol.ErrorBody { code: code.clone(), message: reason.clone() } })}\n"
+    } else { "ps_cli: $reason\n" }
+    Outcome { code: 1, err }
+}
+
+priv fn dispatch(o: CliArgs) -> Result<Outcome, str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    match o.command {
+        "convert" => return cmd_convert(o)
+        "server" => return cmd_server(o)
+        _ => ()
+    }
+    check_words(o)?
+    // Read before a daemon is started for nothing
+    let request: Option<protocol.PatchReq> = if o.command == "patch" { .Some(read_patch(o)?) } else { .None }
+    let client = connect(o)?
+    if o.command == "open" { return cmd_open(o, client) }
+    let docs = client.list_docs()?.docs.clone()
+    if o.command == "docs" {
+        return .Ok(if o.json { printed_json(protocol.ListDocsResp { docs }) } else { printed(docs_text(docs)) })
+    }
+
+    let (word, rest) = split_target(o, docs)
+    match o.command {
+        "read" | "save" => if rest.len() > 1 { return .Err("too many words: ${std.text.join(rest, " ")}") }
+        "fill" | "find" => if rest.len() != 1 { return .Err("give one ${if o.command == "fill" { "range" } else { "text to look for" }}; see ps_cli ${o.command} --help") }
+        "set" | "eval" => if rest.is_empty() { return .Err("give at least one ${if o.command == "set" { "CELL=VALUE" } else { "formula" }}") }
+        _ => if !rest.is_empty() { return .Err("unexpected \"${rest[0]}\"") }
+    }
+    // Wrong words must be found before a file is opened for them
+    let ops = if o.command == "set" { set_ops(o, rest)? } else { [] }
+    let whatif = whatif_cells(o)?
+    if o.command == "save" && word.is_none() && rest.len() == 1 {
+        // `save budget.xlsx` can mean "save that workbook", which must not replace it by another
+        if std.sys.Fs.exists(rest[0]) ?? false {
+            return .Err("${rest[0]} exists and is not open; to replace it, name the workbook too: ps_cli save <doc_id> ${rest[0]}")
+        }
+    }
+    let doc = resolve_target(client, docs, word)?
+    let id = doc.doc_id.clone()
+    let actor = o.actor_name()
+
+    match o.command {
+        "inspect" => {
+            let r = client.inspect(id)?
+            .Ok(if o.json { printed_json(r) } else { printed(inspect_text(r)) })
+        }
+        "audit" => {
+            let r = client.audit(id)?
+            let done = if o.json { printed_json(r) } else { printed(audit_text(r)) }
+            if o.strict && r.total_errors > 0 { done.code = 2 }
+            .Ok(done)
+        }
+        "read" => cmd_read(o, client, id, rest)
+        "eval" => {
+            let r = client.eval(id, protocol.EvalReq { sheet: o.sheet.clone(), formulas: rest, whatif })?
+            .Ok(if o.json { printed_json(r) } else { printed(eval_text(r)) })
+        }
+        "find" => {
+            let max = o.max ?? DEFAULT_MAX_FOUND
+            let r = client.find(id, protocol.FindReq { sheet: o.sheet.clone(), query: rest[0].clone(), max_results: .Some(max) })?
+            .Ok(if o.json { printed_json(r) } else { printed(find_text(r, max)) })
+        }
+        "set" => edit(o, client, doc, protocol.PatchReq { actor, summary: o.summary.clone(), dry_run: o.dry_run, ops })
+        "fill" => {
+            let op = protocol.PatchOp.FillRange { sheet: o.sheet.clone(), sheet_id: .None, range: rest[0].clone(), source: o.source.clone() }
+            edit(o, client, doc, protocol.PatchReq { actor, summary: o.summary.clone(), dry_run: o.dry_run, ops: [op] })
+        }
+        "patch" => {
+            let .Some(req) = move request else { return .Err("there is no patch") }
+            edit(o, client, doc, req)
+        }
+        "undo" | "redo" => {
+            let r = if o.command == "undo" { client.undo(id, actor)? } else { client.redo(id, actor)? }
+            .Ok(if o.json { printed_json(r) } else { printed(patch_text(r)) })
+        }
+        "save" => cmd_save(o, client, id, rest)
+        _ => {
+            if doc.unsaved && !o.force { return .Err("${doc.title} has unsaved changes; save it first, or lose them with --force") }
+            let r = client.close_doc(id, actor)?
+            .Ok(if o.json { printed_json(r) } else { printed("Closed $id (${md_cell(doc.title)})\n") })
+        }
+    }
+}
+
+/// What can be told wrong without the daemon.
+priv fn check_words(o: CliArgs) -> Result<(), str> {
+    if o.active && o.target.is_some() { return .Err("give either --active or --target") }
+    let named = o.active || o.target.is_some()
+    let max: u64 = match o.command {
+        "docs" => 0
+        "open" => if o.blank || o.sample { 0 } else { 1 }
+        "close" | "inspect" | "audit" | "undo" | "redo" | "patch" => if named { 0 } else { 1 }
+        "read" | "save" | "fill" | "find" => if named { 1 } else { 2 }
+        _ => std.u64.MAX
+    }
+    if o.words.len() > max { return .Err("unexpected \"${o.words[max]}\"; see ps_cli ${o.command} --help") }
+    let needs_word = match o.command { "set" | "eval" | "fill" | "find" => true, _ => false }
+    if needs_word && o.words.is_empty() { return .Err("${o.command} needs more words; see ps_cli ${o.command} --help") }
+    if o.csv && o.json { return .Err("give either --csv or --json") }
+    .Ok(())
+}
+
+// ── Opening, Reading, Saving ────────────────────────────────────────────────
+
+priv fn cmd_open(o: CliArgs, client: protocol.Client) -> Result<Outcome, str> needs { protocol.Transport, std.sys.Fs } {
+    if o.blank && o.sample { return .Err("give either --blank or --sample") }
+    let resp = if o.blank || o.sample {
+        client.open_doc(protocol.OpenDocReq { mode: if o.blank { "blank" } else { "sample_50k" } })?
+    } else {
+        if o.words.is_empty() { return .Err("give a file, --blank or --sample") }
+        client.open_file(o.words[0])?
+    }
+    .Ok(if o.json { printed_json(resp) } else { printed("${doc_line(resp.doc)}\n") })
+}
+
+priv fn cmd_read(o: CliArgs, client: protocol.Client, id: str, rest: Vec<str>) -> Result<Outcome, str> needs { protocol.Transport } {
+    let r = client.read_range(id, protocol.ReadRangeReq {
+        sheet: o.sheet.clone(),
+        range: if rest.is_empty() { .None } else { .Some(rest[0].clone()) },
+        include_formulas: o.formulas || o.json,
+        max_rows: .Some(o.max_rows ?? DEFAULT_MAX_ROWS),
+    })?
+    if o.json { return .Ok(printed_json(r)) }
+    if !o.csv { return .Ok(printed(read_text(r, o.formulas))) }
+    // A note among the rows would be read as one
+    .Ok(Outcome {
+        out: read_csv(r, o.formulas),
+        err: if r.truncated { "ps_cli: only ${r.row_count} rows were read; raise --max-rows for more\n" } else { "" },
+    })
+}
+
+priv fn cmd_save(o: CliArgs, client: protocol.Client, id: str, rest: Vec<str>) -> Result<Outcome, str> needs { protocol.Transport, std.sys.Fs } {
+    let path: Option<str> = .None
+    if !rest.is_empty() {
+        path = .Some(std.path.resolve(rest[0]) ?? return .Err("there is no folder for ${rest[0]}"))
+    }
+    let active: Option<u32> = .None
+    if o.sheet is .Some(name) {
+        if !(path is .Some(p) && has_ext(p, ".csv")) { return .Err("--sheet is only for saving to a .csv file") }
+        let state = client.doc_state(id)?
+        for i in 0..state.sheets.len() {
+            if std.text.eq_ignore_ascii_case(state.sheets[i].name, name) { active = .Some(state.sheets[i].id) }
+        }
+        if active.is_none() { return .Err("there is no sheet \"$name\"") }
+    }
+    let r = client.save(id, protocol.SaveReq { path, active_sheet: active })?
+    .Ok(if o.json { printed_json(r) } else { printed("${r.msg} (${r.path}, revision ${r.revision})\n") })
+}
+
+// ── Editing ─────────────────────────────────────────────────────────────────
+
+priv fn set_ops(o: CliArgs, words: Vec<str>) -> Result<Vec<protocol.PatchOp>, str> {
+    let ops: Vec<protocol.PatchOp> = []
+    for text in words {
+        let .Some((cell, value)) = parse_assignment(text) else { return .Err("\"$text\" is not CELL=VALUE, such as B2=5 or Data!B2==A1*2") }
+        ops.push(protocol.PatchOp.SetCell {
+            sheet: o.sheet.clone(), sheet_id: .None, cell: .Some(cell), row: .None, col: .None, value: protocol.CellText.new(value),
+        })
+    }
+    .Ok(move ops)
+}
+
+priv fn whatif_cells(o: CliArgs) -> Result<Vec<protocol.WhatIfCellDto>, str> {
+    let cells: Vec<protocol.WhatIfCellDto> = []
+    for text in o.whatif {
+        let .Some((cell, value)) = parse_assignment(text) else { return .Err("--whatif takes CELL=VALUE, not \"$text\"") }
+        cells.push(protocol.WhatIfCellDto { cell, value: protocol.CellText.new(value) })
+    }
+    .Ok(move cells)
+}
+
+/// A whole request, a list of ops, or a single op. Options win over what the request says.
+pub fn parse_patch(o: CliArgs, text: str) -> Result<protocol.PatchReq, str> {
+    let start: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let source = text[start..text.len()].trim()
+    if source.is_empty() { return .Err("the patch is empty; give JSON with --file or on stdin") }
+    let given: std.json.Value = match try std.json.Value.parse(source) {
+        .Ok(value) => value
+        .Err(bad) => return .Err("the patch is not JSON: ${bad.format_in(source)}")
+    }
+    let bare = true
+    if given.is_array() { source = "{\"ops\":$source}" }
+    else if given.get_view("op").is_some() { source = "{\"ops\":[$source]}" }
+    else { bare = false }
+    match move try std.json.decode<protocol.PatchReq>(source) {
+        .Ok(req) => {
+            if bare || o.actor.is_some() { req.actor = o.actor_name() }
+            if o.summary.is_some() { req.summary = o.summary.clone() }
+            if o.dry_run { req.dry_run = true }
+            if req.dry_run && o.save { return .Err("the patch is a dry run, so --save has nothing to save") }
+            .Ok(move req)
+        }
+        .Err(bad) => .Err("the patch does not fit: ${bad.format_in(source)}")
+    }
+}
+
+priv fn read_patch(o: CliArgs) -> Result<protocol.PatchReq, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let path = o.file ?? "-"
+    let text: str = ""
+    if path == "-" {
+        if std.sys.Stdio.is_tty(0) { return .Err("give the patch with --file, or pipe it in") }
+        text = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } catch {
+            std.sys.IoError { kind, .. } => return .Err("cannot read stdin: $kind")
+            std.Malformed { .. } => return .Err("the patch on stdin is not UTF-8")
+        }
+    } else {
+        text = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { kind, .. } => return .Err("cannot read $path: $kind")
+            std.Malformed { .. } => return .Err("$path is not UTF-8")
+        }
+    }
+    parse_patch(o, text)
+}
+
+priv fn edit(o: CliArgs, client: protocol.Client, doc: protocol.DocSummary, req: protocol.PatchReq) -> Result<Outcome, str>
+    needs { protocol.Transport } {
+    if o.save && doc.path.is_none() {
+        return .Err("${doc.title} has no file yet, so --save cannot work; nothing was changed. Use ps_cli save ${doc.doc_id} <path> once")
+    }
+    let r = client.patch(doc.doc_id, req)?
+    let done = if o.json { printed_json(r) } else { printed(patch_text(r)) }
+    if !o.save { return .Ok(done) }
+    match client.save(doc.doc_id, protocol.SaveReq {}) {
+        .Ok(saved) => if o.json {
+            // The answer to the patch, with the save beside it
+            let text = std.json.encode(r)
+            done.out = "${text[0..text.len() - 1]},\"saved\":${std.json.encode(saved)}}\n"
+        } else { done.out.push("${saved.msg} (${saved.path})\n") }
+        .Err(reason) => {
+            // The edit is made: say both
+            done.code = 1
+            done.err = failed(o.json, "not_saved", "the change was made but not saved: $reason").err.clone()
+        }
+    }
+    .Ok(done)
+}
+
+// ── Convert & Server ────────────────────────────────────────────────────────
+
+priv fn cmd_convert(o: CliArgs) -> Result<Outcome, str> needs { std.sys.Fs } {
+    if o.words.len() != 2 { return .Err("give an input and an output file") }
+    let r = convert_file(o.words[0], o.words[1], o.sheet)?
+    if o.json { return .Ok(printed_json(r)) }
+    let notes: str = ""
+    for text in r.warnings { notes.push("ps_cli: note: $text\n") }
+    .Ok(Outcome { out: "Converted ${r.input} to ${r.output} (${plural(r.sheets, "sheet")})\n", err: notes })
+}
+
+/// `url` is empty while no daemon runs.
+@derive(std.Json)
+pub struct ServerStatus {
+    pub running: bool
+    pub url: str
+    pub pid: u64
+    pub version: u32
+    pub docs: Vec<protocol.DocSummary>
+}
+
+priv fn server_status(client: protocol.Client, health: protocol.HealthResp) -> Result<ServerStatus, str> needs { protocol.Transport } {
+    .Ok(ServerStatus { running: true, url: client.base_url.clone(), pid: health.pid, version: health.version, docs: client.list_docs()?.docs.clone() })
+}
+
+priv fn status_outcome(o: CliArgs, s: ServerStatus) -> Outcome {
+    if o.json { return printed_json(s) }
+    if !s.running { return printed("The server is not running.\n") }
+    printed("Running at ${s.url} (process ${s.pid}, protocol ${s.version})\n\n${docs_text(s.docs)}")
+}
+
+priv fn cmd_server(o: CliArgs) -> Result<Outcome, str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let what: str = if o.words.len() == 1 { o.words[0].clone() } else { "" }
+    let stopped = ServerStatus { running: false, url: "", pid: 0, version: 0, docs: [] }
+    match what {
+        "start" => {
+            let client = connect(o)?
+            .Ok(status_outcome(o, server_status(client, client.health()?)?))
+        }
+        "status" => match find_running(o)? {
+            .Some((client, health)) => .Ok(status_outcome(o, server_status(client, health)?))
+            .None => .Ok(status_outcome(o, stopped))
+        }
+        "stop" => {
+            let .Some((client, _)) = find_running(o)? else { return .Ok(status_outcome(o, stopped)) }
+            if !o.force {
+                for d in client.list_docs()?.docs {
+                    if d.unsaved { return .Err("${d.title} (${d.doc_id}) has unsaved changes; save it first, or lose them with --force") }
+                }
+            }
+            let _ = client.shutdown()?
+            let deadline = std.sys.Clock.now() + STOP_WAIT_NS
+            while client.health().is_ok() {
+                if std.sys.Clock.now() > deadline { return .Err("the server was told to stop but still answers") }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            .Ok(if o.json { printed_json(stopped) } else { printed("The server has stopped.\n") })
+        }
+        _ => .Err("use server status, server start or server stop")
+    }
+}

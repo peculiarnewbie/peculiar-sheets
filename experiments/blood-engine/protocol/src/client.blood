@@ -1,0 +1,246 @@
+/// Typed client of the daemon. Every call opens its own connection, so one `Client` can be used from
+/// several threads at once, one of them waiting in `wait_event`.
+///
+///     provide { std.sys.Host, protocol.Transport.Live } {
+///         let client = protocol.connect_or_spawn(.None)
+///     }
+namespace protocol
+
+@derive(Eq, Show)
+pub struct Client {
+    pub base_url: str
+    pub token: str
+}
+
+/// How long `connect_or_spawn` waits for a daemon it started.
+const SPAWN_WAIT_MS: u64 = 4000
+const PING_TIMEOUT_MS: u64 = 1500
+/// Opening or saving a large file takes seconds.
+const CALL_TIMEOUT_MS: u64 = 120000
+
+pub fn Client.new(base_url: str, token: str) -> Client {
+    Client { base_url: base_url.clone(), token: token.clone() }
+}
+
+pub fn Client.from_info(info: ServerInfo) -> Client { Client.new(info.url, info.token) }
+
+// ── Requests ────────────────────────────────────────────────────────────────
+
+/// Send a request and give the body of a 2xx answer; `.Err` has the server's message.
+priv fn client_send(client: Client, post: bool, path: str, json: Option<str>, timeout_ms: u64) -> Result<str, str> needs { Transport } {
+    let call = TransportCall { post, url: "${client.base_url}$path", token: client.token.clone(), json: json.clone(), timeout_ms }
+    let (status, text) = Transport.send(call)?
+    if status >= 200 && status < 300 { return .Ok(text) }
+    let failed: Option<ErrorResp> = (try std.json.decode<ErrorResp>(text)).ok()
+    if failed is .Some(e) { return .Err(e.error.message.clone()) }
+    .Err("the server answered with status $status")
+}
+
+priv fn client_decode<T: std.Json>(sent: Result<str, str>) -> Result<T, str> {
+    match sent {
+        .Err(reason) => .Err(reason.clone())
+        .Ok(text) => match try std.json.decode<T>(text) {
+            .Ok(value) => .Ok(value)
+            .Err(bad) => .Err("the server sent an unexpected answer: ${bad.format()}")
+        }
+    }
+}
+
+priv fn client_get<T: std.Json>(client: Client, path: str) -> Result<T, str> needs { Transport } {
+    client_decode<T>(client_send(client, false, path, .None, CALL_TIMEOUT_MS))
+}
+
+priv fn client_post<B: std.Json, T: std.Json>(client: Client, path: str, body: B) -> Result<T, str> needs { Transport } {
+    client_decode<T>(client_send(client, true, path, .Some(std.json.encode(body)), CALL_TIMEOUT_MS))
+}
+
+// ── Documents ───────────────────────────────────────────────────────────────
+
+pub fn Client.health(client: Client) -> Result<HealthResp, str> needs { Transport } {
+    client_decode<HealthResp>(client_send(client, false, "/v1/health", .None, PING_TIMEOUT_MS))
+}
+
+pub fn Client.list_docs(client: Client) -> Result<ListDocsResp, str> needs { Transport } {
+    client_get<ListDocsResp>(client, "/v1/docs")
+}
+
+pub fn Client.open_doc(client: Client, req: OpenDocReq) -> Result<OpenDocResp, str> needs { Transport } {
+    client_post<OpenDocReq, OpenDocResp>(client, "/v1/docs/open", req)
+}
+
+/// Open a file by a path as the user typed it, or attach to the document that has it open.
+pub fn Client.open_file(client: Client, path: str) -> Result<OpenDocResp, str> needs { Transport, std.sys.Fs } {
+    let full: str = std.path.resolve(path) ?? return .Err("cannot find the file $path")
+    client.open_doc(OpenDocReq { mode: "file", path: .Some(full), reuse_existing: true })
+}
+
+pub fn Client.doc_state(client: Client, doc_id: str) -> Result<DocStateResp, str> needs { Transport } {
+    client_get<DocStateResp>(client, "/v1/docs/$doc_id")
+}
+
+/// `unsaved` changes are lost.
+pub fn Client.close_doc(client: Client, doc_id: str, actor: str) -> Result<OkResp, str> needs { Transport } {
+    client_post<ActorReq, OkResp>(client, "/v1/docs/$doc_id/close", ActorReq { actor: actor.clone() })
+}
+
+pub fn Client.save(client: Client, doc_id: str, req: SaveReq) -> Result<SaveResp, str> needs { Transport } {
+    client_post<SaveReq, SaveResp>(client, "/v1/docs/$doc_id/save", req)
+}
+
+// ── Reading ─────────────────────────────────────────────────────────────────
+
+pub fn Client.viewport(client: Client, doc_id: str, req: ViewportReq) -> Result<ViewportResp, str> needs { Transport } {
+    client_post<ViewportReq, ViewportResp>(client, "/v1/docs/$doc_id/viewport", req)
+}
+
+pub fn Client.inspect(client: Client, doc_id: str) -> Result<InspectResp, str> needs { Transport } {
+    client_get<InspectResp>(client, "/v1/docs/$doc_id/inspect")
+}
+
+pub fn Client.audit(client: Client, doc_id: str) -> Result<AuditResp, str> needs { Transport } {
+    client_get<AuditResp>(client, "/v1/docs/$doc_id/audit")
+}
+
+pub fn Client.read_range(client: Client, doc_id: str, req: ReadRangeReq) -> Result<ReadRangeResp, str> needs { Transport } {
+    client_post<ReadRangeReq, ReadRangeResp>(client, "/v1/docs/$doc_id/read", req)
+}
+
+pub fn Client.eval(client: Client, doc_id: str, req: EvalReq) -> Result<EvalResp, str> needs { Transport } {
+    client_post<EvalReq, EvalResp>(client, "/v1/docs/$doc_id/eval", req)
+}
+
+pub fn Client.find(client: Client, doc_id: str, req: FindReq) -> Result<FindResp, str> needs { Transport } {
+    client_post<FindReq, FindResp>(client, "/v1/docs/$doc_id/find", req)
+}
+
+pub fn Client.selection_stats(client: Client, doc_id: str, req: SelectionStatsReq) -> Result<SelectionStatsResp, str> needs { Transport } {
+    client_post<SelectionStatsReq, SelectionStatsResp>(client, "/v1/docs/$doc_id/selection_stats", req)
+}
+
+pub fn Client.highlights(client: Client, doc_id: str, req: HighlightsReq) -> Result<HighlightsResp, str> needs { Transport } {
+    client_post<HighlightsReq, HighlightsResp>(client, "/v1/docs/$doc_id/highlights", req)
+}
+
+pub fn Client.cell_input(client: Client, doc_id: str, req: CellInputReq) -> Result<CellInputResp, str> needs { Transport } {
+    client_post<CellInputReq, CellInputResp>(client, "/v1/docs/$doc_id/cell_input", req)
+}
+
+// ── Editing ─────────────────────────────────────────────────────────────────
+
+pub fn Client.patch(client: Client, doc_id: str, req: PatchReq) -> Result<PatchResp, str> needs { Transport } {
+    client_post<PatchReq, PatchResp>(client, "/v1/docs/$doc_id/patch", req)
+}
+
+/// Reverts the last change of the document, whoever made it. With nothing to undo, the answer has
+/// the same revision as before.
+pub fn Client.undo(client: Client, doc_id: str, actor: str) -> Result<PatchResp, str> needs { Transport } {
+    client_post<ActorReq, PatchResp>(client, "/v1/docs/$doc_id/undo", ActorReq { actor: actor.clone() })
+}
+
+pub fn Client.redo(client: Client, doc_id: str, actor: str) -> Result<PatchResp, str> needs { Transport } {
+    client_post<ActorReq, PatchResp>(client, "/v1/docs/$doc_id/redo", ActorReq { actor: actor.clone() })
+}
+
+// ── Events ──────────────────────────────────────────────────────────────────
+
+/// Waits until the document has a revision above `after_revision`, and gives at once if it does
+/// already. Several changes in between come as one event: the last one, with `dirty_count` and
+/// `structural_changed` covering all. `.Ok(.None)` means that `timeout_ms` passed first.
+pub fn wait_event(client: Client, doc_id: str, after_revision: u64, timeout_ms: u64) -> Result<Option<DocEvent>, str> needs { Transport } {
+    let path = "/v1/docs/$doc_id/events?after=$after_revision&timeout_ms=$timeout_ms"
+    let sent = client_send(client, false, path, .None, std.u64.saturating_add(timeout_ms, 10000))
+    match move client_decode<EventPollResp>(sent) {
+        .Ok(resp) => .Ok(resp.event.clone())
+        .Err(reason) => .Err(reason)
+    }
+}
+
+pub fn Client.shutdown(client: Client) -> Result<OkResp, str> needs { Transport } {
+    client_decode<OkResp>(client_send(client, true, "/v1/shutdown", .None, PING_TIMEOUT_MS))
+}
+
+// ── Connecting ──────────────────────────────────────────────────────────────
+
+/// Whether the daemon answers, speaks this protocol and accepts the token.
+pub fn Client.ping(client: Client) -> Result<(), str> needs { Transport } {
+    let health = client.health()?
+    if health.version != PROTOCOL_VERSION {
+        return .Err("the running Blood Sheets server speaks protocol ${health.version}, not $PROTOCOL_VERSION; close it first")
+    }
+    let _ = client.list_docs()?
+    .Ok(())
+}
+
+/// The running daemon, or a new one started in the background. A daemon named by
+/// `BLOOD_SHEETS_URL` is only connected to, never started.
+pub fn connect_or_spawn(server_exe_hint: Option<str>) -> Result<Client, str>
+    needs { Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if server_info_from_env() is .Some(info) {
+        let client = Client.from_info(info)
+        client.ping()?
+        return .Ok(client)
+    }
+    let .Some(dir) = state_dir() else {
+        return .Err("neither LOCALAPPDATA nor BLOOD_SHEETS_STATE_DIR is set, so the server cannot be found")
+    }
+    if read_server_info(dir) is .Some(info) {
+        let client = Client.from_info(info)
+        match client.health() {
+            // An answer from this very process, so starting another one would not help
+            .Ok(health) => if health.pid == info.pid {
+                client.ping()?
+                return .Ok(client)
+            }
+            .Err(_) => ()
+        }
+    }
+
+    let exe = find_server_exe(server_exe_hint)?
+    spawn_server(exe, dir)?
+    let deadline = std.sys.Clock.now() + SPAWN_WAIT_MS * 1000000
+    while std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(25))
+        if read_server_info(dir) is .Some(info) {
+            let client = Client.from_info(info)
+            if client.ping().is_ok() { return .Ok(client) }
+        }
+    }
+    .Err("started $exe, but it did not answer within ${SPAWN_WAIT_MS / 1000} seconds")
+}
+
+priv fn host_parent(path: str) -> str {
+    std.path.parent_in(std.path.host_flavor(), path) ?? "."
+}
+
+/// The hint, else `ps_server.exe` next to this program, else where a build of the workspace puts it.
+priv fn find_server_exe(hint: Option<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if hint is .Some(path) {
+        return if std.sys.Fs.exists(path) ?? false { .Ok(path.clone()) } else { .Err("there is no server program at $path") }
+    }
+    let own: str = std.sys.Process.self_path() ?? return .Err("cannot tell where this program is, to start the server next to it")
+    let folder = host_parent(own)
+    let beside = std.path.join(folder, "ps_server.exe")
+    if std.sys.Fs.exists(beside) ?? false { return .Ok(beside) }
+    let built = std.path.join(host_parent(host_parent(folder)), "server/out/ps_server.exe")
+    if std.sys.Fs.exists(built) ?? false { return .Ok(built) }
+    .Err("there is no ps_server.exe next to $own")
+}
+
+/// Starts the daemon without a window, so that it outlives this program.
+priv fn spawn_server(exe: str, dir: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "--state-dir")
+    std.sys.arg(mut cmd, dir)
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false, detached: true,
+    }
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, options) ?? return .Err("cannot start $exe")
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => .Ok(())
+        .Err(refused) => {
+            let std.sys.IoDetachError { child: kept, error: _ } = move refused
+            std.sys.IoChild.abort(move kept)
+            .Err("cannot leave $exe running in the background")
+        }
+    }
+}

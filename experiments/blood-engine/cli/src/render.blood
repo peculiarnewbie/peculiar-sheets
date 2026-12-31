@@ -1,0 +1,219 @@
+/// Text output: Markdown tables, CSV and one-line reports.
+namespace cli
+
+/// Text inside a Markdown table cell. Control characters from a workbook never reach the terminal.
+pub fn md_cell(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 124 { out.push_str("\\|") }
+        else if b == 10 { out.push_str("<br>") }
+        else if b == 13 { }
+        else if b < 32 || b == 127 { out.push_byte(32) }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn or_empty(text: Option<str>) -> str {
+    match text {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+}
+
+pub fn md_row(cells: Vec<str>) -> str {
+    "| ${std.text.join([md_cell(c) for c in cells], " | ")} |\n"
+}
+
+pub fn md_table(header: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    let out = md_row(header)
+    out.push("|${std.text.repeat(" --- |", header.len())}\n")
+    for i in 0..rows.len() { out.push(md_row(rows[i])) }
+    out
+}
+
+pub fn csv_line(cells: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for c in cells {
+        let quoted = c.contains(",") || c.contains("\"") || c.contains("\n") || c.contains("\r") || c.starts_with(" ") || c.ends_with(" ")
+        parts.push(if quoted { "\"${c.replace("\"", "\"\"")}\"" } else { c.clone() })
+    }
+    "${std.text.join(parts, ",")}\n"
+}
+
+/// `Data!B2`, or `'My Data'!B2` when the name needs quotes.
+pub fn sheet_ref(sheet: str, a1: str) -> str {
+    let plain = !sheet.is_empty()
+    for i in 0..sheet.len() {
+        let b = sheet.byte(i)
+        let digit = b >= 48 && b <= 57
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || (digit && i > 0)) { plain = false }
+    }
+    if plain { "$sheet!$a1" } else { "'${sheet.replace("'", "''")}'!$a1" }
+}
+
+pub fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+// ── Documents ───────────────────────────────────────────────────────────────
+
+pub fn doc_line(d: protocol.DocSummary) -> str {
+    let state = if d.unsaved { "unsaved changes" } else { "saved" }
+    "${d.doc_id}  ${md_cell(d.title)}  (${d.path ?? "no file"}, revision ${d.revision}, $state, ${plural(d.sheet_count, "sheet")})"
+}
+
+pub fn docs_text(docs: Vec<protocol.DocSummary>) -> str {
+    if docs.is_empty() { return "No open workbooks.\n" }
+    let rows: Vec<Vec<str>> = []
+    for i in 0..docs.len() {
+        let d = docs[i]
+        let who = if d.last_actor.is_empty() { d.last_summary.clone() } else { "${d.last_actor}: ${d.last_summary}" }
+        rows.push([d.doc_id.clone(), d.title.clone(), or_empty(d.path), "${d.revision}", if d.unsaved { "yes" } else { "no" }, "${d.sheet_count}", who])
+    }
+    md_table(["doc_id", "title", "path", "rev", "unsaved", "sheets", "last change"], rows)
+}
+
+pub fn inspect_text(r: protocol.InspectResp) -> str {
+    let out = "# ${md_cell(r.doc.title)}\n\n${doc_line(r.doc)}\n"
+    if !r.doc.last_summary.is_empty() { out.push("Last change: ${md_cell(r.doc.last_summary)}${if r.doc.last_actor.is_empty() { "" } else { " (${r.doc.last_actor})" }}\n") }
+    if !r.defined_names.is_empty() {
+        out.push("\n## Defined names\n\n")
+        let rows: Vec<Vec<str>> = []
+        for i in 0..r.defined_names.len() {
+            let scope: str = "workbook"
+            if r.defined_names[i].scope is .Some(id) {
+                for k in 0..r.sheets.len() { if r.sheets[k].id == id { scope = r.sheets[k].name.clone() } }
+            }
+            rows.push([r.defined_names[i].name.clone(), scope, r.defined_names[i].formula.clone()])
+        }
+        out.push(md_table(["name", "scope", "formula"], rows))
+    }
+    for i in 0..r.sheets.len() { out.push(inspect_sheet_text(r.sheets[i])) }
+    out
+}
+
+priv fn inspect_sheet_text(s: protocol.InspectSheetDto) -> str {
+    let out = "\n## Sheet: ${md_cell(s.name)}\n\n"
+    if s.used_rows == 0 {
+        out.push("Empty (grid ${s.total_rows} x ${s.total_cols})\n")
+        return out
+    }
+    out.push("${s.used_rows} rows x ${s.used_cols} columns used (grid ${s.total_rows} x ${s.total_cols})")
+    if s.frozen_top_row { out.push(", top row frozen") }
+    out.push(", ${plural(s.formula_count, "formula")}, ${plural(s.error_count, "error")}\n\n")
+    let cols: Vec<Vec<str>> = []
+    for i in 0..s.columns.len() {
+        let c = s.columns[i]
+        cols.push([c.letter.clone(), c.header.clone(), c.inferred_type.clone(), if c.formula_count == 0 { "" } else { "${c.formula_count}" }, or_empty(c.sample_formula)])
+    }
+    out.push(md_table(["col", "header", "type", "formulas", "first formula"], cols))
+    if s.columns.len() < s.used_cols.to_u64() { out.push("(${s.used_cols.to_u64() - s.columns.len()} more columns)\n") }
+    if s.preview_rows.is_empty() { return out }
+    let header: Vec<str> = [""]
+    for c in 0..s.preview_rows[0].len() { header.push(engine.col_index_to_letters(c.to_u32())) }
+    let rows: Vec<Vec<str>> = []
+    for r in 0..s.preview_rows.len() {
+        let line: Vec<str> = ["${r + 1}"]
+        for c in 0..s.preview_rows[r].len() { line.push(s.preview_rows[r][c].clone()) }
+        rows.push(move line)
+    }
+    out.push("\nFirst rows:\n\n${md_table(header, rows)}")
+    out
+}
+
+priv fn error_rows(items: Vec<protocol.AuditItemDto>) -> str {
+    let rows: Vec<Vec<str>> = []
+    for i in 0..items.len() { rows.push([sheet_ref(items[i].sheet, items[i].a1), items[i].error.clone(), or_empty(items[i].formula)]) }
+    md_table(["cell", "error", "formula"], rows)
+}
+
+pub fn audit_text(r: protocol.AuditResp) -> str {
+    if r.total_errors == 0 { return "No errors in ${r.doc_id} (revision ${r.revision}).\n" }
+    let out = "${plural(r.total_errors, "error")} in ${r.doc_id} (revision ${r.revision})\n\n${error_rows(r.items)}"
+    if r.items.len() < r.total_errors { out.push("(only the first ${r.items.len()} are listed)\n") }
+    out
+}
+
+// ── Cells ───────────────────────────────────────────────────────────────────
+
+pub fn read_text(r: protocol.ReadRangeResp, formulas: bool) -> str {
+    if r.row_count == 0 { return "${md_cell(r.sheet)}: no cells there\n" }
+    let header: Vec<str> = [""]
+    for c in 0..r.col_count { header.push(engine.col_index_to_letters(r.start_col + c)) }
+    let rows: Vec<Vec<str>> = []
+    for i in 0..r.rows.len() {
+        let line: Vec<str> = ["${r.start_row.to_u64() + i + 1}"]
+        for k in 0..r.rows[i].len() {
+            let shown = r.rows[i][k].display.clone()
+            if formulas { if r.rows[i][k].formula is .Some(f) { shown = "$shown (`$f`)" } }
+            line.push(shown)
+        }
+        rows.push(move line)
+    }
+    let out = "${sheet_ref(r.sheet, r.range)}\n\n${md_table(header, rows)}"
+    if r.truncated { out.push("(more rows follow; raise --max-rows or give a range)\n") }
+    out
+}
+
+/// Values without number formats, so that another program can read them.
+pub fn read_csv(r: protocol.ReadRangeResp, formulas: bool) -> str {
+    let out: str = ""
+    for i in 0..r.rows.len() {
+        let line: Vec<str> = []
+        for k in 0..r.rows[i].len() {
+            let cell = r.rows[i][k]
+            line.push(if formulas && cell.formula.is_some() { or_empty(cell.formula) } else { cell.raw.clone() })
+        }
+        out.push(csv_line(line))
+    }
+    out
+}
+
+/// One plain result is printed alone, for scripts.
+pub fn eval_text(r: protocol.EvalResp) -> str {
+    let out: str = ""
+    for i in 0..r.results.len() {
+        let e = r.results[i]
+        if e.spill_values.is_empty() {
+            out.push(if r.results.len() == 1 { "${e.display}\n" } else { "${e.formula}  ->  ${e.display}\n" })
+            continue
+        }
+        if i > 0 { out.push("\n") }
+        out.push("${e.formula}  ->  ${plural(e.spill_rows.to_u64(), "row")} x ${plural(e.spill_cols.to_u64(), "column")}\n\n")
+        let header: Vec<str> = [""]
+        for c in 0..e.spill_cols { header.push("${c + 1}") }
+        let rows: Vec<Vec<str>> = []
+        for k in 0..e.spill_values.len() {
+            let line: Vec<str> = ["${k + 1}"]
+            for c in 0..e.spill_values[k].len() { line.push(e.spill_values[k][c].clone()) }
+            rows.push(move line)
+        }
+        out.push(md_table(header, rows))
+        if e.spill_values.len() < e.spill_rows.to_u64() { out.push("(only the first ${e.spill_values.len()} rows are shown)\n") }
+    }
+    out
+}
+
+pub fn find_text(r: protocol.FindResp, max: u32) -> str {
+    if r.matches.is_empty() { return "No matches.\n" }
+    let rows: Vec<Vec<str>> = []
+    for i in 0..r.matches.len() {
+        rows.push([sheet_ref(r.matches[i].sheet, r.matches[i].a1), r.matches[i].display.clone(), or_empty(r.matches[i].formula)])
+    }
+    let out = md_table(["cell", "value", "formula"], rows)
+    if r.matches.len() >= max.to_u64() { out.push("(stopped at $max; raise --max for more)\n") }
+    out
+}
+
+// ── Changes ─────────────────────────────────────────────────────────────────
+
+pub fn patch_text(r: protocol.PatchResp) -> str {
+    let out = if r.dry_run { "Dry run, nothing changed: " } else { "" }
+    out.push("${md_cell(r.summary)}\n${r.doc_id}: revision ${r.revision}, ${plural(r.dirty_count, "cell")} ${if r.dry_run { "would change" } else { "changed" }}")
+    if r.structural_changed { out.push(", structure too") }
+    out.push("\n")
+    if r.new_error_count == 0 { return out }
+    out.push("\n${plural(r.new_error_count, "new error")}:\n\n${error_rows(r.new_errors)}")
+    if r.new_errors.len() < r.new_error_count { out.push("(only the first ${r.new_errors.len()} are listed)\n") }
+    out
+}

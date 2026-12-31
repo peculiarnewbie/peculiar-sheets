@@ -1,0 +1,749 @@
+/// Applying the edits of a patch: all of them as one undo step, or none.
+namespace server
+
+/// Most cells one edit may write or format.
+const MAX_EDIT_CELLS: u64 = 2000000
+/// Longest lists in a `PatchResp`; the counts beside them are complete.
+const MAX_DIRTY_LISTED: u64 = 500
+const MAX_ERRORS_LISTED: u64 = 100
+/// Pixels
+const MAX_SIZE: f64 = 4096.0
+
+/// What the edits of a patch have done so far.
+pub struct PatchRun {
+    pub dirty: Set<engine.StableCellKey>
+    pub structural: bool = false
+    /// Something changed that the engine's revision does not count
+    pub touched: bool = false
+    /// Errors shown before the patch. Column edits move the keys along.
+    pub errors_before: Map<engine.StableCellKey, engine.CellError>
+    /// Cell writes not made yet: consecutive ones recalculate together
+    pub pending: Vec<engine.CellWriteOp>
+}
+
+pub fn PatchRun.new() -> PatchRun {
+    PatchRun { dirty: Set.new(), errors_before: Map.new(), pending: Vec.new() }
+}
+
+pub fn PatchRun.note(mut run: PatchRun, cs: engine.ChangeSet) {
+    if cs.structural_changed { run.structural = true }
+    for i in 0..cs.dirty_cells.len() {
+        let c = cs.dirty_cells[i]
+        let _ = run.dirty.insert(engine.StableCellKey { sheet: c.sheet, row_id: c.row_id, col: c.col })
+    }
+}
+
+/// Keep the keys collected so far on their cells while columns move.
+priv fn PatchRun.shift_cols(mut run: PatchRun, sheet: engine.SheetId, at: u32, count: u32, insert: bool) {
+    let dirty: Set<engine.StableCellKey> = Set.new()
+    for key in run.dirty.items_view() {
+        if shifted_key(key, sheet, at, count, insert) is .Some(moved) { let _ = dirty.insert(moved) }
+    }
+    run.dirty = move dirty
+    let errors: Map<engine.StableCellKey, engine.CellError> = Map.new()
+    for key in run.errors_before.keys_view() {
+        let .Some(err) = run.errors_before.lookup(key) else { continue }
+        if shifted_key(key, sheet, at, count, insert) is .Some(moved) { errors.insert(moved, err) }
+    }
+    run.errors_before = move errors
+}
+
+priv fn shifted_key(key: engine.StableCellKey, sheet: engine.SheetId, at: u32, count: u32, insert: bool) -> Option<engine.StableCellKey> {
+    if key.sheet != sheet || key.col < at { return .Some(key) }
+    if insert { return .Some(engine.StableCellKey { col: key.col + count, ..key }) }
+    if key.col - at < count { return .None }
+    .Some(engine.StableCellKey { col: key.col - count, ..key })
+}
+
+/// Formulas that show an error.
+pub fn collect_errors(wb: engine.Workbook) -> Map<engine.StableCellKey, engine.CellError> {
+    let out: Map<engine.StableCellKey, engine.CellError> = Map.new()
+    for key in wb.formulas.keys_view() {
+        if wb.formulas.get_view(key) is .Some(rec) {
+            if rec.cached is .Err { err } { out.insert(key, err) }
+        }
+    }
+    out
+}
+
+// ── The Patch ───────────────────────────────────────────────────────────────
+
+pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchResp fails { ApiError } {
+    if req.ops.is_empty() { fail bad_request("the patch has no ops") }
+    let summary = match req.summary {
+        .Some(text) => text.clone()
+        .None => describe_ops(req.ops)
+    }
+    if req.dry_run {
+        let copy = doc_copy(d)?
+        let run = PatchRun.new()
+        run.errors_before = collect_errors(copy.wb)
+        apply_ops(mut copy, req.ops, mut run)?
+        let resp = patch_response(copy, run, new_errors(copy.wb, run.errors_before), summary, true)
+        resp.can_undo = doc_can_undo(d)
+        resp.can_redo = doc_can_redo(d)
+        return resp
+    }
+
+    // Adding and deleting sheets is not in the engine's history, so those need the whole workbook
+    let whole = false
+    for i in 0..req.ops.len() { if req.ops[i] is .AddSheet { .. } | .DeleteSheet { .. } { whole = true } }
+    let snapshot: Vec<u8> = if whole { engine.workbook_save_snapshot(d.wb) } else { Vec.new() }
+    let run = PatchRun.new()
+    run.errors_before = collect_errors(d.wb)
+
+    // The patch records into an empty history, which then becomes one step of the real one
+    let undo = std.mem.replace(mut d.wb.history.undo_stack, Vec.new())
+    let redo = std.mem.replace(mut d.wb.history.redo_stack, Vec.new())
+    let max_entries = d.wb.history.max_entries
+    d.wb.history.max_entries = std.u64.MAX
+    let frozen = d.frozen.clone()
+    let active = d.active_sheet
+    let revision = d.wb.revision
+
+    let failure: Option<ApiError> = try {
+        apply_ops(mut d, req.ops, mut run)?
+        .None
+    } catch {
+        e => .Some(e)
+    }
+    if failure is .Some(e) {
+        if whole {
+            d.wb = load_snapshot(snapshot.view_of())?
+        } else {
+            while engine.workbook_undo(mut d.wb) is .Some(_) {}
+        }
+        d.wb.history.undo_stack = move undo
+        d.wb.history.redo_stack = move redo
+        d.wb.history.max_entries = max_entries
+        d.frozen = move frozen
+        d.active_sheet = active
+        fail ApiError { status: e.status, code: e.code.clone(), message: e.message.clone() }
+    }
+
+    let changed = whole || run.touched || d.wb.revision != revision
+    let entries = std.mem.replace(mut d.wb.history.undo_stack, Vec.new())
+    d.wb.history.redo_stack.clear()
+    d.wb.history.max_entries = max_entries
+    if whole {
+        // Undo goes back to the copy, so the single steps are of no use
+        push_checkpoint(mut d.past, Checkpoint { snapshot: move snapshot, undo: move undo, redo: [], frozen: move frozen, active_sheet: active })
+        d.future.clear()
+    } else if entries.is_empty() {
+        d.wb.history.undo_stack = move undo
+        d.wb.history.redo_stack = move redo
+    } else {
+        d.wb.history.undo_stack = move undo
+        engine.history_begin_group(mut d.wb.history)
+        for entry in move entries { engine.history_push(mut d.wb.history, move entry) }
+        engine.history_end_group(mut d.wb.history)
+        d.future.clear()
+    }
+    if changed {
+        d.unsaved = true
+        doc_commit(mut d, if req.actor.is_empty() { "agent" } else { req.actor.clone() }, summary, run.structural, run.dirty.len())
+    }
+    patch_response(d, run, new_errors(d.wb, run.errors_before), summary, false)
+}
+
+/// A document of its own to try things on. It has no history.
+pub fn doc_copy(d: DocSession) -> DocSession fails { ApiError } {
+    DocSession {
+        doc_id: d.doc_id.clone(),
+        wb: load_snapshot(engine.workbook_save_snapshot(d.wb).view_of())?,
+        path: d.path.clone(),
+        title: d.title.clone(),
+        revision: d.revision,
+        unsaved: d.unsaved,
+        active_sheet: d.active_sheet,
+        frozen: d.frozen.clone(),
+        last_actor: d.last_actor.clone(),
+        last_summary: d.last_summary.clone(),
+    }
+}
+
+priv fn new_errors(wb: engine.Workbook, before: Map<engine.StableCellKey, engine.CellError>) -> Vec<protocol.AuditItemDto> {
+    let now = collect_errors(wb)
+    let out: Vec<protocol.AuditItemDto> = Vec.new()
+    for key in now.keys_view() {
+        if before.lookup(key) == now.lookup(key) { continue }
+        let .Some(row) = engine.workbook_get_physical_row(wb, key.sheet, key.row_id) else { continue }
+        out.push(audit_item(wb, key.sheet, row, key.col))
+    }
+    sort_audit(mut out)
+    out
+}
+
+pub fn patch_response(
+    d: DocSession, run: PatchRun, errors: Vec<protocol.AuditItemDto>, summary: str, dry_run: bool,
+) -> protocol.PatchResp {
+    let cells: Vec<protocol.DirtyCellDto> = Vec.new()
+    for key in run.dirty.items_view() {
+        if cells.len() == MAX_DIRTY_LISTED { break }
+        let .Some(row) = engine.workbook_get_physical_row(d.wb, key.sheet, key.row_id) else { continue }
+        cells.push(protocol.DirtyCellDto { sheet: key.sheet.raw, row, col: key.col, a1: protocol.cell_ref_label(row, key.col) })
+    }
+    protocol.PatchResp {
+        doc_id: d.doc_id.clone(),
+        revision: d.revision,
+        structural_changed: run.structural,
+        dirty_count: run.dirty.len(),
+        dirty_cells: move cells,
+        new_error_count: errors.len(),
+        new_errors: errors.slice(0, std.num.min<u64>(errors.len(), MAX_ERRORS_LISTED)),
+        can_undo: doc_can_undo(d),
+        can_redo: doc_can_redo(d),
+        unsaved: d.unsaved,
+        summary: summary.clone(),
+        dry_run,
+    }
+}
+
+// ── Edits ───────────────────────────────────────────────────────────────────
+
+priv fn op_name(op: protocol.PatchOp) -> str {
+    match op {
+        .SetCell { .. } => "set_cell"
+        .SetTable { .. } => "set_table"
+        .FillRange { .. } => "fill_range"
+        .ClearRange { .. } => "clear_range"
+        .InsertRows { .. } => "insert_rows"
+        .DeleteRows { .. } => "delete_rows"
+        .InsertCols { .. } => "insert_cols"
+        .DeleteCols { .. } => "delete_cols"
+        .SortCol { .. } => "sort_col"
+        .SetColWidth { .. } => "set_col_width"
+        .SetRowHeight { .. } => "set_row_height"
+        .SetFormat { .. } => "set_format"
+        .SetColFormat { .. } => "set_col_format"
+        .SetFreeze { .. } => "set_freeze"
+        .AddSheet { .. } => "add_sheet"
+        .RenameSheet { .. } => "rename_sheet"
+        .DeleteSheet { .. } => "delete_sheet"
+        .SetName { .. } => "set_name"
+        .DeleteName { .. } => "delete_name"
+        .PasteTsv { .. } => "paste_tsv"
+    }
+}
+
+/// `set_cell ×3, set_format`
+priv fn describe_ops(ops: Vec<protocol.PatchOp>) -> str {
+    let names: Vec<str> = Vec.new()
+    let counts: Vec<u64> = Vec.new()
+    for i in 0..ops.len() {
+        let name = op_name(ops[i])
+        let at = names.len()
+        for k in 0..names.len() { if names[k] == name { at = k } }
+        if at == names.len() {
+            names.push(name)
+            counts.push(0)
+        }
+        counts[at] = counts[at] + 1
+    }
+    std.text.join([if counts[i] == 1 { names[i].clone() } else { "${names[i]} ×${counts[i]}" } for i in 0..names.len()], ", ")
+}
+
+priv fn apply_ops(mut d: DocSession, ops: Vec<protocol.PatchOp>, mut run: PatchRun) fails { ApiError } {
+    for i in 0..ops.len() {
+        try { apply_op(mut d, ops[i], mut run)? } catch {
+            e => fail ApiError { status: e.status, code: e.code.clone(), message: "op ${i + 1} (${op_name(ops[i])}): ${e.message}" }
+        }
+    }
+    flush(mut d, mut run)
+}
+
+priv fn flush(mut d: DocSession, mut run: PatchRun) {
+    if run.pending.is_empty() { return }
+    let writes = std.mem.replace(mut run.pending, Vec.new())
+    let cs = engine.workbook_set_cells(mut d.wb, move writes)
+    run.note(cs)
+}
+
+/// Queue the cell writes among `cmds`, which is all that the helpers of `protocol` build.
+priv fn queue(mut run: PatchRun, move cmds: Vec<engine.Command>) {
+    for cmd in move cmds {
+        if move cmd is .SetCell { sheet, row, col, input } {
+            run.pending.push(engine.CellWriteOp { sheet, row, col, input: move input })
+        }
+    }
+}
+
+priv fn col_of(col: Option<protocol.ColRef>) -> Option<u32> {
+    match col {
+        .Some(c) => .Some(c.index)
+        .None => .None
+    }
+}
+
+priv fn check_size(cells: u64) fails { ApiError } {
+    if cells > MAX_EDIT_CELLS { fail bad_request("one edit can change at most $MAX_EDIT_CELLS cells, not $cells") }
+}
+
+priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fails { ApiError } {
+    // Every other edit may read what the queued writes change
+    if !(op is .SetCell { .. } | .SetTable { .. }) { flush(mut d, mut run) }
+    match op {
+        .SetCell { sheet, sheet_id, cell, row, col, value } => {
+            let (sid, r, c) = resolve_cell(d, sheet, sheet_id, cell, row, col_of(col))?
+            run.pending.push(engine.CellWriteOp { sheet: sid, row: r, col: c, input: protocol.parse_user_input(value.text) })
+        }
+        .SetTable { sheet, sheet_id, start, row, col, rows } => {
+            let (sid, r0, c0) = resolve_start(d, sheet, sheet_id, start, row, col_of(col))?
+            let cells: u64 = 0
+            for i in 0..rows.len() {
+                cells = cells + rows[i].len()
+                if rows[i].is_empty() { continue }
+                check_size(cells)?
+                check_cell((r0.to_u64() + i).to_u32(), (c0.to_u64() + rows[i].len() - 1).to_u32())?
+                for k in 0..rows[i].len() {
+                    run.pending.push(engine.CellWriteOp {
+                        sheet: sid, row: r0 + i.to_u32(), col: c0 + k.to_u32(), input: protocol.parse_user_input(rows[i][k].text),
+                    })
+                }
+            }
+        }
+        .FillRange { sheet, sheet_id, range, source } => {
+            let area = resolve_area(d, sheet, sheet_id, range)?
+            let from: Option<Area> = match source {
+                .Some(text) => .Some(resolve_area(d, sheet, sheet_id, text)?)
+                .None => .None
+            }
+            apply_fill(mut d, area, from, mut run)?
+        }
+        .ClearRange { sheet, sheet_id, range } => {
+            let .Some(a) = clip_area(d.wb, resolve_area(d, sheet, sheet_id, range)?) else { return }
+            for r in a.r0..=a.r1 {
+                for c in a.c0..std.num.min<u32>(a.c1 + 1, stored_width(d.wb, a.sheet, r)) { queue_clear(d, a.sheet, r, c, mut run) }
+            }
+        }
+        .InsertRows { sheet, sheet_id, row, range, count } => {
+            let (sid, at, n) = resolve_rows(d, sheet, sheet_id, row, range, count)?
+            if engine.workbook_sheet_row_count(d.wb, sid).to_u64() + n.to_u64() > MAX_ROWS.to_u64() {
+                fail bad_request("the sheet would have more than $MAX_ROWS rows")
+            }
+            let cs = engine.workbook_insert_rows(mut d.wb, sid, at, n)
+            run.note(cs)
+        }
+        .DeleteRows { sheet, sheet_id, row, range, count } => {
+            let (sid, at, n) = resolve_rows(d, sheet, sheet_id, row, range, count)?
+            let total = engine.workbook_sheet_row_count(d.wb, sid)
+            if at >= total { fail bad_request("the sheet has only $total rows") }
+            let actual = std.num.min<u32>(n, total - at)
+            if actual == total { fail bad_request("a sheet keeps at least one row") }
+            let cs = engine.workbook_delete_rows(mut d.wb, sid, at, actual)
+            run.note(cs)
+        }
+        .InsertCols { sheet, sheet_id, col, range, count } => {
+            let (sid, at, n) = resolve_cols(d, sheet, sheet_id, col_of(col), range, count)?
+            let total = engine.workbook_sheet_col_count(d.wb, sid)
+            if total.to_u64() + n.to_u64() > MAX_COLS.to_u64() { fail bad_request("the sheet would have more than $MAX_COLS columns") }
+            run.shift_cols(sid, std.num.min<u32>(at, total), n, true)
+            let cs = engine.workbook_insert_cols(mut d.wb, sid, at, n)
+            run.note(cs)
+        }
+        .DeleteCols { sheet, sheet_id, col, range, count } => {
+            let (sid, at, n) = resolve_cols(d, sheet, sheet_id, col_of(col), range, count)?
+            let total = engine.workbook_sheet_col_count(d.wb, sid)
+            if at >= total { fail bad_request("the sheet has only $total columns") }
+            let actual = std.num.min<u32>(n, total - at)
+            if actual == total { fail bad_request("a sheet keeps at least one column") }
+            run.shift_cols(sid, at, actual, false)
+            let cs = engine.workbook_delete_cols(mut d.wb, sid, at, actual)
+            run.note(cs)
+        }
+        .SortCol { sheet, sheet_id, col, ascending, skip_frozen, header_rows } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            check_cell(0, col.index)?
+            let first: u32 = header_rows ?? (if skip_frozen && d.frozen.contains(sid) { 1 } else { 0 })
+            let order = protocol.build_sort_row_order_from(d.wb, sid, col.index, ascending, first)
+            let sorted = true
+            for i in 0..order.len() {
+                if engine.workbook_get_row_id(d.wb, sid, i.to_u32()) != .Some(order[i]) {
+                    sorted = false
+                    break
+                }
+            }
+            if sorted { return }
+            let cs = engine.workbook_reorder_rows(mut d.wb, sid, move order)
+            run.note(cs)
+        }
+        .SetColWidth { sheet, sheet_id, col, width } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            check_cell(0, col.index)?
+            check_pixels(width)?
+            let cs = engine.workbook_set_col_width(mut d.wb, sid, col.index, width)
+            run.note(cs)
+        }
+        .SetRowHeight { sheet, sheet_id, row, height } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            check_pixels(height)?
+            let .Some(id) = engine.workbook_get_row_id(d.wb, sid, row) else {
+                fail bad_request("the sheet has only ${engine.workbook_sheet_row_count(d.wb, sid)} rows")
+            }
+            let cs = engine.workbook_set_row_height(mut d.wb, sid, id, height)
+            run.note(cs)
+        }
+        .SetFormat { sheet, sheet_id, range, fmt, num_fmt, align, bold, fill_idx, text_color_idx, clear } => {
+            let change = FormatChange.new(fmt, num_fmt, align, bold, fill_idx, text_color_idx, clear)?
+            let area = resolve_area(d, sheet, sheet_id, range)?
+            apply_format(mut d, area, change, mut run)?
+        }
+        .SetColFormat { sheet, sheet_id, col, fmt } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            check_cell(0, col.index)?
+            let cs = engine.workbook_set_col_format(mut d.wb, sid, col.index, checked_format(fmt)?)
+            run.note(cs)
+        }
+        .SetFreeze { sheet, sheet_id, frozen_top_row } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            if d.frozen.contains(sid) == frozen_top_row { return }
+            let kept: Vec<engine.SheetId> = Vec.new()
+            for id in d.frozen { if id != sid { kept.push(id) } }
+            if frozen_top_row { kept.push(sid) }
+            d.frozen = move kept
+            run.touched = true
+            run.structural = true
+        }
+        .AddSheet { name, rows, cols } => {
+            let title = match name {
+                .Some(text) => text.trim().clone()
+                .None => free_sheet_name(d.wb)
+            }
+            if title.is_empty() { fail bad_request("a sheet needs a name") }
+            if engine.workbook_find_sheet_id(d.wb, title).is_some() { fail conflict("there is a sheet \"$title\" already") }
+            let height: u32 = rows ?? NEW_SHEET_ROWS
+            let width: u32 = cols ?? NEW_SHEET_COLS
+            if height == 0 || width == 0 { fail bad_request("a sheet keeps at least one row and column") }
+            check_cell(height - 1, width - 1)?
+            let _ = engine.workbook_create_sheet(mut d.wb, move title, height, width)
+            run.structural = true
+        }
+        .RenameSheet { sheet, sheet_id, new_name } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            let title = new_name.trim().clone()
+            if title.is_empty() { fail bad_request("a sheet needs a name") }
+            if !engine.workbook_rename_sheet(mut d.wb, sid, title.clone()) { fail conflict("there is a sheet \"$title\" already") }
+            run.structural = true
+        }
+        .DeleteSheet { sheet, sheet_id } => {
+            if sheet.is_none() && sheet_id.is_none() { fail bad_request("say which sheet to delete") }
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            if d.wb.sheets.len() < 2 { fail bad_request("a workbook keeps at least one sheet") }
+            let cs = engine.workbook_delete_sheet(mut d.wb, sid)
+            run.note(cs)
+            let kept: Vec<engine.SheetId> = Vec.new()
+            for id in d.frozen { if id != sid { kept.push(id) } }
+            d.frozen = move kept
+            doc_fix_active(mut d)
+        }
+        .SetName { name, scope, formula } => {
+            let sid = resolve_scope(d, scope)?
+            match engine.workbook_set_defined_name(mut d.wb, name, sid, formula) {
+                .Ok(cs) => run.note(cs)
+                .Err(reason) => { fail bad_request(reason) }
+            }
+            run.structural = true
+        }
+        .DeleteName { name, scope } => {
+            let sid = resolve_scope(d, scope)?
+            if engine.workbook_get_defined_name(d.wb, name, sid).is_none() { fail not_found("there is no name \"$name\" with this scope") }
+            let cs = engine.workbook_delete_defined_name(mut d.wb, name, sid)
+            run.note(cs)
+            run.structural = true
+        }
+        .PasteTsv { sheet, sheet_id, start, row, col, tsv, origin_row, origin_col, cut_bounds } => {
+            let (sid, r0, c0) = resolve_start(d, sheet, sheet_id, start, row, col_of(col))?
+            apply_paste(mut d, sid, r0, c0, tsv, origin_row, origin_col, cut_bounds, mut run)?
+        }
+    }
+}
+
+/// The top left cell of a table; A1 if none is given.
+priv fn resolve_start(
+    d: DocSession, sheet: Option<str>, sheet_id: Option<u32>, start: Option<str>, row: Option<u32>, col: Option<u32>,
+) -> (engine.SheetId, u32, u32) fails { ApiError } {
+    if start.is_none() && row.is_none() && col.is_none() { return (resolve_sheet(d, sheet, sheet_id)?, 0, 0) }
+    resolve_cell(d, sheet, sheet_id, start, row, col)?
+}
+
+/// Sheet, first row and number of rows.
+priv fn resolve_rows(
+    d: DocSession, sheet: Option<str>, sheet_id: Option<u32>, row: Option<u32>, range: Option<str>, count: Option<u32>,
+) -> (engine.SheetId, u32, u32) fails { ApiError } {
+    let sid = resolve_sheet(d, sheet, sheet_id)?
+    let n: u32 = count ?? 1
+    let at: u32 = row ?? 0
+    if range is .Some(text) {
+        let a = resolve_area(d, sheet, sheet_id, text)?
+        sid = a.sheet
+        at = a.r0
+        n = count ?? (a.r1 - a.r0 + 1)
+    } else if row.is_none() {
+        fail bad_request("give the rows as row and count, or as a range such as 5:7")
+    }
+    if n == 0 { fail bad_request("count must be at least 1") }
+    check_cell(at, 0)?
+    (sid, at, n)
+}
+
+/// Sheet, first column and number of columns.
+priv fn resolve_cols(
+    d: DocSession, sheet: Option<str>, sheet_id: Option<u32>, col: Option<u32>, range: Option<str>, count: Option<u32>,
+) -> (engine.SheetId, u32, u32) fails { ApiError } {
+    let sid = resolve_sheet(d, sheet, sheet_id)?
+    let n: u32 = count ?? 1
+    let at: u32 = col ?? 0
+    if range is .Some(text) {
+        let a = resolve_area(d, sheet, sheet_id, text)?
+        sid = a.sheet
+        at = a.c0
+        n = count ?? (a.c1 - a.c0 + 1)
+    } else if col.is_none() {
+        fail bad_request("give the columns as col and count, or as a range such as C:E")
+    }
+    if n == 0 { fail bad_request("count must be at least 1") }
+    check_cell(0, at)?
+    (sid, at, n)
+}
+
+/// A sheet by name or id; `.None` for the whole workbook.
+priv fn resolve_scope(d: DocSession, scope: Option<protocol.CellText>) -> Option<engine.SheetId> fails { ApiError } {
+    let .Some(text) = scope else { return .None }
+    if engine.workbook_find_sheet_id(d.wb, text.text) is .Some(sid) { return .Some(sid) }
+    let raw: Option<u64> = try std.num.parse_u64(text.text)
+    if raw is .Some(id) {
+        if id <= std.u32.MAX.to_u64() { return .Some(resolve_sheet(d, .None, .Some(id.to_u32()))?) }
+    }
+    .Some(resolve_sheet(d, .Some(text.text.clone()), .None)?)
+}
+
+priv fn free_sheet_name(wb: engine.Workbook) -> str {
+    let n = wb.sheets.len() + 1
+    while engine.workbook_find_sheet_id(wb, "Sheet$n").is_some() { n = n + 1 }
+    "Sheet$n"
+}
+
+priv fn check_pixels(size: Option<f64>) fails { ApiError } {
+    if size is .Some(px) {
+        if !(px > 0.0 && px <= MAX_SIZE) { fail bad_request("a size goes from 1 to 4096 pixels") }
+    }
+}
+
+// ── Cells ───────────────────────────────────────────────────────────────────
+
+priv fn queue_clear(d: DocSession, sheet: engine.SheetId, row: u32, col: u32, mut run: PatchRun) {
+    let blank = engine.workbook_get_value(d.wb, sheet, row, col) is .Empty && !engine.workbook_is_formula(d.wb, sheet, row, col)
+    if !blank { run.pending.push(engine.CellWriteOp { sheet, row, col, input: .Empty }) }
+}
+
+priv fn apply_paste(
+    mut d: DocSession, sheet: engine.SheetId, r0: u32, c0: u32, tsv: str,
+    origin_row: Option<u32>, origin_col: Option<u32>, cut: Option<protocol.CutBoundsDto>, mut run: PatchRun,
+) fails { ApiError } {
+    let rows = protocol.parse_tsv_rows(tsv)
+    let width: u64 = 0
+    let cells: u64 = 0
+    for i in 0..rows.len() {
+        width = std.num.max<u64>(width, rows[i].len())
+        cells = cells + rows[i].len()
+    }
+    check_size(cells)?
+    let last_row = r0.to_u64() + rows.len() - 1
+    let last_col = c0.to_u64() + width - 1
+    if last_row >= MAX_ROWS.to_u64() || last_col >= MAX_COLS.to_u64() { fail bad_request("the pasted cells do not fit into the sheet") }
+
+    let origin: Option<(u32, u32)> = .None
+    if cut is .Some(b) {
+        let from = engine.SheetId { raw: b.sheet }
+        if b.r0 > b.r1 || b.c0 > b.c1 { fail bad_request("cut_bounds has its corners in the wrong order") }
+        let taken = Area { sheet: from, r0: b.r0, r1: b.r1, c0: b.c0, c1: b.c1 }
+        if clip_area(d.wb, taken) is .Some(a) {
+            for row in a.r0..=a.r1 {
+                for col in a.c0..std.num.min<u32>(a.c1 + 1, stored_width(d.wb, from, row)) {
+                    let overwritten = from == sheet && row >= r0 && row.to_u64() <= last_row && col >= c0 && col.to_u64() <= last_col
+                    if !overwritten { queue_clear(d, from, row, col, mut run) }
+                }
+            }
+        }
+    } else if origin_row is .Some(r) {
+        if origin_col is .Some(c) {
+            check_cell(r, c)?
+            origin = .Some((r, c))
+        }
+    }
+    queue(mut run, protocol.build_paste_commands(d.wb, sheet, r0, c0, tsv, origin))
+}
+
+/// Fill `area` from `source`, or from its own first cells.
+priv fn apply_fill(mut d: DocSession, area: Area, source: Option<Area>, mut run: PatchRun) fails { ApiError } {
+    check_size(area_cells(area))?
+    let right = area.r0 == area.r1 && area.c1 > area.c0
+    let from: Area = match source {
+        .Some(s) => s
+        .None => if right {
+            Area { c1: area.c0 + leading_cells(d.wb, area, true) - 1, ..area }
+        } else {
+            Area { r1: area.r0 + leading_cells(d.wb, area, false) - 1, ..area }
+        }
+    }
+    if from.sheet != area.sheet { fail bad_request("the source must be on the sheet of the range") }
+    let sheet = area.sheet
+
+    if from.r0 == area.r0 && from.r1 == area.r1 && (from.c1 < area.c1) {
+        if from.c0 > area.c0 || from.c1.to_u64() + 1 < area.c0.to_u64() { fail bad_request("the source must start the range, or lie next to it") }
+        queue(mut run, protocol.build_autofill_right_commands(d.wb, sheet, from.r0, from.r1, from.c0, from.c1, area.c1))
+        flush(mut d, mut run)
+        copy_formats(mut d, from, Area { c0: from.c1 + 1, ..area }, true, mut run)
+        return
+    }
+    if from.c0 != area.c0 || from.c1 != area.c1 { fail bad_request("the source must have the columns or the rows of the range") }
+    if from.r1 < area.r1 && from.r0 <= area.r0 && from.r1.to_u64() + 1 >= area.r0.to_u64() {
+        queue(mut run, protocol.build_autofill_commands(d.wb, sheet, from.r0, from.r1, from.c0, from.c1, area.r1))
+        flush(mut d, mut run)
+        copy_formats(mut d, from, Area { r0: from.r1 + 1, ..area }, false, mut run)
+    } else if from.r0 > area.r0 && from.r1 >= area.r1 && from.r0 <= area.r1 + 1 {
+        queue(mut run, protocol.build_autofill_commands(d.wb, sheet, from.r0, from.r1, from.c0, from.c1, area.r0))
+        flush(mut d, mut run)
+        copy_formats(mut d, from, Area { r1: from.r0 - 1, ..area }, false, mut run)
+    } else if !(from.r0 == area.r0 && from.r1 == area.r1) {
+        fail bad_request("the source must lie at an end of the range, or next to it")
+    }
+}
+
+/// How many rows (or columns) at the start of a range to fill the rest from: all that have content,
+/// so that `1, 2` continues as a series, but only one if it has a formula or nothing is left empty.
+priv fn leading_cells(wb: engine.Workbook, a: Area, right: bool) -> u32 {
+    let lanes = if right { a.c1 - a.c0 + 1 } else { a.r1 - a.r0 + 1 }
+    let across = if right { a.r1 - a.r0 + 1 } else { a.c1 - a.c0 + 1 }
+    let filled: u32 = 0
+    for lane in 0..lanes {
+        let any = false
+        for k in 0..across {
+            let (r, c) = if right { (a.r0 + k, a.c0 + lane) } else { (a.r0 + lane, a.c0 + k) }
+            if engine.workbook_is_formula(wb, a.sheet, r, c) { return 1 }
+            if !(engine.workbook_get_value(wb, a.sheet, r, c) is .Empty) { any = true }
+        }
+        if !any { break }
+        filled = lane + 1
+    }
+    if filled == 0 || filled == lanes { 1 } else { filled }
+}
+
+/// Give filled cells the formats of the cells they repeat.
+priv fn copy_formats(mut d: DocSession, from: Area, to: Area, right: bool, mut run: PatchRun) {
+    let edits: Vec<engine.CellFormatEdit> = Vec.new()
+    if clip_area(d.wb, to) is .Some(a) {
+        for row in a.r0..=a.r1 {
+            for col in a.c0..=a.c1 {
+                let (r, c) = if right { (row, protocol.autofill_source_row(from.c0, from.c1, col)) } else { (protocol.autofill_source_row(from.r0, from.r1, row), col) }
+                push_format(d.wb, a.sheet, row, col, engine.workbook_get_cell_format(d.wb, a.sheet, r, c), mut edits)
+            }
+        }
+    }
+    let cs = engine.workbook_set_cell_formats(mut d.wb, to.sheet, move edits)
+    run.note(cs)
+}
+
+// ── Formats ─────────────────────────────────────────────────────────────────
+
+/// What a `set_format` changes; the parts left out stay as they are.
+priv struct FormatChange {
+    whole: Option<engine.CellFormat>
+    num_fmt: Option<engine.NumberFormat>
+    align: Option<engine.CellAlign>
+    bold: Option<bool>
+    fill_idx: Option<u8>
+    text_color_idx: Option<u8>
+}
+
+pub fn checked_format(dto: protocol.CellFormatDto) -> engine.CellFormat fails { ApiError } {
+    match protocol.cell_format_from_dto(dto) {
+        .Ok(fmt) => fmt
+        .Err(reason) => { fail bad_request(reason) }
+    }
+}
+
+priv fn FormatChange.new(
+    fmt: Option<protocol.CellFormatDto>, num_fmt: Option<str>, align: Option<str>, bold: Option<bool>,
+    fill_idx: Option<u8>, text_color_idx: Option<u8>, clear: bool,
+) -> FormatChange fails { ApiError } {
+    if !clear && fmt.is_none() && num_fmt.is_none() && align.is_none() && bold.is_none() && fill_idx.is_none() && text_color_idx.is_none() {
+        fail bad_request("nothing to change: give fmt, clear, num_fmt, align, bold, fill_idx or text_color_idx")
+    }
+    // Checks the names and the numbers at once
+    let parts = checked_format(protocol.CellFormatDto {
+        num_fmt: num_fmt.clone() ?? "general", align: align.clone() ?? "auto", bold: false,
+        fill_idx: fill_idx ?? 0, text_color_idx: text_color_idx ?? 0,
+    })?
+    let whole: Option<engine.CellFormat> = match fmt {
+        .Some(dto) => .Some(checked_format(dto)?)
+        .None => if clear { .Some(engine.cell_format_default()) } else { .None }
+    }
+    FormatChange {
+        whole,
+        num_fmt: if num_fmt.is_some() { .Some(parts.num_fmt) } else { .None },
+        align: if align.is_some() { .Some(parts.align) } else { .None },
+        bold, fill_idx, text_color_idx,
+    }
+}
+
+priv fn FormatChange.apply(f: FormatChange, old: engine.CellFormat) -> engine.CellFormat {
+    let base = f.whole ?? old
+    engine.CellFormat {
+        num_fmt: f.num_fmt ?? base.num_fmt,
+        align: f.align ?? base.align,
+        bold: f.bold ?? base.bold,
+        fill_idx: f.fill_idx ?? base.fill_idx,
+        text_color_idx: f.text_color_idx ?? base.text_color_idx,
+    }
+}
+
+/// Queue the edit that makes a cell look like `want`, if it does not yet.
+priv fn push_format(
+    wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32, want: engine.CellFormat, mut edits: Vec<engine.CellFormatEdit>,
+) {
+    if engine.workbook_get_cell_format(wb, sheet, row, col) == want { return }
+    edits.push(engine.CellFormatEdit { row, col, fmt: own_format(wb, sheet, row, col, want) })
+}
+
+/// The engine keeps the default format as "none", which lets the column's format through. Where the
+/// column has one, the alignment that `Auto` stands for is written out instead, so that a cell can
+/// be plain in a formatted column.
+priv fn own_format(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32, want: engine.CellFormat) -> engine.CellFormat {
+    if !engine.cell_format_is_default(want) || engine.cell_format_is_default(engine.workbook_get_col_format(wb, sheet, col)) { return want }
+    let numeric = engine.cell_value_is_numeric(engine.workbook_get_value(wb, sheet, row, col))
+    engine.CellFormat { align: if numeric { .Right } else { .Left }, ..want }
+}
+
+/// Whole columns change their column format, and the cells in them that have a format of their own;
+/// any other range changes cell by cell.
+priv fn apply_format(mut d: DocSession, area: Area, change: FormatChange, mut run: PatchRun) fails { ApiError } {
+    let sheet = area.sheet
+    let edits: Vec<engine.CellFormatEdit> = Vec.new()
+    if area.whole_cols {
+        for col in area.c0..=area.c1 {
+            let cs = engine.workbook_set_col_format(mut d.wb, sheet, col, change.apply(engine.workbook_get_col_format(d.wb, sheet, col)))
+            run.note(cs)
+        }
+        let at = d.wb.sheet_index_by_id.lookup(sheet) ?? 0
+        for key in d.wb.sheets[at].cell_formats.keys_view() {
+            if key.col < area.c0 || key.col > area.c1 { continue }
+            let .Some(row) = engine.workbook_get_physical_row(d.wb, sheet, key.row_id) else { continue }
+            let .Some(old) = d.wb.sheets[at].cell_formats.lookup(key) else { continue }
+            edits.push(engine.CellFormatEdit { row, col: key.col, fmt: own_format(d.wb, sheet, row, key.col, change.apply(old)) })
+        }
+    } else {
+        // Formatting never adds rows, but columns to the right may be formatted
+        let rows = engine.workbook_sheet_row_count(d.wb, sheet)
+        if area.r0 >= rows { fail bad_request("the sheet has only $rows rows") }
+        let last = std.num.min<u32>(area.r1, rows - 1)
+        check_size(area_cells(Area { r1: last, ..area }))?
+        for row in area.r0..=last {
+            for col in area.c0..=area.c1 {
+                push_format(d.wb, sheet, row, col, change.apply(engine.workbook_get_cell_format(d.wb, sheet, row, col)), mut edits)
+            }
+        }
+    }
+    let cs = engine.workbook_set_cell_formats(mut d.wb, sheet, move edits)
+    run.note(cs)
+}

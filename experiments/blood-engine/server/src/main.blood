@@ -1,0 +1,149 @@
+/// `ps_server.exe`: the daemon that holds the open workbooks of this user.
+namespace server
+
+const USAGE: str = """
+    Usage: ps_server [options]
+      --port <N>         Port on 127.0.0.1 (default 0: any free one)
+      --host 127.0.0.1   The only address the server can use
+      --token <T>        Bearer token (default: random)
+      --state-dir <DIR>  Folder of server.json (default: BLOOD_SHEETS_STATE_DIR or %LOCALAPPDATA%\\BloodSheets)
+      --no-discovery     Do not write server.json, and allow a second server; prints a random token
+    """
+
+@derive(Eq, Show)
+pub struct ServerOptions {
+    pub port: u16 = 0
+    pub token: Option<str> = .None
+    pub state_dir: Option<str> = .None
+    pub discovery: bool = true
+    pub help: bool = false
+}
+
+pub fn parse_options(args: [str]) -> Result<ServerOptions, str> {
+    let out = ServerOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        i = i + 1
+        match flag {
+            "--no-discovery" => { out.discovery = false; continue }
+            "--help" | "-h" => { out.help = true; continue }
+            "--port" | "--host" | "--token" | "--state-dir" => ()
+            _ => return .Err("unknown option $flag")
+        }
+        if i >= args.len() { return .Err("$flag needs a value") }
+        let value = args[i].clone()
+        i = i + 1
+        match flag {
+            "--port" => {
+                let number: u64 = value.parse_u64() ?? return .Err("--port must be a number from 0 to 65535")
+                if number > 65535 { return .Err("--port must be a number from 0 to 65535") }
+                out.port = number.to_u16()
+            }
+            "--host" => if value != "127.0.0.1" { return .Err("the server only listens on 127.0.0.1") }
+            "--token" => {
+                for b in std.bytes.of_str(value) { if b <= 32 || b >= 127 { return .Err("--token must be plain characters without spaces") } }
+                if value.is_empty() { return .Err("--token must not be empty") }
+                out.token = .Some(value)
+            }
+            _ => out.state_dir = .Some(value)
+        }
+    }
+    .Ok(out)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        match parse_options(std.os.args()) {
+            .Err(reason) => {
+                std.sys.Stdio.eprintln("ps_server: $reason\n$USAGE")
+                2
+            }
+            .Ok(options) => if options.help {
+                std.sys.Stdio.eprintln(USAGE)
+                0
+            } else { start(options) }
+        }
+    }
+}
+
+priv fn start(options: ServerOptions) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let random: Vec<u8> = std.sys.Random.bytes(36) ?? {
+        std.sys.Stdio.eprintln("ps_server: the system gives no random numbers")
+        return 1
+    }
+    let token = options.token ?? std.enc.hex_str(random[0..32])
+    let seed = std.enc.hex_str(random[32..36])
+    if !options.discovery {
+        // Nothing else would tell the caller
+        if options.token.is_none() { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("TOKEN $token\n")) }
+        return serve_until_shutdown(options.port, token, seed, .None)
+    }
+
+    let asked: Option<str> = if options.state_dir is .Some(dir) { .Some(dir.clone()) } else { protocol.state_dir() }
+    let .Some(dir) = asked else {
+        std.sys.Stdio.eprintln("ps_server: neither LOCALAPPDATA nor BLOOD_SHEETS_STATE_DIR is set; use --state-dir")
+        return 1
+    }
+    let made: bool = (try std.sys.Fs.make_dir_all(dir)).is_ok()
+    if !made {
+        std.sys.Stdio.eprintln("ps_server: cannot make the folder $dir")
+        return 1
+    }
+    // Held for life, so that programs starting at the same time end up with one server
+    let held: Option<std.sys.Fs.Lock> = std.sys.Fs.try_lock_path(protocol.server_info_path(dir)) ?? {
+        std.sys.Stdio.eprintln("ps_server: cannot write into $dir")
+        return 1
+    }
+    match move held {
+        .None => {
+            std.sys.Stdio.eprintln("ps_server: a server for $dir is running already")
+            3
+        }
+        .Some(lock) => {
+            let status = serve_until_shutdown(options.port, token, seed, .Some(dir))
+            (move lock).release()
+            status
+        }
+    }
+}
+
+priv fn serve_until_shutdown(port: u16, token: str, seed: str, dir: Option<str>) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let pid = std.sys.Process.pid().to_u64()
+    let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(port) catch {
+        e => {
+            std.sys.Stdio.eprintln("ps_server: cannot listen on 127.0.0.1:$port: $e")
+            return 1
+        }
+    }
+    defer handle.release()
+    let own_port = srv.port()
+    let url = "http://127.0.0.1:$own_port"
+    if dir is .Some(d) {
+        let info = protocol.ServerInfo { url: url.clone(), port: own_port, pid, token: token.clone(), version: protocol.PROTOCOL_VERSION }
+        if (try protocol.write_server_info(d, info)).is_err() {
+            srv.close()
+            std.sys.Stdio.eprintln("ps_server: cannot write ${protocol.server_info_path(d)}")
+            return 1
+        }
+    }
+    // Whoever started the server may not have given it an output
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("LISTENING $url\n"))
+
+    let state = std.sync.Mutex.new<HttpState>(HttpState.new(token, seed, pid))
+    let ran = try { run_server(move srv, handle, state)?; true } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("ps_server: stopped: $kind")
+            false
+        }
+        _ => {
+            std.sys.Stdio.eprintln("ps_server: two routes are the same")
+            false
+        }
+    }
+    let _ = std.sync.Mutex.into_inner<HttpState>(move state)
+    if dir is .Some(d) { let _ = try protocol.remove_server_info(d, pid) }
+    if ran { 0 } else { 1 }
+}
