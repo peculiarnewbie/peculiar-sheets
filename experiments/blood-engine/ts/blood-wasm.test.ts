@@ -151,11 +151,13 @@ describe("binary protocol", () => {
 		]);
 
 		expect(BLOOD_ERROR_CODES[7]).toBe("#NUM!");
+		expect(BLOOD_ERROR_CODES[8]).toBe("#SPILL!");
+		expect(BLOOD_ERROR_CODES[9]).toBe("#CALC!");
 		for (const [code, text] of BLOOD_ERROR_CODES.entries()) {
 			const [row] = decodeViewportSlice(le(...header(1), ["u8", 5], ["u8", code])).rows;
 			expect(row?.cells[0]?.value).toBe(text);
 		}
-		expect(() => decodeViewportSlice(le(...header(1), ["u8", 5], ["u8", 8]))).toThrow(RangeError);
+		expect(() => decodeViewportSlice(le(...header(1), ["u8", 5], ["u8", 10]))).toThrow(RangeError);
 		expect(() => decodeViewportSlice(le(...header(1), ["u8", 6]))).toThrow(RangeError);
 		expect(() => decodeViewportSlice(bytes.subarray(0, -1))).toThrow(RangeError);
 	});

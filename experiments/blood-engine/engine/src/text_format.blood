@@ -1,0 +1,401 @@
+namespace engine
+
+// TEXT: number format codes. Supported are digits (`0`, `#`), grouping and scaling commas, decimals,
+// `%`, literal text, currency symbols, up to three sections (positive;negative;zero), and dates and
+// times (`yyyy`, `mmm`, `dd`, `hh`, `AM/PM`, ...). Codes with anything else - fractions, exponents,
+// conditions, elapsed time - give `#VALUE!` rather than a wrong text.
+
+priv fn fn_format_text(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let v = value_arg(c, 0)?
+    let code = text_arg(c, 1)?
+    let number: f64 = match v {
+        CellValue.Empty => 0.0,
+        CellValue.Int { val } => val.to_f64(),
+        CellValue.Float { val } => val,
+        // Text that reads as a number is formatted as one; other values are shown as they are
+        CellValue.Text { val } => match parse_number_text(val) {
+            .Some(x) => x,
+            .None => return CellValue.Text { val: val.clone() },
+        },
+        _ => return CellValue.Text { val: cell_value_to_display(v) },
+    }
+    if !std.f64.is_finite(number) { fail CellError.Value }
+    CellValue.Text { val: format_with_code(number, code)? }
+}
+
+priv fn format_with_code(x: f64, code: str) -> str fails { CellError } {
+    if code.is_empty() { return "" }
+    if code == "@" || std.text.eq_ignore_ascii_case(code.trim(), "General") {
+        return cell_value_to_display(CellValue.Float { val: x })
+    }
+    let sections = format_sections(code)
+    if sections.len() > 4 { fail CellError.Value }
+    let at: u64 = 0
+    let signed = true
+    if x < 0.0 && sections.len() >= 2 {
+        // The section for negative numbers brings its own sign
+        at = 1
+        signed = false
+    } else if x == 0.0 && sections.len() >= 3 {
+        at = 2
+    }
+    if sections[at].is_empty() { return "" }
+    if std.text.eq_ignore_ascii_case(sections[at], "General") {
+        return cell_value_to_display(CellValue.Float { val: if signed { x } else { -x } })
+    }
+    if is_date_code(sections[at]) { return format_date_code(x, sections[at])? }
+    let pattern = number_pattern(sections[at])?
+    format_number_pattern(if signed { x } else { -x }, pattern)
+}
+
+/// Byte position after the literal starting at `at` (`"text"`, `\c`, `[..]`), or `at` if none does.
+priv fn skip_literal(code: str, at: u64) -> u64 {
+    let b = code.byte(at)
+    if b == 92 { // backslash
+        return if at + 1 < code.len() { at + 1 + std.text.decode_char(code, at + 1).len } else { at + 1 }
+    }
+    let close: u8 = if b == 34 { 34 } else if b == 91 { 93 } else { return at }
+    let end = at + 1
+    while end < code.len() && code.byte(end) != close { end = end + 1 }
+    std.num.min(end + 1, code.len())
+}
+
+/// Split a code at its semicolons.
+priv fn format_sections(code: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < code.len() {
+        let after = skip_literal(code, at)
+        if after > at {
+            at = after
+            continue
+        }
+        if code.byte(at) == 59 {
+            out.push(code[start..at].clone())
+            start = at + 1
+        }
+        at = at + 1
+    }
+    out.push(code[start..code.len()].clone())
+    out
+}
+
+/// Text of a literal found by `skip_literal`. Of brackets, `[$€-407]` stands for its symbol and
+/// colors for nothing.
+priv fn literal_text(code: str, from: u64, to: u64) -> str fails { CellError } {
+    let b = code.byte(from)
+    if b == 92 { return code[from + 1..to].clone() }
+    let closed = to > from + 1 && (code.byte(to - 1) == 34 || code.byte(to - 1) == 93)
+    let inner = code[from + 1..if closed { to - 1 } else { to }].clone()
+    if b == 34 { return inner }
+    if inner.starts_with("$$") {
+        let end = inner.find("-") ?? inner.len()
+        return inner[1..end].clone()
+    }
+    match std.text.ascii_lower_str(inner) {
+        "black" | "blue" | "cyan" | "green" | "magenta" | "red" | "white" | "yellow" => "",
+        _ => fail CellError.Value,
+    }
+}
+
+// ── Numbers ─────────────────────────────────────────────────────────────────
+
+priv struct NumberPattern {
+    prefix: std.bytes.Bytes
+    suffix: std.bytes.Bytes
+    /// Has any digit placeholder
+    digits: bool
+    int_min: u64
+    point: bool
+    dec_min: u64
+    dec_max: u64
+    grouped: bool
+    /// Power of ten the number is multiplied by
+    shift: i64
+}
+
+priv fn number_pattern(code: str) -> NumberPattern fails { CellError } {
+    let p = NumberPattern {
+        prefix: std.bytes.Bytes.new(),
+        suffix: std.bytes.Bytes.new(),
+        digits: false,
+        int_min: 0,
+        point: false,
+        dec_min: 0,
+        dec_max: 0,
+        grouped: false,
+        shift: 0,
+    }
+    // Placeholders are contiguous: `closed` once text follows them
+    let closed = false
+    let commas: i64 = 0
+    let at: u64 = 0
+    while at < code.len() {
+        let b = code.byte(at)
+        let after = skip_literal(code, at)
+        let literal = ""
+        if after > at {
+            literal = literal_text(code, at, after)?
+            at = after
+        } else {
+            at = at + 1
+            match b {
+                48 | 35 => { // 0 #
+                    if closed { fail CellError.Value }
+                    p.digits = true
+                    if p.point {
+                        p.dec_max = p.dec_max + 1
+                        if b == 48 { p.dec_min = p.dec_max }
+                    } else {
+                        if commas > 0 { p.grouped = true }
+                        commas = 0
+                        if b == 48 || p.int_min > 0 { p.int_min = p.int_min + 1 }
+                    }
+                    continue
+                },
+                46 => { // .
+                    if closed || p.point { fail CellError.Value }
+                    p.point = true
+                    p.shift = p.shift - 3 * commas
+                    commas = 0
+                    continue
+                },
+                44 => { // ,
+                    if closed || !p.digits { fail CellError.Value }
+                    commas = commas + 1
+                    continue
+                },
+                37 => { // %
+                    p.shift = p.shift + 2
+                    literal = "%"
+                },
+                95 => { // _c: a space as wide as c
+                    literal = " "
+                    if at < code.len() { at = at + std.text.decode_char(code, at).len }
+                },
+                42 => { // *c: filler
+                    if at < code.len() { at = at + std.text.decode_char(code, at).len }
+                },
+                63 | 47 | 64 => fail CellError.Value, // ? / @
+                _ => {
+                    if std.text.is_ascii_alpha(b) { fail CellError.Value }
+                    at = at - 1
+                    let len = std.text.decode_char(code, at).len
+                    literal = code[at..at + len].clone()
+                    at = at + len
+                },
+            }
+        }
+        if literal.is_empty() { continue }
+        if p.digits || p.point {
+            closed = true
+            p.suffix.push_str(literal)
+        } else {
+            p.prefix.push_str(literal)
+        }
+    }
+    // Commas behind the last digit divide by a thousand each
+    p.shift = p.shift - 3 * commas
+    p
+}
+
+priv fn format_number_pattern(x: f64, p: NumberPattern) -> str {
+    let shown = cell_value_to_display(CellValue.Float { val: x })
+    let digits = rounded_digits(shown, p.shift, p.dec_max)
+    let int_len = digits.len() - p.dec_max
+    let nonzero = false
+    for i in 0..digits.len() {
+        if digits[i] != 0 { nonzero = true }
+    }
+    let out = std.bytes.Bytes.new()
+    if x < 0.0 && nonzero { out.push_byte(45) }
+    out.push_bytes(p.prefix.view_of())
+    if p.digits {
+        let whole: Vec<u8> = Vec.new()
+        let zero = int_len == 1 && digits[0] == 0
+        let have = if zero { 0 } else { int_len }
+        for _ in std.num.min(have, p.int_min)..p.int_min { whole.push(0) }
+        if !zero {
+            for i in 0..int_len { whole.push(digits[i]) }
+        }
+        push_int_digits(mut out, whole.view_of(), p.grouped)
+        if p.point { out.push_byte(46) }
+        let end = digits.len()
+        while end > int_len + p.dec_min && digits[end - 1] == 0 { end = end - 1 }
+        for i in int_len..end { out.push_byte(48 + digits[i]) }
+    }
+    out.push_bytes(p.suffix.view_of())
+    out.to_str() ?? ""
+}
+
+// ── Dates & Times ───────────────────────────────────────────────────────────
+
+/// Run of one letter such as `yyyy`, or literal text when `letter` is 0. AM/PM has the letter `a`.
+priv struct DateToken {
+    letter: u8
+    count: u64
+    text: str
+}
+
+priv fn is_date_code(code: str) -> bool {
+    let at: u64 = 0
+    while at < code.len() {
+        let after = skip_literal(code, at)
+        if after > at {
+            at = after
+            continue
+        }
+        match std.text.ascii_lower(code.byte(at)) {
+            121 | 109 | 100 | 104 | 115 => return true, // y m d h s
+            _ => {},
+        }
+        at = at + 1
+    }
+    false
+}
+
+priv fn date_tokens(code: str) -> Vec<DateToken> fails { CellError } {
+    let out: Vec<DateToken> = Vec.new()
+    let at: u64 = 0
+    while at < code.len() {
+        let after = skip_literal(code, at)
+        if after > at {
+            out.push(DateToken { letter: 0, count: 0, text: literal_text(code, at, after)? })
+            at = after
+            continue
+        }
+        let b = std.text.ascii_lower(code.byte(at))
+        if b == 97 { // a
+            let rest = std.text.ascii_lower_str(code[at..code.len()].clone())
+            let len: u64 = if rest.starts_with("am/pm") { 5 } else if rest.starts_with("a/p") { 3 } else { fail CellError.Value }
+            out.push(DateToken { letter: 97, count: len, text: "" })
+            at = at + len
+            continue
+        }
+        if std.text.is_ascii_alpha(b) {
+            if !(b == 121 || b == 109 || b == 100 || b == 104 || b == 115) { fail CellError.Value }
+            let start = at
+            while at < code.len() && std.text.ascii_lower(code.byte(at)) == b { at = at + 1 }
+            out.push(DateToken { letter: b, count: at - start, text: "" })
+            continue
+        }
+        // 0 # ? * @ _ have a meaning of their own that does not go with dates here
+        if b == 48 || b == 35 || b == 63 || b == 42 || b == 64 || b == 95 { fail CellError.Value }
+        let len = std.text.decode_char(code, at).len
+        out.push(DateToken { letter: 0, count: 0, text: code[at..at + len].clone() })
+        at = at + len
+    }
+    out
+}
+
+/// Whether the `m` at `i` means minutes: next to hours before it or seconds after it.
+priv fn is_minutes(tokens: [DateToken], i: u64) -> bool {
+    let k = i
+    while k > 0 {
+        k = k - 1
+        if tokens[k].letter != 0 {
+            if tokens[k].letter == 104 { return true }
+            break
+        }
+    }
+    for n in i + 1..tokens.len() {
+        if tokens[n].letter != 0 { return tokens[n].letter == 115 }
+    }
+    false
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, n: i64, width: u64) {
+    let text = std.text.show(n)
+    for _ in std.num.min(text.len(), width)..width { out.push_byte(48) }
+    out.push_str(text)
+}
+
+priv fn format_date_code(x: f64, code: str) -> str fails { CellError } {
+    let tokens = date_tokens(code)?
+    if x < 0.0 || x >= MAX_DATE_SERIAL.to_f64() + 1.0 { fail CellError.Value }
+    let has_time = false
+    let half_days = false
+    for i in 0..tokens.len() {
+        if tokens[i].letter == 104 || tokens[i].letter == 115 { has_time = true }
+        if tokens[i].letter == 97 { half_days = true }
+    }
+    let serial = std.f64.floor(x).to_i64()
+    let seconds = std.f64.round((x - std.f64.floor(x)) * 86400.0).to_i64()
+    if seconds >= 86400 {
+        // Rounds up to midnight; a date alone never moves to the next day
+        seconds = if has_time { 0 } else { 86399 }
+        if has_time && serial < MAX_DATE_SERIAL { serial = serial + 1 }
+    }
+    let d = date_from_serial(serial)
+    let hour = seconds / 3600
+    let out = std.bytes.Bytes.new()
+    for i in 0..tokens.len() {
+        let n = tokens[i].count
+        match tokens[i].letter {
+            121 => { // y
+                if n <= 2 { push_padded(mut out, d.year % 100, 2) } else { push_padded(mut out, d.year, 4) }
+            },
+            109 => { // m
+                if is_minutes(tokens.view_of(), i) {
+                    push_padded(mut out, seconds / 60 % 60, n)
+                } else if n <= 2 {
+                    push_padded(mut out, d.month, n)
+                } else if n == 3 {
+                    out.push_str(month_abbreviation(d.month))
+                } else if n == 5 {
+                    out.push_str(month_name(d.month)[0..1])
+                } else {
+                    out.push_str(month_name(d.month))
+                }
+            },
+            100 => { // d
+                if n <= 2 {
+                    push_padded(mut out, d.day, n)
+                } else {
+                    let name = weekday_name((serial + 6) % 7)
+                    out.push_str(if n == 3 { name[0..3] } else { name[0..name.len()] })
+                }
+            },
+            104 => push_padded(mut out, if half_days { (hour + 11) % 12 + 1 } else { hour }, std.num.min(n, 2)),
+            115 => push_padded(mut out, seconds % 60, std.num.min(n, 2)),
+            97 => {
+                let half = if hour < 12 { "AM" } else { "PM" }
+                out.push_str(if n == 5 { half[0..2] } else { half[0..1] })
+            },
+            _ => out.push_str(tokens[i].text),
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn month_name(month: i64) -> str {
+    match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        _ => "December",
+    }
+}
+
+/// Weekday counted from Sunday = 0.
+priv fn weekday_name(day: i64) -> str {
+    match day {
+        0 => "Sunday",
+        1 => "Monday",
+        2 => "Tuesday",
+        3 => "Wednesday",
+        4 => "Thursday",
+        5 => "Friday",
+        _ => "Saturday",
+    }
+}

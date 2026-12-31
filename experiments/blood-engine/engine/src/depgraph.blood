@@ -23,6 +23,10 @@ pub struct DepGraph {
     pub owner_range_sheets: Map<StableCellKey, Vec<SheetId>>
     pub owner_ref_sheets: Map<StableCellKey, Vec<SheetId>>
     pub sheet_referencers: Map<SheetId, Set<StableCellKey>>
+    /// Formulas mentioning a defined name, directly or through other names, whether or not the
+    /// name exists. By lowercase name.
+    pub name_dependents: Map<str, Set<StableCellKey>>
+    pub owner_names: Map<StableCellKey, Vec<str>>
 }
 
 pub fn dep_graph_new() -> DepGraph {
@@ -33,6 +37,8 @@ pub fn dep_graph_new() -> DepGraph {
         owner_range_sheets: Map.new(),
         owner_ref_sheets: Map.new(),
         sheet_referencers: Map.new(),
+        name_dependents: Map.new(),
+        owner_names: Map.new(),
     }
 }
 
@@ -94,6 +100,47 @@ priv fn remove_owner_ranges_from_vec(mut xs: Vec<RangeDepEntry>, owner: StableCe
 }
 
 pub fn dep_graph_unregister(mut g: DepGraph, owner: StableCellKey) {
+    unregister_refs(mut g, owner)
+    if g.owner_names.remove(owner) is .Some(names) {
+        for i in 0..names.len() {
+            let empty_after = false
+            let _ = g.name_dependents.modify(names[i]) { mut set =>
+                let _ = set.remove(owner)
+                empty_after = set.len() == 0
+            }
+            if empty_after { let _ = g.name_dependents.remove(names[i]) }
+        }
+    }
+}
+
+/// Record the defined names (lowercase, without repeats) a registered formula mentions.
+pub fn dep_graph_register_names(mut g: DepGraph, owner: StableCellKey, move names: Vec<str>) {
+    if names.is_empty() { return }
+    for i in 0..names.len() {
+        let existed = g.name_dependents.modify(names[i]) { mut set =>
+            let _ = set.insert(owner)
+        }
+        if !existed {
+            let set: Set<StableCellKey> = Set.new()
+            let _ = set.insert(owner)
+            g.name_dependents.insert(names[i].clone(), move set)
+        }
+    }
+    g.owner_names.insert(owner, move names)
+}
+
+/// Formulas mentioning any of the names (lowercase), each once.
+pub fn dep_graph_name_dependents(g: DepGraph, names: [str]) -> Vec<StableCellKey> {
+    let seen: Set<StableCellKey> = Set.new()
+    for i in 0..names.len() {
+        if g.name_dependents.get_view_str(names[i]) is .Some(set) {
+            for key in set.items_view() { let _ = seen.insert(key) }
+        }
+    }
+    seen.items_view().to_vec()
+}
+
+priv fn unregister_refs(mut g: DepGraph, owner: StableCellKey) {
     // Remove point dependencies
     if g.owner_points.remove(owner) is .Some(addrs) {
         for i in 0..addrs.len() {
@@ -146,12 +193,18 @@ pub fn dep_graph_unregister(mut g: DepGraph, owner: StableCellKey) {
     }
 }
 
+/// Record what a formula reads. Names in `arena` must be expanded already; those registered for
+/// the formula stay.
 pub fn dep_graph_register(mut g: DepGraph, owner: StableCellKey, arena: ExprArena) {
-    dep_graph_unregister(mut g, owner)
+    unregister_refs(mut g, owner)
     let extracted = ast_extract_deps(arena, owner.sheet)
 
     let uniq_points: Vec<CellAddr> = Vec.new()
     let ref_sheets: Vec<SheetId> = Vec.new()
+    for i in 0..extracted.placed_sheets.len() {
+        let sid = extracted.placed_sheets[i]
+        if !vec_contains_sheet(ref_sheets.view_of(), sid) { ref_sheets.push(sid) }
+    }
 
     for i in 0..extracted.points.len() {
         let addr = extracted.points[i]
@@ -251,12 +304,41 @@ pub fn dep_graph_direct_dependents(g: DepGraph, addr: CellAddr, mut out: Vec<Sta
     }
 }
 
+/// Collect the formulas reading any cell of an area; some may appear more than once.
+priv fn dep_graph_area_dependents(g: DepGraph, area: SpillArea, mut out: Vec<StableCellKey>) {
+    if area.rows.to_u64() * area.cols.to_u64() <= g.point_dependents.len() {
+        for r in 0..area.rows {
+            for c in 0..area.cols {
+                let at = CellAddr { sheet: area.sheet, row: area.row + r, col: area.col + c }
+                if g.point_dependents.get_view(at) is .Some(list) {
+                    for i in 0..list.len() { out.push(list[i]) }
+                }
+            }
+        }
+    } else {
+        for at in g.point_dependents.keys_view() {
+            if !area_has(area, at.sheet, at.row, at.col) { continue }
+            if g.point_dependents.get_view(at) is .Some(list) {
+                for i in 0..list.len() { out.push(list[i]) }
+            }
+        }
+    }
+    if g.range_dependents.get_view(area.sheet) is .Some(ranges) {
+        for i in 0..ranges.len() {
+            let r = ranges[i]
+            if area_touches(area, r.start_row, r.end_row, r.start_col, r.end_col) { out.push(r.owner) }
+        }
+    }
+}
+
 /// One formula to refresh. A cyclic one becomes `#CYCLE!`; any other is evaluated, even when it
 /// reads a cyclic cell, so that `IFERROR(A1, 7)` can handle the error.
 @derive(Copy)
 pub struct RecalcStep {
     pub key: StableCellKey
     pub is_cyclic: bool
+    /// The same for all formulas of one cycle, which follow each other
+    pub component: u64 = 0
 }
 
 /// Affected formulas, each one after everything it reads (cells of one cycle in any order).
@@ -290,6 +372,8 @@ priv fn affected_graph(
     dirty_formulas: [StableCellKey],
     sheets: [Sheet],
     sheet_index_by_id: Map<SheetId, u64>,
+    spills: SpillTable,
+    pass: SpillPass,
 ) -> AffectedGraph {
     let graph = AffectedGraph {
         nodes: Vec.new(),
@@ -320,6 +404,18 @@ priv fn affected_graph(
         if sheet_index_by_id.lookup(key.sheet) is .Some(sidx) {
             if sheet_get_physical_row(sheets[sidx], key.row_id) is .Some(row) {
                 dep_graph_direct_dependents(g, CellAddr { sheet: key.sheet, row, col: key.col }, mut dependents)
+            }
+        }
+        if spills.active.get_view(key) is .Some(s) {
+            dep_graph_area_dependents(g, s.area, mut dependents)
+        } else if spills.blocked.get_view(key) is .Some(b) {
+            if b.cyclic && pass.cyclic.contains(key) {
+                dep_graph_area_dependents(g, b.area, mut dependents)
+            } else if b.cyclic {
+                // The cycle may be gone: evaluate its formulas, but as if the array were not there
+                let others: Vec<StableCellKey> = Vec.new()
+                dep_graph_area_dependents(g, b.area, mut others)
+                for j in 0..others.len() { let _ = affected_node(mut graph, mut index, others[j]) }
             }
         }
         for j in 0..dependents.len() {
@@ -353,7 +449,20 @@ pub fn dep_plan_recalc(
     sheets: [Sheet],
     sheet_index_by_id: Map<SheetId, u64>,
 ) -> RecalcPlan {
-    let graph = affected_graph(g, dirty_addrs, dirty_formulas, sheets, sheet_index_by_id)
+    plan_recalc(g, dirty_addrs, dirty_formulas, sheets, sheet_index_by_id, spill_table_new(), spill_pass_new())
+}
+
+/// `dep_plan_recalc` with the cells arrays spill into: whoever reads one depends on the array.
+priv fn plan_recalc(
+    g: DepGraph,
+    dirty_addrs: [CellAddr],
+    dirty_formulas: [StableCellKey],
+    sheets: [Sheet],
+    sheet_index_by_id: Map<SheetId, u64>,
+    spills: SpillTable,
+    pass: SpillPass,
+) -> RecalcPlan {
+    let graph = affected_graph(g, dirty_addrs, dirty_formulas, sheets, sheet_index_by_id, spills, pass)
     let n = graph.nodes.len()
 
     let visit: Vec<u64> = Vec.filled(n, 0) // visiting order from 1, 0 while unvisited
@@ -400,7 +509,7 @@ pub fn dep_plan_recalc(
             for i in start..component_stack.len() {
                 let member = component_stack[i]
                 open[member] = false
-                emitted.push(RecalcStep { key: graph.nodes[member], is_cyclic })
+                emitted.push(RecalcStep { key: graph.nodes[member], is_cyclic, component: visit[u] })
             }
             component_stack.truncate(start)
         }

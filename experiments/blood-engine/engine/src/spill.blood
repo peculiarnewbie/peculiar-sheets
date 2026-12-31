@@ -1,0 +1,536 @@
+namespace engine
+
+// Array results that fill the cells around their formula.
+//
+// A spilled value is not stored in the sheet: `workbook_get_value` finds it here when the cell
+// itself is empty. Which formulas spill depends only on what the cells hold and on the order the
+// formulas were entered: a formula shows `#SPILL!` when a cell it needs is filled or belongs to the
+// spill of an older formula. `FormulaRecord.stamp` keeps that order through moves and undo.
+//
+// Areas use physical rows. Whatever moves rows or columns forgets the spills of the sheet
+// (`spill_forget_sheet`), and the recalculation that follows makes them anew.
+
+/// Cells covered by an array, the formula's own included.
+@derive(Copy, Eq)
+pub struct SpillArea {
+    pub sheet: SheetId
+    pub row: u32
+    pub col: u32
+    pub rows: u32
+    pub cols: u32
+}
+
+priv struct ActiveSpill {
+    area: SpillArea
+    values: ArrayVal
+}
+
+/// Area an array needs but does not have, because something is in the way or, if `cyclic`, because
+/// the array depends on cells it would fill.
+@derive(Copy)
+priv struct BlockedSpill {
+    area: SpillArea
+    cyclic: bool
+    /// The size never settled: arrays took cells from each other in circles. Which change ends that
+    /// cannot be told from references, so these are tried again at every recalculation.
+    restless: bool = false
+}
+
+pub struct SpillTable {
+    priv active: Map<StableCellKey, ActiveSpill>
+    /// Formula filling a cell, for every covered cell but the formula's own
+    priv owners: Map<CellAddr, StableCellKey>
+    priv blocked: Map<StableCellKey, BlockedSpill>
+    /// Formulas whose result may be an array
+    priv formulas: Set<StableCellKey>
+    // For the next recalculation: areas given up, and sheets whose spills were forgotten
+    priv released: Vec<SpillArea>
+    priv moved_sheets: Vec<SheetId>
+    /// An array placed by this recalculation reaches past the end of its sheet
+    priv overflow: bool
+    /// Rows appended to make room, not yet entered in the history
+    priv grown: Vec<AppendedRowsInfo>
+}
+
+priv fn spill_table_new() -> SpillTable {
+    SpillTable {
+        active: Map.new(),
+        owners: Map.new(),
+        blocked: Map.new(),
+        formulas: Set.new(),
+        released: Vec.new(),
+        moved_sheets: Vec.new(),
+        overflow: false,
+        grown: Vec.new(),
+    }
+}
+
+priv fn area_has(a: SpillArea, sheet: SheetId, row: u32, col: u32) -> bool {
+    a.sheet == sheet && row >= a.row && row - a.row < a.rows && col >= a.col && col - a.col < a.cols
+}
+
+/// Whether the area covers part of a range.
+priv fn area_touches(a: SpillArea, start_row: u32, end_row: u32, start_col: u32, end_col: u32) -> bool {
+    a.row <= end_row && a.col <= end_col && a.row + (a.rows - 1) >= start_row && a.col + (a.cols - 1) >= start_col
+}
+
+priv fn areas_overlap(a: SpillArea, b: SpillArea) -> bool {
+    a.sheet == b.sheet && area_touches(a, b.row, b.row + (b.rows - 1), b.col, b.col + (b.cols - 1))
+}
+
+// ── Reading ─────────────────────────────────────────────────────────────────
+
+/// Value an array puts into a cell that is itself empty.
+priv fn spilled_value(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> CellValue {
+    if wb.spills.owners.is_empty() { return CellValue.Empty }
+    let .Some(owner) = wb.spills.owners.lookup(CellAddr { sheet, row, col }) else { return CellValue.Empty }
+    let .Some(s) = wb.spills.active.get_view(owner) else { return CellValue.Empty }
+    cell_value_clone(s.values.data[(row - s.area.row).to_u64() * s.values.cols + (col - s.area.col).to_u64()])
+}
+
+/// Area filled by the formula in this cell, if its result is an array of several values.
+pub fn workbook_get_spill_area(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<SpillArea> {
+    if wb.spills.active.is_empty() { return .None }
+    let row_id = workbook_get_row_id(wb, sheet, row)?
+    match wb.spills.active.get_view(StableCellKey { sheet, row_id, col }) {
+        .Some(s) => .Some(s.area),
+        .None => .None,
+    }
+}
+
+/// Cell whose formula fills the given one, if it is part of a spilled array but not its first cell.
+pub fn workbook_get_spill_anchor(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<CellAddr> {
+    let owner = wb.spills.owners.lookup(CellAddr { sheet, row, col })?
+    match wb.spills.active.get_view(owner) {
+        .Some(s) => .Some(CellAddr { sheet, row: s.area.row, col: s.area.col }),
+        .None => .None,
+    }
+}
+
+/// Cells meant by `A1#`: what A1 spills into, else just A1.
+priv fn spill_ref_rect(wb: Workbook, sheet: SheetId, r: CellRefNode) -> ResolvedRangeRect {
+    let area = workbook_get_spill_area(wb, sheet, r.row, r.col) ?? SpillArea { sheet, row: r.row, col: r.col, rows: 1, cols: 1 }
+    ResolvedRangeRect {
+        sheet,
+        start_row: area.row,
+        end_row: area.row + (area.rows - 1),
+        start_col: area.col,
+        end_col: area.col + (area.cols - 1),
+        empty: false,
+    }
+}
+
+priv fn spills_on_sheet(t: SpillTable, sheet: SheetId) -> Vec<SpillArea> {
+    let out: Vec<SpillArea> = Vec.new()
+    if t.active.is_empty() { return out }
+    let keys = t.active.keys_view()
+    for i in 0..keys.len() {
+        if keys[i].sheet != sheet { continue }
+        if t.active.get_view(keys[i]) is .Some(s) { out.push(s.area) }
+    }
+    out
+}
+
+/// Whether spilled values lie inside the range.
+priv fn range_has_spill(wb: Workbook, t: RangeTarget) -> bool {
+    for a in spills_on_sheet(wb.spills, t.sheet) {
+        if area_touches(a, t.start_row, t.end_row, t.start_col, t.end_col) { return true }
+    }
+    false
+}
+
+// ── Giving Up ───────────────────────────────────────────────────────────────
+
+/// Take away the cells of a formula's array. The next recalculation refreshes whatever read them.
+priv fn spill_release(mut wb: Workbook, key: StableCellKey) -> Option<SpillArea> {
+    let .Some(old) = wb.spills.active.remove(key) else { return .None }
+    let area = old.area
+    let i: u64 = 0
+    for r in 0..area.rows {
+        for c in 0..area.cols {
+            let at = CellAddr { sheet: area.sheet, row: area.row + r, col: area.col + c }
+            if i > 0 {
+                let _ = wb.spills.owners.remove(at)
+                note_spill_change(mut wb, at, old.values.data[i], CellValue.Empty)
+            }
+            i = i + 1
+        }
+    }
+    .Some(area)
+}
+
+/// Keep cached aggregates in step with a spilled value. A cell with content of its own, on which
+/// the array no longer has a hold, does not change.
+priv fn note_spill_change(mut wb: Workbook, at: CellAddr, old: CellValue, new: CellValue) {
+    if !wb.range_agg_cache.sheets.contains(at.sheet) { return }
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(at.sheet) else { return }
+    // Scans do not see values past the end; `spill_grow_sheets` drops the aggregates when they do
+    if at.row >= sheet_row_count(wb.sheets[sidx]) || at.col >= wb.sheets[sidx].col_count { return }
+    if sheet_get_raw(wb.sheets[sidx], at.row, at.col) is RawCell.Empty {
+        range_cache_note_change(mut wb.range_agg_cache, at, old, new)
+    }
+}
+
+/// Bookkeeping when a formula is removed or replaced.
+priv fn spill_drop_formula(mut wb: Workbook, key: StableCellKey) {
+    if wb.spills.formulas.is_empty() || !wb.spills.formulas.remove(key) { return }
+    if spill_release(mut wb, key) is .Some(area) { wb.spills.released.push(area) }
+    if wb.spills.blocked.remove(key) is .Some(b) {
+        // The other formulas of the cycle may be fine now
+        if b.cyclic { wb.spills.released.push(b.area) }
+    }
+}
+
+/// Forget all spills of a sheet whose cells change places, or which goes away.
+priv fn spill_forget_sheet(mut wb: Workbook, sheet: SheetId) {
+    if wb.spills.formulas.is_empty() && wb.spills.released.is_empty() { return }
+    let keys = [k for k in wb.spills.formulas.items_view() if k.sheet == sheet]
+    for i in 0..keys.len() {
+        let _ = wb.spills.blocked.remove(keys[i])
+        let .Some(old) = wb.spills.active.remove(keys[i]) else { continue }
+        for r in 0..old.area.rows {
+            for c in 0..old.area.cols {
+                let _ = wb.spills.owners.remove(CellAddr { sheet, row: old.area.row + r, col: old.area.col + c })
+            }
+        }
+    }
+    // Every formula reading the sheet is recalculated, so these need no refresh either
+    let elsewhere: Vec<SpillArea> = Vec.new()
+    for a in wb.spills.released {
+        if a.sheet != sheet { elsewhere.push(a) }
+    }
+    wb.spills.released = move elsewhere
+    if !vec_contains_sheet(wb.spills.moved_sheets.view_of(), sheet) { wb.spills.moved_sheets.push(sheet) }
+}
+
+// ── Recalculation ───────────────────────────────────────────────────────────
+
+/// How often an array that depends on itself is made again before it is given up as `#CYCLE!`. It
+/// may have depended on cells that other arrays filled only for a moment, or before the change.
+const MAX_SPILL_RETRIES: u64 = 4
+
+/// What one recalculation has to remember about arrays from round to round.
+priv struct SpillPass {
+    /// How often an array was taken away because it was part of a cycle
+    retries: Map<StableCellKey, u64>
+    /// Arrays found to depend on themselves; they stay `#CYCLE!` until it ends
+    cyclic: Set<StableCellKey>
+    /// Formulas the next round has to evaluate
+    next: Vec<StableCellKey>
+}
+
+priv fn spill_pass_new() -> SpillPass {
+    SpillPass { retries: Map.new(), cyclic: Set.new(), next: Vec.new() }
+}
+
+/// Add the array formulas concerned by a change to the ones being recalculated.
+priv fn spill_queue_changes(
+    mut wb: Workbook,
+    dirty_addrs: [CellAddr],
+    mut queue: Vec<StableCellKey>,
+    mut seen_cells: Set<DirtyCell>,
+    mut seen_rows: Set<DirtyRow>,
+    mut cs: ChangeSet,
+) {
+    if wb.spills.formulas.is_empty() && wb.spills.released.is_empty() { return }
+    for sheet in std.mem.replace(mut wb.spills.moved_sheets, Vec.new()) {
+        for key in wb.spills.formulas.items_view() {
+            if key.sheet == sheet { queue.push(key) }
+        }
+    }
+    let waiting = wb.spills.blocked.keys_view().to_vec()
+    for k in 0..waiting.len() {
+        if wb.spills.blocked.get_view(waiting[k]) is .Some(b) {
+            if b.restless { queue.push(waiting[k]) }
+        }
+    }
+    for i in 0..dirty_addrs.len() {
+        let at = dirty_addrs[i]
+        if wb.spills.owners.lookup(at) is .Some(owner) { queue.push(owner) }
+        for k in 0..waiting.len() {
+            if wb.spills.blocked.get_view(waiting[k]) is .Some(b) {
+                if area_has(b.area, at.sheet, at.row, at.col) { queue.push(waiting[k]) }
+            }
+        }
+    }
+    for area in std.mem.replace(mut wb.spills.released, Vec.new()) {
+        note_area_freed(wb, area, mut queue)
+        for r in 0..area.rows {
+            for c in 0..area.cols { record_dirty_cell(wb, area.sheet, area.row + r, area.col + c, mut seen_cells, mut seen_rows, mut cs) }
+        }
+    }
+}
+
+/// Queue what an area that became free concerns: formulas reading it and arrays waiting for it.
+priv fn note_area_freed(wb: Workbook, area: SpillArea, mut queue: Vec<StableCellKey>) {
+    dep_graph_area_dependents(wb.deps, area, mut queue)
+    let waiting = wb.spills.blocked.keys_view()
+    for i in 0..waiting.len() {
+        if wb.spills.blocked.get_view(waiting[i]) is .Some(b) {
+            if areas_overlap(b.area, area) { queue.push(waiting[i]) }
+        }
+    }
+}
+
+priv fn record_dirty_cell(
+    wb: Workbook,
+    sheet: SheetId,
+    row: u32,
+    col: u32,
+    mut seen_cells: Set<DirtyCell>,
+    mut seen_rows: Set<DirtyRow>,
+    mut cs: ChangeSet,
+) {
+    if workbook_get_row_id(wb, sheet, row) is .Some(row_id) {
+        record_dirty(sheet, row, row_id, col, mut seen_cells, mut seen_rows, mut cs)
+    }
+}
+
+/// Take away an array during recalculation.
+priv fn spill_withdraw(
+    mut wb: Workbook,
+    key: StableCellKey,
+    mut pass: SpillPass,
+    mut seen_cells: Set<DirtyCell>,
+    mut seen_rows: Set<DirtyRow>,
+    mut cs: ChangeSet,
+) {
+    let .Some(area) = spill_release(mut wb, key) else { return }
+    note_area_freed(wb, area, mut pass.next)
+    for r in 0..area.rows {
+        for c in 0..area.cols {
+            if r > 0 || c > 0 {
+                record_dirty_cell(wb, area.sheet, area.row + r, area.col + c, mut seen_cells, mut seen_rows, mut cs)
+            }
+        }
+    }
+}
+
+/// Give a formula that depends on its own result no cells.
+priv fn spill_mark_cyclic(
+    mut wb: Workbook,
+    key: StableCellKey,
+    mut pass: SpillPass,
+    mut seen_cells: Set<DirtyCell>,
+    mut seen_rows: Set<DirtyRow>,
+    mut cs: ChangeSet,
+) {
+    let area: Option<SpillArea> = match wb.spills.active.get_view(key) {
+        .Some(s) => .Some(s.area),
+        .None => .None,
+    }
+    if area is .Some(a) {
+        let _ = pass.cyclic.insert(key)
+        // Entered first, so that the formulas in the cycle are still known to belong to it
+        wb.spills.blocked.insert(key, BlockedSpill { area: a, cyclic: true })
+        spill_withdraw(mut wb, key, mut pass, mut seen_cells, mut seen_rows, mut cs)
+    }
+}
+
+/// Put the result of the formula at `key` in place. Returns the value of its own cell. In the
+/// `last` round an array still changing its size is a cycle.
+priv fn spill_place(
+    mut wb: Workbook,
+    key: StableCellKey,
+    move result: EvalResult,
+    last: bool,
+    mut pass: SpillPass,
+    mut seen_cells: Set<DirtyCell>,
+    mut seen_rows: Set<DirtyRow>,
+    mut cs: ChangeSet,
+) -> CellValue {
+    let was_blocked = wb.spills.blocked.remove(key)
+    let a = match move result {
+        EvalResult.One { v } => {
+            spill_withdraw(mut wb, key, mut pass, mut seen_cells, mut seen_rows, mut cs)
+            return v
+        },
+        EvalResult.Many { a: values } => move values,
+    }
+    if a.data.len() == 1 {
+        spill_withdraw(mut wb, key, mut pass, mut seen_cells, mut seen_rows, mut cs)
+        return cell_value_clone(a.data[0])
+    }
+    let blocked = CellValue.Err { err: CellError.Spill }
+    let .Some(row) = workbook_get_physical_row(wb, key.sheet, key.row_id) else { return blocked }
+    if row.to_u64() + a.rows > MAX_REF_ROWS || key.col.to_u64() + a.cols > MAX_REF_COLS {
+        spill_withdraw(mut wb, key, mut pass, mut seen_cells, mut seen_rows, mut cs)
+        return blocked
+    }
+    let area = SpillArea { sheet: key.sheet, row, col: key.col, rows: a.rows.to_u32(), cols: a.cols.to_u32() }
+    let same_area = match wb.spills.active.get_view(key) {
+        .Some(s) => s.area == area,
+        .None => false,
+    }
+    let younger: Vec<StableCellKey> = Vec.new()
+    if !spill_area_free(wb, key, area, mut younger) || !spill_can_grow(wb, key, area) {
+        wb.spills.blocked.insert(key, BlockedSpill { area, cyclic: false })
+        spill_withdraw(mut wb, key, mut pass, mut seen_cells, mut seen_rows, mut cs)
+        return blocked
+    }
+    if last && !same_area {
+        wb.spills.blocked.insert(key, BlockedSpill { area, cyclic: true, restless: true })
+        let _ = pass.cyclic.insert(key)
+        spill_withdraw(mut wb, key, mut pass, mut seen_cells, mut seen_rows, mut cs)
+        return CellValue.Err { err: CellError.Cycle }
+    }
+    for i in 0..younger.len() {
+        spill_withdraw(mut wb, younger[i], mut pass, mut seen_cells, mut seen_rows, mut cs)
+        pass.next.push(younger[i])
+    }
+
+    let old = wb.spills.active.remove(key)
+    if !same_area {
+        if old is .Some(o) {
+            // Cells the array no longer covers
+            let i: u64 = 0
+            for r in 0..o.area.rows {
+                for c in 0..o.area.cols {
+                    let at = CellAddr { sheet: key.sheet, row: o.area.row + r, col: o.area.col + c }
+                    if !area_has(area, at.sheet, at.row, at.col) {
+                        let _ = wb.spills.owners.remove(at)
+                        note_spill_change(mut wb, at, o.values.data[i], CellValue.Empty)
+                        record_dirty_cell(wb, at.sheet, at.row, at.col, mut seen_cells, mut seen_rows, mut cs)
+                    }
+                    i = i + 1
+                }
+            }
+            note_area_freed(wb, o.area, mut pass.next)
+        }
+        // This round was ordered without knowing that these read the array
+        dep_graph_area_dependents(wb.deps, area, mut pass.next)
+        if was_blocked is .Some(b) {
+            if b.cyclic { dep_graph_area_dependents(wb.deps, b.area, mut pass.next) }
+        }
+    }
+    for i in 1..a.data.len() {
+        let r = (i / a.cols).to_u32()
+        let c = (i % a.cols).to_u32()
+        let at = CellAddr { sheet: key.sheet, row: row + r, col: key.col + c }
+        let before = CellValue.Empty
+        if old is .Some(o) {
+            if r < o.area.rows && c < o.area.cols {
+                before = cell_value_clone(o.values.data[r.to_u64() * o.values.cols + c.to_u64()])
+            }
+        }
+        if !same_area { wb.spills.owners.insert(at, key) }
+        if cell_value_exact_eq(before, a.data[i]) { continue }
+        note_spill_change(mut wb, at, before, a.data[i])
+        record_dirty_cell(wb, at.sheet, at.row, at.col, mut seen_cells, mut seen_rows, mut cs)
+    }
+    if row + area.rows > workbook_sheet_row_count(wb, key.sheet) || key.col + area.cols > workbook_sheet_col_count(wb, key.sheet) {
+        wb.spills.overflow = true
+    }
+    let first = cell_value_clone(a.data[0])
+    wb.spills.active.insert(key, ActiveSpill { area, values: move a })
+    first
+}
+
+/// Whether nothing is in the way of an array. Collects the younger formulas whose arrays have to
+/// give way.
+priv fn spill_area_free(wb: Workbook, key: StableCellKey, area: SpillArea, mut younger: Vec<StableCellKey>) -> bool {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(area.sheet) else { return false }
+    let stamp = formula_stamp(wb, key)
+    let rows = sheet_row_count(wb.sheets[sidx])
+    for r in 0..area.rows {
+        let row = area.row + r
+        let width: u32 = 0
+        if row < rows {
+            let slot = wb.sheets[sidx].phys_to_slot[row.to_u64()].to_u64()
+            width = row_cells_len(wb.sheets[sidx].row_slots[slot])
+            for c in 0..area.cols {
+                if area.col + c >= width { break }
+                if r == 0 && c == 0 { continue }
+                if !(row_cells_get(wb.sheets[sidx].row_slots[slot], area.col + c) is RawCell.Empty) { return false }
+            }
+        }
+        if wb.spills.owners.is_empty() { continue }
+        for c in 0..area.cols {
+            let .Some(owner) = wb.spills.owners.lookup(CellAddr { sheet: area.sheet, row, col: area.col + c }) else { continue }
+            if owner == key || vec_contains_key(younger.view_of(), owner) { continue }
+            if formula_stamp(wb, owner) < stamp { return false }
+            younger.push(owner)
+        }
+    }
+    true
+}
+
+priv fn formula_stamp(wb: Workbook, key: StableCellKey) -> u64 {
+    match wb.formulas.get_view(key) {
+        .Some(rec) => rec.stamp,
+        .None => 0,
+    }
+}
+
+/// Whether the sheet is or can be made large enough for the area. Refused when the formula reads
+/// whole columns or rows that would grow along: its result would grow again, without end.
+priv fn spill_can_grow(wb: Workbook, key: StableCellKey, area: SpillArea) -> bool {
+    let more_rows = area.row + area.rows > workbook_sheet_row_count(wb, area.sheet)
+    let more_cols = area.col + area.cols > workbook_sheet_col_count(wb, area.sheet)
+    if !more_rows && !more_cols { return true }
+    let .Some(entries) = wb.deps.range_dependents.get_view(area.sheet) else { return true }
+    for i in 0..entries.len() {
+        if entries[i].owner != key { continue }
+        if (more_rows && entries[i].end_row == std.u32.MAX) || (more_cols && entries[i].end_col == std.u32.MAX) {
+            return false
+        }
+    }
+    true
+}
+
+/// Enlarge sheets to hold the arrays that reach past their end. This waits until the arrays have
+/// settled, as they can be larger for a moment. Queues whatever the new rows and columns concern.
+priv fn spill_grow_sheets(
+    mut wb: Workbook,
+    mut pass: SpillPass,
+    mut seen_cells: Set<DirtyCell>,
+    mut seen_rows: Set<DirtyRow>,
+    mut cs: ChangeSet,
+) {
+    if !wb.spills.overflow { return }
+    wb.spills.overflow = false
+    let ids = [s.id for s in wb.sheets]
+    for sidx in 0..ids.len() {
+        let sheet = ids[sidx]
+        let old_rows = sheet_row_count(wb.sheets[sidx])
+        let old_cols = wb.sheets[sidx].col_count
+        let rows = old_rows
+        let cols = old_cols
+        let areas = spills_on_sheet(wb.spills, sheet)
+        for a in areas {
+            rows = std.num.max(rows, a.row + a.rows)
+            cols = std.num.max(cols, a.col + a.cols)
+        }
+        if rows == old_rows && cols == old_cols { continue }
+        while sheet_row_count(wb.sheets[sidx]) < rows {
+            let row_id = sheet_append_empty_row(mut wb.sheets[sidx])
+            note_appended_row(mut wb.spills.grown, sheet, row_id)
+        }
+        wb.sheets[sidx].col_count = cols
+        cs.structural_changed = true
+        // Scans stop at the end of the sheet, so nothing has seen the values beyond it
+        range_cache_invalidate_sheet(mut wb.range_agg_cache, sheet)
+        push_open_range_dependents(wb, sheet, mut pass.next)
+        for a in areas {
+            if a.row + a.rows <= old_rows && a.col + a.cols <= old_cols { continue }
+            dep_graph_area_dependents(wb.deps, a, mut pass.next)
+            for row in std.num.max(a.row, old_rows)..a.row + a.rows {
+                for c in 0..a.cols { record_dirty_cell(wb, sheet, row, a.col + c, mut seen_cells, mut seen_rows, mut cs) }
+            }
+        }
+    }
+}
+
+/// Record an operation together with the rows its recalculation appended.
+priv fn push_history(mut wb: Workbook, move entry: HistoryEntry) {
+    let grown = std.mem.replace(mut wb.spills.grown, Vec.new())
+    if grown.is_empty() {
+        history_push(mut wb.history, move entry)
+        return
+    }
+    let nested = wb.history.grouping
+    if !nested { history_begin_group(mut wb.history) }
+    history_push(mut wb.history, move entry)
+    history_push(mut wb.history, HistoryEntry.CellBatch { items: Vec.new(), appended_rows: move grown })
+    if !nested { history_end_group(mut wb.history) }
+}

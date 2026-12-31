@@ -5,12 +5,13 @@ namespace engine
 // ── CSV Export ──────────────────────────────────────────────────────────────
 
 /// Evaluated values as shown in the cells, up to the last non-empty row and column. Every record
-/// ends with CRLF; an empty or unknown sheet gives "".
+/// ends with CRLF; an empty or unknown sheet gives "". Arrays appear in all the cells they fill.
 pub fn workbook_export_csv(wb: Workbook, sheet: SheetId) -> str {
     export_csv(wb, sheet, false)
 }
 
-/// Like `workbook_export_csv`, but with the formula text of formula cells.
+/// Like `workbook_export_csv`, but with the formula text of formula cells. Cells filled by an array
+/// are empty, so that the text can be imported again.
 pub fn workbook_export_csv_raw(wb: Workbook, sheet: SheetId) -> str {
     export_csv(wb, sheet, true)
 }
@@ -24,12 +25,24 @@ priv fn export_csv(wb: Workbook, sheet: SheetId, formulas: bool) -> str {
         if width > 0 { rows = row + 1 }
         cols = std.num.max(cols, width)
     }
+    if !formulas {
+        for area in spills_on_sheet(wb.spills, sheet) {
+            rows = std.num.max(rows, area.row + area.rows)
+            cols = std.num.max(cols, area.col + area.cols)
+        }
+    }
     let out = std.bytes.Bytes.new()
     for row in 0..rows {
         for col in 0..cols {
             if col > 0 { out.push_byte(44) }
             let source: Option<str> = if formulas { workbook_get_formula_text(wb, sheet, row, col) } else { .None }
-            push_csv_field(mut out, source ?? cell_value_to_display(workbook_get_value(wb, sheet, row, col)))
+            // The formula stands for the cells its array fills
+            let value = if formulas && workbook_get_spill_anchor(wb, sheet, row, col).is_some() {
+                CellValue.Empty
+            } else {
+                workbook_get_value(wb, sheet, row, col)
+            }
+            push_csv_field(mut out, source ?? cell_value_to_display(value))
         }
         out.push_str("\r\n")
     }
@@ -173,20 +186,22 @@ priv fn is_decimal_number(text: str) -> bool {
 //
 // Little-endian; `str` is a u32 byte length and UTF-8, `f64` its bits, `list` a u32 count and items.
 //
-//   "PSWB", version u32, sheet count u32, next sheet id u32, then per sheet:
+//   "PSWB", version u32, sheet count u32, next sheet id u32, defined names list(name), then per
+//   sheet:
 //   id u32, name str, col count u32, next row id u64, row count u32, row ids u64..., rows...,
 //   row heights list(row id u64, f64), column widths list(col u32, f64),
 //   column formats list(col u32, format), cell formats list(row id u64, col u32, format)
 //
 //   row:  0 empty | 1 list(i64) | 2 list(cell)
 //   cell: 0 empty | 1 i64 | 2 f64 | 3 bool u8 | 4 text str | 5 formula str
+//   name: name str, scope u32 (0 workbook, else sheet id + 1), formula str
 //   format: number format u8, alignment u8, bold u8, fill u8, text color u8
 //
-// Version 1 lacks both format lists and still loads.
+// Version 1 lacks both format lists, versions 1 and 2 the defined names; both still load.
 // Cached formula values and the undo history are not stored.
 
 const SNAPSHOT_MAGIC: str = "PSWB"
-const SNAPSHOT_VERSION: u32 = 2
+const SNAPSHOT_VERSION: u32 = 3
 
 /// Widest sheet a snapshot may declare; far beyond `ZZZ`, but keeps a corrupt count from turning
 /// into an endless scan.
@@ -207,6 +222,15 @@ pub fn workbook_save_snapshot(wb: Workbook) -> Vec<u8> {
     out.push_u32_le(SNAPSHOT_VERSION)
     out.push_u32_le(wb.sheets.len().to_u32())
     out.push_u32_le(wb.next_sheet_id)
+    out.push_u32_le(wb.defined_names.len().to_u32())
+    for i in 0..wb.defined_names.len() {
+        put_str(mut out, wb.defined_names[i].name)
+        out.push_u32_le(match wb.defined_names[i].scope {
+            .Some(sid) => sid.raw + 1,
+            .None => 0,
+        })
+        put_str(mut out, wb.defined_names[i].formula)
+    }
     for i in 0..wb.sheets.len() {
         save_sheet(mut out, wb, wb.sheets[i])
     }
@@ -358,12 +382,24 @@ priv fn load_workbook(data: [u8]) -> Workbook fails { SnapshotError } {
         if take_u8(mut r)? != magic[i] { fail bad_snapshot("not a workbook") }
     }
     let version = take_u32(mut r)?
-    if version != 1 && version != SNAPSHOT_VERSION { fail bad_snapshot("unsupported version ${version}") }
+    if version == 0 || version > SNAPSHOT_VERSION { fail bad_snapshot("unsupported version ${version}") }
 
     let wb = workbook_new()
     let formulas: Vec<SavedFormula> = Vec.new()
     let sheet_count = take_u32(mut r)?
     wb.next_sheet_id = take_u32(mut r)?
+    let names: Vec<DefinedName> = Vec.new()
+    if version >= 3 {
+        for _ in 0..take_count(mut r, 12)? {
+            let name = take_str(mut r)?
+            let scope = take_u32(mut r)?
+            names.push(DefinedName {
+                name: move name,
+                scope: if scope == 0 { Option.None } else { Option.Some(SheetId { raw: scope - 1 }) },
+                formula: take_str(mut r)?,
+            })
+        }
+    }
     for _ in 0..sheet_count {
         let s = load_sheet(mut r, version, mut formulas)?
         if s.id.raw >= wb.next_sheet_id || wb.sheet_index_by_id.contains(s.id) { fail bad_snapshot("bad sheet id") }
@@ -374,8 +410,27 @@ priv fn load_workbook(data: [u8]) -> Workbook fails { SnapshotError } {
     }
     if !r.is_empty() { fail bad_snapshot("unexpected data at the end") }
 
+    // Now that the sheets they refer to exist
+    for i in 0..names.len() {
+        if names[i].scope is .Some(sid) {
+            if !wb.sheet_index_by_id.contains(sid) { fail bad_snapshot("name of an unknown sheet") }
+        }
+        if !load_name(mut wb, names[i]) { fail bad_snapshot("bad defined name") }
+    }
     install_saved_formulas(mut wb, move formulas)
     wb
+}
+
+/// Enter a name read from a file, before the formulas. Unlike `workbook_set_defined_name` this
+/// keeps expressions and spellings the engine does not support, so that they are not lost. False
+/// for a name that is empty or already there.
+priv fn load_name(mut wb: Workbook, d: DefinedName) -> bool {
+    let lower = std.text.ascii_lower_str(d.name)
+    let (_, found) = name_position(wb, lower, d.scope)
+    if found || d.name.is_empty() { return false }
+    let rec = name_record_new(wb, d.name, d.scope, d.formula)
+    put_name(mut wb, lower, d.scope, .Some(move rec))
+    true
 }
 
 /// Install and evaluate the formulas of a loaded workbook, once every sheet they may name exists.
@@ -385,7 +440,8 @@ priv fn install_saved_formulas(mut wb: Workbook, move formulas: Vec<SavedFormula
         let key = f.key
         let (ast, parsed) = parse_formula_checked(f.source, wb.sheet_id_by_lower_name)
         let raw_source: Option<str> = if parsed { .None } else { .Some(move f.source) }
-        install_formula(mut wb, key, move ast, move raw_source, CellValue.Empty)
+        let stamp = new_stamp(mut wb)
+        install_formula(mut wb, key, move ast, move raw_source, CellValue.Empty, stamp)
         keys.push(key)
     }
     recalc_formulas(mut wb, keys.view_of())

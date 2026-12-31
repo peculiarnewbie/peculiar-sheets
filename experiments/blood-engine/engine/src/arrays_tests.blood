@@ -1,0 +1,737 @@
+namespace engine
+
+// Dynamic arrays: arguments left out, array constants, broadcasting, spilling, array functions and
+// their file formats.
+
+const AR: SheetId = SheetId { raw: 0 }
+
+/// A: 5 3 9 1 7, B: regions, C: 10 60 70 20 80, for rows 2-6 below headers. 12 rows, 10 columns.
+priv fn ar_book() -> Workbook {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "Sheet1", 12, 10)
+    let _ = workbook_create_sheet(mut wb, "Other", 12, 10)
+    let ids: Vec<i64> = [5, 3, 9, 1, 7]
+    let regions: Vec<str> = ["North", "South", "North", "East", "north"]
+    let amounts: Vec<i64> = [10, 60, 70, 20, 80]
+    fn_text(mut wb, 0, 0, "Id")
+    fn_text(mut wb, 0, 1, "Region")
+    fn_text(mut wb, 0, 2, "Amount")
+    for i in 0..5 {
+        let row = i.to_u32() + 1
+        fn_num(mut wb, row, 0, ids[i])
+        fn_text(mut wb, row, 1, regions[i])
+        fn_num(mut wb, row, 2, amounts[i])
+    }
+    wb
+}
+
+/// Values of a block, columns separated by `,` and rows by `;`. Blank cells are `_`.
+priv fn ar_block(wb: Workbook, sheet: SheetId, row: u32, col: u32, rows: u32, cols: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    for r in 0..rows {
+        if r > 0 { out.push_byte(59) }
+        for c in 0..cols {
+            if c > 0 { out.push_byte(44) }
+            let v = workbook_get_value(wb, sheet, row + r, col + c)
+            out.push_str(if v is CellValue.Empty { "_" } else { cell_value_to_display(v) })
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Result of a formula, as `ar_block` writes it, computed in E1.
+priv fn ar_calc(mut wb: Workbook, src: str) -> str {
+    let _ = workbook_set_cell(mut wb, AR, 0, 4, CellInput.Formula { source: src.clone() })
+    let shown = match workbook_get_spill_area(wb, AR, 0, 4) {
+        .Some(a) => ar_block(wb, AR, 0, 4, a.rows, a.cols),
+        .None => ar_block(wb, AR, 0, 4, 1, 1),
+    }
+    let _ = workbook_set_cell(mut wb, AR, 0, 4, CellInput.Empty)
+    shown
+}
+
+priv fn ar_expect(mut wb: Workbook, src: str, want: str) needs { std.test.Asserts } {
+    let got = ar_calc(mut wb, src)
+    std.test.assert_eq(src, got, want)
+}
+
+/// The formula as the engine writes it back.
+priv fn ar_format(src: str) -> str {
+    let ids: Map<str, SheetId> = Map.new()
+    let names: Map<SheetId, str> = Map.new()
+    let (ast, parsed) = parse_formula_checked(src, ids)
+    if parsed { format_formula(ast, names) } else { "error" }
+}
+
+// ── Arguments Left Out ──────────────────────────────────────────────────────
+
+test "omitted_arguments_parse_and_format" {
+    for src in ["=SORT(A1:C10, , -1)", "=PMT(0.05/12, 60, -10000, , 1)", "=F(, )", "=F(, , )", "=F(1, )"] {
+        assert ar_format(src) == src
+    }
+    assert ar_format("=SORT( A1:C10,,-1 )") == "=SORT(A1:C10, , -1)"
+    // No argument at all is not an empty one
+    assert ar_format("=PI()") == "=PI()"
+}
+
+test "omitted_arguments_take_defaults" {
+    let wb = ar_book()
+    let pairs: Vec<(str, str)> = [
+        ("=PMT(0.05/12, 12, -1000, , 1)", "=PMT(0.05/12, 12, -1000, 0, 1)"),
+        ("=PV(0.01, 12, -100, , 1)", "=PV(0.01, 12, -100, 0, 1)"),
+        ("=FV(0.01, 12, -100, , 1)", "=FV(0.01, 12, -100, 0, 1)"),
+        ("=NPER(0.01, -100, 1000, , 1)", "=NPER(0.01, -100, 1000, 0, 1)"),
+        ("=XLOOKUP(8, A2:A6, C2:C6, , -1)", "=XLOOKUP(7, A2:A6, C2:C6)"),
+        ("=XMATCH(3, A2:A6, , -1)", "=XMATCH(3, A2:A6, 0, -1)"),
+        ("=RANK(5, A2:A6, )", "=RANK(5, A2:A6, 0)"),
+        ("=ADDRESS(2, 3, , FALSE)", "=ADDRESS(2, 3, 1, FALSE)"),
+        ("=ADDRESS(2, 3, , , \"S\")", "=ADDRESS(2, 3, 1, TRUE, \"S\")"),
+        ("=FIXED(1234.567, , TRUE)", "=FIXED(1234.567, 2, TRUE)"),
+        ("=FIXED(1234.567, 1, )", "=FIXED(1234.567, 1)"),
+        ("=SUBSTITUTE(\"aba\", \"a\", \"c\", )", "=SUBSTITUTE(\"aba\", \"a\", \"c\")"),
+        ("=INDEX(A2:A6, 2, )", "=INDEX(A2:A6, 2)"),
+        ("=INDEX(A2:C2, , 3)", "=INDEX(A2:C2, 3)"),
+        ("=IF(TRUE, , 5)", "=B12"),
+        ("=VLOOKUP(3, A2:C6, 3, )", "=VLOOKUP(3, A2:C6, 3, FALSE)"),
+    ]
+    for i in 0..pairs.len() {
+        let want = ar_calc(mut wb, pairs[i].1)
+        assert want != "#VALUE!"
+        ar_expect(mut wb, pairs[i].0, want)
+    }
+    ar_expect(mut wb, "=XLOOKUP(99, A2:A6, C2:C6, )", "#N/A")
+    ar_expect(mut wb, "=TEXTJOIN(\"-\", , B2, B12, B3)", "North-South")
+    ar_expect(mut wb, "=COUNT(1, , 2)", "3")
+    ar_expect(mut wb, "=SORT(A2:B6, , -1)", "9,North;7,north;5,North;3,South;1,East")
+    ar_expect(mut wb, "=SEQUENCE(2, , 5)", "5;6")
+}
+
+// ── Array Constants & Broadcasting ──────────────────────────────────────────
+
+test "array_constants" {
+    assert ar_format("={1, 2, 3; 4, 5, 6}") == "={1,2,3;4,5,6}"
+    assert ar_format("={-1.5, +2; \"a\"\"b\", TRUE; #N/A, false}") == "={-1.5,2;\"a\"\"b\",TRUE;#N/A,FALSE}"
+    for bad in ["={1,2;3}", "={}", "={1,}", "={A1}", "={1+2}", "={1", "={1;;2}", "={-\"a\"}"] {
+        assert ar_format(bad) == "error"
+    }
+    let wb = ar_book()
+    ar_expect(mut wb, "={1,2,3;4,5,6}", "1,2,3;4,5,6")
+    ar_expect(mut wb, "={7}", "7")
+    ar_expect(mut wb, "=SUM({1,2;3,4})", "10")
+    ar_expect(mut wb, "=SUM({1,2;3,4}*{1;10})", "73")
+    ar_expect(mut wb, "=INDEX({1,2;3,4}, 2, 1)", "3")
+    ar_expect(mut wb, "=VLOOKUP(2, {1,\"a\";2,\"b\"}, 2, FALSE)", "b")
+    ar_expect(mut wb, "=MATCH(3, {1,2,3}, 0)", "3")
+    ar_expect(mut wb, "=COUNTA({1,\"x\",TRUE})", "3")
+    ar_expect(mut wb, "=MAX({3,9;4,1})", "9")
+}
+
+test "operators_broadcast" {
+    let wb = ar_book()
+    ar_expect(mut wb, "=A2:A5*50%", "2.5;1.5;4.5;0.5")
+    ar_expect(mut wb, "=-A2:A3", "-5;-3")
+    ar_expect(mut wb, "=A2:A3%", "0.05;0.03")
+    ar_expect(mut wb, "={1;2;3}*{10,20}", "10,20;20,40;30,60")
+    ar_expect(mut wb, "={1,2,3}+{10,20}", "11,22,#N/A")
+    ar_expect(mut wb, "={1;2}&\"x\"", "1x;2x")
+    ar_expect(mut wb, "=A2:A4>4", "TRUE;FALSE;TRUE")
+    ar_expect(mut wb, "=1/{1,0,2}", "1,#DIV/0!,0.5")
+    ar_expect(mut wb, "=B2:B4+1", "#VALUE!;#VALUE!;#VALUE!")
+    // A bare range; blank cells stay blank
+    ar_expect(mut wb, "=A6:B7", "7,north;_,_")
+    ar_expect(mut wb, "=SUMPRODUCT((B2:B6=\"North\")*(C2:C6>50)*C2:C6)", "150")
+    ar_expect(mut wb, "=SUM(IF(A2:A6>4, C2:C6, 0))", "160")
+    ar_expect(mut wb, "=IF({TRUE,FALSE}, 1, {2,3})", "1,3")
+    ar_expect(mut wb, "=LEN(B2:B4)", "5;5;5")
+    ar_expect(mut wb, "=ROUND({1.26;2.34}, {1,0})", "1.3,1;2.3,2")
+    ar_expect(mut wb, "=IFERROR(1/{1,0}, \"none\")", "1,none")
+    ar_expect(mut wb, "=VLOOKUP({1;9}, A2:C6, 3, FALSE)", "20;70")
+    ar_expect(mut wb, "=COUNTIF(B2:B6, UNIQUE(B2:B6))", "3;1;1")
+    ar_expect(mut wb, "=LARGE(A2:A6, {1,2,3})", "9,7,5")
+    ar_expect(mut wb, "=AND(A2:A6>0)", "TRUE")
+    // Where one value is needed
+    ar_expect(mut wb, "=PMT({1,2}, 1)", "#VALUE!,#VALUE!")
+    ar_expect(mut wb, "=TEXTJOIN(\",\", TRUE, A2:A4*2)", "10,6,18")
+}
+
+// ── Array Functions ─────────────────────────────────────────────────────────
+
+test "filter_function" {
+    let wb = ar_book()
+    ar_expect(mut wb, "=FILTER(A2:C10, (B2:B10=\"North\")*(C2:C10>50))", "9,North,70;7,north,80")
+    ar_expect(mut wb, "=FILTER(A2:C6, C2:C6>500)", "#CALC!")
+    ar_expect(mut wb, "=FILTER(A2:C6, C2:C6>500, \"none\")", "none")
+    ar_expect(mut wb, "=FILTER(A2:C6, C2:C6>500, {1,2})", "1,2")
+    ar_expect(mut wb, "=FILTER({1,2,3}, {TRUE,FALSE,1})", "1,3")
+    ar_expect(mut wb, "=FILTER({1;2}, {TRUE;TRUE;TRUE})", "#VALUE!")
+    ar_expect(mut wb, "=FILTER({1;2}, {TRUE;\"x\"})", "#VALUE!")
+    ar_expect(mut wb, "=FILTER({1;2}, {TRUE;#N/A})", "#N/A")
+    ar_expect(mut wb, "=FILTER(#REF!, {TRUE;#N/A})", "#REF!")
+}
+
+test "unique_function" {
+    let wb = ar_book()
+    ar_expect(mut wb, "=UNIQUE(B2:B6)", "North;South;East")
+    ar_expect(mut wb, "=UNIQUE(B2:B6, , TRUE)", "South;East")
+    ar_expect(mut wb, "=UNIQUE({1,1,2,1}, TRUE)", "1,2")
+    ar_expect(mut wb, "=UNIQUE({1,2;1,3;1,2})", "1,2;1,3")
+    ar_expect(mut wb, "=UNIQUE({1;\"1\";TRUE;1.0})", "1;1;TRUE")
+    ar_expect(mut wb, "=UNIQUE({\"ab\",\"\";\"a\",\"b\"})", "ab,;a,b")
+    ar_expect(mut wb, "=UNIQUE({1;1}, , TRUE)", "#CALC!")
+}
+
+test "sort_functions" {
+    let wb = ar_book()
+    ar_expect(mut wb, "=SORT(A2:A6)", "1;3;5;7;9")
+    ar_expect(mut wb, "=SORT(A2:C6, 3, -1)", "7,north,80;9,North,70;3,South,60;1,East,20;5,North,10")
+    // Equal keys keep their order
+    ar_expect(mut wb, "=SORT(A2:B6, 2)", "1,East;5,North;9,North;7,north;3,South")
+    ar_expect(mut wb, "=SORT(A2:B6, {2,1}, {1,-1})", "1,East;9,North;7,north;5,North;3,South")
+    ar_expect(mut wb, "=SORT({3,1,2}, 1, 1, TRUE)", "1,2,3")
+    ar_expect(mut wb, "=SORT({TRUE;\"b\";2;\"A\";#N/A;1})", "1;2;A;b;TRUE;#N/A")
+    ar_expect(mut wb, "=SORT(A5:A8, 1, -1)", "7;1;_;_")
+    ar_expect(mut wb, "=SORT({1;2}, 2)", "#VALUE!")
+    ar_expect(mut wb, "=SORT({1;2}, 1, 0)", "#VALUE!")
+    ar_expect(mut wb, "=SORTBY(B2:B6, A2:A6)", "East;South;North;north;North")
+    ar_expect(mut wb, "=SORTBY(A2:A6, B2:B6, -1, C2:C6, 1)", "3;5;9;7;1")
+    ar_expect(mut wb, "=SORTBY({1,2,3}, {3,2,1})", "3,2,1")
+    ar_expect(mut wb, "=SORTBY({1;2}, {1;2;3})", "#VALUE!")
+}
+
+test "sequence_and_shapes" {
+    let wb = ar_book()
+    ar_expect(mut wb, "=SEQUENCE(3)", "1;2;3")
+    ar_expect(mut wb, "=SEQUENCE(2, 3, 10, -2)", "10,8,6;4,2,0")
+    ar_expect(mut wb, "=SEQUENCE(0)", "#NUM!")
+    ar_expect(mut wb, "=SEQUENCE(1, -1)", "#NUM!")
+    ar_expect(mut wb, "=SUM(SEQUENCE(1000, 100))", "5000050000")
+    ar_expect(mut wb, "=SEQUENCE(1001, 100)", "#NUM!")
+    ar_expect(mut wb, "=TRANSPOSE({1,2,3;4,5,6})", "1,4;2,5;3,6")
+    ar_expect(mut wb, "=TOCOL({1,2;3,4})", "1;2;3;4")
+    ar_expect(mut wb, "=TOCOL({1,2;3,4}, , TRUE)", "1;3;2;4")
+    ar_expect(mut wb, "=TOROW(A6:A8)", "7,_,_")
+    ar_expect(mut wb, "=TOROW(A6:A8, 1)", "7")
+    ar_expect(mut wb, "=TOCOL({1,#N/A,2}, 2)", "1;2")
+    ar_expect(mut wb, "=TOCOL({#N/A,#N/A}, 3)", "#CALC!")
+    ar_expect(mut wb, "=TOCOL({1,2}, 4)", "#VALUE!")
+    ar_expect(mut wb, "=VSTACK({1,2}, 3, {4,5,6})", "1,2,#N/A;3,#N/A,#N/A;4,5,6")
+    ar_expect(mut wb, "=HSTACK({1;2}, 3)", "1,3;2,#N/A")
+    ar_expect(mut wb, "=TAKE({1,2,3;4,5,6;7,8,9}, 2)", "1,2,3;4,5,6")
+    ar_expect(mut wb, "=TAKE({1,2,3;4,5,6;7,8,9}, -1, -2)", "8,9")
+    ar_expect(mut wb, "=TAKE({1,2,3}, , 1)", "1")
+    ar_expect(mut wb, "=TAKE({1;2}, 9)", "1;2")
+    ar_expect(mut wb, "=TAKE({1;2}, 0)", "#CALC!")
+    ar_expect(mut wb, "=DROP({1,2,3;4,5,6;7,8,9}, 1, 1)", "5,6;8,9")
+    ar_expect(mut wb, "=DROP({1;2;3}, -1)", "1;2")
+    ar_expect(mut wb, "=DROP({1;2;3}, 3)", "#CALC!")
+    ar_expect(mut wb, "=ARRAYFORMULA(A2:A4*2)", "10;6;18")
+    ar_expect(mut wb, "=SUM(ARRAYFORMULA(A2:A4*2))", "34")
+}
+
+test "let_function" {
+    let wb = ar_book()
+    ar_expect(mut wb, "=LET(x, 5, x*2)", "10")
+    ar_expect(mut wb, "=LET(x, 5, y, x+1, x*y)", "30")
+    ar_expect(mut wb, "=LET(r, A2:A6, FILTER(r, r>4))", "5;9;7")
+    ar_expect(mut wb, "=LET(r, A2:A6, SUMIF(r, \">4\"))", "21")
+    ar_expect(mut wb, "=LET(x, 1, LET(x, 2, x) + x)", "3")
+    ar_expect(mut wb, "=LET(X, 4, x)", "4")
+    ar_expect(mut wb, "=LET(s, SEQUENCE(3), s*s)", "1;4;9")
+    ar_expect(mut wb, "=LET(x, y, 1, 2)", "#VALUE!")
+    ar_expect(mut wb, "=LET(5, 1, 2)", "#NAME?")
+    ar_expect(mut wb, "=LET(x, 1, y)", "#NAME?")
+    // A variable hides a defined name, inside the LET only
+    assert workbook_set_defined_name(mut wb, "rate", .None, "100").is_ok()
+    ar_expect(mut wb, "=LET(rate, 2, rate) + rate", "102")
+    // Doubling 40 times stays quick because each variable is computed once
+    let src = std.bytes.Bytes.new()
+    src.push_str("=LET(va, 1")
+    let prev = "va"
+    for i in 0..40 {
+        let name = "v_${i}"
+        src.push_str(", ${name}, ${prev}+${prev}")
+        prev = move name
+    }
+    src.push_str(", ${prev})")
+    ar_expect(mut wb, src.to_str() ?? "", "1099511627776")
+}
+
+// ── Spilling ────────────────────────────────────────────────────────────────
+
+test "spill_lifecycle" {
+    let wb = ar_book()
+    let cs = workbook_set_cell_str(mut wb, AR, 1, 4, "=SEQUENCE(3, 2)")
+    assert ar_block(wb, AR, 1, 4, 4, 3) == "1,2,_;3,4,_;5,6,_;_,_,_"
+    assert cs.dirty_cells.len() == 6u64
+    // Only the formula is stored
+    assert workbook_is_formula(wb, AR, 1, 4) && !workbook_is_formula(wb, AR, 2, 4)
+    assert workbook_get_formula_text(wb, AR, 2, 4).is_none()
+    assert workbook_get_spill_anchor(wb, AR, 3, 5) == .Some(CellAddr { sheet: AR, row: 1, col: 4 })
+    assert workbook_get_spill_anchor(wb, AR, 1, 4).is_none()
+    let viewport = workbook_read_viewport(mut wb, AR, 3, 1, 4, 2)
+    assert viewport.is_some()
+    let .Some(view) = move viewport else { return }
+    assert cell_value_to_display(view.rows[0].cells[1].value) == "6"
+    assert !view.rows[0].cells[1].is_formula
+
+    // Blocked by an edit
+    fn_put(mut wb, 8, 0, "=SUM(E2:F4)")
+    assert xt_shown(wb, AR, 8, 0) == "21"
+    let blocked = workbook_set_cell_str(mut wb, AR, 3, 5, "in the way")
+    assert ar_block(wb, AR, 1, 4, 3, 2) == "#SPILL!,_;_,_;_,in the way"
+    assert xt_shown(wb, AR, 8, 0) == "#SPILL!"
+    assert blocked.dirty_cells.len() == 7u64
+    // Recovers when the cell is emptied
+    let _ = workbook_set_cell(mut wb, AR, 3, 5, CellInput.Empty)
+    assert ar_block(wb, AR, 1, 4, 3, 2) == "1,2;3,4;5,6"
+    assert xt_shown(wb, AR, 8, 0) == "21"
+    // Undo and redo go through the same states
+    assert workbook_undo(mut wb).is_some()
+    assert ar_block(wb, AR, 1, 4, 3, 2) == "#SPILL!,_;_,_;_,in the way"
+    assert workbook_undo(mut wb).is_some()
+    assert ar_block(wb, AR, 1, 4, 3, 2) == "1,2;3,4;5,6"
+    assert workbook_redo(mut wb).is_some()
+    assert workbook_redo(mut wb).is_some()
+    assert ar_block(wb, AR, 1, 4, 3, 2) == "1,2;3,4;5,6"
+
+    // A formula in the way counts even if it is empty text
+    m1_put(mut wb, AR, 2, 4, "=\"\"")
+    assert xt_shown(wb, AR, 1, 4) == "#SPILL!"
+    let _ = workbook_set_cell(mut wb, AR, 2, 4, CellInput.Empty)
+    // Changed and deleted formulas give their cells back
+    m1_put(mut wb, AR, 1, 4, "=SEQUENCE(2)")
+    assert ar_block(wb, AR, 1, 4, 3, 2) == "1,_;2,_;_,_"
+    assert xt_shown(wb, AR, 8, 0) == "3"
+    let _ = workbook_set_cell(mut wb, AR, 1, 4, CellInput.Empty)
+    assert ar_block(wb, AR, 1, 4, 3, 2) == "_,_;_,_;_,_"
+    assert xt_shown(wb, AR, 8, 0) == "0"
+    assert wb.spills.owners.is_empty() && wb.spills.active.is_empty() && wb.spills.blocked.is_empty()
+}
+
+test "spill_size_follows_the_data" {
+    let wb = ar_book()
+    m1_put(mut wb, AR, 0, 4, "=FILTER(A2:A10, C2:C10>50)")
+    m1_put(mut wb, AR, 0, 6, "=SUM(E1#)")
+    m1_put(mut wb, AR, 1, 6, "=COUNTA(E1#)&\"/\"&ROWS($$E$$1#)")
+    m1_put(mut wb, AR, 2, 6, "=E2")
+    m1_put(mut wb, AR, 0, 7, "=E1#*2")
+    assert ar_block(wb, AR, 0, 4, 4, 4) == "3,_,19,6;9,_,3/3,18;7,_,9,14;_,_,_,_"
+    fn_num(mut wb, 1, 2, 90)
+    assert ar_block(wb, AR, 0, 4, 5, 4) == "5,_,24,10;3,_,4/4,6;9,_,3,18;7,_,_,14;_,_,_,_"
+    // 7 of the filter moves up to the cell G3 reads
+    fn_num(mut wb, 1, 2, 0)
+    fn_num(mut wb, 2, 2, 0)
+    assert ar_block(wb, AR, 0, 4, 3, 4) == "9,_,16,18;7,_,2/2,14;_,_,7,_"
+    fn_num(mut wb, 3, 2, 0)
+    assert ar_block(wb, AR, 0, 4, 3, 4) == "7,_,7,14;_,_,1/1,_;_,_,_,_"
+    fn_num(mut wb, 5, 2, 0)
+    assert ar_block(wb, AR, 0, 4, 2, 4) == "#CALC!,_,#CALC!,#CALC!;_,_,#CALC!,_"
+}
+
+test "spill_references" {
+    let wb = ar_book()
+    assert ar_format("=SUM(D2#)+$$D$$2#+'My Sheet'!A1#") == "=SUM(D2#)+$$D$$2#+'My Sheet'!A1#"
+    assert ar_format("=D2#:E5") == "error"
+    assert ar_format("=5#") == "error"
+    m1_put(mut wb, AR, 0, 7, "=SEQUENCE(3)")
+    ar_expect(mut wb, "=SUM(Sheet1!H1#)", "6")
+    ar_expect(mut wb, "=Sheet1!$$H$$1#", "1;2;3")
+    ar_expect(mut wb, "=SUMIF(Sheet1!H1#, \">1\")", "5")
+    ar_expect(mut wb, "=INDEX(Sheet1!H1#, 2)", "2")
+    // A cell that spills nothing stands for itself
+    ar_expect(mut wb, "=Sheet1!A2#", "5")
+    ar_expect(mut wb, "=SUM(Nowhere!A1#)", "#REF!")
+    let other = SheetId { raw: 1 }
+    m1_put(mut wb, other, 0, 0, "=SUM(Sheet1!H1#)")
+    let _ = workbook_insert_rows(mut wb, AR, 0, 2)
+    assert xt_formula(wb, other, 0, 0) == "=SUM(Sheet1!H3#)"
+    assert xt_shown(wb, other, 0, 0) == "6"
+    let _ = workbook_insert_cols(mut wb, AR, 0, 1)
+    assert xt_formula(wb, other, 0, 0) == "=SUM(Sheet1!I3#)"
+    let _ = workbook_delete_rows(mut wb, AR, 2, 1)
+    assert xt_formula(wb, other, 0, 0) == "=SUM(#REF!)"
+    assert workbook_undo(mut wb).is_some()
+    assert xt_formula(wb, other, 0, 0) == "=SUM(Sheet1!I3#)"
+    assert xt_shown(wb, other, 0, 0) == "6"
+    assert workbook_shift_formula_text(wb, "=A1#+$$A$$1#", 1, 1) == "=B2#+$$A$$1#"
+    let marks = workbook_extract_formula_highlights(wb, AR, "=SUM(I3#)")
+    assert marks.len() == 1 && marks[0].start_row == 2 && marks[0].end_row == 4
+}
+
+test "cascading_arrays" {
+    let wb = ar_book()
+    m1_put(mut wb, AR, 0, 4, "=SORT(UNIQUE(FILTER(B2:B6, C2:C6>15)))")
+    assert ar_block(wb, AR, 0, 4, 4, 1) == "East;North;South;_"
+    // Reads cells the first array fills, one column after the other
+    m1_put(mut wb, AR, 0, 5, "=E2:E4&\"!\"")
+    m1_put(mut wb, AR, 0, 6, "=F1:F3&\"?\"")
+    assert ar_block(wb, AR, 0, 5, 3, 2) == "North!,North!?;South!,South!?;!,!?"
+    fn_text(mut wb, 2, 1, "West")
+    assert ar_block(wb, AR, 0, 5, 3, 2) == "North!,North!?;West!,West!?;!,!?"
+    fn_num(mut wb, 4, 2, 0)
+    assert ar_block(wb, AR, 0, 4, 3, 3) == "North,West!,West!?;West,!,!?;_,!,!?"
+}
+
+test "two_arrays_want_one_cell" {
+    let wb = ar_book()
+    m1_put(mut wb, AR, 7, 4, "=SEQUENCE(1, 3)")
+    m1_put(mut wb, AR, 6, 5, "=SEQUENCE(3)")
+    assert ar_block(wb, AR, 6, 4, 3, 3) == "_,#SPILL!,_;1,2,3;_,_,_"
+    // The older formula has the right to the cell, in whatever order they are recalculated
+    let _ = workbook_insert_rows(mut wb, AR, 0, 1)
+    assert ar_block(wb, AR, 7, 4, 3, 3) == "_,#SPILL!,_;1,2,3;_,_,_"
+    let _ = workbook_set_cell(mut wb, AR, 8, 4, CellInput.Empty)
+    assert ar_block(wb, AR, 7, 4, 3, 3) == "_,1,_;_,2,_;_,3,_"
+    assert workbook_undo(mut wb).is_some()
+    assert ar_block(wb, AR, 7, 4, 3, 3) == "_,#SPILL!,_;1,2,3;_,_,_"
+    assert workbook_undo(mut wb).is_some()
+    assert ar_block(wb, AR, 6, 4, 3, 3) == "_,#SPILL!,_;1,2,3;_,_,_"
+}
+
+test "spills_at_the_edge" {
+    let wb = ar_book()
+    // Rows and columns are added as needed, and taken away by undo
+    m1_put(mut wb, AR, 10, 8, "=SEQUENCE(5, 4)")
+    assert workbook_sheet_row_count(wb, AR) == 15u32
+    assert workbook_sheet_col_count(wb, AR) == 12u32
+    assert xt_shown(wb, AR, 14, 11) == "20"
+    assert workbook_undo(mut wb).is_some()
+    assert workbook_sheet_row_count(wb, AR) == 12u32
+    assert workbook_redo(mut wb).is_some()
+    assert workbook_sheet_row_count(wb, AR) == 15u32
+    assert xt_shown(wb, AR, 14, 11) == "20"
+    // Also when a structural change makes the array need them
+    let _ = workbook_delete_rows(mut wb, AR, 13, 2)
+    assert workbook_sheet_row_count(wb, AR) == 15u32
+    assert xt_shown(wb, AR, 14, 11) == "20"
+    assert workbook_undo(mut wb).is_some()
+    assert workbook_sheet_row_count(wb, AR) == 15u32
+    assert xt_shown(wb, AR, 14, 11) == "20"
+
+    m1_put(mut wb, AR, 0, 18270, "=SEQUENCE(1, 9)")
+    assert xt_shown(wb, AR, 0, 18270) == "#SPILL!"
+    // Whole columns below their first row would grow without end
+    m1_put(mut wb, AR, 1, 6, "=A:A")
+    assert xt_shown(wb, AR, 1, 6) == "#SPILL!"
+    m1_put(mut wb, AR, 0, 6, "=A:A")
+    assert xt_shown(wb, AR, 1, 6) == "#SPILL!"
+    let _ = workbook_set_cell(mut wb, AR, 1, 6, CellInput.Empty)
+    assert ar_block(wb, AR, 0, 6, 3, 1) == "Id;5;3"
+}
+
+test "arrays_in_cycles" {
+    let wb = ar_book()
+    m1_put(mut wb, AR, 0, 4, "=SEQUENCE(3)+SUM(E2:E3)")
+    assert ar_block(wb, AR, 0, 4, 3, 1) == "#CYCLE!;_;_"
+    m1_put(mut wb, AR, 0, 4, "=SEQUENCE(3)+SUM(F2:F3)")
+    assert ar_block(wb, AR, 0, 4, 3, 1) == "1;2;3"
+    // Through another cell, and gone when that cell changes
+    m1_put(mut wb, AR, 1, 5, "=E3+1")
+    assert ar_block(wb, AR, 0, 4, 3, 2) == "#CYCLE!,_;_,#CYCLE!;_,_"
+    fn_num(mut wb, 7, 7, 1)
+    assert ar_block(wb, AR, 0, 4, 3, 2) == "#CYCLE!,_;_,#CYCLE!;_,_"
+    fn_num(mut wb, 1, 5, 10)
+    assert ar_block(wb, AR, 0, 4, 3, 2) == "11,_;12,10;13,_"
+    assert workbook_undo(mut wb).is_some()
+    assert ar_block(wb, AR, 0, 4, 3, 2) == "#CYCLE!,_;_,#CYCLE!;_,_"
+    let _ = workbook_set_cell(mut wb, AR, 0, 4, CellInput.Empty)
+    assert ar_block(wb, AR, 0, 4, 3, 2) == "_,_;_,1;_,_"
+}
+
+test "spills_survive_structural_changes" {
+    let wb = ar_book()
+    m1_put(mut wb, AR, 1, 4, "=SORT(A2:A6)")
+    m1_put(mut wb, AR, 8, 0, "=SUM(E2:E6)")
+    let before = fz_snapshot(wb)
+    let _ = workbook_insert_rows(mut wb, AR, 3, 2)
+    assert xt_formula(wb, AR, 1, 4) == "=SORT(A2:A8)"
+    assert ar_block(wb, AR, 1, 4, 7, 1) == "1;3;5;7;9;_;_"
+    let _ = workbook_delete_rows(mut wb, AR, 1, 1)
+    assert xt_shown(wb, AR, 0, 4) == ""
+    let _ = workbook_insert_cols(mut wb, AR, 0, 1)
+    let _ = workbook_delete_cols(mut wb, AR, 5, 1)
+    for _ in 0..4 { assert workbook_undo(mut wb).is_some() }
+    assert fz_diff(before, fz_snapshot(wb)) == ""
+    for _ in 0..4 { assert workbook_redo(mut wb).is_some() }
+    for _ in 0..4 { assert workbook_undo(mut wb).is_some() }
+    assert fz_diff(before, fz_snapshot(wb)) == ""
+
+    let order: Vec<RowId> = [r for r in wb.sheets[0].row_ids]
+    order.sort_by { a, b => if a.raw > b.raw { Ordering.Less } else if a.raw < b.raw { Ordering.Greater } else { Ordering.Equal } }
+    let _ = workbook_reorder_rows(mut wb, AR, move order)
+    assert workbook_undo(mut wb).is_some()
+    assert fz_diff(before, fz_snapshot(wb)) == ""
+}
+
+test "large_ranges_over_arrays_stay_cached" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "Sheet1", 600, 4)
+    fn_num(mut wb, 0, 2, 500)
+    m1_put(mut wb, AR, 0, 0, "=SEQUENCE(C1)")
+    m1_put(mut wb, AR, 0, 3, "=SUM(A1:A600)&\"/\"&COUNT(A1:A600)&\"/\"&MAX(A1:A600)")
+    assert xt_shown(wb, AR, 0, 3) == "125250/500/500"
+    fn_num(mut wb, 0, 2, 400)
+    assert xt_shown(wb, AR, 0, 3) == "80200/400/400"
+    fn_num(mut wb, 599, 0, 1000)
+    assert xt_shown(wb, AR, 0, 3) == "81200/401/1000"
+    fn_num(mut wb, 200, 0, 1)
+    assert xt_shown(wb, AR, 0, 3) == "#SPILL!"
+    assert fz_check_range_cache(wb) == ""
+}
+
+// ── Files ───────────────────────────────────────────────────────────────────
+
+test "arrays_in_csv_and_snapshots" {
+    let wb = ar_book()
+    let other = SheetId { raw: 1 }
+    m1_put(mut wb, other, 0, 0, "=Sheet1!A2:B3")
+    assert workbook_export_csv(wb, other) == "5,North\r\n3,South\r\n"
+    assert workbook_export_csv_raw(wb, other) == "=Sheet1!A2:B3\r\n"
+    m1_put(mut wb, other, 5, 1, "={1,\"a\";#N/A,TRUE}")
+    m1_put(mut wb, other, 0, 4, "=LET(x, B6#, SORT(x, , -1))")
+    m1_put(mut wb, other, 9, 0, "x")
+    m1_put(mut wb, other, 8, 0, "=SEQUENCE(3)")
+    let loaded = m1_reload_snapshot(wb)
+    assert fz_diff(fz_snapshot(wb), fz_snapshot(loaded)) == ""
+    assert ar_block(loaded, other, 5, 1, 2, 2) == "1,a;#N/A,TRUE"
+    // Alive, not just a picture
+    fn_num(mut loaded, 1, 0, 55)
+    assert ar_block(loaded, other, 0, 0, 2, 2) == "55,North;3,South"
+}
+
+test "xlsx_array_formulas" {
+    let wb = ar_book()
+    let formulas: Vec<str> = [
+        "=FILTER(A2:A6, C2:C6>50)", "=SORT(A2:A6)", "=UNIQUE(B2:B6)", "=LET(x_1, A2:A3, x_1*2)", "=SUM(E1#)",
+        "=SUM((A2:A6>4)*C2:C6)", "=SEQUENCE(2, 2)",
+    ]
+    for i in 0..formulas.len() { m1_put(mut wb, AR, 0, 4 + i.to_u32(), formulas[i]) }
+    let _ = workbook_set_cell(mut wb, AR, 11, 4, CellInput.Formula { source: "=ARRAYFORMULA(A2:C2&\"<\")" })
+    let data = xt_save(wb, [])
+    let part = xt_part(data.view_of(), "xl/worksheets/sheet1.xml")
+    for want in [
+        r#"<c r="E1"><f t="array" ref="E1:E3">_xlfn._xlws.FILTER(A2:A6, C2:C6&gt;50)</f><v>3</v></c>"#,
+        r#"<f t="array" ref="F1:F5">_xlfn._xlws.SORT(A2:A6)</f>"#,
+        r#"<f t="array" ref="G1:G3">_xlfn.UNIQUE(B2:B6)</f><v>North</v>"#,
+        r#"<f t="array" ref="H1:H2">_xlfn.LET(_xlpm.x_1, A2:A3, _xlpm.x_1*2)</f>"#,
+        r#"<c r="I1"><f>SUM(_xlfn.ANCHORARRAY(E1))</f><v>19</v></c>"#,
+        r#"<f t="array" ref="J1">SUM((A2:A6&gt;4)*C2:C6)</f>"#,
+        r#"<f t="array" ref="K1:L2">_xlfn.SEQUENCE(2, 2)</f>"#,
+        r#"<c r="E2"><v>9</v></c>"#,
+        r#"<c r="G2" t="str"><v>South</v></c>"#,
+        r#"<c r="L2"><v>4</v></c>"#,
+        r#"<f t="array" ref="E12:G12">A2:C2&amp;"&lt;"</f>"#,
+        r#"<c r="G12" t="str"><v>10&lt;</v></c>"#,
+    ] {
+        assert part.contains(want)
+    }
+    let loaded = xt_load(data.view_of())
+    for i in 0..formulas.len() { assert xt_formula(loaded.wb, AR, 0, 4 + i.to_u32()) == formulas[i] }
+    assert ar_block(loaded.wb, AR, 0, 0, 12, 12) == ar_block(wb, AR, 0, 0, 12, 12)
+    // The cells of an array hold nothing of their own
+    fn_num(mut loaded.wb, 3, 2, 0)
+    assert ar_block(loaded.wb, AR, 0, 4, 3, 1) == "3;7;_"
+}
+
+test "xlsx_blocked_arrays" {
+    let wb = ar_book()
+    m1_put(mut wb, AR, 0, 4, "=SEQUENCE(3)")
+    m1_put(mut wb, AR, 1, 4, "x")
+    m1_put(mut wb, AR, 0, 5, "=FILTER(A2:A6,A2:A6>99)")
+    let data = xt_save(wb, [])
+    let part = xt_part(data.view_of(), "xl/worksheets/sheet1.xml")
+    assert part.contains(r#"<c r="E1" t="e"><f t="array" ref="E1">_xlfn.SEQUENCE(3)</f><v>#VALUE!</v></c>"#)
+    let loaded = xt_load(data.view_of())
+    assert ar_block(loaded.wb, AR, 0, 4, 2, 2) == "#SPILL!,#CALC!;x,_"
+}
+
+test "xlsx_import_of_array_formulas" {
+    let file = xt_rows(r#"<row r="1"><c r="A1"><v>1</v></c><c r="C1"><f t="array" ref="C1:D2">A1:A2*{10,20}</f><v>0</v></c><c r="D1"><v>99</v></c><c r="E1"><v>5</v></c></row>
+        <row r="2"><c r="A2"><v>2</v></c><c r="C2" t="e"><v>#N/A</v></c><c r="D2"><v>99</v></c><c r="E2"><f t="array" ref="E2">SUM(A1:A2*2)</f><v>0</v></c></row>
+        <row r="3"><c r="C3"><v>7</v></c><c r="D3"><f>_xlfn._xlws.SORT(_xlfn.VSTACK(A1,A2),,-1)</f></c></row>"#)
+    let wb = xt_load(file.view_of()).wb
+    assert ar_block(wb, AR, 0, 2, 4, 3) == "10,20,5;20,40,6;7,2,_;_,1,_"
+    assert xt_formula(wb, AR, 2, 3) == "=SORT(VSTACK(A1, A2), , -1)"
+    assert xt_formula(wb, AR, 1, 2) == "none"
+}
+
+// ── Fuzz ────────────────────────────────────────────────────────────────────
+
+priv fn ar_range(mut t: std.Tape) -> str {
+    let c = fz_u32(mut t, 5)
+    let r = fz_u32(mut t, 6)
+    let down = r + fz_u32(mut t, 4)
+    let across = std.num.min(c + fz_u32(mut t, 2), 4)
+    "${fz_a1(c, r, 0)}:${fz_a1(across, down, 0)}"
+}
+
+/// Input for the first sheet, or with `base` for the second one, which reads only itself. Unless
+/// `wild`, the size of an array on the first sheet depends on the second one alone, so that arrays
+/// cannot influence through their size what blocks them.
+priv fn ar_fuzz_input(mut t: std.Tape, base: bool, wild: bool) -> CellInput {
+    let r = ar_range(mut t)
+    let a = fz_a1(fz_u32(mut t, 5), fz_u32(mut t, 7), 0)
+    let sized = if base || wild { ar_range(mut t) } else { "Summary!${ar_range(mut t)}" }
+    let source = match t.pick(if base && !wild { 18 } else { 24 }) {
+        0 | 1 | 2 => return CellInput.Empty,
+        3 => return CellInput.Text { val: "b" },
+        4 | 5 => return CellInput.Int { val: t.int_span(0, 5) },
+        6 => "=${r}",
+        7 => "=SEQUENCE(${1 + t.pick(3)}, ${1 + t.pick(3)}, ${a})",
+        8 => "=SORT(${r}, 1, -1)",
+        9 => "=SUM(${a}#)+COUNT(${r})",
+        10 => "=${a}+1",
+        11 => "=IFERROR(SUM(${r}), 3)",
+        // Shapes that cross each other
+        12 | 13 | 14 => "=SEQUENCE(1, ${2 + t.pick(3)})",
+        15 | 16 => "=SEQUENCE(${2 + t.pick(3)})",
+        17 => "=${r}*2",
+        18 => "=UNIQUE(${sized})",
+        19 => "=FILTER(${sized}, ISNUMBER(TAKE(${sized}, , 1)), \"-\")",
+        20 | 21 => "=SEQUENCE(1+COUNT(${sized}))",
+        22 => "=SEQUENCE(1, 1+COUNT(${sized}))",
+        _ => "=TOCOL(${sized}, 3)",
+    }
+    CellInput.Formula { source: move source }
+}
+
+/// The spill table must agree with itself and with the sheets.
+priv fn ar_check_table(wb: Workbook) -> str {
+    let covered: u64 = 0
+    for key in wb.spills.active.keys_view() {
+        let .Some(s) = wb.spills.active.get_view(key) else { continue }
+        let row = workbook_get_physical_row(wb, key.sheet, key.row_id) ?? 999999
+        if s.area.row != row || s.area.col != key.col || s.area.sheet != key.sheet { return "spill is not at its formula" }
+        if !wb.spills.formulas.contains(key) { return "spill without formula" }
+        for r in 0..s.area.rows {
+            for c in 0..s.area.cols {
+                if r == 0 && c == 0 { continue }
+                covered = covered + 1
+                let at = CellAddr { sheet: key.sheet, row: row + r, col: key.col + c }
+                if wb.spills.owners.lookup(at) != .Some(key) { return "cell ${fz_a1(at.col, at.row, 0)} has another owner" }
+                let .Some(sidx) = wb.sheet_index_by_id.lookup(key.sheet) else { return "spill on no sheet" }
+                if !(sheet_get_raw(wb.sheets[sidx], at.row, at.col) is RawCell.Empty) { return "spill over content" }
+            }
+        }
+    }
+    if covered != wb.spills.owners.len() { return "${wb.spills.owners.len()} owned cells, ${covered} covered" }
+    if !wb.spills.released.is_empty() || !wb.spills.grown.is_empty() { return "left over work" }
+    ""
+}
+
+/// Calculate everything anew, as if just loaded.
+priv fn ar_recalculate(mut wb: Workbook) {
+    for i in 0..wb.sheets.len() { spill_forget_sheet(mut wb, wb.sheets[i].id) }
+    for i in 0..wb.sheets.len() { range_cache_invalidate_sheet(mut wb.range_agg_cache, wb.sheets[i].id) }
+    let keys = wb.formulas.keys_view().to_vec()
+    recalc_formulas(mut wb, keys.view_of())
+}
+
+priv fn ar_fuzz_op(mut t: std.Tape, mut wb: Workbook, wild: bool) {
+    let base = t.pick(3) == 2
+    let sheet = SheetId { raw: if base { 1 } else { 0 } }
+    let rows = workbook_sheet_row_count(wb, sheet)
+    let op = t.pick(14)
+    if rows == 0 || op == 10 {
+        let _ = workbook_insert_rows(mut wb, sheet, fz_u32(mut t, rows.to_u64() + 1), 1 + fz_u32(mut t, 2))
+    } else if op == 11 {
+        let _ = workbook_delete_rows(mut wb, sheet, fz_u32(mut t, rows.to_u64()), 1)
+    } else if op == 12 {
+        let order = fz_permutation(mut t, wb, sheet)
+        let _ = workbook_reorder_rows(mut wb, sheet, move order)
+    } else if op == 13 {
+        let at = fz_u32(mut t, 4)
+        let _ = if t.bool() { workbook_insert_cols(mut wb, sheet, at, 1) } else { workbook_delete_cols(mut wb, sheet, at, 1) }
+    } else {
+        let row = fz_u32(mut t, 6)
+        let input = ar_fuzz_input(mut t, base, wild)
+        let _ = workbook_set_cell(mut wb, sheet, row, fz_u32(mut t, 5), move input)
+    }
+}
+
+/// What arrays show depends on the cells and the order of entry alone, not on how the workbook got
+/// there: calculating everything anew changes nothing, and undo and redo restore every state.
+test "fuzz_spills_are_reproducible" (seed: u64, mut random: std.Tape) {
+    let wb = fz_two_sheets(6)
+    let states: Vec<Vec<str>> = [fz_snapshot(wb)]
+    let ops = 10 + random.pick(20)
+    for _ in 0..ops {
+        let depth = wb.history.undo_stack.len()
+        ar_fuzz_op(mut random, mut wb, false)
+        if wb.history.undo_stack.len() == depth { continue }
+        assert ar_check_table(wb) == ""
+        assert fz_check_range_cache(wb) == ""
+        assert fz_check_rows(mut wb) == ""
+        let now = fz_snapshot(wb)
+        ar_recalculate(mut wb)
+        assert ar_check_table(wb) == ""
+        assert fz_diff(now, fz_snapshot(wb)) == ""
+        states.push(move now)
+    }
+    let k = states.len() - 1
+    while k > 0 {
+        k = k - 1
+        assert workbook_undo(mut wb).is_some()
+        assert ar_check_table(wb) == ""
+        assert fz_check_range_cache(wb) == ""
+        assert fz_diff(states[k], fz_snapshot(wb)) == ""
+    }
+    while k + 1 < states.len() {
+        k = k + 1
+        assert workbook_redo(mut wb).is_some()
+        assert ar_check_table(wb) == ""
+        assert fz_check_range_cache(wb) == ""
+        assert fz_diff(states[k], fz_snapshot(wb)) == ""
+    }
+}
+
+/// Every formula must show what evaluating it gives, and every array must be where it belongs or
+/// have a reason not to be.
+priv fn ar_check_results(wb: Workbook) -> str {
+    for key in wb.formulas.keys_view() {
+        let .Some(rec) = wb.formulas.get_view(key) else { continue }
+        if rec.cached is CellValue.Err { err } {
+            if err == CellError.Cycle { continue }
+        }
+        let row = workbook_get_physical_row(wb, key.sheet, key.row_id) ?? 999999
+        let name = "sheet ${key.sheet.raw} ${fz_a1(key.col, row, 0)}"
+        let ast = expand_names(wb, key.sheet, rec.ast).ast
+        let a = array_from_result(eval_full(wb, key.sheet, ast, ast.root))
+        let want = cell_value_clone(a.data[0])
+        if a.data.len() > 1 {
+            let area = SpillArea { sheet: key.sheet, row, col: key.col, rows: a.rows.to_u32(), cols: a.cols.to_u32() }
+            if wb.spills.active.get_view(key) is .Some(s) {
+                if s.area != area { return "${name} has a stale size" }
+                for i in 0..a.data.len() {
+                    if !cell_value_exact_eq(a.data[i], s.values.data[i]) { return "${name} has a stale value" }
+                }
+            } else {
+                let younger: Vec<StableCellKey> = Vec.new()
+                if spill_area_free(wb, key, area, mut younger) { return "${name} is blocked by nothing" }
+                want = CellValue.Err { err: CellError.Spill }
+            }
+        } else if wb.spills.active.contains(key) {
+            return "${name} should not spill"
+        }
+        if !cell_value_exact_eq(rec.cached, want) { return "${name} is ${fz_value(rec.cached)}, not ${fz_value(want)}" }
+    }
+    ""
+}
+
+/// Anything goes, also arrays whose size depends on what they push aside. Those can settle in more
+/// than one way, but always in a consistent one.
+test "fuzz_spills_are_consistent" (seed: u64, mut random: std.Tape) {
+    let wb = fz_two_sheets(6)
+    let ops = 10 + random.pick(20)
+    for _ in 0..ops {
+        match random.pick(12) {
+            0 => { let _ = workbook_undo(mut wb) },
+            1 => { let _ = workbook_redo(mut wb) },
+            _ => ar_fuzz_op(mut random, mut wb, true),
+        }
+        assert ar_check_table(wb) == ""
+        assert fz_check_range_cache(wb) == ""
+        assert fz_check_rows(mut wb) == ""
+        assert ar_check_results(wb) == ""
+    }
+}

@@ -39,6 +39,9 @@ priv fn fz_value(v: CellValue) -> str {
 priv fn fz_snapshot(wb: Workbook) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     out.push("formulas ${wb.formulas.len()} unresolved ${wb.unresolved_sheet_formulas.len()}")
+    for i in 0..wb.defined_names.len() {
+        out.push("name ${wb.defined_names[i].name} ${scope_rank(wb.defined_names[i].scope)} ${wb.defined_names[i].formula}")
+    }
     for i in 0..wb.sheets.len() {
         let sid = wb.sheets[i].id
         let rows = workbook_sheet_row_count(wb, sid)
@@ -179,7 +182,7 @@ priv fn fz_check_range_cache(wb: Workbook) -> str {
 /// Any cell content. References may point a little past the last row, and may form cycles.
 priv fn fz_any_input(mut t: std.Tape, rows: u32) -> CellInput {
     let span = rows.to_u64() + 2
-    match t.pick(12) {
+    match t.pick(14) {
         0 => CellInput.Int { val: t.int_span(0, 20) - 5 },
         1 => CellInput.Float { val: t.pick(40).to_f64() / 8.0 + 0.1 },
         2 => CellInput.Text { val: if t.bool() { "7" } else { "abc" } },
@@ -211,10 +214,53 @@ priv fn fz_any_input(mut t: std.Tape, rows: u32) -> CellInput {
             CellInput.Formula { source: "=IF(Summary!${a}>3, ${a}, \"no\")" }
         },
         10 => CellInput.Bool { val: t.bool() },
+        12 => {
+            let a = fz_a1(fz_u32(mut t, 5), fz_u32(mut t, span), 0)
+            let name = fz_name(mut t)
+            CellInput.Formula { source: if t.bool() { "=SUM(${name})+${a}%" } else { "=${name}*2" } }
+        },
+        13 => {
+            let a = fz_a1(fz_u32(mut t, 5), fz_u32(mut t, span), 0)
+            CellInput.Formula { source: match t.pick(4) {
+                0 => "=SUM(INDIRECT(\"${a}\"))",
+                1 => "=SUM(INDIRECT(\"${fz_name(mut t)}\"))",
+                2 => "=INDIRECT(\"Data!A\"&${a})",
+                _ => "=ROW()*10+COLUMN()+ROWS(A1:${a})",
+            } }
+        },
         _ => {
             let a = fz_a1(fz_u32(mut t, 5), fz_u32(mut t, span), 0)
             CellInput.Formula { source: "=Missing!${a}" }
         },
+    }
+}
+
+priv fn fz_name(mut t: std.Tape) -> str {
+    match t.pick(3) {
+        0 => "Rate",
+        1 => "Sales",
+        _ => "Total",
+    }
+}
+
+/// Define or delete a name; expressions may use other names and form cycles.
+priv fn fz_name_op(mut t: std.Tape, mut wb: Workbook) {
+    let name = fz_name(mut t)
+    let scope: Option<SheetId> = if t.pick(3) == 2 { .Some(SheetId { raw: fz_u32(mut t, 2) }) } else { .None }
+    let a = fz_a1(fz_u32(mut t, 5), fz_u32(mut t, 6), t.pick(4))
+    let b = fz_a1(fz_u32(mut t, 5), fz_u32(mut t, 6), 0)
+    let formula = match t.pick(6) {
+        0 => "Data!${a}",
+        1 => "Summary!${a}:${b}",
+        2 => "=0.5",
+        3 => "SUM(Data!${a}:${b})",
+        4 => "=${fz_name(mut t)}+1",
+        _ => "=Missing!${a}",
+    }
+    if t.pick(4) == 3 {
+        let _ = workbook_delete_defined_name(mut wb, name, scope)
+    } else {
+        let _ = workbook_set_defined_name(mut wb, name, scope, formula)
     }
 }
 
@@ -297,7 +343,9 @@ test "fuzz_undo_redo_roundtrip" (seed: u64, mut random: std.Tape) {
     states.push(fz_snapshot(wb))
     let ops = 15 + random.pick(16)
     for _ in 0..ops {
-        fz_random_op(mut random, mut wb)
+        let depth = wb.history.undo_stack.len()
+        if random.pick(5) == 4 { fz_name_op(mut random, mut wb) }
+        if wb.history.undo_stack.len() == depth { fz_random_op(mut random, mut wb) }
         assert fz_check_rows(mut wb) == ""
         assert fz_check_range_cache(wb) == ""
         states.push(fz_snapshot(wb))
@@ -360,7 +408,9 @@ priv fn fz_layered_input(mut t: std.Tape, col: u32, rows: u32) -> CellInput {
     let left = col.to_u64()
     let a = fz_a1(fz_u32(mut t, left), fz_u32(mut t, span), t.pick(4))
     let b = fz_a1(fz_u32(mut t, left), fz_u32(mut t, span), 0)
-    let source = match t.pick(9) {
+    let source = match t.pick(11) {
+        9 => "=SUM(Base)+${a}",
+        10 => "=SUM(INDIRECT(\"${a}:${b}\"))+ROW()",
         6 => "=AVERAGE(${a}:${b})",
         7 => "=COUNT(${a}:${b})*10+COUNTA(${b}:${a})",
         8 => "=SUM(${a}:${b}, ${a}, ${b}:${a})",
@@ -389,6 +439,12 @@ priv fn fz_summary_input(mut t: std.Tape, col: u32, rows: u32) -> CellInput {
     CellInput.Formula { source: move source }
 }
 
+/// Evaluate from scratch, names and live references included.
+priv fn fz_eval_in_cell(wb: Workbook, key: StableCellKey, ast: ExprArena) -> CellValue {
+    let live = resolve_live_cell(wb, key, expand_names(wb, key.sheet, ast).ast)
+    eval_node(wb, key.sheet, live.ast, live.ast.root)
+}
+
 /// Every cached value must equal a fresh evaluation of its AST and of its re-parsed text. The
 /// graph is acyclic, so agreement at every single cell means the whole workbook is up to date.
 /// Evaluation reads cached range aggregates, so those are compared with a scan first.
@@ -405,15 +461,16 @@ priv fn fz_check_caches(wb: Workbook) -> str {
                 seen = seen + 1
                 let text = workbook_get_formula_text(wb, sid, r, c) ?? "missing"
                 let cached = workbook_get_value(wb, sid, r, c)
-                let fresh = match wb.formulas.get_view(StableCellKey { sheet: sid, row_id: rid, col: c }) {
-                    .Some(rec) => workbook_eval_node(wb, sid, rec.ast, rec.ast.root),
+                let key = StableCellKey { sheet: sid, row_id: rid, col: c }
+                let fresh = match wb.formulas.get_view(key) {
+                    .Some(rec) => fz_eval_in_cell(wb, key, rec.ast),
                     .None => return "sheet ${i} ${fz_a1(c, r, 0)}: formula cell without a record",
                 }
                 if !cell_value_exact_eq(cached, fresh) {
                     return "sheet ${i} ${fz_a1(c, r, 0)} ${text}: cached ${fz_value(cached)}, fresh ${fz_value(fresh)}"
                 }
                 let ast = parse_formula(text, wb.sheet_id_by_lower_name)
-                let reparsed = workbook_eval_node(wb, sid, ast, ast.root)
+                let reparsed = fz_eval_in_cell(wb, key, ast)
                 if !cell_value_exact_eq(cached, reparsed) {
                     return "sheet ${i} ${fz_a1(c, r, 0)} ${text}: cached ${fz_value(cached)}, reparsed ${fz_value(reparsed)}"
                 }
@@ -441,6 +498,8 @@ test "fuzz_no_stale_formula_cache" (seed: u64, mut random: std.Tape) {
         }
     }
     assert wb.formulas.len() == 16
+    // Column 0 of Data has no formulas, so no cycle can come from this
+    assert workbook_set_defined_name(mut wb, "Base", .None, r"Data!$A$1:$A$3").is_ok()
     assert fz_check_caches(wb) == ""
 
     let ops = 8 + random.pick(13)
@@ -498,18 +557,25 @@ priv fn fz_range_text(mut t: std.Tape) -> str {
 
 /// Random formula text. Operands are often parenthesized, so all tree shapes are reachable.
 priv fn fz_expr_text(mut t: std.Tape, depth: u64) -> str {
-    let kind = if depth == 0 { t.pick(4) } else { t.pick(9) }
+    let kind = if depth == 0 { t.pick(4) } else { t.pick(10) }
     match kind {
         0 => std.text.show(t.pick(100)),
         1 => fz_ref_text(mut t),
-        2 => match t.pick(5) {
+        2 => match t.pick(6) {
             0 => "0.5",
             1 => "1e-7",
             2 => "123456.789",
             3 => "TRUE",
+            4 => "Tax.Rate_2",
             _ => "#DIV/0!",
         },
-        3 => if t.bool() { "\"a\"\"b\"" } else { "\"\"" },
+        3 => match t.pick(5) {
+            0 => "\"\"",
+            1 => "\"a\"\"b\"",
+            2 => "${fz_ref_text(mut t)}#",
+            3 => "{1,-2.5;\"x\"\";\",TRUE}",
+            _ => "{#N/A}",
+        },
         4 => {
             let inner = fz_expr_text(mut t, depth - 1)
             if t.bool() { "-(${inner})" } else { "+${inner}" }
@@ -524,7 +590,15 @@ priv fn fz_expr_text(mut t: std.Tape, depth: u64) -> str {
             let cond = fz_expr_text(mut t, depth - 1)
             let yes = fz_expr_text(mut t, depth - 1)
             let no = fz_expr_text(mut t, depth - 1)
-            "IF(${cond}, ${yes}, ${no})"
+            match t.pick(4) {
+                0 => "IF(${cond}, , ${no})",
+                1 => "IF(${cond},${yes},)",
+                _ => "IF(${cond}, ${yes}, ${no})",
+            }
+        },
+        9 => {
+            let inner = fz_expr_text(mut t, depth - 1)
+            if t.bool() { "(${inner})%" } else { "-${inner}%" }
         },
         _ => {
             let ops: Vec<str> = ["+", "-", "*", "/", "^", "&", "=", "<>", "<", "<=", ">", ">="]
@@ -623,7 +697,12 @@ test "fuzz_ast_reparse_keeps_value" (seed: u64, mut random: std.Tape) {
     for _ in 0..2 {
         let a = random.pick(4)
         let b = random.pick(4)
-        parts.push(if random.bool() { "(${a}${ops[random.pick(ops.len())]}${b})" } else { "${a}" })
+        let part = if random.bool() { "(${a}${ops[random.pick(ops.len())]}${b})" } else { "${a}" }
+        parts.push(match random.pick(5) {
+            3 => "${part}%",
+            4 => "(-${part})%",
+            _ => move part,
+        })
     }
     let source = "=${parts[0]}${ops[random.pick(ops.len())]}${parts[1]}"
     let ast = parse_formula(source, wb.sheet_id_by_lower_name)
@@ -873,7 +952,10 @@ test "fuzz_cycle_results_ignore_edit_order" (seed: u64, mut random: std.Tape) {
 test "fuzz_snapshot_roundtrip" (seed: u64, mut random: std.Tape) {
     let wb = fz_two_sheets(4)
     let ops = 5 + random.pick(16)
-    for _ in 0..ops { fz_random_op(mut random, mut wb) }
+    for _ in 0..ops {
+        if random.pick(4) == 3 { fz_name_op(mut random, mut wb) }
+        fz_random_op(mut random, mut wb)
+    }
 
     let saved = workbook_save_snapshot(wb)
     let .Ok(loaded) = workbook_load_snapshot(saved.view_of()) else {
@@ -898,6 +980,7 @@ test "fuzz_snapshot_roundtrip" (seed: u64, mut random: std.Tape) {
 
 test "fuzz_snapshot_load_survives_corruption" (seed: u64, mut random: std.Tape) {
     let wb = fz_two_sheets(3)
+    fz_name_op(mut random, mut wb)
     for _ in 0..8 { fz_random_op(mut random, mut wb) }
     let saved = workbook_save_snapshot(wb)
     for _ in 0..40 {

@@ -1,0 +1,128 @@
+namespace engine
+
+// Formulas whose references depend on more than their text: INDIRECT, whose target is computed, and
+// ROW() and COLUMN() without an argument, which mean the formula's own cell. Before each evaluation
+// these calls are replaced by the reference or number they stand for. The dependency graph gets the
+// references found, so INDIRECT recalculates exactly when its target changes and takes part in
+// cycle detection; it is not volatile. A target that changes during a recalculation changes the
+// graph, so another round follows until the targets settle (`recalc_incremental`).
+//
+// As in Excel, the text given to INDIRECT is not adjusted when rows, columns or sheets change; the
+// formula is just evaluated again.
+
+/// Rounds after which INDIRECT formulas that keep changing each other's targets become `#CYCLE!`.
+const MAX_LIVE_ROUNDS: u64 = 64
+
+/// Tokens of the longest reference, `'Sheet'!A1:B2`, and the end mark.
+const MAX_REF_TOKENS: u64 = 6
+
+priv struct LiveAst {
+    ast: ExprArena
+    /// Targets of the INDIRECT calls
+    refs: Vec<RangeTarget>
+}
+
+priv fn ast_is_live(a: ExprArena) -> bool {
+    for i in 0..a.nodes.len() {
+        if a.nodes[i] is ExprNode.Call { name, arg_count, .. } {
+            if name == "INDIRECT" || (arg_count == 0 && (name == "ROW" || name == "COLUMN")) { return true }
+        }
+    }
+    false
+}
+
+/// Have every such formula evaluated by the next recalculation, because cells moved or sheets or
+/// names changed.
+priv fn mark_live_formulas(mut wb: Workbook) {
+    let keys = wb.live_formulas.items_view().to_vec()
+    for i in 0..keys.len() { wb.live_pending.push(keys[i]) }
+}
+
+/// Replace the calls below `root`. Without a `cell`, ROW() and COLUMN() stay and give an error.
+priv fn resolve_live(wb: Workbook, sheet: SheetId, cell: Option<CellAddr>, ast: ExprArena, root: u32) -> LiveAst {
+    let out = LiveAst { ast: expr_arena_clone(ast), refs: Vec.new() }
+    let done: Vec<bool> = Vec.filled(ast.nodes.len(), false)
+    resolve_live_node(wb, sheet, cell, mut out, root, mut done)
+    out
+}
+
+priv fn resolve_live_node(wb: Workbook, sheet: SheetId, cell: Option<CellAddr>, mut out: LiveAst, node: u32, mut done: Vec<bool>) {
+    let i = node.to_u64()
+    // LET variables are shared
+    if i >= done.len() || done[i] { return }
+    done[i] = true
+    let children: Vec<u32> = Vec.new()
+    let call: Option<(str, u64, u64)> = .None
+    match out.ast.nodes[i] {
+        ExprNode.Unary { operand, .. } => children.push(operand),
+        ExprNode.Binary { left, right, .. } => {
+            children.push(left)
+            children.push(right)
+        },
+        ExprNode.Call { name, arg_start, arg_count } => {
+            for k in arg_start..arg_start + arg_count { children.push(out.ast.call_args[k.to_u64()]) }
+            call = .Some((name.clone(), arg_start.to_u64(), arg_count.to_u64()))
+        },
+        _ => {},
+    }
+    // Arguments first: they may use INDIRECT themselves
+    for k in 0..children.len() { resolve_live_node(wb, sheet, cell, mut out, children[k], mut done) }
+
+    let .Some((name, start, count)) = move call else { return }
+    if name == "INDIRECT" {
+        let target = match move try indirect_target(wb, sheet, out.ast, start, count) {
+            .Ok(found) => move found,
+            .Err(err) => ExprNode.Err { err },
+        }
+        match target {
+            ExprNode.CellRef { r } => {
+                let sid = r.target_sheet ?? sheet
+                out.refs.push(RangeTarget { sheet: sid, start_row: r.row, end_row: r.row, start_col: r.col, end_col: r.col })
+            },
+            ExprNode.RangeRef { r } => out.refs.push(range_target(r, r.target_sheet ?? sheet)),
+            _ => {},
+        }
+        out.ast.nodes[i] = move target
+    } else if count == 0 && cell is .Some(own) {
+        if name == "ROW" { out.ast.nodes[i] = ExprNode.Num { val: own.row.to_f64() + 1.0 } }
+        if name == "COLUMN" { out.ast.nodes[i] = ExprNode.Num { val: own.col.to_f64() + 1.0 } }
+    }
+}
+
+/// The reference an INDIRECT call means.
+priv fn indirect_target(wb: Workbook, sheet: SheetId, a: ExprArena, start: u64, count: u64) -> ExprNode fails { CellError } {
+    if count < 1 || count > 2 { fail CellError.Value }
+    // LET variables are not computed yet here, so each use is evaluated anew
+    if ast_measure(a, a.call_args[start]).1 > MAX_EXPANDED_NODES { fail CellError.Num }
+    let v = eval_node(wb, sheet, a, a.call_args[start])
+    if v is CellValue.Err { err } { fail err }
+    if count == 2 && !(a.nodes[a.call_args[start + 1].to_u64()] is ExprNode.EmptyArg) {
+        let style = eval_node(wb, sheet, a, a.call_args[start + 1])
+        if style is CellValue.Err { err } { fail err }
+        // R1C1 references are not supported
+        if !(cell_value_as_bool(style) ?? fail CellError.Value) { fail CellError.Ref }
+    }
+    let text = cell_value_to_display(v)
+    if text.trim().starts_with("=") { fail CellError.Ref }
+    // Computed text can be anything; only what looks like one reference goes to the parser
+    let .Ok(tokens) = move tokenize_formula(text) else { fail CellError.Ref }
+    if tokens.len() > MAX_REF_TOKENS { fail CellError.Ref }
+    for i in 0..tokens.len() {
+        match tokens[i].kind {
+            TokenKind.Ident { .. } | TokenKind.QuotedIdent { .. } | TokenKind.Number { .. } => {},
+            TokenKind.Bang | TokenKind.Colon | TokenKind.Eof => {},
+            _ => fail CellError.Ref,
+        }
+    }
+    let (parsed_ast, parsed) = parse_formula_checked(text, wb.sheet_id_by_lower_name)
+    if !parsed { fail CellError.Ref }
+    let ast = expand_names(wb, sheet, parsed_ast).ast
+    let found = expr_node_clone(ast.nodes[ast.root.to_u64()])
+    let known = match found {
+        ExprNode.CellRef { r } => resolve_ref_sheet(r.sheet_name, r.target_sheet, sheet, wb).is_some(),
+        ExprNode.RangeRef { r } => resolve_ref_sheet(r.sheet_name, r.target_sheet, sheet, wb).is_some(),
+        _ => false,
+    }
+    if !known { fail CellError.Ref }
+    found
+}

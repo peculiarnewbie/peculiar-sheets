@@ -1,0 +1,683 @@
+namespace engine
+
+// Evaluation with two-dimensional results. `eval_node` gives one value; `eval_full` also gives
+// arrays: what ranges, array constants and array functions yield, and what operators and ordinary
+// functions make of them element by element. Arrays exist only during evaluation and in the spill
+// table (`spill.blood`); cells and the public API hold plain values.
+
+/// Most cells an array may have: one column of an Excel sheet.
+const MAX_ARRAY_CELLS: u64 = 1048576
+
+/// Values in row-major order; never without rows or columns.
+pub struct ArrayVal {
+    pub rows: u64
+    pub cols: u64
+    pub data: Vec<CellValue>
+}
+
+priv enum EvalResult {
+    One { v: CellValue }
+    Many { a: ArrayVal }
+}
+
+priv fn eval_error(err: CellError) -> EvalResult {
+    EvalResult.One { v: CellValue.Err { err } }
+}
+
+priv fn array_of_one(move v: CellValue) -> ArrayVal {
+    let data: Vec<CellValue> = Vec.with_capacity(1)
+    data.push(move v)
+    ArrayVal { rows: 1, cols: 1, data: move data }
+}
+
+priv fn array_from_result(move r: EvalResult) -> ArrayVal {
+    match move r {
+        EvalResult.One { v } => array_of_one(move v),
+        EvalResult.Many { a } => move a,
+    }
+}
+
+/// A result where only one value can be used. Larger arrays are `#VALUE!` there.
+priv fn single_value(move r: EvalResult) -> CellValue {
+    match move r {
+        EvalResult.One { v } => move v,
+        EvalResult.Many { a } => {
+            if a.data.len() == 1 { cell_value_clone(a.data[0]) } else { CellValue.Err { err: CellError.Value } }
+        },
+    }
+}
+
+/// Element of an array stretched to a larger shape: a single row or column repeats, and what lies
+/// outside is `#N/A`.
+priv fn array_stretched(a: ArrayVal, row: u64, col: u64) -> CellValue {
+    let r = if a.rows == 1 { 0 } else { row }
+    let c = if a.cols == 1 { 0 } else { col }
+    if r >= a.rows || c >= a.cols { return CellValue.Err { err: CellError.Na } }
+    cell_value_clone(a.data[r * a.cols + c])
+}
+
+/// Node that evaluates to a value which is already known.
+priv fn value_node(v: CellValue) -> ExprNode {
+    match v {
+        CellValue.Bool { val } => ExprNode.Bool { val },
+        CellValue.Text { val } => ExprNode.Str { val: val.clone() },
+        CellValue.Err { err } => ExprNode.Err { err },
+        CellValue.Empty | CellValue.Int { .. } | CellValue.Float { .. } => {
+            ExprNode.ArrayLit { rows: 1, cols: 1, items: array_of_one(cell_value_clone(v)).data }
+        },
+    }
+}
+
+// ── What Can Be an Array ────────────────────────────────────────────────────
+
+priv fn is_array_function(name: str) -> bool {
+    match name {
+        "FILTER" | "UNIQUE" | "SORT" | "SORTBY" | "SEQUENCE" | "TRANSPOSE" | "TOCOL" | "TOROW" => true,
+        "VSTACK" | "HSTACK" | "TAKE" | "DROP" | "LET" | "ARRAYFORMULA" => true,
+        _ => false,
+    }
+}
+
+/// Whether argument `k` of an ordinary function stands for one value, so that an array there gives
+/// an array of results.
+priv fn lifts_argument(name: str, k: u64) -> bool {
+    match name {
+        "ABS" | "ROUND" | "NOT" | "LEN" | "IF" | "IFERROR" | "IFNA" | "IFS" | "SWITCH" | "CHOOSE" => true,
+        "INT" | "TRUNC" | "ROUNDDOWN" | "ROUNDUP" | "MOD" | "FLOOR" | "CEILING" | "SQRT" | "POWER" | "SIGN" => true,
+        "MROUND" | "QUOTIENT" | "EVEN" | "ODD" | "FACT" | "COMBIN" | "LN" | "LOG" | "LOG10" | "EXP" => true,
+        "SIN" | "COS" | "TAN" | "RADIANS" | "DEGREES" => true,
+        "LEFT" | "RIGHT" | "MID" | "TRIM" | "LOWER" | "UPPER" | "PROPER" | "CLEAN" | "CHAR" | "CODE" => true,
+        "SUBSTITUTE" | "REPLACE" | "FIND" | "SEARCH" | "REPT" | "EXACT" | "VALUE" | "FIXED" | "TEXT" => true,
+        "DATE" | "YEAR" | "MONTH" | "DAY" | "WEEKDAY" | "DATEDIF" | "EDATE" | "EOMONTH" | "DATEVALUE" => true,
+        "ISBLANK" | "ISERROR" | "ISERR" | "ISNA" | "ISNUMBER" | "ISTEXT" | "ISLOGICAL" | "N" | "T" => true,
+        "PMT" | "PV" | "FV" | "NPER" | "SLN" | "ADDRESS" => true,
+        "MATCH" | "XMATCH" | "VLOOKUP" | "HLOOKUP" | "XLOOKUP" | "RANK" | "RANK.EQ" => k == 0,
+        "LARGE" | "SMALL" | "PERCENTILE" | "PERCENTILE.INC" | "QUARTILE" | "QUARTILE.INC" => k == 1,
+        "INDEX" => k == 1 || k == 2,
+        "COUNTIF" | "SUMIF" | "AVERAGEIF" => k == 1,
+        "COUNTIFS" => k % 2 == 1,
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => k >= 2 && k % 2 == 0,
+        _ => false,
+    }
+}
+
+/// Criteria written as a plain range stay an error, as before arrays existed. `D2#` and computed
+/// criteria do give one result each.
+priv fn refuses_plain_range(name: str) -> bool {
+    match name {
+        "COUNTIF" | "SUMIF" | "AVERAGEIF" | "COUNTIFS" | "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => true,
+        _ => false,
+    }
+}
+
+priv fn argument_is_lifted(a: ExprArena, name: str, k: u64, node: u32) -> bool {
+    if !lifts_argument(name, k) || !may_be_array(a, node) { return false }
+    !(a.nodes[node.to_u64()] is ExprNode.RangeRef { .. } && refuses_plain_range(name))
+}
+
+/// Whether evaluating the node can give more than one value. False is certain.
+priv fn may_be_array(a: ExprArena, node: u32) -> bool {
+    let i = node.to_u64()
+    if i >= a.nodes.len() { return false }
+    match a.nodes[i] {
+        ExprNode.RangeRef { r } => {
+            r.kind != RangeKind.Bounded || r.start_row != r.end_row || r.start_col != r.end_col
+        },
+        ExprNode.SpillRef { .. } => true,
+        ExprNode.ArrayLit { items, .. } => items.len() > 1,
+        ExprNode.Unary { operand, .. } => may_be_array(a, operand),
+        ExprNode.Binary { left, right, .. } => may_be_array(a, left) || may_be_array(a, right),
+        ExprNode.Call { name, arg_start, arg_count } => {
+            // A LET is not looked into: its variables may be shared many times over
+            if is_array_function(name) || name == "INDIRECT" { return true }
+            if arg_count == 0 || !(lifts_argument(name, 0) || lifts_argument(name, 1) || lifts_argument(name, 2)) {
+                return false
+            }
+            for k in 0..arg_count.to_u64() {
+                if argument_is_lifted(a, name, k, a.call_args[arg_start.to_u64() + k]) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Whether the formula computes with arrays, which Excel does only in array formulas.
+priv fn ast_uses_arrays(a: ExprArena) -> bool {
+    if may_be_array(a, a.root) { return true }
+    for i in 0..a.nodes.len() {
+        let computes = match a.nodes[i] {
+            ExprNode.Unary { .. } | ExprNode.Binary { .. } => true,
+            // Usually a range handed to another function
+            ExprNode.Call { name, .. } => name != "INDIRECT",
+            _ => false,
+        }
+        if computes && may_be_array(a, i.to_u32()) { return true }
+    }
+    false
+}
+
+// ── Evaluation ──────────────────────────────────────────────────────────────
+
+priv fn eval_full(wb: Workbook, sheet: SheetId, arena: ExprArena, node: u32) -> EvalResult {
+    if !may_be_array(arena, node) { return EvalResult.One { v: eval_node(wb, sheet, arena, node) } }
+    match arena.nodes[node.to_u64()] {
+        ExprNode.RangeRef { .. } | ExprNode.SpillRef { .. } => {
+            match workbook_resolve_range_arg(wb, sheet, arena, node) {
+                .Some(rect) => read_range(wb, rect),
+                .None => eval_error(CellError.Ref),
+            }
+        },
+        ExprNode.ArrayLit { rows, cols, items } => EvalResult.Many {
+            a: ArrayVal { rows: rows.to_u64(), cols: cols.to_u64(), data: cell_values_clone(items) },
+        },
+        ExprNode.Unary { op, operand } => match move eval_full(wb, sheet, arena, operand) {
+            EvalResult.One { v } => EvalResult.One { v: apply_unary(op, v) },
+            EvalResult.Many { a } => {
+                let data: Vec<CellValue> = Vec.with_capacity(a.data.len())
+                for i in 0..a.data.len() { data.push(apply_unary(op, a.data[i])) }
+                EvalResult.Many { a: ArrayVal { rows: a.rows, cols: a.cols, data: move data } }
+            },
+        },
+        ExprNode.Binary { op, left, right } => {
+            let l = eval_full(wb, sheet, arena, left)
+            let r = eval_full(wb, sheet, arena, right)
+            if l is EvalResult.One { v: lv } && r is EvalResult.One { v: rv } {
+                return EvalResult.One { v: apply_binary(op, lv, rv) }
+            }
+            let a = array_from_result(move l)
+            let b = array_from_result(move r)
+            let rows = std.num.max(a.rows, b.rows)
+            let cols = std.num.max(a.cols, b.cols)
+            if rows * cols > MAX_ARRAY_CELLS { return eval_error(CellError.Num) }
+            let data: Vec<CellValue> = Vec.with_capacity(rows * cols)
+            for row in 0..rows {
+                for col in 0..cols {
+                    data.push(apply_binary(op, array_stretched(a, row, col), array_stretched(b, row, col)))
+                }
+            }
+            EvalResult.Many { a: ArrayVal { rows, cols, data: move data } }
+        },
+        ExprNode.Call { name, arg_start, arg_count } => {
+            let c = FnCall { wb, sheet, arena, start: arg_start.to_u64(), count: arg_count.to_u64() }
+            if is_array_function(name) { return eval_array_function(c, name) }
+            // These evaluate only the argument they pick
+            if name == "IF" && c.count >= 2 && c.count <= 3 && !may_be_array(arena, arg_node(c, 0)) {
+                let cond = raw_arg(c, 0)
+                if cond is CellValue.Err { err } { return eval_error(err) }
+                let .Some(yes) = cell_value_as_bool(cond) else { return eval_error(CellError.Value) }
+                if !yes && c.count == 2 { return EvalResult.One { v: CellValue.Bool { val: false } } }
+                return eval_full(wb, sheet, arena, arg_node(c, if yes { 1 } else { 2 }))
+            }
+            if name == "CHOOSE" && c.count >= 2 && !may_be_array(arena, arg_node(c, 0)) {
+                return match try int_arg(c, 0) {
+                    .Ok(index) => {
+                        if index < 1.0 || index >= c.count.to_f64() {
+                            eval_error(CellError.Value)
+                        } else {
+                            eval_full(wb, sheet, arena, arg_node(c, index.to_u64()))
+                        }
+                    },
+                    .Err(err) => eval_error(err),
+                }
+            }
+            eval_lifted(c, name)
+        },
+        _ => EvalResult.One { v: eval_node(wb, sheet, arena, node) },
+    }
+}
+
+/// Values of a range. Blank cells stay blank, as in Google Sheets.
+priv fn read_range(wb: Workbook, rect: ResolvedRangeRect) -> EvalResult {
+    if rect.empty { return EvalResult.One { v: CellValue.Empty } }
+    let rows = (rect.end_row - rect.start_row).to_u64() + 1
+    let cols = (rect.end_col - rect.start_col).to_u64() + 1
+    if rows > MAX_ARRAY_CELLS || cols > MAX_ARRAY_CELLS || rows * cols > MAX_ARRAY_CELLS {
+        return eval_error(CellError.Num)
+    }
+    let data: Vec<CellValue> = Vec.with_capacity(rows * cols)
+    for row in rect.start_row..=rect.end_row {
+        for col in rect.start_col..=rect.end_col {
+            data.push(workbook_get_value(wb, rect.sheet, row, col))
+        }
+    }
+    EvalResult.Many { a: ArrayVal { rows, cols, data: move data } }
+}
+
+/// An array argument of an ordinary function and the node standing for its current element.
+priv struct LiftedArg {
+    node: u64
+    a: ArrayVal
+}
+
+/// Call a function once per element of its array arguments.
+priv fn eval_lifted(c: FnCall, name: str) -> EvalResult {
+    let scratch = expr_arena_clone(c.arena)
+    let start = scratch.call_args.len()
+    let lifted: Vec<LiftedArg> = Vec.new()
+    let rows: u64 = 1
+    let cols: u64 = 1
+    for k in 0..c.count {
+        let arg = arg_node(c, k)
+        if !argument_is_lifted(c.arena, name, k, arg) {
+            // Computed once, not for every element
+            scratch.call_args.push(match move computed_node(c, c.arena, arg) {
+                .Some(value) => expr_arena_push(mut scratch, move value),
+                .None => arg,
+            })
+            continue
+        }
+        let a = array_from_result(eval_full(c.wb, c.sheet, c.arena, arg))
+        rows = std.num.max(rows, a.rows)
+        cols = std.num.max(cols, a.cols)
+        let node = expr_arena_push(mut scratch, ExprNode.EmptyArg)
+        scratch.call_args.push(node)
+        lifted.push(LiftedArg { node: node.to_u64(), a: move a })
+    }
+    if rows * cols > MAX_ARRAY_CELLS { return eval_error(CellError.Num) }
+    let data: Vec<CellValue> = Vec.with_capacity(rows * cols)
+    for row in 0..rows {
+        for col in 0..cols {
+            for k in 0..lifted.len() {
+                scratch.nodes[lifted[k].node] = value_node(array_stretched(lifted[k].a, row, col))
+            }
+            data.push(eval_call(c.wb, c.sheet, scratch, name, start.to_u32(), c.count.to_u32()))
+        }
+    }
+    EvalResult.Many { a: ArrayVal { rows, cols, data: move data } }
+}
+
+/// Node holding the result of an expression, or `.None` for references and constants, which stay.
+priv fn computed_node(c: FnCall, arena: ExprArena, node: u32) -> Option<ExprNode> {
+    match arena.nodes[node.to_u64()] {
+        ExprNode.Unary { .. } | ExprNode.Binary { .. } | ExprNode.Call { .. } => {},
+        _ => return .None,
+    }
+    .Some(match move eval_full(c.wb, c.sheet, arena, node) {
+        EvalResult.One { v } => value_node(v),
+        EvalResult.Many { a } => {
+            let rows = a.rows.to_u32()
+            let cols = a.cols.to_u32()
+            ExprNode.ArrayLit { rows, cols, items: move a.data }
+        },
+    })
+}
+
+/// LET, with its variables bound by `bind_let_variables`. Each value is computed once and put in
+/// the place of its expression; references stay, so that `LET(r, A1:A9, SUMIF(r, ">1"))` works.
+priv fn eval_let(c: FnCall) -> EvalResult {
+    if c.count < 3 || c.count % 2 == 0 { return eval_error(CellError.Value) }
+    let scratch = expr_arena_clone(c.arena)
+    for pair in 0..c.count / 2 {
+        let node = arg_node(c, pair * 2 + 1)
+        if move computed_node(c, scratch, node) is .Some(value) { scratch.nodes[node.to_u64()] = move value }
+    }
+    eval_full(c.wb, c.sheet, scratch, arg_node(c, c.count - 1))
+}
+
+priv fn eval_array_function(c: FnCall, name: str) -> EvalResult {
+    if name == "LET" { return eval_let(c) }
+    if name == "ARRAYFORMULA" {
+        if c.count != 1 { return eval_error(CellError.Value) }
+        return eval_full(c.wb, c.sheet, c.arena, arg_node(c, 0))
+    }
+    match move try call_array_function(c, name) {
+        .Ok(r) => move r,
+        .Err(err) => eval_error(err),
+    }
+}
+
+priv fn call_array_function(c: FnCall, name: str) -> EvalResult fails { CellError } {
+    if name == "FILTER" { return fn_filter(c)? }
+    let a = match name {
+        "UNIQUE" => fn_unique(c)?,
+        "SORT" => fn_sort(c)?,
+        "SORTBY" => fn_sortby(c)?,
+        "SEQUENCE" => fn_sequence(c)?,
+        "TRANSPOSE" => {
+            need_args(c, 1, 1)?
+            array_transposed(array_arg(c, 0)?)
+        },
+        "TOCOL" => fn_flatten(c, false)?,
+        "TOROW" => fn_flatten(c, true)?,
+        "VSTACK" => fn_stack(c, true)?,
+        "HSTACK" => fn_stack(c, false)?,
+        "TAKE" => fn_take_drop(c, true)?,
+        "DROP" => fn_take_drop(c, false)?,
+        _ => fail CellError.Name,
+    }
+    EvalResult.Many { a: move a }
+}
+
+// ── Argument & Shape Helpers ────────────────────────────────────────────────
+
+/// Whether argument `k` is there and not left empty.
+priv fn has_arg(c: FnCall, k: u64) -> bool {
+    k < c.count && !(c.arena.nodes[arg_node(c, k).to_u64()] is ExprNode.EmptyArg)
+}
+
+/// Argument `k` with errors left inside.
+priv fn any_array_arg(c: FnCall, k: u64) -> ArrayVal {
+    array_from_result(eval_full(c.wb, c.sheet, c.arena, arg_node(c, k)))
+}
+
+/// Argument `k` as an array; if it is just an error, that propagates.
+priv fn array_arg(c: FnCall, k: u64) -> ArrayVal fails { CellError } {
+    let a = any_array_arg(c, k)
+    if a.data.len() == 1 {
+        if a.data[0] is CellValue.Err { err } { fail err }
+    }
+    a
+}
+
+priv fn opt_int_arg(c: FnCall, k: u64, missing: f64) -> f64 fails { CellError } {
+    if has_arg(c, k) { int_arg(c, k)? } else { missing }
+}
+
+priv fn opt_bool_arg(c: FnCall, k: u64) -> bool fails { CellError } {
+    if has_arg(c, k) { bool_arg(c, k)? } else { false }
+}
+
+priv fn array_transposed(a: ArrayVal) -> ArrayVal {
+    let data: Vec<CellValue> = Vec.with_capacity(a.data.len())
+    for col in 0..a.cols {
+        for row in 0..a.rows { data.push(cell_value_clone(a.data[row * a.cols + col])) }
+    }
+    ArrayVal { rows: a.cols, cols: a.rows, data: move data }
+}
+
+/// The given rows, or with `by_col` columns, in this order. `#CALC!` when there are none.
+priv fn array_select(a: ArrayVal, picked: [u64], by_col: bool) -> ArrayVal fails { CellError } {
+    if picked.is_empty() { fail CellError.Calc }
+    let rows = if by_col { a.rows } else { picked.len() }
+    let cols = if by_col { picked.len() } else { a.cols }
+    let data: Vec<CellValue> = Vec.with_capacity(rows * cols)
+    for row in 0..rows {
+        for col in 0..cols {
+            let r = if by_col { row } else { picked[row] }
+            let c = if by_col { picked[col] } else { col }
+            data.push(cell_value_clone(a.data[r * a.cols + c]))
+        }
+    }
+    ArrayVal { rows, cols, data: move data }
+}
+
+// ── Filter & Unique ─────────────────────────────────────────────────────────
+
+priv fn fn_filter(c: FnCall) -> EvalResult fails { CellError } {
+    need_args(c, 2, 3)?
+    let a = array_arg(c, 0)?
+    let include = array_arg(c, 1)?
+    let by_col = if include.cols == 1 && include.rows == a.rows {
+        false
+    } else if include.rows == 1 && include.cols == a.cols {
+        true
+    } else {
+        fail CellError.Value
+    }
+    let picked: Vec<u64> = Vec.new()
+    for i in 0..include.data.len() {
+        let keep = match include.data[i] {
+            CellValue.Err { err } => fail err,
+            CellValue.Text { .. } => cell_value_as_bool(include.data[i]) ?? fail CellError.Value,
+            _ => cell_value_as_bool(include.data[i]) ?? false,
+        }
+        if keep { picked.push(i) }
+    }
+    if picked.is_empty() && has_arg(c, 2) { return eval_full(c.wb, c.sheet, c.arena, arg_node(c, 2)) }
+    EvalResult.Many { a: array_select(a, picked.view_of(), by_col)? }
+}
+
+/// Text that two values share exactly when UNIQUE takes them for the same: letter case is ignored,
+/// types are not.
+priv fn push_value_key(mut out: std.bytes.Bytes, v: CellValue) {
+    let shown = match v {
+        CellValue.Text { val } => std.text.lower(val),
+        CellValue.Float { val } => cell_value_to_display(workbook_normalize_num(val)),
+        _ => cell_value_to_display(v),
+    }
+    out.push_byte(match v {
+        CellValue.Empty => 48,
+        CellValue.Int { .. } | CellValue.Float { .. } => 49,
+        CellValue.Text { .. } => 50,
+        CellValue.Bool { .. } => 51,
+        CellValue.Err { .. } => 52,
+    })
+    // The length keeps ("a", "b") and ("ab", "") apart
+    out.push_u64(shown.len())
+    out.push_byte(58)
+    out.push_str(shown)
+}
+
+priv fn fn_unique(c: FnCall) -> ArrayVal fails { CellError } {
+    need_args(c, 1, 3)?
+    let a = array_arg(c, 0)?
+    let by_col = opt_bool_arg(c, 1)?
+    let exactly_once = opt_bool_arg(c, 2)?
+    let count = if by_col { a.cols } else { a.rows }
+    let across = if by_col { a.rows } else { a.cols }
+    let index: Map<str, u64> = Map.new()
+    let first: Vec<u64> = Vec.new()
+    let seen: Vec<u64> = Vec.new()
+    for i in 0..count {
+        let key = std.bytes.Bytes.new()
+        for k in 0..across {
+            push_value_key(mut key, if by_col { a.data[k * a.cols + i] } else { a.data[i * a.cols + k] })
+        }
+        let text = key.to_str() ?? ""
+        if index.lookup_str(text) is .Some(at) {
+            seen[at] = seen[at] + 1
+        } else {
+            index.insert(move text, first.len())
+            first.push(i)
+            seen.push(1)
+        }
+    }
+    let picked: Vec<u64> = Vec.with_capacity(first.len())
+    for i in 0..first.len() {
+        if !exactly_once || seen[i] == 1 { picked.push(first[i]) }
+    }
+    array_select(a, picked.view_of(), by_col)?
+}
+
+// ── Sorting ─────────────────────────────────────────────────────────────────
+
+/// One key of a sort: its value for each row or column to be sorted.
+priv struct SortKey {
+    vals: Vec<CellValue>
+    descending: bool
+}
+
+/// Numbers, then texts, FALSE and TRUE, and errors. Blanks come last in either direction.
+priv fn sort_rank(v: CellValue) -> u8 {
+    match v {
+        CellValue.Int { .. } | CellValue.Float { .. } => 0,
+        CellValue.Text { .. } => 1,
+        CellValue.Bool { .. } => 2,
+        CellValue.Err { .. } => 3,
+        CellValue.Empty => 4,
+    }
+}
+
+priv fn sort_compare(a: CellValue, b: CellValue, descending: bool) -> i32 {
+    let ra = sort_rank(a)
+    let rb = sort_rank(b)
+    if ra == 4 || rb == 4 { return if ra == rb { 0 } else if ra == 4 { 1 } else { -1 } }
+    let order: i32 = if ra != rb {
+        if ra < rb { -1 } else { 1 }
+    } else if ra == 3 {
+        0
+    } else {
+        workbook_compare_values(a, b)
+    }
+    if descending { -order } else { order }
+}
+
+/// Positions 0..n in sorted order. Equal ones keep their order.
+priv fn sorted_positions(n: u64, keys: [SortKey]) -> Vec<u64> {
+    let picked: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { picked.push(i) }
+    picked.sort_by { a, b =>
+        let order: i32 = 0
+        for k in 0..keys.len() {
+            if order == 0 { order = sort_compare(keys[k].vals[a], keys[k].vals[b], keys[k].descending) }
+        }
+        if order < 0 || (order == 0 && a < b) {
+            Ordering.Less
+        } else if a == b {
+            Ordering.Equal
+        } else {
+            Ordering.Greater
+        }
+    }
+    picked
+}
+
+/// Whether a sort order means descending; only 1 and -1 are orders.
+priv fn sort_descending(v: CellValue) -> bool fails { CellError } {
+    if v is CellValue.Err { err } { fail err }
+    let order = std.f64.trunc(cell_value_as_f64(v) ?? fail CellError.Value)
+    if order != 1.0 && order != -1.0 { fail CellError.Value }
+    order < 0.0
+}
+
+/// SORT. Index and order can be arrays, to sort by several columns.
+priv fn fn_sort(c: FnCall) -> ArrayVal fails { CellError } {
+    need_args(c, 1, 4)?
+    let a = array_arg(c, 0)?
+    let indices = if has_arg(c, 1) { array_arg(c, 1)? } else { array_of_one(CellValue.Int { val: 1 }) }
+    let orders = if has_arg(c, 2) { array_arg(c, 2)? } else { array_of_one(CellValue.Int { val: 1 }) }
+    let by_col = opt_bool_arg(c, 3)?
+    if orders.data.len() != 1 && orders.data.len() != indices.data.len() { fail CellError.Value }
+    let count = if by_col { a.cols } else { a.rows }
+    let across = if by_col { a.rows } else { a.cols }
+    let keys: Vec<SortKey> = Vec.new()
+    for k in 0..indices.data.len() {
+        if indices.data[k] is CellValue.Err { err } { fail err }
+        let index = std.f64.trunc(cell_value_as_f64(indices.data[k]) ?? fail CellError.Value)
+        if !(index >= 1.0 && index <= across.to_f64()) { fail CellError.Value }
+        let at = index.to_u64() - 1
+        let vals: Vec<CellValue> = Vec.with_capacity(count)
+        for i in 0..count {
+            vals.push(cell_value_clone(if by_col { a.data[at * a.cols + i] } else { a.data[i * a.cols + at] }))
+        }
+        let descending = sort_descending(orders.data[if orders.data.len() == 1 { 0 } else { k }])?
+        keys.push(SortKey { vals: move vals, descending })
+    }
+    array_select(a, sorted_positions(count, keys.view_of()).view_of(), by_col)?
+}
+
+priv fn fn_sortby(c: FnCall) -> ArrayVal fails { CellError } {
+    if c.count < 2 { fail CellError.Value }
+    let a = array_arg(c, 0)?
+    let keys: Vec<SortKey> = Vec.new()
+    let by_col = false
+    let k: u64 = 1
+    while k < c.count {
+        let by = array_arg(c, k)?
+        let columns = if by.cols == 1 && by.rows == a.rows {
+            false
+        } else if by.rows == 1 && by.cols == a.cols {
+            true
+        } else {
+            fail CellError.Value
+        }
+        if k > 1 && columns != by_col { fail CellError.Value }
+        by_col = columns
+        let descending = if has_arg(c, k + 1) { sort_descending(value_arg(c, k + 1)?)? } else { false }
+        keys.push(SortKey { vals: move by.data, descending })
+        k = k + 2
+    }
+    let count = if by_col { a.cols } else { a.rows }
+    array_select(a, sorted_positions(count, keys.view_of()).view_of(), by_col)?
+}
+
+// ── Making & Reshaping ──────────────────────────────────────────────────────
+
+/// Most cells SEQUENCE makes.
+const MAX_SEQUENCE_CELLS: f64 = 100000.0
+
+priv fn fn_sequence(c: FnCall) -> ArrayVal fails { CellError } {
+    need_args(c, 1, 4)?
+    let rows = opt_int_arg(c, 0, 1.0)?
+    let cols = opt_int_arg(c, 1, 1.0)?
+    let first = num_arg_or(c, 2, 1.0)?
+    let step = num_arg_or(c, 3, 1.0)?
+    if rows < 1.0 || cols < 1.0 || rows * cols > MAX_SEQUENCE_CELLS { fail CellError.Num }
+    let n = (rows * cols).to_u64()
+    let data: Vec<CellValue> = Vec.with_capacity(n)
+    for i in 0..n { data.push(workbook_normalize_num(first + i.to_f64() * step)) }
+    ArrayVal { rows: rows.to_u64(), cols: cols.to_u64(), data: move data }
+}
+
+/// TOCOL, or TOROW with `row`. The third argument, as in Excel, reads column by column.
+priv fn fn_flatten(c: FnCall, row: bool) -> ArrayVal fails { CellError } {
+    need_args(c, 1, 3)?
+    let a = any_array_arg(c, 0)
+    let ignore = opt_int_arg(c, 1, 0.0)?
+    if ignore < 0.0 || ignore > 3.0 { fail CellError.Value }
+    if opt_bool_arg(c, 2)? { a = array_transposed(a) }
+    let data: Vec<CellValue> = Vec.with_capacity(a.data.len())
+    for i in 0..a.data.len() {
+        if a.data[i] is CellValue.Empty && (ignore == 1.0 || ignore == 3.0) { continue }
+        if a.data[i] is CellValue.Err { .. } && ignore >= 2.0 { continue }
+        data.push(cell_value_clone(a.data[i]))
+    }
+    let n = data.len()
+    if n == 0 { fail CellError.Calc }
+    if row { ArrayVal { rows: 1, cols: n, data: move data } } else { ArrayVal { rows: n, cols: 1, data: move data } }
+}
+
+/// VSTACK (`down`) or HSTACK. Shorter arrays are filled up with `#N/A`.
+priv fn fn_stack(c: FnCall, down: bool) -> ArrayVal fails { CellError } {
+    if c.count == 0 { fail CellError.Value }
+    let parts: Vec<ArrayVal> = Vec.with_capacity(c.count)
+    let rows: u64 = 0
+    let cols: u64 = 0
+    for k in 0..c.count {
+        // Side by side is on top of each other, turned over
+        let a = any_array_arg(c, k)
+        if !down { a = array_transposed(a) }
+        rows = rows + a.rows
+        cols = std.num.max(cols, a.cols)
+        parts.push(move a)
+    }
+    if rows * cols > MAX_ARRAY_CELLS { fail CellError.Num }
+    let data: Vec<CellValue> = Vec.with_capacity(rows * cols)
+    for k in 0..parts.len() {
+        for row in 0..parts[k].rows {
+            for col in 0..cols {
+                data.push(if col < parts[k].cols {
+                    cell_value_clone(parts[k].data[row * parts[k].cols + col])
+                } else {
+                    CellValue.Err { err: CellError.Na }
+                })
+            }
+        }
+    }
+    let out = ArrayVal { rows, cols, data: move data }
+    if down { move out } else { array_transposed(out) }
+}
+
+/// Which of `n` rows or columns TAKE or DROP leaves, as start and end.
+priv fn taken_span(n: u64, count: f64, take: bool) -> (u64, u64) {
+    let size = std.f64.min(std.f64.abs(count), n.to_f64()).to_u64()
+    if take {
+        if count >= 0.0 { (0, size) } else { (n - size, n) }
+    } else {
+        if count >= 0.0 { (size, n) } else { (0, n - size) }
+    }
+}
+
+priv fn fn_take_drop(c: FnCall, take: bool) -> ArrayVal fails { CellError } {
+    need_args(c, 2, 3)?
+    let a = array_arg(c, 0)?
+    let (top, bottom) = if has_arg(c, 1) { taken_span(a.rows, int_arg(c, 1)?, take) } else { (0u64, a.rows) }
+    let (left, right) = if has_arg(c, 2) { taken_span(a.cols, int_arg(c, 2)?, take) } else { (0u64, a.cols) }
+    if top >= bottom || left >= right { fail CellError.Calc }
+    let data: Vec<CellValue> = Vec.with_capacity((bottom - top) * (right - left))
+    for row in top..bottom {
+        for col in left..right { data.push(cell_value_clone(a.data[row * a.cols + col])) }
+    }
+    ArrayVal { rows: bottom - top, cols: right - left, data: move data }
+}

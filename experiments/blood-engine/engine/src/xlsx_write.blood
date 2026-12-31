@@ -179,9 +179,28 @@ priv fn xlsx_workbook_xml(wb: Workbook, names: Map<SheetId, str>) -> std.bytes.B
         xml.escape_attr(mut out, names.lookup(wb.sheets[i].id) ?? "")
         out.push_str("\" sheetId=\"${i + 1}\" r:id=\"rId${i + 1}\"/>")
     }
+    out.push_str("</sheets>")
+    if !wb.name_records.is_empty() {
+        out.push_str("<definedNames>")
+        for i in 0..wb.name_records.len() { xlsx_push_name(mut out, wb, wb.name_records[i], names) }
+        out.push_str("</definedNames>")
+    }
     // The cached values are ours; have the application compute its own
-    out.push_str("</sheets><calcPr fullCalcOnLoad=\"1\"/></workbook>")
+    out.push_str("<calcPr fullCalcOnLoad=\"1\"/></workbook>")
     out
+}
+
+priv fn xlsx_push_name(mut out: std.bytes.Bytes, wb: Workbook, r: NameRecord, sheet_names: Map<SheetId, str>) {
+    out.push_str("<definedName name=\"")
+    xml.escape_attr(mut out, r.name)
+    if r.scope is .Some(sid) {
+        // Counted by position in the sheet list
+        out.push_str("\" localSheetId=\"${wb.sheet_index_by_id.lookup(sid) ?? 0}")
+    }
+    out.push_str("\">")
+    let source = if r.raw_source.is_some() { name_record_text(r, sheet_names) } else { xlsx_formula_text(r.ast, sheet_names) }
+    xml.escape_text(mut out, xlsx_prefix_functions(source[1..source.len()].clone(), true))
+    out.push_str("</definedName>")
 }
 
 priv fn xlsx_strings_xml(w: XlsxWriter) -> std.bytes.Bytes {
@@ -362,6 +381,11 @@ priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, f
         if used > 0 { rows = row.to_u64() + 1 }
         width = std.num.max(width, used)
     }
+    let spills = spills_on_sheet(wb.spills, s.id)
+    for area in spills {
+        rows = std.num.max(rows, area.row.to_u64() + area.rows.to_u64())
+        width = std.num.max(width, area.col.to_u64() + area.cols.to_u64())
+    }
     for i in 0..styles.len() {
         rows = std.num.max(rows, styles[i].row.to_u64() + 1)
         width = std.num.max(width, styles[i].col.to_u64() + 1)
@@ -414,7 +438,11 @@ priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, f
     // Only a height can be left beyond the last row of the format
     for row in 0..std.num.min(sheet_row_count(s), XLSX_MAX_ROWS.to_u32()) {
         let height = row_metrics_get_override(s.metrics, s.row_ids[row.to_u64()])
-        let row_end = used_width(s, row)
+        let own_end = used_width(s, row)
+        let row_end = own_end
+        for area in spills {
+            if row >= area.row && row - area.row < area.rows { row_end = std.num.max(row_end, area.col + area.cols) }
+        }
         let styled = next_style < styles.len() && styles[next_style].row == row
         if row_end == 0 && height.is_none() && !styled { continue }
         out.push_str("<row r=\"")
@@ -429,7 +457,21 @@ priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, f
                 xf = styles[next_style].xf
                 next_style = next_style + 1
             }
-            xlsx_push_cell(mut out, mut w, wb, s, CellAddr { sheet: s.id, row, col }, letters[c], xf, own)
+            let value = if spills.is_empty() || workbook_get_spill_anchor(wb, s.id, row, col).is_none() {
+                CellValue.Empty
+            } else {
+                workbook_get_value(wb, s.id, row, col)
+            }
+            if !(value is CellValue.Empty) {
+                xlsx_push_cell_start(mut out, letters[c], row, xf)
+                xlsx_push_value(mut out, value)
+                out.push_str("</c>")
+            } else if col < own_end {
+                xlsx_push_cell(mut out, mut w, wb, s, CellAddr { sheet: s.id, row, col }, letters[c], xf, own)
+            } else if own {
+                xlsx_push_cell_start(mut out, letters[c], row, xf)
+                out.push_str("/>")
+            }
         }
         // Formatted blanks after the last value
         while next_style < styles.len() && styles[next_style].row == row {
@@ -526,7 +568,7 @@ priv fn xlsx_push_formula(mut out: std.bytes.Bytes, mut w: XlsxWriter, wb: Workb
     }
     let source = match rec.raw_source {
         .Some(text) => text.clone(),
-        .None => format_formula(rec.ast, w.names),
+        .None => xlsx_formula_text(rec.ast, w.names),
     }
     let body = if source.starts_with("=") { source[1..source.len()].clone() } else { source.clone() }
     if body.trim().is_empty() {
@@ -536,7 +578,22 @@ priv fn xlsx_push_formula(mut out: std.bytes.Bytes, mut w: XlsxWriter, wb: Workb
     }
     let formula = xlsx_prefix_functions(body, true)
     xlsx_push_value_type(mut out, rec.cached)
-    out.push_str("<f>")
+    let array = match rec.resolved {
+        .Some(program) => ast_uses_arrays(program),
+        .None => ast_uses_arrays(rec.ast),
+    }
+    if array {
+        let row = workbook_get_physical_row(wb, key.sheet, key.row_id) ?? 0
+        let area = workbook_get_spill_area(wb, key.sheet, row, key.col)
+            ?? SpillArea { sheet: key.sheet, row, col: key.col, rows: 1, cols: 1 }
+        out.push_str("<f t=\"array\" ref=\"${col_index_to_letters(area.col)}${area.row + 1}")
+        if area.rows > 1 || area.cols > 1 {
+            out.push_str(":${col_index_to_letters(area.col + (area.cols - 1))}${area.row + area.rows}")
+        }
+        out.push_str("\">")
+    } else {
+        out.push_str("<f>")
+    }
     xml.escape_text(mut out, formula)
     out.push_str("</f>")
     xlsx_push_value_body(mut out, rec.cached)
@@ -552,6 +609,8 @@ priv fn xlsx_push_value(mut out: std.bytes.Bytes, v: CellValue) {
 priv fn xlsx_error_text(err: CellError) -> Option<str> {
     match err {
         CellError.Cycle | CellError.Parse => .None,
+        // Excel stores these as #VALUE! and keeps the real error in a part of its own
+        CellError.Spill | CellError.Calc => .Some(cell_error_code(CellError.Value)),
         _ => .Some(cell_error_code(err)),
     }
 }
@@ -579,7 +638,7 @@ priv fn xlsx_push_value_body(mut out: std.bytes.Bytes, v: CellValue) {
         CellValue.Float { val } => out.push_str(if std.f64.is_finite(val) { cell_value_to_display(v) } else { "#NUM!" }),
         CellValue.Bool { val } => out.push_byte(if val { 49 } else { 48 }),
         CellValue.Text { val } => xlsx_push_text(mut out, val),
-        CellValue.Err { err } => out.push_str(cell_error_code(err)),
+        CellValue.Err { err } => out.push_str(xlsx_error_text(err) ?? ""),
     }
     out.push_str("</v>")
 }

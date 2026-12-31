@@ -1,0 +1,169 @@
+namespace engine
+
+// Financial functions. Money paid out is negative, money received positive, and
+//   pv * (1 + rate)^nper + pmt * (1 + rate * type) * ((1 + rate)^nper - 1) / rate + fv = 0
+// ties the loan functions together.
+
+/// 1 when payments are due at the start of each period, else 0.
+priv fn due_arg(c: FnCall, k: u64) -> f64 fails { CellError } {
+    if num_arg_or(c, k, 0.0)? != 0.0 { 1.0 } else { 0.0 }
+}
+
+/// A result, where overflow and undefined powers are `#NUM!`.
+priv fn money(x: f64) -> CellValue {
+    workbook_normalize_num(x)
+}
+
+priv fn fn_pmt(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 3, 5)?
+    let rate = num_arg(c, 0)?
+    let nper = num_arg(c, 1)?
+    let pv = num_arg(c, 2)?
+    let fv = num_arg_or(c, 3, 0.0)?
+    let due = due_arg(c, 4)?
+    if nper == 0.0 || rate <= -1.0 { fail CellError.Num }
+    if rate == 0.0 { return money(-(pv + fv) / nper) }
+    let growth = std.f64.pow(1.0 + rate, nper)
+    money(-(pv * growth + fv) * rate / ((1.0 + rate * due) * (growth - 1.0)))
+}
+
+/// What one unit paid per period adds up to at the end.
+priv fn annuity(rate: f64, nper: f64, due: f64) -> f64 {
+    if rate == 0.0 { nper } else { (1.0 + rate * due) * (std.f64.pow(1.0 + rate, nper) - 1.0) / rate }
+}
+
+priv fn fn_pv(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 3, 5)?
+    let rate = num_arg(c, 0)?
+    let nper = num_arg(c, 1)?
+    let pmt = num_arg(c, 2)?
+    let fv = num_arg_or(c, 3, 0.0)?
+    let due = due_arg(c, 4)?
+    if rate <= -1.0 { fail CellError.Num }
+    money(-(fv + pmt * annuity(rate, nper, due)) / std.f64.pow(1.0 + rate, nper))
+}
+
+priv fn fn_fv(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 3, 5)?
+    let rate = num_arg(c, 0)?
+    let nper = num_arg(c, 1)?
+    let pmt = num_arg(c, 2)?
+    let pv = num_arg_or(c, 3, 0.0)?
+    let due = due_arg(c, 4)?
+    if rate <= -1.0 { fail CellError.Num }
+    money(-(pv * std.f64.pow(1.0 + rate, nper) + pmt * annuity(rate, nper, due)))
+}
+
+priv fn fn_nper(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 3, 5)?
+    let rate = num_arg(c, 0)?
+    let pmt = num_arg(c, 1)?
+    let pv = num_arg(c, 2)?
+    let fv = num_arg_or(c, 3, 0.0)?
+    let due = due_arg(c, 4)?
+    if rate <= -1.0 { fail CellError.Num }
+    if rate == 0.0 {
+        if pmt == 0.0 { fail CellError.Num }
+        return money(-(pv + fv) / pmt)
+    }
+    let flow = pmt * (1.0 + rate * due)
+    let below = pv * rate + flow
+    if below == 0.0 { fail CellError.Num }
+    let ratio = (flow - fv * rate) / below
+    // The payments never reach the goal
+    if ratio <= 0.0 { fail CellError.Num }
+    money(std.f64.ln(ratio) / std.f64.ln(1.0 + rate))
+}
+
+/// Value of cash flows, the first of them due after `skip` periods.
+priv fn discounted(flows: [f64], rate: f64, skip: f64) -> f64 {
+    let sum = 0.0
+    for i in 0..flows.len() {
+        sum = sum + flows[i] / std.f64.pow(1.0 + rate, i.to_f64() + skip)
+    }
+    sum
+}
+
+priv fn fn_npv(c: FnCall) -> CellValue fails { CellError } {
+    if c.count < 2 { fail CellError.Value }
+    let rate = num_arg(c, 0)?
+    if rate == -1.0 { fail CellError.DivZero }
+    let flows = number_args(c, 1)?
+    money(discounted(flows.view_of(), rate, 1.0))
+}
+
+priv fn fn_irr(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 1, 2)?
+    let flows = numbers_of_arg(c, 0)?
+    let guess = num_arg_or(c, 1, 0.1)?
+    if guess <= -1.0 { fail CellError.Num }
+    let gains = false
+    let losses = false
+    for x in flows {
+        if x > 0.0 { gains = true }
+        if x < 0.0 { losses = true }
+    }
+    if !gains || !losses { fail CellError.Num }
+    let rate = irr_newton(flows.view_of(), guess) ?? irr_bisect(flows.view_of(), guess) ?? fail CellError.Num
+    money(rate)
+}
+
+priv fn irr_newton(flows: [f64], guess: f64) -> Option<f64> {
+    let rate = guess
+    for _ in 0..50 {
+        let value = 0.0
+        let slope = 0.0
+        for i in 0..flows.len() {
+            let n = i.to_f64()
+            let now = flows[i] / std.f64.pow(1.0 + rate, n)
+            value = value + now
+            slope = slope - n * now / (1.0 + rate)
+        }
+        let next = rate - value / slope
+        // Also catches a slope of 0 and overflow
+        if !std.f64.is_finite(next) || next <= -1.0 { return .None }
+        if std.f64.abs(next - rate) <= 0.0000000000001 * (1.0 + std.f64.abs(next)) { return .Some(next) }
+        rate = next
+    }
+    .None
+}
+
+/// Look for a sign change between -99.99% and about a million percent, the one closest to the
+/// guess, and halve the interval around it.
+priv fn irr_bisect(flows: [f64], guess: f64) -> Option<f64> {
+    let best: Option<(f64, f64)> = .None
+    let best_distance = std.f64.INFINITY
+    let lo = -0.9999
+    let lo_value = discounted(flows, lo, 0.0)
+    while lo < 10000.0 {
+        let hi = (1.0 + lo) * 1.05 - 1.0
+        let hi_value = discounted(flows, hi, 0.0)
+        if lo_value == 0.0 { return .Some(lo) }
+        if (lo_value < 0.0) != (hi_value < 0.0) {
+            let distance = std.f64.abs((lo + hi) / 2.0 - guess)
+            if distance < best_distance {
+                best = .Some((lo, hi))
+                best_distance = distance
+            }
+        }
+        lo = hi
+        lo_value = hi_value
+    }
+    let .Some((a, b)) = best else { return .None }
+    let below = discounted(flows, a, 0.0) < 0.0
+    for _ in 0..100 {
+        let mid = (a + b) / 2.0
+        if (discounted(flows, mid, 0.0) < 0.0) == below { a = mid } else { b = mid }
+    }
+    .Some((a + b) / 2.0)
+}
+
+/// Straight-line depreciation per period.
+priv fn fn_sln(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 3, 3)?
+    let cost = num_arg(c, 0)?
+    let salvage = num_arg(c, 1)?
+    let life = num_arg(c, 2)?
+    if life == 0.0 { fail CellError.DivZero }
+    money((cost - salvage) / life)
+}

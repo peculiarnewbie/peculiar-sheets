@@ -14,6 +14,7 @@ priv enum TokenKind {
     Star
     Slash
     Caret
+    Percent
     Amp
     Eq
     Ne
@@ -24,6 +25,11 @@ priv enum TokenKind {
     LParen
     RParen
     Comma
+    Semicolon
+    LBrace
+    RBrace
+    /// `#` right behind a cell reference
+    Hash
     Colon
     Bang
     Eof
@@ -187,6 +193,19 @@ priv fn tokenize_from(source: str, mut pos: u64, mut tokens: Vec<Token>) -> Opti
             continue
         }
 
+        // Spill reference: A1#
+        if b == 35 && pos > 0 && !tokens.is_empty() && is_ident_cont(source.byte(pos - 1)) {
+            let after_ref = match tokens[tokens.len() - 1].kind {
+                TokenKind.Ident { text } => parse_a1_ref(text).is_some(),
+                _ => false,
+            }
+            if after_ref {
+                tokens.push(Token { kind: TokenKind.Hash })
+                pos = pos + 1
+                continue
+            }
+        }
+
         // Error literal: #REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #CYCLE!, #PARSE!
         if b == 35 {
             let start = pos
@@ -253,11 +272,15 @@ priv fn tokenize_from(source: str, mut pos: u64, mut tokens: Vec<Token>) -> Opti
         if b == 42 { tokens.push(Token { kind: TokenKind.Star }); pos = pos + 1; continue }
         if b == 47 { tokens.push(Token { kind: TokenKind.Slash }); pos = pos + 1; continue }
         if b == 94 { tokens.push(Token { kind: TokenKind.Caret }); pos = pos + 1; continue }
+        if b == 37 { tokens.push(Token { kind: TokenKind.Percent }); pos = pos + 1; continue }
         if b == 38 { tokens.push(Token { kind: TokenKind.Amp }); pos = pos + 1; continue }
         if b == 61 { tokens.push(Token { kind: TokenKind.Eq }); pos = pos + 1; continue }
         if b == 40 { tokens.push(Token { kind: TokenKind.LParen }); pos = pos + 1; continue }
         if b == 41 { tokens.push(Token { kind: TokenKind.RParen }); pos = pos + 1; continue }
         if b == 44 { tokens.push(Token { kind: TokenKind.Comma }); pos = pos + 1; continue }
+        if b == 59 { tokens.push(Token { kind: TokenKind.Semicolon }); pos = pos + 1; continue }
+        if b == 123 { tokens.push(Token { kind: TokenKind.LBrace }); pos = pos + 1; continue }
+        if b == 125 { tokens.push(Token { kind: TokenKind.RBrace }); pos = pos + 1; continue }
         if b == 58 { tokens.push(Token { kind: TokenKind.Colon }); pos = pos + 1; continue }
         if b == 33 { tokens.push(Token { kind: TokenKind.Bang }); pos = pos + 1; continue }
 
@@ -328,6 +351,16 @@ pub fn parse_a1_ref(text: str) -> Option<ParsedA1> {
     })
 }
 
+/// Whether the lexer reads `text` as one identifier that can be a name: a letter or `_`, then
+/// letters, digits, `_` and `.`.
+priv fn is_name_text(text: str) -> bool {
+    if text.is_empty() || !is_ident_start(text.byte(0)) { return false }
+    for i in 0..text.len() {
+        if !is_ident_cont(text.byte(i)) || text.byte(i) == 36 { return false }
+    }
+    true
+}
+
 /// One end of a whole-column (`A:C`) or whole-row (`1:5`) range.
 @derive(Copy)
 priv struct AxisRef {
@@ -384,6 +417,7 @@ priv fn peek_at(p: ParserState, offset: u64) -> TokenKind {
         TokenKind.Star => TokenKind.Star,
         TokenKind.Slash => TokenKind.Slash,
         TokenKind.Caret => TokenKind.Caret,
+        TokenKind.Percent => TokenKind.Percent,
         TokenKind.Amp => TokenKind.Amp,
         TokenKind.Eq => TokenKind.Eq,
         TokenKind.Ne => TokenKind.Ne,
@@ -394,6 +428,10 @@ priv fn peek_at(p: ParserState, offset: u64) -> TokenKind {
         TokenKind.LParen => TokenKind.LParen,
         TokenKind.RParen => TokenKind.RParen,
         TokenKind.Comma => TokenKind.Comma,
+        TokenKind.Semicolon => TokenKind.Semicolon,
+        TokenKind.LBrace => TokenKind.LBrace,
+        TokenKind.RBrace => TokenKind.RBrace,
+        TokenKind.Hash => TokenKind.Hash,
         TokenKind.Colon => TokenKind.Colon,
         TokenKind.Bang => TokenKind.Bang,
         TokenKind.Eof => TokenKind.Eof,
@@ -530,8 +568,21 @@ priv fn parse_unary(mut p: ParserState) -> Result<u32, CellError> {
             }
             .Ok(expr_arena_push(mut p.arena, ExprNode.Unary { op: UnaryOp.Neg, operand }))
         },
-        _ => parse_primary(mut p),
+        _ => parse_postfix(mut p),
     }
+}
+
+/// An operand and the percent signs behind it.
+priv fn parse_postfix(mut p: ParserState) -> Result<u32, CellError> {
+    let operand = match parse_primary(mut p) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    while peek_at(p, 0) is TokenKind.Percent {
+        p.pos = p.pos + 1
+        operand = expr_arena_push(mut p.arena, ExprNode.Unary { op: UnaryOp.Percent, operand })
+    }
+    .Ok(operand)
 }
 
 /// Consume a whole-column or whole-row range (`A:C`, `$1:5`) if one starts here.
@@ -626,17 +677,19 @@ priv fn parse_ref_after_optional_sheet(
         }
     }
 
-    let node = ExprNode.CellRef {
-        r: CellRefNode {
-            sheet_name: move sheet_name,
-            target_sheet,
-            col: first.col,
-            row: first.row,
-            col_abs: first.col_abs,
-            row_abs: first.row_abs,
-        },
+    let r = CellRefNode {
+        sheet_name: move sheet_name,
+        target_sheet,
+        col: first.col,
+        row: first.row,
+        col_abs: first.col_abs,
+        row_abs: first.row_abs,
     }
-    .Ok(expr_arena_push(mut p.arena, move node))
+    if peek_at(p, 0) is TokenKind.Hash {
+        p.pos = p.pos + 1
+        return .Ok(expr_arena_push(mut p.arena, ExprNode.SpillRef { r: move r }))
+    }
+    .Ok(expr_arena_push(mut p.arena, ExprNode.CellRef { r: move r }))
 }
 
 priv fn ascii_upper_str(s: str) -> str {
@@ -650,6 +703,59 @@ priv fn ascii_upper_str(s: str) -> str {
         }
     }
     out.to_str() ?? s.clone()
+}
+
+/// `{1,2;3,4}`, from the brace on. Rows must be equally long.
+priv fn parse_array_literal(mut p: ParserState) -> Result<u32, CellError> {
+    p.pos = p.pos + 1
+    let items: Vec<CellValue> = Vec.new()
+    let rows: u64 = 1
+    let cols: u64 = 0
+    loop {
+        items.push(parse_array_item(mut p) ?? return .Err(CellError.Parse))
+        let separator = peek_at(p, 0)
+        p.pos = p.pos + 1
+        match separator {
+            TokenKind.Comma => {},
+            TokenKind.Semicolon | TokenKind.RBrace => {
+                if cols == 0 { cols = items.len() }
+                if items.len() != rows * cols { return .Err(CellError.Parse) }
+                if separator is TokenKind.RBrace { break }
+                rows = rows + 1
+            },
+            _ => return .Err(CellError.Parse),
+        }
+    }
+    .Ok(expr_arena_push(mut p.arena, ExprNode.ArrayLit { rows: rows.to_u32(), cols: cols.to_u32(), items: move items }))
+}
+
+/// A constant: a number with any signs before it, a text, a logical value or an error.
+priv fn parse_array_item(mut p: ParserState) -> Option<CellValue> {
+    let signed = false
+    let negative = false
+    loop {
+        match peek_at(p, 0) {
+            TokenKind.Minus => { negative = !negative },
+            TokenKind.Plus => {},
+            _ => break,
+        }
+        signed = true
+        p.pos = p.pos + 1
+    }
+    let token = peek_at(p, 0)
+    p.pos = p.pos + 1
+    match move token {
+        TokenKind.Number { val, .. } => .Some(normalize_num_result(if negative { -val } else { val })),
+        TokenKind.Str { val } => if signed { Option.None } else { Option.Some(CellValue.Text { val: move val }) },
+        TokenKind.ErrorLit { err } => if signed { Option.None } else { Option.Some(CellValue.Err { err }) },
+        TokenKind.Ident { text } => {
+            if signed { return .None }
+            if std.text.eq_ignore_ascii_case(text, "TRUE") { return .Some(CellValue.Bool { val: true }) }
+            if std.text.eq_ignore_ascii_case(text, "FALSE") { return .Some(CellValue.Bool { val: false }) }
+            .None
+        },
+        _ => .None,
+    }
 }
 
 priv fn parse_primary(mut p: ParserState) -> Result<u32, CellError> {
@@ -669,6 +775,7 @@ priv fn parse_primary(mut p: ParserState) -> Result<u32, CellError> {
             p.pos = p.pos + 1
             .Ok(expr_arena_push(mut p.arena, ExprNode.Err { err }))
         },
+        TokenKind.LBrace => parse_array_literal(mut p),
         TokenKind.LParen => {
             p.pos = p.pos + 1
             let inner = match parse_expr(mut p) {
@@ -735,9 +842,13 @@ priv fn parse_primary(mut p: ParserState) -> Result<u32, CellError> {
                 let local_args: Vec<u32> = Vec.new()
                 if !(peek_at(p, 0) is TokenKind.RParen) {
                     loop {
-                        let arg_node = match parse_expr(mut p) {
-                            .Ok(n) => n,
-                            .Err(e) => return .Err(e),
+                        let arg_node = if peek_at(p, 0) is TokenKind.Comma | TokenKind.RParen {
+                            expr_arena_push(mut p.arena, ExprNode.EmptyArg)
+                        } else {
+                            match parse_expr(mut p) {
+                                .Ok(n) => n,
+                                .Err(e) => return .Err(e),
+                            }
                         }
                         local_args.push(arg_node)
                         if peek_at(p, 0) is TokenKind.Comma {
@@ -757,6 +868,16 @@ priv fn parse_primary(mut p: ParserState) -> Result<u32, CellError> {
                     p.arena.call_args.push(local_args[k])
                 }
                 let fname = ascii_upper_str(text)
+                // How files write `A1#`
+                if fname == "ANCHORARRAY" && arg_count == 1 {
+                    let arg = local_args[0].to_u64()
+                    if p.arena.nodes[arg] is ExprNode.CellRef { r } {
+                        let target = cell_ref_clone(r)
+                        p.arena.nodes[arg] = ExprNode.SpillRef { r: move target }
+                        p.arena.call_args.truncate(arg_start.to_u64())
+                        return .Ok(local_args[0])
+                    }
+                }
                 return .Ok(expr_arena_push(mut p.arena, ExprNode.Call {
                     name: move fname,
                     arg_start,
@@ -770,6 +891,11 @@ priv fn parse_primary(mut p: ParserState) -> Result<u32, CellError> {
             }
             if std.text.eq_ignore_ascii_case(text, "FALSE") {
                 return .Ok(expr_arena_push(mut p.arena, ExprNode.Bool { val: false }))
+            }
+
+            // Defined name
+            if parse_a1_ref(text).is_none() && is_name_text(text) {
+                return .Ok(expr_arena_push(mut p.arena, ExprNode.NameRef { name: move text }))
             }
 
             // Same-sheet A1 cell or range ref

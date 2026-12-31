@@ -63,6 +63,8 @@ export const BLOOD_ERROR_CODES = [
 	"#N/A",
 	"#PARSE!",
 	"#NUM!",
+	"#SPILL!",
+	"#CALC!",
 ] as const;
 
 export type BloodErrorText = (typeof BLOOD_ERROR_CODES)[number];

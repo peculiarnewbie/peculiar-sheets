@@ -40,6 +40,24 @@ priv struct XlsxSheetEntry {
     path: str
 }
 
+/// A `<definedName>`, with its sheet as an index into the worksheets.
+priv struct XlsxNameEntry {
+    name: str
+    sheet: Option<u64>
+    formula: str
+}
+
+/// Memory of one expression node in an expanded defined name, roughly.
+const XLSX_NODE_BYTES: u64 = 128
+/// Expressions of up to this many nodes are accounted for by the formula using them.
+const XLSX_SMALL_NAME: u64 = 16
+
+/// Names Excel keeps for itself, such as print areas and filters.
+const XLSX_BUILTIN_NAME: str = "_xlnm."
+
+/// Array formulas in one row whose further cells are recognized.
+const XLSX_MAX_OPEN_ARRAYS: u64 = 1000
+
 priv struct XlsxLoad {
     wb: Workbook
     frozen_sheets: Vec<SheetId>
@@ -90,7 +108,8 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
         date1904: false,
         extra_left: XLSX_EXTRA_BYTES,
     }
-    let sheets = xlsx_read_book(mut pkg, book_part, dir, rels.view_of(), mut ld.date1904)?
+    let names: Vec<XlsxNameEntry> = Vec.new()
+    let sheets = xlsx_read_book(mut pkg, book_part, dir, rels.view_of(), mut ld.date1904, mut names)?
     if sheets.is_empty() { fail bad_xlsx("no worksheets") }
     if xlsx_find_related(pkg, rels.view_of(), dir, "/sharedStrings", "sharedStrings.xml") is .Some(part) {
         ld.strings = xlsx_read_strings(mut pkg, part)?
@@ -111,6 +130,16 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
         let content = xlsx_part_bytes(mut pkg, part)?
         xlsx_read_sheet(mut ld, i, sheets[i].path, content.view_of())?
     }
+
+    for i in 0..names.len() {
+        let scope: Option<SheetId> = match names[i].sheet {
+            .Some(at) => .Some(ld.wb.sheets[at].id),
+            .None => .None,
+        }
+        // Of names given twice the first one counts
+        let _ = load_name(mut ld.wb, DefinedName { name: names[i].name.clone(), scope, formula: names[i].formula.clone() })
+    }
+    xlsx_charge_names(mut ld)?
 
     let XlsxLoad { wb, frozen_sheets, formulas, .. } = move ld
     install_saved_formulas(mut wb, move formulas)
@@ -217,17 +246,22 @@ priv fn xlsx_resolve(dir: str, target: str) -> str {
     out
 }
 
-/// Worksheets in order. Chart sheets and the like have no cells and are left out.
+/// Worksheets in order, and the defined names. Chart sheets and the like have no cells and are left
+/// out, together with their names.
 priv fn xlsx_read_book(
     mut pkg: XlsxPackage,
     part: u64,
     dir: str,
     rels: [XlsxRel],
     mut date1904: bool,
+    mut names: Vec<XlsxNameEntry>,
 ) -> Vec<XlsxSheetEntry> fails { XlsxError } {
     let x = xlsx_open_part(mut pkg, part)?
     let root = xlsx_root(mut x, "workbook")?
     let sheets: Vec<XlsxSheetEntry> = Vec.new()
+    // Index into `sheets` by position in the file, which is what names go by
+    let positions: Vec<Option<u64>> = Vec.new()
+    let buf = std.bytes.Bytes.new()
     while xlsx_child(mut x, root)? is .Some(node) {
         if xlsx_named(x, node, "workbookPr") {
             date1904 = xlsx_attr_bool(x, node, "date1904", false)
@@ -241,13 +275,67 @@ priv fn xlsx_read_book(
                     if rels[i].id == id { rel = .Some(i) }
                 }
                 let .Some(at) = rel else { fail xlsx_bad_part(x, "sheet \"${name}\" has no part") }
-                if !rels[at].kind.ends_with("/worksheet") { continue }
+                if !rels[at].kind.ends_with("/worksheet") {
+                    positions.push(.None)
+                    continue
+                }
+                positions.push(.Some(sheets.len()))
                 sheets.push(XlsxSheetEntry { name: move name, path: xlsx_target_path(pkg, dir, rels[at].target) })
+            }
+        } else if xlsx_named(x, node, "definedNames") {
+            // The schema puts them after the sheets
+            while xlsx_child(mut x, node)? is .Some(entry) {
+                if !xlsx_named(x, entry, "definedName") { continue }
+                let name = xlsx_attr(x, entry, "name") ?? ""
+                let builtin = std.text.ascii_lower_str(name).starts_with(XLSX_BUILTIN_NAME)
+                let macro_name = xlsx_attr_bool(x, entry, "function", false) || xlsx_attr_bool(x, entry, "vbProcedure", false)
+                if name.is_empty() || builtin || macro_name { continue }
+                let sheet: Option<u64> = .None
+                if xlsx_attr(x, entry, "localSheetId") is .Some(text) {
+                    let at = xlsx_u64(text.trim()) ?? std.u64.MAX
+                    if at >= positions.len() || positions[at].is_none() { continue }
+                    sheet = positions[at]
+                }
+                buf.clear()
+                xlsx_text(mut x, entry, mut buf)?
+                let text = buf.to_str() ?? ""
+                if text.trim().is_empty() { continue }
+                names.push(XlsxNameEntry { name: move name, sheet, formula: xlsx_prefix_functions(text, false) })
             }
         }
     }
     xlsx_finish(mut x)?
     sheets
+}
+
+/// Every formula gets its own copy of the names it uses. Account for the large ones.
+priv fn xlsx_charge_names(mut ld: XlsxLoad) fails { XlsxError } {
+    let sizes: Map<str, u64> = Map.new()
+    for i in 0..ld.wb.name_records.len() {
+        let owner = ld.wb.name_records[i].scope ?? ld.wb.sheets[0].id
+        let size = expand_names(ld.wb, owner, ld.wb.name_records[i].ast).ast.nodes.len()
+        let lower = ld.wb.name_records[i].lower.clone()
+        if size <= XLSX_SMALL_NAME { continue }
+        xlsx_charge(mut ld, size * XLSX_NODE_BYTES)?
+        if size > (sizes.lookup_str(lower) ?? 0) { sizes.insert(move lower, size) }
+    }
+    if sizes.is_empty() { return }
+    for i in 0..ld.formulas.len() {
+        let nodes: u64 = 0
+        let at: u64 = 0
+        let source = std.text.ascii_lower_str(ld.formulas[i].source)
+        while at < source.len() {
+            let start = at
+            while at < source.len() && is_ident_cont(source.byte(at)) { at = at + 1 }
+            if at > start {
+                let word = source[start..at]
+                nodes = nodes + (sizes.lookup_str(word) ?? 0)
+            } else {
+                at = at + 1
+            }
+        }
+        xlsx_charge(mut ld, std.num.min(nodes, MAX_EXPANDED_NODES) * XLSX_NODE_BYTES)?
+    }
 }
 
 /// Text of an `<si>` or `<is>`: its own `<t>` or those of its rich text runs, but not the phonetic
@@ -510,6 +598,30 @@ priv struct XlsxSharedFormula {
     col: u64
 }
 
+/// Formulas of a sheet that concern other cells as well.
+priv struct XlsxFormulas {
+    shared: Map<u64, XlsxSharedFormula>
+    /// Cells of array formulas, whose values the formula gives again, as first and last row and
+    /// first and last column. Those above the current row are dropped.
+    arrays: Vec<(u64, u64, u64, u64)>
+}
+
+/// Cells (first and last row, first and last column) of a reference such as `A1:B5`.
+priv fn xlsx_area_ref(text: str) -> Option<(u64, u64, u64, u64)> {
+    let colon = text.find(":") ?? return .None
+    let first = xlsx_cell_ref(text[0..colon])?
+    let last = xlsx_cell_ref(text[colon + 1..text.len()])?
+    .Some((std.num.min(first.0, last.0), std.num.max(first.0, last.0), std.num.min(first.1, last.1), std.num.max(first.1, last.1)))
+}
+
+priv fn xlsx_in_array(arrays: Vec<(u64, u64, u64, u64)>, row: u64, col: u64) -> bool {
+    for i in 0..arrays.len() {
+        let (top, bottom, left, right) = arrays[i]
+        if row >= top && row <= bottom && col >= left && col <= right { return true }
+    }
+    false
+}
+
 /// Zero-based (row, column) of an A1 reference inside the format's grid.
 priv fn xlsx_cell_ref(text: str) -> Option<(u64, u64)> {
     let r = parse_a1_ref(text)?
@@ -522,7 +634,7 @@ priv fn xlsx_cell_ref(text: str) -> Option<(u64, u64)> {
 priv fn xlsx_read_sheet(mut ld: XlsxLoad, sidx: u64, path: str, data: [u8]) fails { XlsxError } {
     let x = xlsx_xml(path, data)
     let root = xlsx_root(mut x, "worksheet")?
-    let shared: Map<u64, XlsxSharedFormula> = Map.new()
+    let shared = XlsxFormulas { shared: Map.new(), arrays: Vec.new() }
     let buf = std.bytes.Bytes.new()
     while xlsx_child(mut x, root)? is .Some(node) {
         if xlsx_named(x, node, "dimension") {
@@ -613,7 +725,7 @@ priv fn xlsx_read_row(
     mut x: XlsxXml,
     node: XlsxNode,
     next_row: u64,
-    mut shared: Map<u64, XlsxSharedFormula>,
+    mut shared: XlsxFormulas,
     mut buf: std.bytes.Bytes,
 ) -> u64 fails { XlsxError } {
     let row = next_row
@@ -664,9 +776,11 @@ priv fn xlsx_read_row(
         let fmt = xlsx_format(ld, style)
         let formula: Option<str> = .None
         let cell = RawCell.Empty
+        let has_formula = false
         while xlsx_child(mut x, c)? is .Some(child) {
             if xlsx_named(x, child, "f") {
                 formula = xlsx_read_formula(mut ld, mut x, child, row, col, mut shared, mut buf)?
+                has_formula = formula.is_some()
             } else if xlsx_named(x, child, "is") {
                 if kind == "inlineStr" { cell = RawCell.Text { val: xlsx_rich_text(mut x, child, mut buf)? } }
             } else if xlsx_named(x, child, "v") {
@@ -677,6 +791,11 @@ priv fn xlsx_read_row(
             }
         }
 
+        // `xlsx_cell_value` can make a formula of an error, so ask for the element
+        if !has_formula && xlsx_in_array(shared.arrays, row, col) {
+            formula = .None
+            cell = RawCell.Empty
+        }
         if formula is .Some(source) {
             if xlsx_formula_fits(source) {
                 formulas.push((col.to_u32(), source.clone()))
@@ -726,23 +845,35 @@ priv fn xlsx_read_formula(
     node: XlsxNode,
     row: u64,
     col: u64,
-    mut shared: Map<u64, XlsxSharedFormula>,
+    mut shared: XlsxFormulas,
     mut buf: std.bytes.Bytes,
 ) -> Option<str> fails { XlsxError } {
     let index: Option<u64> = .None
-    if (xlsx_attr(x, node, "t") ?? "") == "shared" { index = xlsx_attr_u64(x, node, "si") }
+    let kind = xlsx_attr(x, node, "t") ?? ""
+    if kind == "shared" { index = xlsx_attr_u64(x, node, "si") }
+    let area: Option<(u64, u64, u64, u64)> = .None
+    if kind == "array" { area = xlsx_area_ref(xlsx_attr(x, node, "ref") ?? "") }
     buf.clear()
     xlsx_text(mut x, node, mut buf)?
     let text = buf.to_str() ?? ""
     if !text.trim().is_empty() {
         let source = xlsx_prefix_functions(if text.starts_with("=") { text } else { "=${text}" }, false)
         if index is .Some(si) {
-            shared.insert(si, XlsxSharedFormula { source: source.clone(), row, col })
+            shared.shared.insert(si, XlsxSharedFormula { source: source.clone(), row, col })
+        }
+        if area is .Some(cells) {
+            let below: Vec<(u64, u64, u64, u64)> = Vec.new()
+            for i in 0..shared.arrays.len() {
+                if shared.arrays[i].1 >= row { below.push(shared.arrays[i]) }
+            }
+            // Past this many side by side, the values are kept
+            if below.len() < XLSX_MAX_OPEN_ARRAYS && xlsx_formula_fits(source) { below.push(cells) }
+            shared.arrays = move below
         }
         return .Some(move source)
     }
     let si = index?
-    match shared.get_view(si) {
+    match shared.shared.get_view(si) {
         .Some(first) => {
             xlsx_charge(mut ld, first.source.len())?
             // Too deep to parse; the caller keeps the text
@@ -773,8 +904,8 @@ priv fn xlsx_formula_fits(source: str) -> bool {
                 if depth > XLSX_MAX_FORMULA_DEPTH { return false }
             },
             41 => { if depth > 0 { depth = depth - 1 } },
-            // + - * / ^ & = < >
-            43 | 45 | 42 | 47 | 94 | 38 | 61 | 60 | 62 => { ops = ops + 1 },
+            // % + - * / ^ & = < >
+            37 | 43 | 45 | 42 | 47 | 94 | 38 | 61 | 60 | 62 => { ops = ops + 1 },
             _ => {},
         }
     }

@@ -1,0 +1,146 @@
+namespace engine
+
+// Statistics, and MAXIFS / MINIFS.
+
+priv fn sort_numbers(mut xs: Vec<f64>) {
+    xs.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+}
+
+/// Value at fraction `k` of sorted numbers, interpolated between neighbours.
+priv fn percentile_of(sorted: [f64], k: f64) -> CellValue fails { CellError } {
+    if sorted.is_empty() || k < 0.0 || k > 1.0 { fail CellError.Num }
+    let at = snap_to_integer(k * (sorted.len() - 1).to_f64())
+    let below = std.f64.floor(at)
+    let i = below.to_u64()
+    if i + 1 >= sorted.len() { return workbook_normalize_num(sorted[sorted.len() - 1]) }
+    workbook_normalize_num(sorted[i] + (at - below) * (sorted[i + 1] - sorted[i]))
+}
+
+priv fn fn_median(c: FnCall) -> CellValue fails { CellError } {
+    let xs = number_args(c, 0)?
+    sort_numbers(mut xs)
+    percentile_of(xs.view_of(), 0.5)?
+}
+
+priv fn fn_percentile(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let xs = numbers_of_arg(c, 0)?
+    let k = num_arg(c, 1)?
+    sort_numbers(mut xs)
+    percentile_of(xs.view_of(), k)?
+}
+
+priv fn fn_quartile(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let xs = numbers_of_arg(c, 0)?
+    let q = int_arg(c, 1)?
+    sort_numbers(mut xs)
+    percentile_of(xs.view_of(), q / 4.0)?
+}
+
+/// Most frequent number; of several the one that comes first. `#N/A` when none repeats.
+priv fn fn_mode(c: FnCall) -> CellValue fails { CellError } {
+    let xs = number_args(c, 0)?
+    let counts: Map<u64, u64> = Map.new()
+    let most: u64 = 1
+    for i in 0..xs.len() {
+        // Adding 0 turns -0 into 0
+        let bits = std.f64.to_bits(xs[i] + 0.0)
+        let n = (counts.lookup(bits) ?? 0) + 1
+        counts.insert(bits, n)
+        most = std.num.max(most, n)
+    }
+    if most == 1 { fail CellError.Na }
+    for i in 0..xs.len() {
+        if counts.lookup(std.f64.to_bits(xs[i] + 0.0)) == .Some(most) { return workbook_normalize_num(xs[i]) }
+    }
+    fail CellError.Na
+}
+
+/// VAR of a sample or a whole `population`, or with `root` the standard deviation.
+priv fn fn_variance(c: FnCall, population: bool, root: bool) -> CellValue fails { CellError } {
+    let xs = number_args(c, 0)?
+    let n = xs.len().to_f64()
+    let divisor = if population { n } else { n - 1.0 }
+    if divisor <= 0.0 { fail CellError.DivZero }
+    let sum = 0.0
+    for x in xs { sum = sum + x }
+    let mean = sum / n
+    let squares = 0.0
+    for x in xs { squares = squares + (x - mean) * (x - mean) }
+    let variance = squares / divisor
+    workbook_normalize_num(if root { std.f64.sqrt(variance) } else { variance })
+}
+
+/// LARGE, or SMALL with `smallest`.
+priv fn fn_nth(c: FnCall, smallest: bool) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let xs = numbers_of_arg(c, 0)?
+    let k = int_arg(c, 1)?
+    if k < 1.0 || k > xs.len().to_f64() { fail CellError.Num }
+    sort_numbers(mut xs)
+    let i = k.to_u64()
+    workbook_normalize_num(if smallest { xs[i - 1] } else { xs[xs.len() - i] })
+}
+
+/// Position of a number in a range, from the largest down or with a nonzero order from the smallest
+/// up. Equal numbers share the best position.
+priv fn fn_rank(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 3)?
+    let x = num_arg(c, 0)?
+    let xs: Vec<f64> = Vec.new()
+    push_grid_numbers(c, range_arg(c, 1)?, mut xs)?
+    let ascending = num_arg_or(c, 2, 0.0)? != 0.0
+    let found = false
+    let rank: i64 = 1
+    for other in xs {
+        if other == x { found = true }
+        if (ascending && other < x) || (!ascending && other > x) { rank = rank + 1 }
+    }
+    if !found { fail CellError.Na }
+    CellValue.Int { val: rank }
+}
+
+/// Cells that are empty or hold an empty text.
+priv fn fn_countblank(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 1, 1)?
+    let g = range_arg(c, 0)?
+    let filled: u64 = 0
+    for row in 0..g.used_rows {
+        for col in 0..g.used_cols {
+            let blank = match grid_get(c, g, row, col) {
+                CellValue.Empty => true,
+                CellValue.Text { val } => val.is_empty(),
+                _ => false,
+            }
+            if !blank { filled = filled + 1 }
+        }
+    }
+    CellValue.Int { val: (g.rows * g.cols - filled).to_i64() }
+}
+
+/// Extreme number where all criteria match, 0 if there is none.
+priv fn fn_extreme_ifs(c: FnCall, largest: bool) -> CellValue fails { CellError } {
+    if c.count < 3 { fail CellError.Value }
+    let values = range_arg(c, 0)?
+    let pairs = criteria_pairs(c, 1)?
+    if !same_shape(values, pairs[0].grid) { fail CellError.Value }
+    let best: Option<f64> = .None
+    for row in 0..values.used_rows {
+        for col in 0..values.used_cols {
+            let v = grid_get(c, values, row, col)
+            if !(cell_value_is_numeric(v) || v is CellValue.Err { .. }) { continue }
+            if !pairs_match(c, pairs.view_of(), row, col) { continue }
+            if v is CellValue.Err { err } { fail err }
+            let x = cell_value_as_f64(v) ?? 0.0
+            let better = match best {
+                .Some(b) => if largest { x > b } else { x < b },
+                .None => true,
+            }
+            if better { best = .Some(x) }
+        }
+    }
+    workbook_normalize_num(best ?? 0.0)
+}

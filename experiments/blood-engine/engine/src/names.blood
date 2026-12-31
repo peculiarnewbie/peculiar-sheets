@@ -1,0 +1,551 @@
+namespace engine
+
+// Defined names. A formula keeps `NameRef` nodes in its AST and text; what is evaluated and entered
+// in the dependency graph is a copy in which every name is replaced by the expression it stands
+// for (`expand_names`). A name for a range therefore works wherever a range does, and edits inside
+// the range recalculate as if it were written out. Changing a name rebuilds the copies of all
+// formulas that mention it.
+
+/// Longest name Excel accepts.
+const MAX_NAME_LEN: u64 = 255
+
+/// Limits of one expansion: names nested in names can otherwise grow without bound.
+const MAX_EXPANDED_NODES: u64 = 20000
+const MAX_NAME_NESTING: u64 = 64
+/// Depth up to which an expression surely fits the stack; a call counts as several levels.
+const MAX_EXPANDED_DEPTH: u64 = 2000
+const CALL_DEPTH: u64 = 8
+
+/// A defined name as the workbook keeps it, next to the text in `Workbook.defined_names`.
+pub struct NameRecord {
+    pub name: str
+    pub lower: str
+    pub scope: Option<SheetId>
+    pub ast: ExprArena
+    /// Text of an expression from a file that the engine cannot parse. Such a name gives `#NAME?`.
+    pub raw_source: Option<str>
+}
+
+/// Change of one defined name; `.None` on either side means that it did not exist.
+pub struct NamePatch {
+    pub lower: str
+    pub scope: Option<SheetId>
+    pub old: Option<NameRecord>
+    pub new: Option<NameRecord>
+}
+
+priv fn name_record_clone(r: NameRecord) -> NameRecord {
+    NameRecord {
+        name: r.name.clone(),
+        lower: r.lower.clone(),
+        scope: r.scope,
+        ast: expr_arena_clone(r.ast),
+        raw_source: clone_opt_str(r.raw_source),
+    }
+}
+
+// ── Public API ──────────────────────────────────────────────────────────────
+
+/// Define a name, or redefine the one with the same spelling and scope, as one undo step. The
+/// formula may lack its `=`. References without a sheet mean the scope's sheet, or the first sheet
+/// for a workbook-wide name; relative and `$` references behave alike. `.Err` says why the name or
+/// the formula is refused.
+pub fn workbook_set_defined_name(
+    mut wb: Workbook,
+    name: str,
+    scope: Option<SheetId>,
+    formula: str,
+) -> Result<ChangeSet, str> {
+    if name_problem(name) is .Some(reason) { return .Err(move reason) }
+    if scope is .Some(sid) {
+        if !wb.sheet_index_by_id.contains(sid) { return .Err("the sheet of the name does not exist") }
+    }
+    let rec = name_record_new(wb, name, scope, formula)
+    if rec.raw_source.is_some() { return .Err("\"${formula}\" is not a valid formula") }
+
+    let lower = rec.lower.clone()
+    let (at, found) = name_position(wb, lower, scope)
+    let old: Option<NameRecord> = .None
+    if found {
+        let same = wb.defined_names[at].name == name
+            && wb.defined_names[at].formula == format_formula(rec.ast, wb.sheet_names_by_id)
+        if same { return .Ok(empty_change_set(wb.revision)) }
+        old = .Some(name_record_clone(wb.name_records[at]))
+    }
+    .Ok(change_name(mut wb, NamePatch { lower: move lower, scope, old: move old, new: .Some(move rec) }))
+}
+
+/// Delete the name with exactly this scope. Formulas using it fall back to a workbook-wide name
+/// spelled alike, else they become `#NAME?`. Does nothing if there is no such name.
+pub fn workbook_delete_defined_name(mut wb: Workbook, name: str, scope: Option<SheetId>) -> ChangeSet {
+    let lower = std.text.ascii_lower_str(name)
+    let (at, found) = name_position(wb, lower, scope)
+    if !found { return empty_change_set(wb.revision) }
+    let old = name_record_clone(wb.name_records[at])
+    change_name(mut wb, NamePatch { lower: move lower, scope, old: .Some(move old), new: .None })
+}
+
+/// The name with exactly this scope; a sheet does not fall back to the workbook here.
+pub fn workbook_get_defined_name(wb: Workbook, name: str, scope: Option<SheetId>) -> Option<DefinedName> {
+    let (at, found) = name_position(wb, std.text.ascii_lower_str(name), scope)
+    if found { .Some(defined_name_clone(wb.defined_names[at])) } else { .None }
+}
+
+/// All names, ordered by name and with the workbook-wide one first.
+pub fn workbook_list_defined_names(wb: Workbook) -> Vec<DefinedName> {
+    let out: Vec<DefinedName> = Vec.with_capacity(wb.defined_names.len())
+    for i in 0..wb.defined_names.len() { out.push(defined_name_clone(wb.defined_names[i])) }
+    out
+}
+
+/// Why a name cannot be used, by the rules of Excel.
+priv fn name_problem(name: str) -> Option<str> {
+    if name.is_empty() { return .Some("a name cannot be empty") }
+    if name.len() > MAX_NAME_LEN { return .Some("a name can have at most ${MAX_NAME_LEN} characters") }
+    if !is_name_text(name) {
+        return .Some("a name starts with a letter or _ and has only letters, digits, _ and .")
+    }
+    if std.text.eq_ignore_ascii_case(name, "TRUE") || std.text.eq_ignore_ascii_case(name, "FALSE") {
+        return .Some("\"${name}\" is a logical value")
+    }
+    if parse_a1_ref(name).is_some() || is_r1c1_ref(name) { return .Some("\"${name}\" is a cell reference") }
+    .None
+}
+
+/// `R`, `C`, `R1`, `C1` or `R1C1`: the other way to write references, which Excel reserves.
+priv fn is_r1c1_ref(name: str) -> bool {
+    let at: u64 = 0
+    for letter in [82u8, 67] { // R, C
+        if at < name.len() && std.text.ascii_upper(name.byte(at)) == letter {
+            at = at + 1
+            while at < name.len() && is_digit(name.byte(at)) { at = at + 1 }
+        }
+    }
+    at == name.len()
+}
+
+// ── Name Table ──────────────────────────────────────────────────────────────
+
+/// Parse the expression of a name. One that does not parse is kept as text.
+priv fn name_record_new(wb: Workbook, name: str, scope: Option<SheetId>, formula: str) -> NameRecord {
+    let trimmed = formula.trim()
+    let source = if trimmed.starts_with("=") { trimmed.clone() } else { "=${trimmed}" }
+    let ast = expr_arena_new()
+    let raw_source: Option<str> = .None
+    let parsed = false
+    if xlsx_formula_fits(source) {
+        let (tree, understood) = parse_formula_checked(source, wb.sheet_id_by_lower_name)
+        ast = move tree
+        parsed = understood
+    }
+    if parsed {
+        let home: Option<SheetId> = if scope.is_some() || wb.sheets.is_empty() { scope } else { .Some(wb.sheets[0].id) }
+        if home is .Some(sid) {
+            ast_qualify_refs(mut ast, sid, workbook_find_sheet_name(wb, sid) ?? "")
+        }
+    } else {
+        ast = expr_arena_new()
+        ast.root = expr_arena_push(mut ast, ExprNode.Err { err: CellError.Name })
+        raw_source = .Some(move source)
+    }
+    NameRecord {
+        name: name.clone(),
+        lower: std.text.ascii_lower_str(name),
+        scope,
+        ast: move ast,
+        raw_source: move raw_source,
+    }
+}
+
+priv fn name_record_text(r: NameRecord, sheet_names: Map<SheetId, str>) -> str {
+    match r.raw_source {
+        .Some(source) => source.clone(),
+        .None => format_formula(r.ast, sheet_names),
+    }
+}
+
+priv fn scope_rank(scope: Option<SheetId>) -> u64 {
+    match scope {
+        .Some(sid) => sid.raw.to_u64() + 1,
+        .None => 0,
+    }
+}
+
+/// Index of a name in the sorted table and whether it is there; if not, where it belongs.
+priv fn name_position(wb: Workbook, lower: str, scope: Option<SheetId>) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = wb.name_records.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let same = wb.name_records[mid].lower == lower
+        let rank = scope_rank(wb.name_records[mid].scope)
+        if same && rank == scope_rank(scope) { return (mid, true) }
+        if wb.name_records[mid].lower < lower || (same && rank < scope_rank(scope)) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    (lo, false)
+}
+
+/// Name as a formula on `sheet` sees it.
+priv fn find_visible_name(wb: Workbook, lower: str, sheet: SheetId) -> Option<u64> {
+    let (own, found) = name_position(wb, lower, .Some(sheet))
+    if found { return .Some(own) }
+    let (shared, shared_found) = name_position(wb, lower, .None)
+    if shared_found { .Some(shared) } else { .None }
+}
+
+/// Put a record into the table, or with `.None` take the name out, leaving formulas alone.
+priv fn put_name(mut wb: Workbook, lower: str, scope: Option<SheetId>, move rec: Option<NameRecord>) {
+    let (at, found) = name_position(wb, lower, scope)
+    if found {
+        let _ = try wb.name_records.remove(at)
+        let _ = try wb.defined_names.remove(at)
+    }
+    if move rec is .Some(r) {
+        if ast_has_unresolved_sheet(r.ast) { ast_bind_known_sheets(mut r.ast, wb.sheet_id_by_lower_name) }
+        let shown = DefinedName {
+            name: r.name.clone(),
+            scope: r.scope,
+            formula: name_record_text(r, wb.sheet_names_by_id),
+        }
+        let _ = try wb.name_records.insert(at, move r)
+        let _ = try wb.defined_names.insert(at, move shown)
+    }
+}
+
+/// Bring the texts up to date after a sheet got another name.
+priv fn refresh_name_texts(mut wb: Workbook) {
+    for i in 0..wb.name_records.len() {
+        wb.defined_names[i].formula = name_record_text(wb.name_records[i], wb.sheet_names_by_id)
+    }
+}
+
+// ── Changes ─────────────────────────────────────────────────────────────────
+
+priv fn change_name(mut wb: Workbook, move patch: NamePatch) -> ChangeSet {
+    let patches: Vec<NamePatch> = Vec.new()
+    patches.push(move patch)
+    let dirty: Vec<StableCellKey> = Vec.new()
+    apply_name_patches(mut wb, patches.view_of(), false, mut dirty)
+    wb.revision = wb.revision + 1
+    let cs = empty_change_set(wb.revision)
+    recalc_into(mut wb, dirty.view_of(), mut cs)
+    push_history(mut wb, HistoryEntry.DefinedNames { name_patches: move patches })
+    cs
+}
+
+priv fn apply_name_patches(
+    mut wb: Workbook,
+    patches: [NamePatch],
+    use_old: bool,
+    mut dirty_formulas: Vec<StableCellKey>,
+) {
+    if patches.is_empty() { return }
+    let names: Vec<str> = Vec.with_capacity(patches.len())
+    for i in 0..patches.len() {
+        let rec: Option<NameRecord> = match if use_old { patches[i].old } else { patches[i].new } {
+            .Some(r) => .Some(name_record_clone(r)),
+            .None => .None,
+        }
+        put_name(mut wb, patches[i].lower, patches[i].scope, move rec)
+        names.push(patches[i].lower.clone())
+    }
+    rebind_name_users(mut wb, names.view_of(), mut dirty_formulas)
+}
+
+/// Expand the names of every formula mentioning one of `names` anew, and mark them for
+/// recalculation.
+priv fn rebind_name_users(mut wb: Workbook, names: [str], mut dirty_formulas: Vec<StableCellKey>) {
+    if names.is_empty() { return }
+    let users = dep_graph_name_dependents(wb.deps, names)
+    for i in 0..users.len() {
+        let ast_opt: Option<ExprArena> = match wb.formulas.get_view(users[i]) {
+            .Some(rec) => .Some(expr_arena_clone(rec.ast)),
+            .None => .None,
+        }
+        let .Some(ast) = move ast_opt else { continue }
+        workbook_replace_formula_ast(mut wb, users[i], move ast)
+        dirty_formulas.push(users[i])
+    }
+    // INDIRECT can name anything
+    mark_live_formulas(mut wb)
+}
+
+/// How a structural operation changes references.
+@derive(Copy)
+priv enum RefEdit {
+    InsertRows { at: u32, count: u32 }
+    DeleteRows { at: u32, count: u32 }
+    InsertCols { at: u32, count: u32 }
+    DeleteCols { at: u32, count: u32 }
+    DeleteSheet
+    /// References by name to a sheet that now exists
+    BindSheet
+}
+
+/// Apply an edit concerning `sheet` to all names and rebind their users. Returns the changes.
+priv fn edit_names(
+    mut wb: Workbook,
+    sheet: SheetId,
+    edit: RefEdit,
+    mut dirty_formulas: Vec<StableCellKey>,
+) -> Vec<NamePatch> {
+    let sheet_lower = std.text.ascii_lower_str(workbook_find_sheet_name(wb, sheet) ?? "")
+    let patches: Vec<NamePatch> = Vec.new()
+    for i in 0..wb.name_records.len() {
+        let ast = expr_arena_clone(wb.name_records[i].ast)
+        // The references of a name have a sheet of their own, so the owner does not matter
+        let changed = match edit {
+            RefEdit.InsertRows { at, count } => ast_shift_rows_insert(mut ast, sheet, sheet, at, count),
+            RefEdit.DeleteRows { at, count } => ast_shift_rows_delete(mut ast, sheet, sheet, at, count),
+            RefEdit.InsertCols { at, count } => ast_shift_cols_insert(mut ast, sheet, sheet, at, count),
+            RefEdit.DeleteCols { at, count } => ast_shift_cols_delete(mut ast, sheet, sheet, at, count),
+            RefEdit.DeleteSheet => ast_invalidate_sheet(mut ast, sheet),
+            RefEdit.BindSheet => ast_bind_sheet_name(mut ast, sheet_lower, sheet),
+        }
+        if changed { patches.push(replace_name_ast(mut wb, i, move ast)) }
+    }
+    rebind_patched_names(mut wb, patches.view_of(), mut dirty_formulas)
+    patches
+}
+
+priv fn reorder_name_rows(
+    mut wb: Workbook,
+    sheet: SheetId,
+    old_to_new: [u32],
+    mut dirty_formulas: Vec<StableCellKey>,
+) -> Vec<NamePatch> {
+    let patches: Vec<NamePatch> = Vec.new()
+    for i in 0..wb.name_records.len() {
+        let ast = expr_arena_clone(wb.name_records[i].ast)
+        if ast_remap_rows_reorder(mut ast, sheet, sheet, old_to_new) {
+            patches.push(replace_name_ast(mut wb, i, move ast))
+        }
+    }
+    rebind_patched_names(mut wb, patches.view_of(), mut dirty_formulas)
+    patches
+}
+
+priv fn replace_name_ast(mut wb: Workbook, i: u64, move ast: ExprArena) -> NamePatch {
+    let old = name_record_clone(wb.name_records[i])
+    wb.name_records[i].ast = move ast
+    wb.defined_names[i].formula = name_record_text(wb.name_records[i], wb.sheet_names_by_id)
+    let new = name_record_clone(wb.name_records[i])
+    NamePatch { lower: old.lower.clone(), scope: old.scope, old: .Some(move old), new: .Some(move new) }
+}
+
+priv fn rebind_patched_names(mut wb: Workbook, patches: [NamePatch], mut dirty_formulas: Vec<StableCellKey>) {
+    let names: Vec<str> = Vec.with_capacity(patches.len())
+    for i in 0..patches.len() { names.push(patches[i].lower.clone()) }
+    rebind_name_users(mut wb, names.view_of(), mut dirty_formulas)
+}
+
+/// Forget the names only `sheet` could see, once its formulas are gone.
+priv fn drop_names_of_sheet(mut wb: Workbook, sheet: SheetId) {
+    let i = wb.name_records.len()
+    while i > 0 {
+        i = i - 1
+        if wb.name_records[i].scope == .Some(sheet) {
+            let _ = try wb.name_records.remove(i)
+            let _ = try wb.defined_names.remove(i)
+        }
+    }
+}
+
+// ── Expansion ───────────────────────────────────────────────────────────────
+
+priv struct ExpandedAst {
+    ast: ExprArena
+    /// Names met on the way, in lowercase and without repeats, whether they exist or not
+    names: Vec<str>
+}
+
+priv struct NameExpansion {
+    names: Vec<str>
+    /// Indices of the names being expanded, outermost first
+    open: Vec<u64>
+    nodes_left: u64
+}
+
+/// `ast` with every name replaced by its expression, as seen from `sheet`. Unknown names become
+/// `#NAME?`, names defined through themselves `#CYCLE!`, and what grows too large `#NUM!`. Existing
+/// nodes keep their indices.
+priv fn expand_names(wb: Workbook, sheet: SheetId, ast: ExprArena) -> ExpandedAst {
+    let out = expr_arena_clone(ast)
+    let x = NameExpansion { names: Vec.new(), open: Vec.new(), nodes_left: MAX_EXPANDED_NODES }
+    expand_into(wb, sheet, mut out, mut x)
+    if ast_measure(out, out.root).0 > MAX_EXPANDED_DEPTH {
+        out.nodes[out.root.to_u64()] = ExprNode.Err { err: CellError.Num }
+    }
+    ExpandedAst { ast: move out, names: move x.names }
+}
+
+priv fn expand_into(wb: Workbook, sheet: SheetId, mut a: ExprArena, mut x: NameExpansion) {
+    if ast_has_let(a) { bind_let_variables(mut a) }
+    for i in 0..a.nodes.len() {
+        let lower_opt: Option<str> = match a.nodes[i] {
+            ExprNode.NameRef { name } => .Some(std.text.ascii_lower_str(name)),
+            _ => .None,
+        }
+        let .Some(lower) = move lower_opt else { continue }
+        if !x.names.contains(lower) { x.names.push(lower.clone()) }
+        let .Some(at) = find_visible_name(wb, lower, sheet) else {
+            a.nodes[i] = ExprNode.Err { err: CellError.Name }
+            continue
+        }
+        if x.open.contains(at) {
+            a.nodes[i] = ExprNode.Err { err: CellError.Cycle }
+            continue
+        }
+        let size = wb.name_records[at].ast.nodes.len()
+        if size > x.nodes_left || x.open.len() >= MAX_NAME_NESTING {
+            a.nodes[i] = ExprNode.Err { err: CellError.Num }
+            continue
+        }
+        x.nodes_left = x.nodes_left - size
+        let sub = expr_arena_clone(wb.name_records[at].ast)
+        x.open.push(at)
+        expand_into(wb, sheet, mut sub, mut x)
+        let _ = try x.open.pop()
+        ast_splice(mut a, i, sub)
+    }
+}
+
+/// A LET variable in scope and the node of its value.
+priv struct LetVar {
+    lower: str
+    value: u32
+}
+
+/// Let every use of a LET variable point at the node of its value, which is then shared: the
+/// expression is no tree any more, but still has no cycles. A variable hides defined names. Names
+/// being defined are left as text, so that only defined names remain `NameRef`.
+priv fn bind_let_variables(mut a: ExprArena) {
+    let scope: Vec<LetVar> = Vec.new()
+    a.root = bind_let_node(mut a, a.root, mut scope)
+}
+
+/// The node to use in place of `node`.
+priv fn bind_let_node(mut a: ExprArena, node: u32, mut scope: Vec<LetVar>) -> u32 {
+    let i = node.to_u64()
+    if i >= a.nodes.len() { return node }
+    let found: Option<u32> = .None
+    let left: Option<u32> = .None
+    let right: Option<u32> = .None
+    let args: Option<(u64, u64, bool)> = .None
+    match a.nodes[i] {
+        ExprNode.NameRef { name } => {
+            let lower = std.text.ascii_lower_str(name)
+            for k in 0..scope.len() {
+                if scope[k].lower == lower { found = .Some(scope[k].value) }
+            }
+        },
+        ExprNode.Unary { operand, .. } => { left = .Some(operand) },
+        ExprNode.Binary { left: l, right: r, .. } => {
+            left = .Some(l)
+            right = .Some(r)
+        },
+        ExprNode.Call { name, arg_start, arg_count } => {
+            args = .Some((arg_start.to_u64(), arg_count.to_u64(), name == "LET"))
+        },
+        _ => {},
+    }
+    if found is .Some(value) {
+        a.nodes[i] = ExprNode.Bool { val: false }
+        return value
+    }
+    if args is .Some((start, count, is_let)) {
+        if !is_let {
+            for k in start..start + count { a.call_args[k] = bind_let_node(mut a, a.call_args[k], mut scope) }
+            return node
+        }
+        if bind_let_call(mut a, start, count, mut scope) is .Some(err) { a.nodes[i] = ExprNode.Err { err } }
+        return node
+    }
+    if left is .Some(child) {
+        let bound = bind_let_node(mut a, child, mut scope)
+        let bound_right: u32 = match right {
+            .Some(other) => bind_let_node(mut a, other, mut scope),
+            .None => 0,
+        }
+        match a.nodes[i] {
+            ExprNode.Unary { op, .. } => { a.nodes[i] = ExprNode.Unary { op, operand: bound } },
+            ExprNode.Binary { op, .. } => { a.nodes[i] = ExprNode.Binary { op, left: bound, right: bound_right } },
+            _ => {},
+        }
+    }
+    node
+}
+
+/// Bind the arguments of a LET. Gives the error of one that is malformed.
+priv fn bind_let_call(mut a: ExprArena, start: u64, count: u64, mut scope: Vec<LetVar>) -> Option<CellError> {
+    if count < 3 || count % 2 == 0 { return .Some(CellError.Value) }
+    let outer = scope.len()
+    for pair in 0..count / 2 {
+        let name_node = a.call_args[start + pair * 2].to_u64()
+        let lower: str = match a.nodes[name_node] {
+            ExprNode.NameRef { name } => std.text.ascii_lower_str(name),
+            _ => {
+                scope.truncate(outer)
+                return .Some(CellError.Name)
+            },
+        }
+        let at = start + pair * 2 + 1
+        let value = bind_let_node(mut a, a.call_args[at], mut scope)
+        a.call_args[at] = value
+        a.nodes[name_node] = ExprNode.Str { val: lower.clone() }
+        scope.push(LetVar { lower: move lower, value })
+    }
+    let last = start + count - 1
+    a.call_args[last] = bind_let_node(mut a, a.call_args[last], mut scope)
+    scope.truncate(outer)
+    .None
+}
+
+/// Nesting depth of the expression at `root`, calls weighted by the stack they take, and how many
+/// nodes it has when shared ones are counted at each use.
+priv fn ast_measure(a: ExprArena, root: u32) -> (u64, u64) {
+    // Depth and size below each node, once all its operands are done
+    let depth: Vec<u64> = Vec.filled(a.nodes.len(), 0)
+    let size: Vec<u64> = Vec.filled(a.nodes.len(), 0)
+    let open: Vec<u32> = Vec.new()
+    open.push(root)
+    while !open.is_empty() {
+        let at = open[open.len() - 1]
+        let i = at.to_u64()
+        let children: Vec<u32> = Vec.new()
+        let weight: u64 = 1
+        match a.nodes[i] {
+            ExprNode.Unary { operand, .. } => children.push(operand),
+            ExprNode.Binary { left, right, .. } => {
+                children.push(left)
+                children.push(right)
+            },
+            ExprNode.Call { arg_start, arg_count, .. } => {
+                weight = CALL_DEPTH
+                for k in arg_start..arg_start + arg_count { children.push(a.call_args[k.to_u64()]) }
+            },
+            _ => {},
+        }
+        let deepest: u64 = 0
+        let total: u64 = 1
+        let ready = true
+        for k in 0..children.len() {
+            let below = depth[children[k].to_u64()]
+            if below == 0 {
+                open.push(children[k])
+                ready = false
+            }
+            deepest = std.num.max(deepest, below)
+            total = std.u64.saturating_add(total, size[children[k].to_u64()])
+        }
+        if !ready { continue }
+        depth[i] = deepest + (if children.is_empty() { 1u64 } else { weight })
+        size[i] = total
+        open.truncate(open.len() - 1)
+    }
+    (depth[root.to_u64()], size[root.to_u64()])
+}

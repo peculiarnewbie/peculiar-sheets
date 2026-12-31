@@ -163,7 +163,73 @@ priv fn dispatch_function(c: FnCall, name: str) -> CellValue fails { CellError }
             CellValue.Err { err } => CellValue.Err { err },
             _ => CellValue.Text { val: "" },
         },
-        _ => fail CellError.Name,
+        // Text & choice
+        "TEXTJOIN" => fn_textjoin(c)?,
+        "SWITCH" => fn_switch(c)?,
+        "CHOOSE" => fn_choose(c)?,
+        "PROPER" => fn_proper(c)?,
+        "CLEAN" => fn_clean(c)?,
+        "CHAR" => fn_char(c)?,
+        "CODE" => fn_code(c)?,
+        "VALUE" => fn_value(c)?,
+        "FIXED" => fn_fixed(c)?,
+        "TEXT" => fn_format_text(c)?,
+        // Numbers
+        "SUMSQ" => fn_sumsq(c)?,
+        "MROUND" => fn_mround(c)?,
+        "QUOTIENT" => fn_quotient(c)?,
+        "EVEN" => fn_even_odd(c, false)?,
+        "ODD" => fn_even_odd(c, true)?,
+        "FACT" => fn_fact(c)?,
+        "COMBIN" => fn_combin(c)?,
+        "GCD" => fn_gcd_lcm(c, false)?,
+        "LCM" => fn_gcd_lcm(c, true)?,
+        "LN" => fn_ln(c)?,
+        "LOG" => fn_log(c)?,
+        "LOG10" => {
+            need_args(c, 1, 1)?
+            fn_log(c)?
+        },
+        "EXP" => workbook_normalize_num(std.f64.exp(only_num(c)?)),
+        "SIN" => workbook_normalize_num(std.f64.sin(only_num(c)?)),
+        "COS" => workbook_normalize_num(std.f64.cos(only_num(c)?)),
+        "TAN" => workbook_normalize_num(std.f64.tan(only_num(c)?)),
+        "RADIANS" => workbook_normalize_num(only_num(c)? * std.f64.PI / 180.0),
+        "DEGREES" => workbook_normalize_num(only_num(c)? * 180.0 / std.f64.PI),
+        // Statistics
+        "MEDIAN" => fn_median(c)?,
+        "MODE" | "MODE.SNGL" => fn_mode(c)?,
+        "STDEV" | "STDEV.S" => fn_variance(c, false, true)?,
+        "STDEVP" | "STDEV.P" => fn_variance(c, true, true)?,
+        "VAR" | "VAR.S" => fn_variance(c, false, false)?,
+        "VARP" | "VAR.P" => fn_variance(c, true, false)?,
+        "PERCENTILE" | "PERCENTILE.INC" => fn_percentile(c)?,
+        "QUARTILE" | "QUARTILE.INC" => fn_quartile(c)?,
+        "LARGE" => fn_nth(c, false)?,
+        "SMALL" => fn_nth(c, true)?,
+        "RANK" | "RANK.EQ" => fn_rank(c)?,
+        "COUNTBLANK" => fn_countblank(c)?,
+        "MAXIFS" => fn_extreme_ifs(c, true)?,
+        "MINIFS" => fn_extreme_ifs(c, false)?,
+        // Money
+        "PMT" => fn_pmt(c)?,
+        "PV" => fn_pv(c)?,
+        "FV" => fn_fv(c)?,
+        "NPER" => fn_nper(c)?,
+        "NPV" => fn_npv(c)?,
+        "IRR" => fn_irr(c)?,
+        "SLN" => fn_sln(c)?,
+        // References
+        "ROW" => fn_row_column(c, false)?,
+        "COLUMN" => fn_row_column(c, true)?,
+        "ROWS" => fn_rows_columns(c, false)?,
+        "COLUMNS" => fn_rows_columns(c, true)?,
+        "ADDRESS" => fn_address(c)?,
+        "XMATCH" => fn_xmatch(c)?,
+        _ => {
+            if !is_array_function(name) { fail CellError.Name }
+            single_value(eval_array_function(c, name))
+        },
     }
 }
 
@@ -179,7 +245,7 @@ priv fn arg_node(c: FnCall, k: u64) -> u32 {
 
 /// Evaluate argument `k`, returning an error result as an ordinary value.
 priv fn raw_arg(c: FnCall, k: u64) -> CellValue {
-    workbook_eval_node(c.wb, c.sheet, c.arena, arg_node(c, k))
+    eval_node(c.wb, c.sheet, c.arena, arg_node(c, k))
 }
 
 priv fn only_arg(c: FnCall) -> CellValue fails { CellError } {
@@ -215,7 +281,7 @@ priv fn text_arg(c: FnCall, k: u64) -> str fails { CellError } {
 
 // ── Grids ───────────────────────────────────────────────────────────────────
 
-/// A rectangular argument: a range, a single cell, or (when `scalar` is set) one computed value.
+/// A rectangular argument: a range, a single cell, or (when `computed` is set) an array of values.
 /// `used_rows` x `used_cols` is the part inside the sheet; every cell beyond it is empty, so
 /// scans stay proportional to the data even for `A1:A1000000`.
 priv struct Grid {
@@ -226,7 +292,7 @@ priv struct Grid {
     cols: u64
     used_rows: u64
     used_cols: u64
-    scalar: Option<CellValue>
+    computed: Option<ArrayVal>
     /// Whole-column (`open_rows`) or whole-row (`open_cols`) range: the size along that axis is
     /// only the sheet's current one, so such ranges line up even across sheets.
     open_rows: bool = false
@@ -246,7 +312,7 @@ priv fn grid_new(wb: Workbook, sheet: SheetId, row0: u32, col0: u32, rows: u64, 
         cols,
         used_rows: std.num.min(rows, avail_rows),
         used_cols: std.num.min(cols, avail_cols),
-        scalar: .None,
+        computed: .None,
     }
 }
 
@@ -274,19 +340,23 @@ priv fn ref_grid(c: FnCall, k: u64) -> Option<Grid> fails { CellError } {
     }
 }
 
-/// Argument `k` as a grid; a computed value becomes a 1x1 grid and its error propagates.
+/// Argument `k` as a grid; a computed value becomes a 1x1 grid and its error propagates. Errors
+/// inside a computed array stay there.
 priv fn grid_arg(c: FnCall, k: u64) -> Grid fails { CellError } {
     if ref_grid(c, k)? is .Some(g) { return move g }
-    let v = value_arg(c, k)?
+    grid_of(c, array_arg(c, k)?)
+}
+
+priv fn grid_of(c: FnCall, move a: ArrayVal) -> Grid {
     Grid {
         sheet: c.sheet,
         row0: 0,
         col0: 0,
-        rows: 1,
-        cols: 1,
-        used_rows: 1,
-        used_cols: 1,
-        scalar: .Some(move v),
+        rows: a.rows,
+        cols: a.cols,
+        used_rows: a.rows,
+        used_cols: a.cols,
+        computed: .Some(move a),
     }
 }
 
@@ -299,7 +369,10 @@ priv fn range_arg(c: FnCall, k: u64) -> Grid fails { CellError } {
 
 /// Value at a 0-based offset inside the grid.
 priv fn grid_get(c: FnCall, g: Grid, row: u64, col: u64) -> CellValue {
-    if g.scalar is .Some(v) { return cell_value_clone(v) }
+    if g.computed is .Some(a) {
+        if row >= a.rows || col >= a.cols { return CellValue.Empty }
+        return cell_value_clone(a.data[row * a.cols + col])
+    }
     if row >= g.used_rows || col >= g.used_cols { return CellValue.Empty }
     workbook_get_value(c.wb, g.sheet, g.row0 + row.to_u32(), g.col0 + col.to_u32())
 }
@@ -606,10 +679,11 @@ priv fn find_nearest(c: FnCall, lane: Lane, want: CellValue, below: bool, revers
 priv fn fn_index(c: FnCall) -> CellValue fails { CellError } {
     need_args(c, 2, 3)?
     let g = grid_arg(c, 0)?
-    let row = int_arg(c, 1)?
+    // `INDEX(row, , 3)`: the only row need not be named
+    let row = if g.rows == 1 && c.count == 3 { opt_int_arg(c, 1, 1.0)? } else { int_arg(c, 1)? }
     let col: f64 = 1.0
     if c.count == 3 {
-        col = int_arg(c, 2)?
+        col = if g.cols == 1 { opt_int_arg(c, 2, 1.0)? } else { int_arg(c, 2)? }
     } else if g.rows == 1 {
         col = row
         row = 1.0
@@ -660,21 +734,15 @@ priv fn fn_table_lookup(c: FnCall, vertical: bool) -> CellValue fails { CellErro
     lane_get(c, lane, found ?? fail CellError.Na, across.to_u64() - 1)
 }
 
-priv fn fn_xlookup(c: FnCall) -> CellValue fails { CellError } {
-    need_args(c, 3, 6)?
-    let want = value_arg(c, 0)?
-    let keys = grid_arg(c, 1)?
-    let results = grid_arg(c, 2)?
-    let mode = if c.count >= 5 { int_arg(c, 4)? } else { 0.0 }
-    let search = if c.count == 6 { int_arg(c, 5)? } else { 1.0 }
-    if keys.rows != 1 && keys.cols != 1 { fail CellError.Value }
-    if !same_shape(keys, results) { fail CellError.Value }
+/// Search for XLOOKUP and XMATCH, whose optional match mode is argument `mode_k`, followed by the
+/// search mode.
+priv fn find_by_mode(c: FnCall, lane: Lane, want: CellValue, mode_k: u64) -> Option<u64> fails { CellError } {
+    let mode = opt_int_arg(c, mode_k, 0.0)?
+    let search = opt_int_arg(c, mode_k + 1, 1.0)?
     // 2 and -2 only promise sorted data; a linear scan finds the same match.
     let reverse = search == -1.0
     if !reverse && search != 1.0 && search != 2.0 && search != -2.0 { fail CellError.Value }
-
-    let lane = first_lane(keys, keys.cols == 1)
-    let found = if mode == 0.0 {
+    if mode == 0.0 {
         find_exact(c, lane, want, false, reverse)
     } else if mode == 2.0 {
         find_exact(c, lane, want, true, reverse)
@@ -683,10 +751,20 @@ priv fn fn_xlookup(c: FnCall) -> CellValue fails { CellError } {
     } else {
         fail CellError.Value
     }
+}
+
+priv fn fn_xlookup(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 3, 6)?
+    let want = value_arg(c, 0)?
+    let keys = grid_arg(c, 1)?
+    let results = grid_arg(c, 2)?
+    if keys.rows != 1 && keys.cols != 1 { fail CellError.Value }
+    if !same_shape(keys, results) { fail CellError.Value }
+    let found = find_by_mode(c, first_lane(keys, keys.cols == 1), want, 4)?
     if found is .Some(i) {
         return lane_get(c, first_lane(results, keys.cols == 1), i, 0)
     }
-    if c.count >= 4 { raw_arg(c, 3) } else { fail CellError.Na }
+    if has_arg(c, 3) { raw_arg(c, 3) } else { fail CellError.Na }
 }
 
 // ── Math ────────────────────────────────────────────────────────────────────
@@ -842,7 +920,7 @@ priv fn fn_substitute(c: FnCall) -> CellValue fails { CellError } {
     let s = text_arg(c, 0)?
     let old = text_arg(c, 1)?
     let new = text_arg(c, 2)?
-    if c.count == 3 { return CellValue.Text { val: s.replace(old, new) } }
+    if !has_arg(c, 3) { return CellValue.Text { val: s.replace(old, new) } }
     let left = count_arg(c, 3, 1.0)?
     if old.is_empty() { return CellValue.Text { val: move s } }
     let from: u64 = 0
