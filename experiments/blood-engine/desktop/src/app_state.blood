@@ -60,6 +60,8 @@ pub enum PendingDiscardAction { CloseWindow, NewBlank, OpenFile, LoadSample50k }
 pub struct SheetTabInfo {
     pub id: engine.SheetId
     pub name: str
+    /// Not among the tabs, but in the View menu, to be shown again.
+    pub hidden: bool = false
 }
 
 @derive(Eq, Show)
@@ -98,7 +100,11 @@ pub struct DesktopApp {
     pub window_h: f32
     pub scroll_row: u32
     pub scroll_col: u32
-    /// Rows and columns to draw from the scroll position on. The last one may be cut off.
+    /// Rows and columns to draw from the scroll position on, hidden ones left out. The last one may be
+    /// cut off.
+    pub view_rows: Vec<u32>
+    pub view_cols: Vec<u32>
+    /// How many these are, but at least 1.
     pub visible_rows: u32
     pub visible_cols: u32
 
@@ -155,6 +161,14 @@ pub struct DesktopApp {
     pub col_widths: Map<u32, f32>
     pub default_col_w: f32
 
+    /// Of the active sheet, whose owner is the document. Merges are ordered by first row and column.
+    pub merges: Vec<engine.CellMerge>
+    pub hidden_rows: Set<u32>
+    pub hidden_cols: Set<u32>
+    /// Outline levels of the rows and columns that are in a group.
+    pub row_outlines: Map<u32, u8>
+    pub col_outlines: Map<u32, u8>
+
     /// What this app copied last, to tell its own text from other apps' on paste.
     pub clip_tsv: str
     pub clip_origin: Option<(engine.SheetId, u32, u32)>
@@ -174,6 +188,9 @@ pub struct DesktopApp {
     pub frozen_cols_rows: Vec<engine.ViewportRow>
     /// Frozen rows in the frozen columns. Drawn only when scrolled both ways, else another pane has them.
     pub frozen_corner_rows: Vec<engine.ViewportRow>
+    /// The merges that reach into the drawn cells, and their first cells by `remote_cell_key`.
+    pub view_merges: Vec<engine.CellMerge>
+    pub merge_tops: Map<u64, engine.ViewportCell>
     pub total_rows: u32
     pub total_cols: u32
     /// Columns to scroll through. More than `total_cols` in a narrow sheet: the rest are blank, can
@@ -240,6 +257,23 @@ pub enum AppMsg {
     SortActiveCol { ascending: bool }
     ToggleRowHeight
     AdjustColWidth { delta: f32 }
+
+    MergeSelection
+    UnmergeSelection
+    /// Unmerge if exactly one merge is selected, else merge.
+    ToggleMerge
+    HideSelectedRows
+    /// The hidden rows inside the selection or next to it, or else all of the sheet.
+    UnhideRows
+    HideSelectedCols
+    UnhideCols
+    HideActiveSheet
+    UnhideSheet { sheet: engine.SheetId }
+    /// One outline level deeper, or back up.
+    GroupSelectedRows
+    UngroupSelectedRows
+    CollapseAllRowGroups
+    ExpandAllRowGroups
 
     // Formatting of the selection; whole columns get a column format
     ApplyNumFormat { fmt: engine.NumberFormat }
@@ -345,7 +379,9 @@ priv fn app_from_workbook(move wb: engine.Workbook, file_path: Option<str>, move
     }
     // Building or loading is not an edit
     engine.history_clear(mut wb.history)
-    let first = wb.sheets[0].id
+    let at: u64 = 0
+    while at + 1 < wb.sheets.len() && wb.sheets[at].hidden { at = at + 1 }
+    let first = wb.sheets[at].id
     let app = app_with(move wb, first, file_path, move status)
     app_refresh(mut app)
     app
@@ -364,6 +400,8 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         window_h: APP_DEFAULT_H,
         scroll_row: 0,
         scroll_col: 0,
+        view_rows: Vec.new(),
+        view_cols: Vec.new(),
         visible_rows: 1,
         visible_cols: 1,
         theme: .Dark,
@@ -398,6 +436,11 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         resize_row_preview_h: 0.0,
         col_widths: Map.new(),
         default_col_w: APP_DEFAULT_COL_W,
+        merges: Vec.new(),
+        hidden_rows: Set.new(),
+        hidden_cols: Set.new(),
+        row_outlines: Map.new(),
+        col_outlines: Map.new(),
         clip_tsv: "",
         clip_origin: .None,
         clip_is_cut: false,
@@ -407,6 +450,8 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         frozen_row: .None,
         frozen_cols_rows: Vec.new(),
         frozen_corner_rows: Vec.new(),
+        view_merges: Vec.new(),
+        merge_tops: Map.new(),
         total_rows: 0,
         total_cols: 0,
         display_col_count: APP_MIN_DISPLAY_COLS,
@@ -528,15 +573,21 @@ priv fn app_push_formula(mut writes: Vec<engine.CellWriteOp>, sheet: engine.Shee
 
 // ── Reading State ───────────────────────────────────────────────────────────
 
-/// Selected rectangle: first row, last row, first column, last column.
+/// Selected rectangle: first row, last row, first column, last column. It has merged cells either whole
+/// or not at all, except for whole columns or rows: those are only what was picked.
 pub fn app_selection(s: DesktopApp) -> (u32, u32, u32, u32) {
-    (
+    let sel = (
         std.num.min<u32>(s.anchor_row, s.focus_row),
         std.num.max<u32>(s.anchor_row, s.focus_row),
         std.num.min<u32>(s.anchor_col, s.focus_col),
         std.num.max<u32>(s.anchor_col, s.focus_col),
     )
+    if s.merges.is_empty() || sel_has_all_rows(s, sel) || sel_has_all_cols(s, sel) { return sel }
+    grow_to_merges(s, sel)
 }
+
+priv fn sel_has_all_rows(s: DesktopApp, sel: (u32, u32, u32, u32)) -> bool { sel.0 == 0 && sel.1.to_u64() + 1 >= s.total_rows.to_u64() }
+priv fn sel_has_all_cols(s: DesktopApp, sel: (u32, u32, u32, u32)) -> bool { sel.2 == 0 && sel.3.to_u64() + 1 >= s.total_cols.to_u64() }
 
 pub fn app_is_selected(s: DesktopApp, row: u32, col: u32) -> bool {
     let (r0, r1, c0, c1) = app_selection(s)
@@ -544,25 +595,24 @@ pub fn app_is_selected(s: DesktopApp, row: u32, col: u32) -> bool {
 }
 
 pub fn app_selection_label(s: DesktopApp) -> str {
-    range_ref_label(s.anchor_row, s.anchor_col, s.focus_row, s.focus_col)
+    let (r0, r1, c0, c1) = app_selection(s)
+    range_ref_label(r0, c0, r1, c1)
 }
 
 /// Whether the selection covers every row, as after a click on a column header.
 pub fn app_selects_whole_cols(s: DesktopApp) -> bool {
-    let (r0, r1, _, _) = app_selection(s)
-    r0 == 0 && r1.to_u64() + 1 >= s.total_rows.to_u64()
+    sel_has_all_rows(s, app_selection(s))
 }
 
 /// Whether the selection covers every column, as after a click on a row number.
 pub fn app_selects_whole_rows(s: DesktopApp) -> bool {
-    let (_, _, c0, c1) = app_selection(s)
-    c0 == 0 && c1.to_u64() + 1 >= s.total_cols.to_u64()
+    sel_has_all_cols(s, app_selection(s))
 }
 
-/// Width to draw, which follows a header edge while it is dragged.
+/// Width to draw: 0 for a hidden column, and following a header edge while it is dragged.
 pub fn app_col_width(s: DesktopApp, col: u32) -> f32 {
     if s.resizing_col == .Some(col) { return s.resize_col_preview_w }
-    app_saved_col_width(s, col)
+    if s.hidden_cols.contains(col) { 0.0 } else { app_saved_col_width(s, col) }
 }
 
 priv fn app_saved_col_width(s: DesktopApp, col: u32) -> f32 {
@@ -577,7 +627,8 @@ pub fn app_active_sheet_name(s: DesktopApp) -> str {
 /// Format in effect in the active cell.
 priv fn active_format(s: DesktopApp) -> engine.CellFormat {
     if s.remote.live { return s.remote.cell_fmt }
-    engine.workbook_get_cell_format(s.wb, s.active_sheet, s.anchor_row, s.anchor_col)
+    let (row, col) = app_active_cell(s)
+    engine.workbook_get_cell_format(s.wb, s.active_sheet, row, col)
 }
 
 /// Text a cell shows, with its number format. The server writes that of its own document.
@@ -636,13 +687,15 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
     if !s.name_box_editing { s.name_box_input = app_selection_label(s) }
     if s.remote.live {
         app_refresh_viewport(mut s)
-        s.tabs = [SheetTabInfo { id: engine.SheetId { raw: s.remote.sheets[i].id }, name: s.remote.sheets[i].name.clone() } for i in 0..s.remote.sheets.len()]
+        s.tabs = [SheetTabInfo {
+            id: engine.SheetId { raw: s.remote.sheets[i].id }, name: s.remote.sheets[i].name.clone(), hidden: s.remote.sheets[i].hidden,
+        } for i in 0..s.remote.sheets.len()]
         remote_refresh_selection(mut s)
         return
     }
 
     let tabs: Vec<SheetTabInfo> = Vec.with_capacity(s.wb.sheets.len())
-    for sheet in s.wb.sheets { tabs.push(SheetTabInfo { id: sheet.id, name: sheet.name.clone() }) }
+    for sheet in s.wb.sheets { tabs.push(SheetTabInfo { id: sheet.id, name: sheet.name.clone(), hidden: sheet.hidden }) }
     s.tabs = move tabs
 
     let (r0, r1, c0, c1) = app_selection(s)
@@ -650,7 +703,8 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
     s.can_undo = engine.workbook_can_undo(s.wb)
     s.can_redo = engine.workbook_can_redo(s.wb)
     if !s.editing {
-        s.formula_input = clip_cell_text(s.wb, s.active_sheet, s.anchor_row, s.anchor_col)
+        let (row, col) = app_active_cell(s)
+        s.formula_input = clip_cell_text(s.wb, s.active_sheet, row, col)
     }
     s.formula_refs = if s.editing && s.formula_input.starts_with("=") {
         engine.workbook_extract_formula_highlights(s.wb, s.active_sheet, s.formula_input)
@@ -680,9 +734,12 @@ priv fn app_note_freeze(mut s: DesktopApp, rows: u32, cols: u32) {
     s.freeze_top_row = rows > 0
 }
 
-/// Size, widths and frozen panes of the active sheet of `wb`, or of the first one if it is gone.
+/// Everything but the cells of the active sheet of `wb`, or of the first one shown if it is gone or
+/// hidden.
 priv fn app_read_sheet(mut s: DesktopApp) {
-    if !s.wb.sheet_index_by_id.contains(s.active_sheet) { s.active_sheet = s.wb.sheets[0].id }
+    if !s.wb.sheet_index_by_id.contains(s.active_sheet) || engine.workbook_is_sheet_hidden(s.wb, s.active_sheet) {
+        app_move_to_sheet(mut s, s.wb.sheets[shown_sheet_near(local_sheets_hidden(s), 0)].id)
+    }
     s.total_rows = engine.workbook_sheet_row_count(s.wb, s.active_sheet)
     s.total_cols = engine.workbook_sheet_col_count(s.wb, s.active_sheet)
     let (freeze_rows, freeze_cols) = engine.workbook_get_freeze(s.wb, s.active_sheet)
@@ -690,13 +747,33 @@ priv fn app_read_sheet(mut s: DesktopApp) {
     // An empty read brings the engine's row offsets up to date
     let _ = engine.workbook_read_viewport(mut s.wb, s.active_sheet, 0, 0, 0, 0)
 
+    s.merges = engine.workbook_get_merges(s.wb, s.active_sheet)
+    s.hidden_rows = index_set(engine.workbook_list_hidden_rows(s.wb, s.active_sheet))
+    s.hidden_cols = index_set(engine.workbook_list_hidden_cols(s.wb, s.active_sheet))
     let widths: Map<u32, f32> = Map.new()
+    let row_levels: Map<u32, u8> = Map.new()
+    let col_levels: Map<u32, u8> = Map.new()
     if s.wb.sheet_index_by_id.lookup(s.active_sheet) is .Some(at) {
         for col in s.wb.sheets[at].col_widths.keys_view() {
             if s.wb.sheets[at].col_widths.lookup(col) is .Some(w) { widths.insert(col, w.to_f32()) }
         }
+        for id in s.wb.sheets[at].row_outline_levels.keys_view() {
+            let .Some(row) = engine.workbook_get_physical_row(s.wb, s.active_sheet, id) else { continue }
+            if s.wb.sheets[at].row_outline_levels.lookup(id) is .Some(level) { row_levels.insert(row, level) }
+        }
+        for col in s.wb.sheets[at].col_outline_levels.keys_view() {
+            if s.wb.sheets[at].col_outline_levels.lookup(col) is .Some(level) { col_levels.insert(col, level) }
+        }
     }
     s.col_widths = move widths
+    s.row_outlines = move row_levels
+    s.col_outlines = move col_levels
+}
+
+priv fn index_set(indexes: Vec<u32>) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for i in indexes { let _ = out.insert(i) }
+    out
 }
 
 /// Only what scrolling and resizing change; the selection statistics can stay.
@@ -709,22 +786,38 @@ priv fn app_refresh_viewport(mut s: DesktopApp) needs { protocol.Transport } {
         }
         return
     }
-    let (top, _) = app_fit_frozen_rows(s)
-    let (left, _) = app_fit_frozen_cols(s)
-    let (row, rows, col, cols) = (s.scroll_row, s.visible_rows, s.scroll_col, s.visible_cols)
-    let main = app_read_rows(mut s, row, rows, col, cols)
-    let above = app_read_rows(mut s, 0, top, col, cols)
-    let beside = app_read_rows(mut s, row, rows, 0, left)
-    let corner = app_read_rows(mut s, 0, top, 0, left)
-    app_take_panes(mut s, move main, move above, move beside, move corner)
+    let (top, left) = (app_frozen_row_list(s), app_frozen_col_list(s))
+    let (rows, cols) = (s.view_rows.clone(), s.view_cols.clone())
+    let panes = ViewPanes {
+        main: app_read_pane(mut s, rows, cols), above: app_read_pane(mut s, top, cols),
+        beside: app_read_pane(mut s, rows, left), corner: app_read_pane(mut s, top, left), tops: Vec.new(),
+    }
+    for (row, col) in app_undrawn_tops(s) {
+        for r in move app_read_rows(mut s, row, 1, col, 1) { panes.tops.push(move r) }
+    }
+    app_take_panes(mut s, move panes)
     s.revision = s.wb.revision
 }
 
+/// The drawn cells as they are read. `tops` has the cells of `app_undrawn_tops`.
+priv struct ViewPanes {
+    main: Vec<engine.ViewportRow>
+    above: Vec<engine.ViewportRow>
+    beside: Vec<engine.ViewportRow>
+    corner: Vec<engine.ViewportRow>
+    tops: Vec<engine.ViewportRow>
+}
+
 /// Keep what was read of the visible cells, leaving out the panes that `main` covers.
-priv fn app_take_panes(
-    mut s: DesktopApp, move main: Vec<engine.ViewportRow>, move above: Vec<engine.ViewportRow>,
-    move beside: Vec<engine.ViewportRow>, move corner: Vec<engine.ViewportRow>,
-) {
+priv fn app_take_panes(mut s: DesktopApp, move panes: ViewPanes) {
+    let ViewPanes { main, above, beside, corner, tops } = move panes
+    let first_cells: Map<u64, engine.ViewportCell> = Map.new()
+    for m in s.view_merges {
+        let first = pane_cell(main, m.r0, m.c0) ?? pane_cell(above, m.r0, m.c0) ?? pane_cell(beside, m.r0, m.c0)
+            ?? pane_cell(corner, m.r0, m.c0) ?? pane_cell(tops, m.r0, m.c0) ?? continue
+        first_cells.insert(remote_cell_key(m.r0, m.c0), first)
+    }
+    s.merge_tops = move first_cells
     let (down, right) = (s.scroll_row > 0, s.scroll_col > 0)
     s.rows = app_preview_heights(s, move main)
     s.frozen_rows = if down { app_preview_heights(s, move above) } else { Vec.new() }
@@ -755,10 +848,6 @@ priv fn app_fit_frozen_cols(s: DesktopApp) -> (u32, f32) {
     (cols, used)
 }
 
-/// Frozen columns drawn beside the scrolling ones. None before the sheet scrolls sideways: `rows` then
-/// begins with them.
-pub fn app_pinned_cols(s: DesktopApp) -> u32 { if s.scroll_col > 0 { app_fit_frozen_cols(s).0 } else { 0 } }
-
 /// Scroll position 0 shows the sheet from its start, frozen part included. Any other is the first row or
 /// column after the frozen ones, which must not show twice.
 priv fn app_past_frozen(at: u32, frozen: u32) -> u32 { if at == 0 { 0 } else { std.num.max<u32>(at, frozen) } }
@@ -769,29 +858,65 @@ priv fn app_fit_view(mut s: DesktopApp) needs { protocol.Transport } {
     app_need_heights(mut s, std.u32.saturating_sub(s.total_rows, 1), true)
     s.scroll_row = std.num.min<u32>(app_past_frozen(s.scroll_row, s.freeze_rows), app_max_scroll_row(s))
     s.scroll_col = std.num.min<u32>(app_past_frozen(s.scroll_col, s.freeze_cols), app_max_scroll_col(s))
+    if s.scroll_row > 0 { s.scroll_row = shown_from(s.scroll_row, s.total_rows, s.hidden_rows) ?? s.scroll_row }
+    if s.scroll_col > 0 { s.scroll_col = shown_from(s.scroll_col, engine.MAX_REF_COLS.to_u32(), s.hidden_cols) ?? s.scroll_col }
 
     app_need_heights(mut s, s.scroll_row, false)
 
     let room = app_grid_h(s)
     if s.scroll_row > 0 { room = room - app_fit_frozen_rows(s).1 }
     let used: f32 = 0.0
+    let rows: Vec<u32> = Vec.new()
     let row = s.scroll_row
     while row < s.total_rows && used < room {
-        used = used + app_row_height(s, row)
+        if !s.hidden_rows.contains(row) {
+            used = used + app_row_height(s, row)
+            rows.push(row)
+        }
         row = row + 1
     }
-    s.visible_rows = std.num.max<u32>(row - s.scroll_row, 1)
+    s.visible_rows = std.num.max<u32>(rows.len().to_u32(), 1)
+    s.view_rows = move rows
 
     // Past the end of the sheet, blank columns fill the window
     room = app_grid_w(s)
     if s.scroll_col > 0 { room = room - app_fit_frozen_cols(s).1 }
     used = 0.0
-    let cols: u32 = 0
-    while cols < APP_MAX_VISIBLE_COLS && (s.scroll_col + cols).to_u64() < engine.MAX_REF_COLS && used < room {
-        used = used + app_col_width(s, s.scroll_col + cols)
-        cols = cols + 1
+    let cols: Vec<u32> = Vec.new()
+    let col = s.scroll_col
+    while cols.len() < APP_MAX_VISIBLE_COLS.to_u64() && col.to_u64() < engine.MAX_REF_COLS && used < room {
+        if !s.hidden_cols.contains(col) {
+            used = used + app_col_width(s, col)
+            cols.push(col)
+        }
+        col = col + 1
     }
-    s.visible_cols = std.num.max<u32>(cols, 1)
+    s.visible_cols = std.num.max<u32>(cols.len().to_u32(), 1)
+    s.view_cols = move cols
+    s.view_merges = app_find_view_merges(s)
+}
+
+/// These rows, in these columns.
+priv fn app_read_pane(mut s: DesktopApp, rows: Vec<u32>, cols: Vec<u32>) -> Vec<engine.ViewportRow> {
+    let out: Vec<engine.ViewportRow> = Vec.new()
+    let col_runs = read_runs(cols, std.u32.MAX)
+    for (row, count) in read_runs(rows, std.u32.MAX) {
+        let part: Vec<engine.ViewportRow> = Vec.new()
+        for (col, width) in col_runs { join_cells(mut part, app_read_rows(mut s, row, count, col, width)) }
+        for r in move drop_hidden(s, move part) { out.push(move r) }
+    }
+    out
+}
+
+/// Put the cells of `more` after those of the same rows in `rows`, which has none at first.
+priv fn join_cells(mut rows: Vec<engine.ViewportRow>, move more: Vec<engine.ViewportRow>) {
+    if rows.is_empty() {
+        rows = move more
+        return
+    }
+    for i in 0..std.num.min<u64>(rows.len(), more.len()) {
+        for c in more[i].cells { rows[i].cells.push(c.clone()) }
+    }
 }
 
 priv fn app_read_rows(mut s: DesktopApp, row: u32, rows: u32, col: u32, cols: u32) -> Vec<engine.ViewportRow> {
@@ -821,8 +946,13 @@ priv fn app_grid_w(s: DesktopApp) -> f32 { std.num.max(s.window_w - APP_GUTTER_W
 /// Room for columns that must be fully visible.
 priv fn app_grid_clear_w(s: DesktopApp) -> f32 { std.num.max(app_grid_w(s) - APP_SCROLLBAR_W, 1.0) }
 
+/// Height to draw, like `app_col_width`.
 priv fn app_row_height(s: DesktopApp, row: u32) -> f32 {
     if s.resizing_row == .Some(row) { return s.resize_row_preview_h }
+    if s.hidden_rows.contains(row) { 0.0 } else { app_saved_row_height(s, row) }
+}
+
+priv fn app_saved_row_height(s: DesktopApp, row: u32) -> f32 {
     if s.remote.live { return s.remote.row_heights.lookup(row) ?? engine.DEFAULT_ROW_HEIGHT.to_f32() }
     match s.wb.sheet_index_by_id.lookup(s.active_sheet) {
         .Some(at) => engine.row_metrics_get_height(s.wb.sheets[at].metrics, s.total_rows, row).to_f32()
@@ -856,14 +986,13 @@ priv fn app_left_col_for(s: DesktopApp, last: u32) -> u32 {
     0
 }
 
-priv fn app_max_scroll_row(s: DesktopApp) -> u32 { app_top_row_for(s, std.u32.saturating_sub(s.total_rows, 1)) }
-priv fn app_max_scroll_col(s: DesktopApp) -> u32 { app_left_col_for(s, std.num.max<u32>(s.display_col_count - 1, s.focus_col)) }
-
-/// Scroll as little as possible to show the moving corner of the selection in full.
-priv fn app_reveal_focus(mut s: DesktopApp) needs { protocol.Transport } {
-    app_sync_sheet(mut s)
-    app_reveal_row(mut s, s.focus_row)
-    app_reveal_col(mut s, s.focus_col)
+priv fn app_max_scroll_row(s: DesktopApp) -> u32 {
+    let last = std.u32.saturating_sub(s.total_rows, 1)
+    app_top_row_for(s, shown_up_to(last, 0, s.hidden_rows) ?? last)
+}
+priv fn app_max_scroll_col(s: DesktopApp) -> u32 {
+    let last = std.num.max<u32>(s.display_col_count - 1, s.focus_col)
+    app_left_col_for(s, shown_up_to(last, 0, s.hidden_cols) ?? last)
 }
 
 priv fn app_reveal_row(mut s: DesktopApp, row: u32) needs { protocol.Transport } {
@@ -886,20 +1015,48 @@ priv fn app_offset(at: u32, delta: i64, count: u32) -> u32 {
 }
 
 priv fn app_select(mut s: DesktopApp, row: u32, col: u32, extend: bool) needs { protocol.Transport } {
-    s.focus_row = row
-    s.focus_col = col
-    if !extend {
-        s.anchor_row = row
-        s.anchor_col = col
+    if extend {
+        s.focus_row = row
+        s.focus_col = col
+    } else {
+        app_put_cursor(mut s, row, col)
     }
-    app_reveal_focus(mut s)
+    app_sync_sheet(mut s)
+    // As little as possible to show what was picked in full
+    if !extend {
+        if app_merge_at(s, s.anchor_row, s.anchor_col) is .Some(m) { return app_reveal_merge(mut s, m) }
+    }
+    app_reveal_row(mut s, s.focus_row)
+    app_reveal_col(mut s, s.focus_col)
 }
 
 priv fn app_move_cursor(mut s: DesktopApp, drow: i64, dcol: i64, extend: bool) needs { protocol.Transport } {
-    let (row, col) = if extend { (s.focus_row, s.focus_col) } else { (s.anchor_row, s.anchor_col) }
+    if extend { return app_extend_selection(mut s, drow, dcol) }
+    let (row, col) = (s.anchor_row, s.anchor_col)
+    // Out of a merge, from the side that the move goes to
+    if app_merge_at(s, row, col) is .Some(m) {
+        row = if drow > 0 { m.r1 } else if drow < 0 { m.r0 } else { shown_ends(m.r0, m.r1, s.hidden_rows).0 }
+        col = if dcol > 0 { m.c1 } else if dcol < 0 { m.c0 } else { shown_ends(m.c0, m.c1, s.hidden_cols).0 }
+    }
     // Moving on from a blank column past the last one does not jump back
     let cols = std.num.max<u32>(s.display_col_count, col + 1)
-    app_select(mut s, app_offset(row, drow, s.total_rows), app_offset(col, dcol, cols), extend)
+    app_select(mut s, step_shown(row, drow, s.total_rows, s.hidden_rows), step_shown(col, dcol, cols, s.hidden_cols), false)
+}
+
+/// Moves on within merged cells until the selection changes, as it has those either whole or not at all.
+priv fn app_extend_selection(mut s: DesktopApp, drow: i64, dcol: i64) needs { protocol.Transport } {
+    let before = app_selection(s)
+    let cols = std.num.max<u32>(s.display_col_count, s.focus_col + 1)
+    let (rows_on, cols_on) = (drow, dcol)
+    loop {
+        let from = (s.focus_row, s.focus_col)
+        s.focus_row = step_shown(from.0, rows_on, s.total_rows, s.hidden_rows)
+        s.focus_col = step_shown(from.1, cols_on, cols, s.hidden_cols)
+        if s.merges.is_empty() || app_selection(s) != before || (s.focus_row, s.focus_col) == from { break }
+        rows_on = std.num.clamp<i64>(drow, -1, 1)
+        cols_on = std.num.clamp<i64>(dcol, -1, 1)
+    }
+    app_select(mut s, s.focus_row, s.focus_col, true)
 }
 
 /// Whole columns or rows: the view follows only the header that was clicked.
@@ -958,7 +1115,15 @@ priv fn app_open_sheet(mut s: DesktopApp, sheet: engine.SheetId) needs { protoco
     s.wheel_rest_x = 0.0
     s.wheel_rest_y = 0.0
     s.rename_open = false
-    app_select(mut s, 0, 0, false)
+    // The cursor depends on what is merged and hidden there
+    app_sync_sheet(mut s)
+    let (row, col) = app_first_cell(s)
+    app_select(mut s, row, col, false)
+}
+
+/// A1, or what is shown in its place.
+priv fn app_first_cell(s: DesktopApp) -> (u32, u32) {
+    (shown_from(0, s.total_rows, s.hidden_rows) ?? 0, shown_from(0, s.display_col_count, s.hidden_cols) ?? 0)
 }
 
 // ── Editing ─────────────────────────────────────────────────────────────────
@@ -979,10 +1144,11 @@ priv fn app_commit_pending(mut s: DesktopApp) -> bool needs { protocol.Transport
     if !s.editing { return true }
     s.editing = false
     if s.remote.live { return remote_commit(mut s) }
-    if s.formula_input == clip_cell_text(s.wb, s.active_sheet, s.anchor_row, s.anchor_col) { return true }
+    let (row, col) = app_active_cell(s)
+    if s.formula_input == clip_cell_text(s.wb, s.active_sheet, row, col) { return true }
     let input = parse_user_input(s.formula_input)
-    let changes = engine.workbook_set_cell(mut s.wb, s.active_sheet, s.anchor_row, s.anchor_col, move input)
-    s.status_msg = "Set ${cell_ref_label(s.anchor_row, s.anchor_col)}: ${app_count(changes.dirty_cells.len(), "cell")} updated"
+    let changes = engine.workbook_set_cell(mut s.wb, s.active_sheet, row, col, move input)
+    s.status_msg = "Set ${cell_ref_label(row, col)}: ${app_count(changes.dirty_cells.len(), "cell")} updated"
     app_note_change(mut s)
     true
 }
@@ -1344,7 +1510,7 @@ priv fn app_sort(mut s: DesktopApp, ascending: bool) needs { protocol.Transport 
 
 priv fn app_toggle_row_height(mut s: DesktopApp) needs { protocol.Transport } {
     let (r0, r1, _, _) = app_selection(s)
-    let tall = app_row_height(s, s.anchor_row).to_f64() == APP_TALL_ROW_H
+    let tall = app_saved_row_height(s, s.anchor_row).to_f64() == APP_TALL_ROW_H
     let height: Option<f64> = if tall { .None } else { .Some(APP_TALL_ROW_H) }
     if s.remote.live { return remote_size_rows(mut s, r0, r1, height) }
     let cmds: Vec<engine.Command> = Vec.new()
@@ -1360,7 +1526,7 @@ priv fn app_adjust_col_width(mut s: DesktopApp, delta: f32) needs { protocol.Tra
     let (_, _, c0, c1) = app_selection(s)
     let widths: Vec<(u32, f32)> = Vec.new()
     for col in c0..=c1 {
-        let old = app_col_width(s, col)
+        let old = app_saved_col_width(s, col)
         let width = std.f32.clamp(old + delta, APP_MIN_COL_W, APP_MAX_COL_W)
         if width != old { widths.push((col, width)) }
     }
@@ -1459,7 +1625,7 @@ priv fn app_delete_active_sheet(mut s: DesktopApp) needs { protocol.Transport } 
     let name = app_active_sheet_name(s)
     let at = s.wb.sheet_index_by_id.lookup(s.active_sheet) ?? 0
     let _ = engine.workbook_delete_sheet(mut s.wb, s.active_sheet)
-    let next = s.wb.sheets[std.num.min<u64>(at, s.wb.sheets.len() - 1)].id
+    let next = s.wb.sheets[shown_sheet_near(local_sheets_hidden(s), at)].id
     app_open_sheet(mut s, next)
     s.status_msg = "Deleted $name"
 }
@@ -1605,9 +1771,10 @@ priv fn app_wheel_steps(distance: f32, step: f32) -> (i64, f32) {
 
 /// Scroll position `delta` steps from `at`. The first `frozen` rows or columns count as scrolled past from
 /// the start, so that the first step already moves something.
-priv fn app_scrolled(at: u32, delta: i64, count: u32, frozen: u32) -> u32 {
-    let to = app_offset(if delta > 0 { std.num.max<u32>(at, frozen) } else { at }, delta, count)
-    if to <= frozen { 0 } else { to }
+priv fn app_scrolled(at: u32, delta: i64, count: u32, frozen: u32, hidden: Set<u32>) -> u32 {
+    let first = if hidden.is_empty() { frozen } else { shown_from(frozen, count, hidden) ?? frozen }
+    let to = step_shown(if delta > 0 { std.num.max<u32>(at, first) } else { at }, delta, count, hidden)
+    if to <= first { 0 } else { to }
 }
 
 priv fn app_wheel(mut s: DesktopApp, dx: f32, dy: f32, shift: bool) {
@@ -1617,8 +1784,8 @@ priv fn app_wheel(mut s: DesktopApp, dx: f32, dy: f32, shift: bool) {
     let (cols, rest_x) = app_wheel_steps(s.wheel_rest_x + x, s.default_col_w)
     s.wheel_rest_y = rest_y
     s.wheel_rest_x = rest_x
-    s.scroll_row = app_scrolled(s.scroll_row, rows, s.total_rows, s.freeze_rows)
-    s.scroll_col = app_scrolled(s.scroll_col, cols, s.display_col_count, s.freeze_cols)
+    s.scroll_row = app_scrolled(s.scroll_row, rows, s.total_rows, s.freeze_rows, s.hidden_rows)
+    s.scroll_col = app_scrolled(s.scroll_col, cols, s.display_col_count, s.freeze_cols, s.hidden_cols)
 }
 
 // ── Update ──────────────────────────────────────────────────────────────────
@@ -1703,8 +1870,8 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             s.window_h = h
         }
         .Wheel { dx, dy, shift } => app_wheel(mut s, dx, dy, shift)
-        .ScrollRows { delta } => { s.scroll_row = app_scrolled(s.scroll_row, delta.to_i64(), s.total_rows, s.freeze_rows) }
-        .ScrollCols { delta } => { s.scroll_col = app_scrolled(s.scroll_col, delta.to_i64(), s.display_col_count, s.freeze_cols) }
+        .ScrollRows { delta } => { s.scroll_row = app_scrolled(s.scroll_row, delta.to_i64(), s.total_rows, s.freeze_rows, s.hidden_rows) }
+        .ScrollCols { delta } => { s.scroll_col = app_scrolled(s.scroll_col, delta.to_i64(), s.display_col_count, s.freeze_cols, s.hidden_cols) }
         .JumpTo { row, col } => {
             s.scroll_row = row
             s.scroll_col = col
@@ -1713,22 +1880,25 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .SelectCell { row, col, extend } => app_select(mut s, row, col, extend)
         .MoveCursor { drow, dcol, extend } => app_move_cursor(mut s, drow.to_i64(), dcol.to_i64(), extend)
         .Home { ctrl } => {
-            let row = if ctrl { 0 } else { s.anchor_row }
+            let (first_row, first_col) = app_first_cell(s)
+            let row = if ctrl { first_row } else { s.anchor_row }
             // Frozen cells are always in view and would not scroll
             if ctrl { s.scroll_row = 0 }
             s.scroll_col = 0
-            app_select(mut s, row, 0, false)
+            app_select(mut s, row, first_col, false)
         }
         .End { ctrl } => {
-            let row = if ctrl { std.u32.saturating_sub(s.total_rows, 1) } else { s.anchor_row }
-            app_select(mut s, row, std.u32.saturating_sub(s.total_cols, 1), false)
+            let last_row = std.u32.saturating_sub(s.total_rows, 1)
+            let last_col = std.u32.saturating_sub(s.total_cols, 1)
+            let row = if ctrl { shown_up_to(last_row, 0, s.hidden_rows) ?? last_row } else { s.anchor_row }
+            app_select(mut s, row, shown_up_to(last_col, 0, s.hidden_cols) ?? last_col, false)
         }
         .Page { down, extend } => {
             // Until the sheet scrolls, `visible_rows` counts the frozen rows too
-            let kept = if s.scroll_row == 0 { app_fit_frozen_rows(s).0.to_i64() + 1 } else { 1i64 }
+            let kept = if s.scroll_row == 0 { app_frozen_row_list(s).len().to_i64() + 1 } else { 1i64 }
             let page = std.num.max<i64>(s.visible_rows.to_i64() - kept, 1)
             let delta = if down { page } else { -page }
-            s.scroll_row = app_scrolled(s.scroll_row, delta, s.total_rows, s.freeze_rows)
+            s.scroll_row = app_scrolled(s.scroll_row, delta, s.total_rows, s.freeze_rows, s.hidden_rows)
             app_move_cursor(mut s, delta, 0, extend)
         }
 
@@ -1826,6 +1996,20 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .ToggleRowHeight => app_toggle_row_height(mut s)
         .AdjustColWidth { delta } => app_adjust_col_width(mut s, delta)
 
+        .MergeSelection => app_merge(mut s)
+        .UnmergeSelection => app_unmerge(mut s)
+        .ToggleMerge => app_toggle_merge(mut s)
+        .HideSelectedRows => app_set_rows_hidden(mut s, r0, r1, true, "Hid ${app_count((r1 - r0 + 1).to_u64(), "row")}")
+        .UnhideRows => app_unhide_rows(mut s)
+        .HideSelectedCols => app_set_cols_hidden(mut s, c0, c1, true, "Hid ${app_count((c1 - c0 + 1).to_u64(), "column")}")
+        .UnhideCols => app_unhide_cols(mut s)
+        .HideActiveSheet => app_hide_active_sheet(mut s)
+        .UnhideSheet { sheet: target } => app_unhide_sheet(mut s, target)
+        .GroupSelectedRows => app_group_rows(mut s, true)
+        .UngroupSelectedRows => app_group_rows(mut s, false)
+        .CollapseAllRowGroups => app_show_levels(mut s, 0)
+        .ExpandAllRowGroups => app_show_levels(mut s, engine.MAX_OUTLINE_LEVEL)
+
         .ApplyNumFormat { fmt } => app_format_selection(mut s, .Num { fmt })
         .ToggleBold => {
             let on = !active_format(s).bold
@@ -1909,17 +2093,13 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             s.open_menu = .None
             s.context_menu = .Some(ContextMenuState { x, y, row, col })
             // Not `app_select`, which could scroll the cell away from under the menu
-            if !app_is_selected(s, row, col) {
-                s.anchor_row = row
-                s.anchor_col = col
-                s.focus_row = row
-                s.focus_col = col
-            }
+            if !app_is_selected(s, row, col) { app_put_cursor(mut s, row, col) }
         }
         .CloseOverlays => {}
 
         .SwitchSheet { sheet: target } => {
-            let known = if s.remote.live { remote_sheet_at(s, target).is_some() } else { s.wb.sheet_index_by_id.contains(target) }
+            let known = false
+            for t in s.tabs { if t.id == target && !t.hidden { known = true } }
             if target != sheet && known { app_open_sheet(mut s, target) }
         }
         .AddSheet => app_add_sheet(mut s)

@@ -38,6 +38,7 @@ priv struct XlsxRel {
 priv struct XlsxSheetEntry {
     name: str
     path: str
+    hidden: bool
 }
 
 /// A `<definedName>`, with its sheet as an index into the worksheets.
@@ -130,7 +131,10 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
             fail bad_xlsx("two sheets are named \"${sheets[i].name}\"")
         }
         let _ = workbook_create_sheet(mut ld.wb, sheets[i].name.clone(), 0, 0)
+        ld.wb.sheets[i].hidden = sheets[i].hidden
     }
+    // Damaged, or the visible ones are charts
+    ensure_visible_sheet(mut ld.wb)
     for i in 0..sheets.len() {
         let part = xlsx_find_part(pkg, sheets[i].path) ?? fail bad_xlsx("no ${sheets[i].path}")
         let content = xlsx_part_bytes(mut pkg, part)?
@@ -286,7 +290,12 @@ priv fn xlsx_read_book(
                     continue
                 }
                 positions.push(.Some(sheets.len()))
-                sheets.push(XlsxSheetEntry { name: move name, path: xlsx_target_path(pkg, dir, rels[at].target) })
+                let state = xlsx_attr(x, sheet, "state") ?? ""
+                sheets.push(XlsxSheetEntry {
+                    name: move name,
+                    path: xlsx_target_path(pkg, dir, rels[at].target),
+                    hidden: state == "hidden" || state == "veryHidden",
+                })
             }
         } else if xlsx_named(x, node, "definedNames") {
             // The schema puts them after the sheets
@@ -876,6 +885,7 @@ priv fn xlsx_read_sheet(mut ld: XlsxLoad, sidx: u64, path: str, data: [u8]) fail
     let root = xlsx_root(mut x, "worksheet")?
     let shared = XlsxFormulas { shared: Map.new(), arrays: Vec.new() }
     let buf = std.bytes.Bytes.new()
+    let merges: Vec<CellMerge> = Vec.new()
     while xlsx_child(mut x, root)? is .Some(node) {
         if xlsx_named(x, node, "dimension") {
             xlsx_presize(mut ld, sidx, xlsx_attr(x, node, "ref") ?? "")
@@ -902,9 +912,34 @@ priv fn xlsx_read_sheet(mut ld: XlsxLoad, sidx: u64, path: str, data: [u8]) fail
                     next_row = xlsx_read_row(mut ld, sidx, mut x, row, next_row, mut shared, mut buf)? + 1
                 }
             }
+        } else if xlsx_named(x, node, "mergeCells") {
+            while xlsx_child(mut x, node)? is .Some(entry) {
+                if !xlsx_named(x, entry, "mergeCell") { continue }
+                let .Some((top, bottom, left, right)) = xlsx_area_ref((xlsx_attr(x, entry, "ref") ?? "").trim()) else { continue }
+                let m = CellMerge { r0: top.to_u32(), c0: left.to_u32(), r1: bottom.to_u32(), c1: right.to_u32() }
+                if !merge_is_one_cell(m) { merges.push(m) }
+            }
         }
     }
     xlsx_finish(mut x)?
+    xlsx_add_merges(mut ld, sidx, move merges)
+}
+
+/// Enter merged cells, without those that overlap others or that the memory left cannot hold. The
+/// covered cells of a sound file are empty; content found there stays, as it does in Excel.
+priv fn xlsx_add_merges(mut ld: XlsxLoad, sidx: u64, move merges: Vec<CellMerge>) {
+    let kept: Vec<CellMerge> = Vec.new()
+    for m in disjoint_merges(move merges) {
+        let room: Result<(), XlsxError> = try xlsx_ensure_rows(mut ld, sidx, m.r1.to_u64() + 1)
+        if room.is_err() { continue }
+        ld.wb.sheets[sidx].col_count = std.num.max(ld.wb.sheets[sidx].col_count, m.c1 + 1)
+        kept.push(m)
+    }
+    ld.wb.sheets[sidx].merges = move kept
+}
+
+priv fn xlsx_outline_level(x: XlsxXml, node: XlsxNode) -> u8 {
+    std.num.min(xlsx_attr_u64(x, node, "outlineLevel") ?? 0, MAX_OUTLINE_LEVEL.to_u64()).to_u8()
 }
 
 /// Rows or columns before a frozen split, of which at least one stays free to scroll.
@@ -944,19 +979,24 @@ priv fn xlsx_read_col(mut ld: XlsxLoad, sidx: u64, x: XlsxXml, node: XlsxNode) {
     let last = std.num.min(xlsx_attr_u64(x, node, "max") ?? first, XLSX_MAX_COLS)
     last = std.num.min(last, first + XLSX_MAX_COL_SPAN - 1)
 
+    let hidden = xlsx_attr_bool(x, node, "hidden", false)
+    let level = xlsx_outline_level(x, node)
     let width: Option<f64> = .None
-    if xlsx_attr_bool(x, node, "customWidth", false) && !xlsx_attr_bool(x, node, "hidden", false) {
+    if xlsx_attr_bool(x, node, "customWidth", false) {
         if xlsx_attr_f64(x, node, "width") is .Some(w) {
             let px = xlsx_width_to_px(w)
-            if px != DEFAULT_COL_WIDTH { width = .Some(px) }
+            // Some files give hidden columns no width at all
+            if px != DEFAULT_COL_WIDTH && !(hidden && w <= 0.0) { width = .Some(px) }
         }
     }
     let fmt = xlsx_format(ld, xlsx_attr_u64(x, node, "style") ?? 0)
-    if width.is_none() && cell_format_is_default(fmt) { return }
+    if width.is_none() && cell_format_is_default(fmt) && !hidden && level == 0 { return }
     for c in first..last + 1 {
         let col = (c - 1).to_u32()
         if width is .Some(px) { ld.wb.sheets[sidx].col_widths.insert(col, px) }
         let _ = sheet_set_col_format(mut ld.wb.sheets[sidx], col, fmt)
+        if hidden { sheet_set_col_hidden(mut ld.wb.sheets[sidx], col, true) }
+        if level > 0 { sheet_set_col_outline(mut ld.wb.sheets[sidx], col, level) }
     }
 }
 
@@ -979,8 +1019,12 @@ priv fn xlsx_read_row(
         row_known = true
     }
     let height: Option<f64> = .None
-    if xlsx_attr_bool(x, node, "customHeight", false) && !xlsx_attr_bool(x, node, "hidden", false) {
-        if xlsx_attr_f64(x, node, "ht") is .Some(ht) { height = .Some(xlsx_height_to_px(ht)) }
+    let hidden = xlsx_attr_bool(x, node, "hidden", false)
+    let level = xlsx_outline_level(x, node)
+    if xlsx_attr_bool(x, node, "customHeight", false) {
+        if xlsx_attr_f64(x, node, "ht") is .Some(ht) {
+            if !(hidden && ht <= 0.0) { height = .Some(xlsx_height_to_px(ht)) }
+        }
     }
 
     let cells: Vec<RawCell> = Vec.new()
@@ -1056,7 +1100,7 @@ priv fn xlsx_read_row(
         if fmt != sheet_get_col_format(ld.wb.sheets[sidx], col.to_u32()) { formats.push((col.to_u32(), fmt)) }
     }
     if row >= XLSX_MAX_ROWS { fail xlsx_bad_part(x, "row outside the grid") }
-    if width == 0 && height.is_none() { return row }
+    if width == 0 && height.is_none() && !hidden && level == 0 { return row }
 
     xlsx_ensure_rows(mut ld, sidx, row + 1)?
     let sheet = ld.wb.sheets[sidx].id
@@ -1068,6 +1112,8 @@ priv fn xlsx_read_row(
     }
     ld.wb.sheets[sidx].col_count = std.num.max(ld.wb.sheets[sidx].col_count, width.to_u32())
     if height.is_some() { let _ = row_metrics_set_height(mut ld.wb.sheets[sidx].metrics, row_id, height) }
+    if hidden { sheet_set_row_hidden(mut ld.wb.sheets[sidx], row_id, true) }
+    if level > 0 { sheet_set_row_outline(mut ld.wb.sheets[sidx], row_id, level) }
     for i in 0..formats.len() {
         let (col, fmt) = formats[i]
         let _ = sheet_set_cell_format(mut ld.wb.sheets[sidx], row_id, col, fmt)

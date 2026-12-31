@@ -1,0 +1,429 @@
+/// Merged cells, hidden rows, columns and sheets, and row groups: finding one's way around them, and
+/// the edits that make them. What the active sheet has of them is cached in `DesktopApp`.
+namespace desktop
+
+// ── Hidden Rows & Columns ───────────────────────────────────────────────────
+
+/// First index from `at` on, before `end`, that is not hidden.
+priv fn shown_from(at: u32, end: u32, hidden: Set<u32>) -> Option<u32> {
+    for i in at..end { if !hidden.contains(i) { return .Some(i) } }
+    .None
+}
+
+/// Last index up to `at`, not before `first`, that is not hidden.
+priv fn shown_up_to(at: u32, first: u32, hidden: Set<u32>) -> Option<u32> {
+    let i = at
+    while i >= first {
+        if !hidden.contains(i) { return .Some(i) }
+        if i == 0 { break }
+        i = i - 1
+    }
+    .None
+}
+
+/// `app_offset` that counts only what is not hidden, and never ends on something that is.
+priv fn step_shown(at: u32, delta: i64, count: u32, hidden: Set<u32>) -> u32 {
+    if hidden.is_empty() || delta == 0 { return app_offset(at, delta, count) }
+    let found = app_offset(at, 0, count)
+    let left = std.num.max<i64>(delta, -delta)
+    while left > 0 {
+        let next: Option<u32> = if delta > 0 { shown_from(found + 1, count, hidden) } else if found == 0 { .None } else { shown_up_to(found - 1, 0, hidden) }
+        let .Some(i) = next else { break }
+        found = i
+        left = left - 1
+    }
+    found
+}
+
+/// First and last shown index of a span, or the span itself if all of it is hidden.
+priv fn shown_ends(first: u32, last: u32, hidden: Set<u32>) -> (u32, u32) {
+    if hidden.is_empty() { return (first, last) }
+    (shown_from(first, last + 1, hidden) ?? first, shown_up_to(last, first, hidden) ?? last)
+}
+
+/// What to read for these ascending indexes: first index and count of each stretch, at most `max` long.
+/// A few hidden ones in between are read along, as that takes less than reading twice.
+priv fn read_runs(wanted: Vec<u32>, max: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.new()
+    for i in wanted {
+        if !out.is_empty() {
+            let (first, count) = out[out.len() - 1]
+            if i - (first + count) <= READ_ALONG && i - first < max {
+                out[out.len() - 1] = (first, i - first + 1)
+                continue
+            }
+        }
+        out.push((i, 1))
+    }
+    out
+}
+
+const READ_ALONG: u32 = 32
+
+/// Without the hidden rows and the cells in hidden columns.
+priv fn drop_hidden(s: DesktopApp, move rows: Vec<engine.ViewportRow>) -> Vec<engine.ViewportRow> {
+    if !s.hidden_rows.is_empty() { rows.retain({ r => !s.hidden_rows.contains(r.row) }) }
+    if !s.hidden_cols.is_empty() {
+        for i in 0..rows.len() { rows[i].cells.retain({ c => !s.hidden_cols.contains(c.col) }) }
+    }
+    rows
+}
+
+/// Rows drawn from top to bottom: the frozen ones, once they are apart, then the scrolling ones.
+priv fn app_drawn_rows(s: DesktopApp) -> Vec<u32> {
+    let out = if s.scroll_row > 0 { app_frozen_row_list(s) } else { Vec.new() }
+    for row in s.view_rows { out.push(row) }
+    out
+}
+
+/// The same for columns, from left to right.
+pub fn app_drawn_cols(s: DesktopApp) -> Vec<u32> {
+    let out = app_pinned_col_list(s)
+    for col in s.view_cols { out.push(col) }
+    out
+}
+
+/// Frozen rows that are shown and fit the window.
+priv fn app_frozen_row_list(s: DesktopApp) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for row in 0..app_fit_frozen_rows(s).0 { if !s.hidden_rows.contains(row) { out.push(row) } }
+    out
+}
+
+priv fn app_frozen_col_list(s: DesktopApp) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for col in 0..app_fit_frozen_cols(s).0 { if !s.hidden_cols.contains(col) { out.push(col) } }
+    out
+}
+
+/// Frozen columns drawn beside the scrolling ones. None before the sheet scrolls sideways: `view_cols`
+/// then begins with them.
+priv fn app_pinned_col_list(s: DesktopApp) -> Vec<u32> { if s.scroll_col > 0 { app_frozen_col_list(s) } else { Vec.new() } }
+
+// ── Merged Cells ────────────────────────────────────────────────────────────
+
+priv fn merge_has(m: engine.CellMerge, row: u32, col: u32) -> bool { row >= m.r0 && row <= m.r1 && col >= m.c0 && col <= m.c1 }
+
+/// The first of `merges`, which are ordered by first row, that has the cell.
+priv fn merge_among(merges: Vec<engine.CellMerge>, row: u32, col: u32) -> Option<engine.CellMerge> {
+    for m in merges {
+        if m.r0 > row { break }
+        if merge_has(m, row, col) { return .Some(m) }
+    }
+    .None
+}
+
+/// The merge of the active sheet that a cell is part of.
+pub fn app_merge_at(s: DesktopApp, row: u32, col: u32) -> Option<engine.CellMerge> { merge_among(s.merges, row, col) }
+
+/// The cell that the formula bar shows and edits: the anchor of the selection, or the first cell of the
+/// merge it is in, which is the only one with content.
+pub fn app_active_cell(s: DesktopApp) -> (u32, u32) {
+    match app_merge_at(s, s.anchor_row, s.anchor_col) {
+        .Some(m) => (m.r0, m.c0)
+        .None => (s.anchor_row, s.anchor_col)
+    }
+}
+
+/// Grow a rectangle until no merge sticks out of it. First row, last row, first column, last column.
+priv fn grow_to_merges(s: DesktopApp, sel: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+    let (r0, r1, c0, c1) = sel
+    let grown = true
+    while grown {
+        grown = false
+        for m in s.merges {
+            if m.r0 > r1 { break }
+            if m.r1 < r0 || m.c0 > c1 || m.c1 < c0 { continue }
+            if m.r0 >= r0 && m.r1 <= r1 && m.c0 >= c0 && m.c1 <= c1 { continue }
+            r0 = std.num.min<u32>(r0, m.r0)
+            r1 = std.num.max<u32>(r1, m.r1)
+            c0 = std.num.min<u32>(c0, m.c0)
+            c1 = std.num.max<u32>(c1, m.c1)
+            grown = true
+        }
+    }
+    (r0, r1, c0, c1)
+}
+
+/// Select one cell, or all of the merge it is in.
+priv fn app_put_cursor(mut s: DesktopApp, row: u32, col: u32) {
+    let m = app_merge_at(s, row, col) ?? engine.CellMerge { r0: row, c0: col, r1: row, c1: col }
+    s.anchor_row = m.r0
+    s.anchor_col = m.c0
+    s.focus_row = m.r1
+    s.focus_col = m.c1
+}
+
+/// Scroll to a merge, but not if part of it is at the edge already: a press on that would move it away
+/// from under the pointer.
+priv fn app_reveal_merge(mut s: DesktopApp, m: engine.CellMerge) needs { protocol.Transport } {
+    if m.r0 >= s.scroll_row || m.r1 < s.scroll_row {
+        app_reveal_row(mut s, m.r1)
+        app_reveal_row(mut s, m.r0)
+    }
+    if m.c0 >= s.scroll_col || m.c1 < s.scroll_col {
+        app_reveal_col(mut s, m.c1)
+        app_reveal_col(mut s, m.c0)
+    }
+}
+
+/// The merges that reach into the drawn cells.
+priv fn app_find_view_merges(s: DesktopApp) -> Vec<engine.CellMerge> {
+    let out: Vec<engine.CellMerge> = Vec.new()
+    if s.merges.is_empty() { return out }
+    let (rows, cols) = (app_drawn_rows(s), app_drawn_cols(s))
+    for m in s.merges { if any_within(rows, m.r0, m.r1) && any_within(cols, m.c0, m.c1) { out.push(m) } }
+    out
+}
+
+priv fn any_within(ascending: Vec<u32>, first: u32, last: u32) -> bool { first_within(ascending, first, last).is_some() }
+
+priv fn first_within(ascending: Vec<u32>, first: u32, last: u32) -> Option<u32> {
+    for i in ascending {
+        if i > last { break }
+        if i >= first { return .Some(i) }
+    }
+    .None
+}
+
+/// First cells of `view_merges` that are not drawn themselves, being hidden or scrolled away. The rest
+/// of their merge shows their content.
+priv fn app_undrawn_tops(s: DesktopApp) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.new()
+    if s.view_merges.is_empty() { return out }
+    let (rows, cols) = (app_drawn_rows(s), app_drawn_cols(s))
+    for m in s.view_merges { if !any_within(rows, m.r0, m.r0) || !any_within(cols, m.c0, m.c0) { out.push((m.r0, m.c0)) } }
+    out
+}
+
+priv fn pane_cell(rows: Vec<engine.ViewportRow>, row: u32, col: u32) -> Option<engine.ViewportCell> {
+    for i in 0..rows.len() {
+        if rows[i].row != row { continue }
+        for j in 0..rows[i].cells.len() { if rows[i].cells[j].col == col { return .Some(rows[i].cells[j].clone()) } }
+    }
+    .None
+}
+
+// ── Merging ─────────────────────────────────────────────────────────────────
+
+/// Pressing the button again takes the merge back, unless more is selected than that.
+priv fn app_toggle_merge(mut s: DesktopApp) needs { protocol.Transport } {
+    if app_merge_at(s, s.anchor_row, s.anchor_col) is .Some(m) {
+        if app_selection(s) == (m.r0, m.r1, m.c0, m.c1) { return app_unmerge(mut s) }
+    }
+    app_merge(mut s)
+}
+
+priv fn app_merge(mut s: DesktopApp) needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = app_selection(s)
+    let label = range_ref_label(r0, c0, r1, c1)
+    if s.remote.live {
+        let op = protocol.PatchOp.MergeCells {
+            sheet_id: remote_sheet_id(s), r0: .Some(r0), c0: .Some(remote_col(c0)), r1: .Some(r1), c1: .Some(remote_col(c1)),
+        }
+        if !remote_edit(mut s, [move op], "Merged $label", "$label is merged already") { return }
+    } else {
+        if engine.workbook_merge_cells(mut s.wb, s.active_sheet, r0, c0, r1, c1) is .Err(reason) {
+            s.status_msg = reason.clone()
+            return
+        }
+        s.status_msg = "Merged $label"
+    }
+    s.anchor_row = r0
+    s.anchor_col = c0
+    s.focus_row = r1
+    s.focus_col = c1
+}
+
+priv fn app_unmerge(mut s: DesktopApp) needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = app_selection(s)
+    let label = range_ref_label(r0, c0, r1, c1)
+    let same = "There are no merged cells in $label"
+    if s.remote.live {
+        let op = protocol.PatchOp.UnmergeCells {
+            sheet_id: remote_sheet_id(s), r0: .Some(r0), c0: .Some(remote_col(c0)), r1: .Some(r1), c1: .Some(remote_col(c1)),
+        }
+        let _ = remote_edit(mut s, [move op], "Unmerged $label", same)
+        return
+    }
+    let before = s.wb.revision
+    let _ = engine.workbook_unmerge_cells(mut s.wb, s.active_sheet, r0, c0, r1, c1)
+    s.status_msg = if s.wb.revision == before { same } else { "Unmerged $label" }
+}
+
+// ── Hiding ──────────────────────────────────────────────────────────────────
+
+priv fn app_set_rows_hidden(mut s: DesktopApp, r0: u32, r1: u32, hidden: bool, move done: str) needs { protocol.Transport } {
+    if s.remote.live {
+        let op = protocol.PatchOp.SetRowsHidden { sheet_id: remote_sheet_id(s), r0: .Some(r0), r1: .Some(r1), hidden }
+        let _ = remote_edit(mut s, [move op], move done, "These rows are hidden already")
+        return
+    }
+    let before = s.wb.revision
+    let _ = engine.workbook_set_rows_hidden(mut s.wb, s.active_sheet, r0, r1, hidden)
+    s.status_msg = if s.wb.revision == before { "These rows are hidden already" } else { move done }
+}
+
+priv fn app_set_cols_hidden(mut s: DesktopApp, c0: u32, c1: u32, hidden: bool, move done: str) needs { protocol.Transport } {
+    if s.remote.live {
+        let op = protocol.PatchOp.SetColsHidden { sheet_id: remote_sheet_id(s), c0: .Some(remote_col(c0)), c1: .Some(remote_col(c1)), hidden }
+        let _ = remote_edit(mut s, [move op], move done, "These columns are hidden already")
+        return
+    }
+    let before = s.wb.revision
+    let _ = engine.workbook_set_cols_hidden(mut s.wb, s.active_sheet, c0, c1, hidden)
+    s.status_msg = if s.wb.revision == before { "These columns are hidden already" } else { move done }
+}
+
+/// Span to show again: the hidden ones inside a selection or next to it, else all of them. `.None` when
+/// nothing is hidden.
+priv fn unhide_span(first: u32, last: u32, hidden: Set<u32>) -> Option<(u32, u32)> {
+    if hidden.is_empty() { return .None }
+    let (lo, hi) = (first, last)
+    while lo > 0 && hidden.contains(lo - 1) { lo = lo - 1 }
+    while hidden.contains(hi + 1) { hi = hi + 1 }
+    for i in lo..=hi { if hidden.contains(i) { return .Some((lo, hi)) } }
+    let (all_lo, all_hi) = (std.u32.MAX, 0u32)
+    for i in hidden.items_view() {
+        all_lo = std.num.min<u32>(all_lo, i)
+        all_hi = std.num.max<u32>(all_hi, i)
+    }
+    .Some((all_lo, all_hi))
+}
+
+priv fn hidden_within(first: u32, last: u32, hidden: Set<u32>) -> u64 {
+    let n: u64 = 0
+    for i in first..=last { if hidden.contains(i) { n = n + 1 } }
+    n
+}
+
+priv fn app_unhide_rows(mut s: DesktopApp) needs { protocol.Transport } {
+    let (r0, r1, _, _) = app_selection(s)
+    let .Some((first, last)) = unhide_span(r0, r1, s.hidden_rows) else {
+        s.status_msg = "There are no hidden rows"
+        return
+    }
+    app_set_rows_hidden(mut s, first, last, false, "Showed ${app_count(hidden_within(first, last, s.hidden_rows), "row")}")
+}
+
+priv fn app_unhide_cols(mut s: DesktopApp) needs { protocol.Transport } {
+    let (_, _, c0, c1) = app_selection(s)
+    let .Some((first, last)) = unhide_span(c0, c1, s.hidden_cols) else {
+        s.status_msg = "There are no hidden columns"
+        return
+    }
+    app_set_cols_hidden(mut s, first, last, false, "Showed ${app_count(hidden_within(first, last, s.hidden_cols), "column")}")
+}
+
+/// False when it was refused, with the reason in the status bar.
+priv fn app_set_sheet_hidden(mut s: DesktopApp, sheet: engine.SheetId, hidden: bool, done: str) -> bool needs { protocol.Transport } {
+    if s.remote.live {
+        return remote_edit(mut s, [.SetSheetHidden { sheet_id: .Some(sheet.raw), hidden }], done.clone(), done)
+    }
+    if engine.workbook_set_sheet_hidden(mut s.wb, sheet, hidden) is .Err(reason) {
+        s.status_msg = reason.clone()
+        return false
+    }
+    s.status_msg = done.clone()
+    true
+}
+
+/// `app_sync_sheet` then moves the window on to a sheet that is shown.
+priv fn app_hide_active_sheet(mut s: DesktopApp) needs { protocol.Transport } {
+    let done = "Hid ${app_active_sheet_name(s)}"
+    let sheet = s.active_sheet
+    if app_set_sheet_hidden(mut s, sheet, true, done) { app_sync_sheet(mut s) }
+}
+
+/// Shows a sheet again and goes there.
+priv fn app_unhide_sheet(mut s: DesktopApp, sheet: engine.SheetId) needs { protocol.Transport } {
+    let name = ""
+    for t in s.tabs { if t.id == sheet && t.hidden { name = t.name.clone() } }
+    if name.is_empty() { return }
+    if app_set_sheet_hidden(mut s, sheet, false, "Showed $name") { app_open_sheet(mut s, sheet) }
+}
+
+/// Take the window to the start of another sheet, because the one it was on is gone or hidden.
+priv fn app_move_to_sheet(mut s: DesktopApp, next: engine.SheetId) {
+    if next == s.active_sheet { return }
+    s.active_sheet = next
+    s.scroll_row = 0
+    s.scroll_col = 0
+    s.anchor_row = 0
+    s.anchor_col = 0
+    s.focus_row = 0
+    s.focus_col = 0
+}
+
+/// Of sheets in tab order, given by whether each is hidden: the one at `at` or the next shown one, else
+/// the last shown one before it.
+priv fn shown_sheet_near(hidden: Vec<bool>, at: u64) -> u64 {
+    for i in at..hidden.len() { if !hidden[i] { return i } }
+    let i = std.num.min<u64>(at, hidden.len())
+    while i > 0 {
+        i = i - 1
+        if !hidden[i] { return i }
+    }
+    0
+}
+
+priv fn local_sheets_hidden(s: DesktopApp) -> Vec<bool> { [s.wb.sheets[i].hidden for i in 0..s.wb.sheets.len()] }
+priv fn remote_sheets_hidden(s: DesktopApp) -> Vec<bool> { [s.remote.sheets[i].hidden for i in 0..s.remote.sheets.len()] }
+
+// ── Row Groups ──────────────────────────────────────────────────────────────
+
+/// Move the selected rows one outline level deeper or back up, as one undo step. Rows on different
+/// levels keep their distance.
+priv fn app_group_rows(mut s: DesktopApp, deeper: bool) needs { protocol.Transport } {
+    let (r0, r1, _, _) = app_selection(s)
+    // First row, last row and new level of each stretch
+    let runs: Vec<(u32, u32, u8)> = Vec.new()
+    let count: u64 = 0
+    for row in r0..std.num.min<u32>(r1 + 1, s.total_rows) {
+        let old = s.row_outlines.lookup(row) ?? 0
+        if old == (if deeper { engine.MAX_OUTLINE_LEVEL } else { 0 }) { continue }
+        let level = if deeper { old + 1 } else { old - 1 }
+        count = count + 1
+        if !runs.is_empty() {
+            let (first, last, same) = runs[runs.len() - 1]
+            if last + 1 == row && same == level {
+                runs[runs.len() - 1] = (first, row, level)
+                continue
+            }
+        }
+        runs.push((row, row, level))
+    }
+    if runs.is_empty() {
+        s.status_msg = if deeper { "Rows can be grouped ${engine.MAX_OUTLINE_LEVEL} levels deep" } else { "These rows are in no group" }
+        return
+    }
+    let done = "${if deeper { "Grouped" } else { "Ungrouped" }} ${app_count(count, "row")}"
+    if s.remote.live {
+        let sheet_id = remote_sheet_id(s)
+        let ops: Vec<protocol.PatchOp> = Vec.new()
+        for (first, last, level) in runs { ops.push(.SetRowsOutline { sheet_id, r0: .Some(first), r1: .Some(last), level }) }
+        let _ = remote_edit(mut s, move ops, done.clone(), done)
+        return
+    }
+    engine.history_begin_group(mut s.wb.history)
+    for (first, last, level) in runs { let _ = engine.workbook_set_rows_outline(mut s.wb, s.active_sheet, first, last, level) }
+    engine.history_end_group(mut s.wb.history)
+    s.status_msg = move done
+}
+
+/// Hide the rows on levels deeper than `max_level`, and show all others. Without any group this would
+/// only show the rows that were hidden by hand, so it does nothing then.
+priv fn app_show_levels(mut s: DesktopApp, max_level: u8) needs { protocol.Transport } {
+    if s.row_outlines.is_empty() {
+        s.status_msg = "There are no row groups"
+        return
+    }
+    let (done, same) = if max_level == 0 { ("Collapsed all row groups", "All row groups are collapsed") } else { ("Expanded all row groups", "All row groups are expanded") }
+    if s.remote.live {
+        let _ = remote_edit(mut s, [.SetOutlineVisibility { sheet_id: remote_sheet_id(s), is_row: true, max_level }], done, same)
+        return
+    }
+    let before = s.wb.revision
+    let _ = engine.workbook_set_outline_level_visibility(mut s.wb, s.active_sheet, true, max_level)
+    s.status_msg = if s.wb.revision == before { same } else { done }
+}

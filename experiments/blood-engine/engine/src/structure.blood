@@ -1,0 +1,482 @@
+namespace engine
+
+// Merged cells, hidden rows, columns and sheets, and outline levels.
+//
+// Rows are remembered by id, so moving rows takes their state along. Columns go by index and move
+// in `sheet_insert_cols` and `sheet_delete_cols`. Merges go by index as well, but in both
+// directions: the workbook operations that move cells shift them, and undo puts the earlier list
+// back whole (`HistoryEntry.Merges`), since shrinking a merge cannot be reversed.
+
+/// Cells shown as one, corners included and in order. Only the first one has content.
+@derive(Copy, Eq, Hash)
+pub struct CellMerge {
+    pub r0: u32
+    pub c0: u32
+    pub r1: u32
+    pub c1: u32
+}
+
+/// Deepest outline level, as in Excel.
+pub const MAX_OUTLINE_LEVEL: u8 = 7
+
+/// Columns looked at while checking merges read from a file, which keeps a hostile one from taking
+/// forever.
+const MAX_MERGE_STEPS: u64 = 1073741824
+
+// ── Merge Lists ─────────────────────────────────────────────────────────────
+
+/// Merge between any two opposite corners.
+priv fn merge_of(r0: u32, c0: u32, r1: u32, c1: u32) -> CellMerge {
+    CellMerge { r0: std.num.min(r0, r1), c0: std.num.min(c0, c1), r1: std.num.max(r0, r1), c1: std.num.max(c0, c1) }
+}
+
+priv fn merge_is_one_cell(m: CellMerge) -> bool {
+    m.r0 == m.r1 && m.c0 == m.c1
+}
+
+priv fn merges_overlap(a: CellMerge, b: CellMerge) -> bool {
+    a.r0 <= b.r1 && b.r0 <= a.r1 && a.c0 <= b.c1 && b.c0 <= a.c1
+}
+
+/// Order of `Sheet.merges`: by first row, then first column.
+priv fn sort_merges(mut merges: Vec<CellMerge>) {
+    merges.sort_by { a, b =>
+        if a.r0 < b.r0 || (a.r0 == b.r0 && a.c0 < b.c0) {
+            Ordering.Less
+        } else if a.r0 == b.r0 && a.c0 == b.c0 {
+            Ordering.Equal
+        } else {
+            Ordering.Greater
+        }
+    }
+}
+
+/// The merges in order, without those that overlap an earlier one.
+priv fn disjoint_merges(move merges: Vec<CellMerge>) -> Vec<CellMerge> {
+    sort_merges(mut merges)
+    let width: u64 = 0
+    for m in merges { width = std.num.max(width, m.c1.to_u64() + 1) }
+    // First row below the merges so far, by column
+    let free_from: Vec<u32> = Vec.filled(width, 0)
+    let out: Vec<CellMerge> = Vec.with_capacity(merges.len())
+    let steps: u64 = 0
+    for m in merges {
+        steps = steps + (m.c1 - m.c0).to_u64() + 1
+        if steps > MAX_MERGE_STEPS { break }
+        let free = true
+        for col in m.c0..=m.c1 {
+            if free_from[col.to_u64()] > m.r0 {
+                free = false
+                break
+            }
+        }
+        if !free { continue }
+        for col in m.c0..=m.c1 { free_from[col.to_u64()] = m.r1 + 1 }
+        out.push(m)
+    }
+    out
+}
+
+/// First and last index of a span after `count` rows or columns were inserted at `at`.
+priv fn span_after_insert(first: u32, last: u32, at: u32, count: u32) -> (u32, u32) {
+    (if first >= at { first + count } else { first }, if last >= at { last + count } else { last })
+}
+
+/// The same after `count` of them were deleted, or `.None` when nothing is left.
+priv fn span_after_delete(first: u32, last: u32, at: u32, count: u32) -> Option<(u32, u32)> {
+    let end = at + count
+    if first >= at && last < end { return .None }
+    let new_first = if first < at { first } else if first < end { at } else { first - count }
+    let new_last = if last < at { last } else if last < end { at - 1 } else { last - count }
+    .Some((new_first, new_last))
+}
+
+/// Adjust the merges of a sheet to inserted or deleted rows (or columns). Returns the list before.
+priv fn shift_merges(mut s: Sheet, rows: bool, insert: bool, at: u32, count: u32) -> Vec<CellMerge> {
+    let next: Vec<CellMerge> = Vec.with_capacity(s.merges.len())
+    for m in s.merges {
+        let first = if rows { m.r0 } else { m.c0 }
+        let last = if rows { m.r1 } else { m.c1 }
+        let span = if insert {
+            Option.Some(span_after_insert(first, last, at, count))
+        } else {
+            span_after_delete(first, last, at, count)
+        }
+        let .Some((from, to)) = span else { continue }
+        let moved = if rows {
+            CellMerge { r0: from, c0: m.c0, r1: to, c1: m.c1 }
+        } else {
+            CellMerge { r0: m.r0, c0: from, r1: m.r1, c1: to }
+        }
+        if !merge_is_one_cell(moved) { next.push(moved) }
+    }
+    sort_merges(mut next)
+    std.mem.replace(mut s.merges, move next)
+}
+
+/// Have merges follow their rows to `old_to_new`. A merge whose rows no longer lie together in the
+/// same order is undone. Returns the list before.
+priv fn reorder_merges(mut s: Sheet, old_to_new: [u32]) -> Vec<CellMerge> {
+    let next: Vec<CellMerge> = Vec.with_capacity(s.merges.len())
+    for m in s.merges {
+        let first = old_to_new[m.r0.to_u64()]
+        let together = true
+        for row in m.r0..=m.r1 {
+            if old_to_new[row.to_u64()] != first + (row - m.r0) {
+                together = false
+                break
+            }
+        }
+        if together { next.push(CellMerge { r0: first, c0: m.c0, r1: first + (m.r1 - m.r0), c1: m.c1 }) }
+    }
+    sort_merges(mut next)
+    std.mem.replace(mut s.merges, move next)
+}
+
+/// Record an operation that moved cells, together with what it did to the merges, `before` it.
+priv fn push_moved_history(mut wb: Workbook, sheet: SheetId, move entry: HistoryEntry, move before: Vec<CellMerge>) {
+    let after = workbook_get_merges(wb, sheet)
+    if before == after {
+        push_history(mut wb, move entry)
+        return
+    }
+    let nested = wb.history.grouping
+    if !nested { history_begin_group(mut wb.history) }
+    push_history(mut wb, move entry)
+    history_push(mut wb.history, HistoryEntry.Merges { sheet, old_merges: move before, new_merges: move after })
+    if !nested { history_end_group(mut wb.history) }
+}
+
+priv fn apply_merges(mut wb: Workbook, sheet: SheetId, merges: Vec<CellMerge>) {
+    if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) { wb.sheets[sidx].merges = merges.clone() }
+}
+
+// ── Merging ─────────────────────────────────────────────────────────────────
+
+/// Merged cells of a sheet, ordered by first row and column.
+pub fn workbook_get_merges(wb: Workbook, sheet: SheetId) -> Vec<CellMerge> {
+    match wb.sheet_index_by_id.lookup(sheet) {
+        .Some(sidx) => wb.sheets[sidx].merges.clone(),
+        .None => Vec.new(),
+    }
+}
+
+/// The merge a cell is part of.
+pub fn workbook_find_merge(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<CellMerge> {
+    let sidx = wb.sheet_index_by_id.lookup(sheet)?
+    for m in wb.sheets[sidx].merges {
+        // In order, so none further on can reach up to this row
+        if m.r0 > row { break }
+        if row <= m.r1 && col >= m.c0 && col <= m.c1 { return .Some(m) }
+    }
+    .None
+}
+
+/// Merge the cells between two corners, as one undo step. The first cell keeps its content, the
+/// others lose theirs; all keep their formats. Merges in the way are undone, and the sheet grows to
+/// hold the area. `.Err` for a single cell or an area outside the addressable grid.
+pub fn workbook_merge_cells(mut wb: Workbook, sheet: SheetId, r0: u32, c0: u32, r1: u32, c1: u32) -> Result<ChangeSet, str> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err("unknown sheet") }
+    let m = merge_of(r0, c0, r1, c1)
+    if merge_is_one_cell(m) { return .Err("cannot merge a single cell") }
+    if m.r1.to_u64() >= MAX_REF_ROWS || m.c1.to_u64() >= MAX_REF_COLS { return .Err("cannot merge cells outside the grid") }
+
+    let old = wb.sheets[sidx].merges.clone()
+    let next: Vec<CellMerge> = Vec.with_capacity(old.len() + 1)
+    for other in old {
+        if !merges_overlap(other, m) { next.push(other) }
+    }
+    next.push(m)
+    sort_merges(mut next)
+
+    let rows = sheet_row_count(wb.sheets[sidx])
+    let writes: Vec<CellWriteOp> = Vec.new()
+    for row in m.r0..std.num.min(m.r1 + 1, rows) {
+        let slot = wb.sheets[sidx].phys_to_slot[row.to_u64()].to_u64()
+        for col in m.c0..std.num.min(m.c1 + 1, row_cells_len(wb.sheets[sidx].row_slots[slot])) {
+            if (row == m.r0 && col == m.c0) || row_cells_get(wb.sheets[sidx].row_slots[slot], col) is RawCell.Empty { continue }
+            writes.push(CellWriteOp { sheet, row, col, input: CellInput.Empty })
+        }
+    }
+    // Writing the last cell makes the sheet large enough
+    if m.r1 >= rows || m.c1 >= wb.sheets[sidx].col_count {
+        writes.push(CellWriteOp { sheet, row: m.r1, col: m.c1, input: CellInput.Empty })
+    }
+    if writes.is_empty() && next == old { return .Ok(empty_change_set(wb.revision)) }
+
+    let nested = wb.history.grouping
+    if !nested { history_begin_group(mut wb.history) }
+    if writes.is_empty() { wb.revision = wb.revision + 1 }
+    let cs = workbook_set_cells(mut wb, move writes)
+    cs.structural_changed = true
+    apply_merges(mut wb, sheet, next)
+    history_push(mut wb.history, HistoryEntry.Merges { sheet, old_merges: move old, new_merges: move next })
+    if !nested { history_end_group(mut wb.history) }
+    .Ok(move cs)
+}
+
+/// Undo every merge that has a cell between two corners. Without any, neither the revision nor the
+/// history changes.
+pub fn workbook_unmerge_cells(mut wb: Workbook, sheet: SheetId, r0: u32, c0: u32, r1: u32, c1: u32) -> ChangeSet {
+    let area = merge_of(r0, c0, r1, c1)
+    let old = workbook_get_merges(wb, sheet)
+    let next: Vec<CellMerge> = Vec.new()
+    for m in old {
+        if !merges_overlap(m, area) { next.push(m) }
+    }
+    if next.len() == old.len() { return empty_change_set(wb.revision) }
+    apply_merges(mut wb, sheet, next)
+    record_structure(mut wb, HistoryEntry.Merges { sheet, old_merges: move old, new_merges: move next })
+}
+
+/// New revision for a change that touches no cell values, entered in the history.
+priv fn record_structure(mut wb: Workbook, move entry: HistoryEntry) -> ChangeSet {
+    wb.revision = wb.revision + 1
+    let cs = empty_change_set(wb.revision)
+    cs.structural_changed = true
+    history_push(mut wb.history, move entry)
+    cs
+}
+
+// ── Hidden Rows, Columns & Sheets ───────────────────────────────────────────
+
+pub fn workbook_is_row_hidden(wb: Workbook, sheet: SheetId, row: u32) -> bool {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return false }
+    if wb.sheets[sidx].hidden_rows.is_empty() { return false }
+    match sheet_get_row_id(wb.sheets[sidx], row) {
+        .Some(id) => wb.sheets[sidx].hidden_rows.contains(id),
+        .None => false,
+    }
+}
+
+pub fn workbook_is_col_hidden(wb: Workbook, sheet: SheetId, col: u32) -> bool {
+    match wb.sheet_index_by_id.lookup(sheet) {
+        .Some(sidx) => wb.sheets[sidx].hidden_cols.contains(col),
+        .None => false,
+    }
+}
+
+pub fn workbook_is_sheet_hidden(wb: Workbook, sheet: SheetId) -> bool {
+    match wb.sheet_index_by_id.lookup(sheet) {
+        .Some(sidx) => wb.sheets[sidx].hidden,
+        .None => false,
+    }
+}
+
+/// Hidden rows by their current index, ascending.
+pub fn workbook_list_hidden_rows(wb: Workbook, sheet: SheetId) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return out }
+    for id in wb.sheets[sidx].hidden_rows.items_view() {
+        if sheet_get_physical_row(wb.sheets[sidx], id) is .Some(row) { out.push(row) }
+    }
+    sort_indices(mut out)
+    out
+}
+
+/// Hidden columns, ascending. There can be some to the right of the last used column.
+pub fn workbook_list_hidden_cols(wb: Workbook, sheet: SheetId) -> Vec<u32> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return Vec.new() }
+    let out = wb.sheets[sidx].hidden_cols.items_view().to_vec()
+    sort_indices(mut out)
+    out
+}
+
+priv fn sort_indices(mut xs: Vec<u32>) {
+    xs.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+}
+
+/// Hide or show the rows `r0` to `r1`, in either order; rows below the sheet are left out. SUBTOTAL
+/// formulas follow. If nothing changes, neither the revision nor the history does.
+pub fn workbook_set_rows_hidden(mut wb: Workbook, sheet: SheetId, r0: u32, r1: u32, hidden: bool) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let changes: Vec<(RowId, bool)> = Vec.new()
+    let end = std.num.min(std.num.max(r0, r1).to_u64() + 1, wb.sheets[sidx].row_ids.len())
+    for i in std.num.min(r0, r1).to_u64()..end {
+        let id = wb.sheets[sidx].row_ids[i]
+        if wb.sheets[sidx].hidden_rows.contains(id) != hidden { changes.push((id, hidden)) }
+    }
+    change_rows_hidden(mut wb, sheet, move changes)
+}
+
+/// Hide or show the columns `c0` to `c1`, in either order. Columns to the right of the last used one
+/// can be hidden, too.
+pub fn workbook_set_cols_hidden(mut wb: Workbook, sheet: SheetId, c0: u32, c1: u32, hidden: bool) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let changes: Vec<(u32, bool)> = Vec.new()
+    for c in std.num.min(c0, c1).to_u64()..addressable_col_end(c0, c1) {
+        let col = c.to_u32()
+        if wb.sheets[sidx].hidden_cols.contains(col) != hidden { changes.push((col, hidden)) }
+    }
+    change_cols_hidden(mut wb, sheet, move changes)
+}
+
+priv fn addressable_col_end(c0: u32, c1: u32) -> u64 {
+    std.num.min(std.num.max(c0, c1).to_u64() + 1, MAX_REF_COLS)
+}
+
+/// Apply new hidden flags, all different from the current ones.
+priv fn change_rows_hidden(mut wb: Workbook, sheet: SheetId, move changes: Vec<(RowId, bool)>) -> ChangeSet {
+    if changes.is_empty() { return empty_change_set(wb.revision) }
+    apply_rows_hidden(mut wb, sheet, changes.view_of(), false)
+    let dirty: Vec<StableCellKey> = Vec.new()
+    push_subtotals_reading(wb, sheet, mut dirty)
+    let entry = HistoryEntry.RowsHidden { sheet, changes: move changes }
+    if dirty.is_empty() { return record_structure(mut wb, move entry) }
+    wb.revision = wb.revision + 1
+    let cs = empty_change_set(wb.revision)
+    cs.structural_changed = true
+    recalc_into(mut wb, dirty.view_of(), mut cs)
+    push_history(mut wb, move entry)
+    cs
+}
+
+priv fn change_cols_hidden(mut wb: Workbook, sheet: SheetId, move changes: Vec<(u32, bool)>) -> ChangeSet {
+    if changes.is_empty() { return empty_change_set(wb.revision) }
+    apply_cols_hidden(mut wb, sheet, changes.view_of(), false)
+    record_structure(mut wb, HistoryEntry.ColsHidden { sheet, changes: move changes })
+}
+
+/// Set the hidden flags of rows, or with `revert` the opposite.
+priv fn apply_rows_hidden(mut wb: Workbook, sheet: SheetId, changes: [(RowId, bool)], revert: bool) {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    for i in 0..changes.len() {
+        let (id, hidden) = changes[i]
+        sheet_set_row_hidden(mut wb.sheets[sidx], id, hidden != revert)
+    }
+}
+
+priv fn apply_cols_hidden(mut wb: Workbook, sheet: SheetId, changes: [(u32, bool)], revert: bool) {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    for i in 0..changes.len() {
+        let (col, hidden) = changes[i]
+        sheet_set_col_hidden(mut wb.sheets[sidx], col, hidden != revert)
+    }
+}
+
+/// Collect the formulas with a SUBTOTAL that read `sheet`: their result can depend on which of its
+/// rows are hidden.
+priv fn push_subtotals_reading(wb: Workbook, sheet: SheetId, mut dirty_formulas: Vec<StableCellKey>) {
+    for key in wb.subtotal_formulas.items_view() {
+        let .Some(sheets) = wb.deps.owner_ref_sheets.get_view(key) else { continue }
+        if vec_contains_sheet(sheets.view_of(), sheet) { dirty_formulas.push(key) }
+    }
+}
+
+/// Hide a sheet or show it again. `.Err` for an unknown sheet, and when no visible one would be left.
+pub fn workbook_set_sheet_hidden(mut wb: Workbook, sheet: SheetId, hidden: bool) -> Result<ChangeSet, str> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err("unknown sheet") }
+    if wb.sheets[sidx].hidden == hidden { return .Ok(empty_change_set(wb.revision)) }
+    if hidden && visible_sheet_count(wb) == 1 { return .Err("cannot hide the only visible sheet") }
+    wb.sheets[sidx].hidden = hidden
+    .Ok(record_structure(mut wb, HistoryEntry.SheetHidden { sheet, hidden }))
+}
+
+priv fn visible_sheet_count(wb: Workbook) -> u64 {
+    let count: u64 = 0
+    for i in 0..wb.sheets.len() {
+        if !wb.sheets[i].hidden { count = count + 1 }
+    }
+    count
+}
+
+/// Show the first sheet if all are hidden, which would leave nothing to look at.
+priv fn ensure_visible_sheet(mut wb: Workbook) {
+    if !wb.sheets.is_empty() && visible_sheet_count(wb) == 0 { wb.sheets[0].hidden = false }
+}
+
+// ── Outline Levels ──────────────────────────────────────────────────────────
+
+/// Outline level of a row, 0 when it is in no group.
+pub fn workbook_get_row_outline(wb: Workbook, sheet: SheetId, row: u32) -> u8 {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return 0 }
+    match sheet_get_row_id(wb.sheets[sidx], row) {
+        .Some(id) => wb.sheets[sidx].row_outline_levels.lookup(id) ?? 0,
+        .None => 0,
+    }
+}
+
+pub fn workbook_get_col_outline(wb: Workbook, sheet: SheetId, col: u32) -> u8 {
+    match wb.sheet_index_by_id.lookup(sheet) {
+        .Some(sidx) => wb.sheets[sidx].col_outline_levels.lookup(col) ?? 0,
+        .None => 0,
+    }
+}
+
+/// Put the rows `r0` to `r1` on an outline level, at most 7; 0 takes them out of their groups. Rows
+/// below the sheet are left out.
+pub fn workbook_set_rows_outline(mut wb: Workbook, sheet: SheetId, r0: u32, r1: u32, level: u8) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let next = std.num.min(level, MAX_OUTLINE_LEVEL)
+    let changes: Vec<(RowId, u8, u8)> = Vec.new()
+    let end = std.num.min(std.num.max(r0, r1).to_u64() + 1, wb.sheets[sidx].row_ids.len())
+    for i in std.num.min(r0, r1).to_u64()..end {
+        let id = wb.sheets[sidx].row_ids[i]
+        let old = wb.sheets[sidx].row_outline_levels.lookup(id) ?? 0
+        if old != next { changes.push((id, old, next)) }
+    }
+    if changes.is_empty() { return empty_change_set(wb.revision) }
+    apply_row_outline(mut wb, sheet, changes.view_of(), false)
+    record_structure(mut wb, HistoryEntry.RowOutline { sheet, changes: move changes })
+}
+
+/// `workbook_set_rows_outline` for columns, also those to the right of the last used one.
+pub fn workbook_set_cols_outline(mut wb: Workbook, sheet: SheetId, c0: u32, c1: u32, level: u8) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let next = std.num.min(level, MAX_OUTLINE_LEVEL)
+    let changes: Vec<(u32, u8, u8)> = Vec.new()
+    for c in std.num.min(c0, c1).to_u64()..addressable_col_end(c0, c1) {
+        let col = c.to_u32()
+        let old = wb.sheets[sidx].col_outline_levels.lookup(col) ?? 0
+        if old != next { changes.push((col, old, next)) }
+    }
+    if changes.is_empty() { return empty_change_set(wb.revision) }
+    apply_col_outline(mut wb, sheet, changes.view_of(), false)
+    record_structure(mut wb, HistoryEntry.ColOutline { sheet, changes: move changes })
+}
+
+priv fn apply_row_outline(mut wb: Workbook, sheet: SheetId, changes: [(RowId, u8, u8)], use_old: bool) {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    for i in 0..changes.len() {
+        let (id, old, new) = changes[i]
+        sheet_set_row_outline(mut wb.sheets[sidx], id, if use_old { old } else { new })
+    }
+}
+
+priv fn apply_col_outline(mut wb: Workbook, sheet: SheetId, changes: [(u32, u8, u8)], use_old: bool) {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    for i in 0..changes.len() {
+        let (col, old, new) = changes[i]
+        sheet_set_col_outline(mut wb.sheets[sidx], col, if use_old { old } else { new })
+    }
+}
+
+/// Collapse or expand the outline to a level, as the numbered buttons beside it do: hides the rows
+/// (or columns) on deeper levels and shows all others, those hidden by hand included.
+pub fn workbook_set_outline_level_visibility(
+    mut wb: Workbook,
+    sheet: SheetId,
+    is_row: bool,
+    max_visible_level: u8,
+) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    if is_row {
+        let changes: Vec<(RowId, bool)> = Vec.new()
+        for id in wb.sheets[sidx].row_ids {
+            let hidden = (wb.sheets[sidx].row_outline_levels.lookup(id) ?? 0) > max_visible_level
+            if wb.sheets[sidx].hidden_rows.contains(id) != hidden { changes.push((id, hidden)) }
+        }
+        return change_rows_hidden(mut wb, sheet, move changes)
+    }
+    let changes: Vec<(u32, bool)> = Vec.new()
+    for col in wb.sheets[sidx].hidden_cols.items_view() {
+        if (wb.sheets[sidx].col_outline_levels.lookup(col) ?? 0) <= max_visible_level { changes.push((col, false)) }
+    }
+    for col in wb.sheets[sidx].col_outline_levels.keys_view() {
+        let deeper = (wb.sheets[sidx].col_outline_levels.lookup(col) ?? 0) > max_visible_level
+        if deeper && !wb.sheets[sidx].hidden_cols.contains(col) { changes.push((col, true)) }
+    }
+    change_cols_hidden(mut wb, sheet, move changes)
+}

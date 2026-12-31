@@ -592,3 +592,143 @@ test "remote: frozen panes come from the server, and undo" {
         assert stop_server(move srv)
     }
 }
+
+test "remote: merges are made, edited, undone and seen from both sides" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("merge")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        live_enter(mut r, "title")
+        live_pick(mut r, 0, 0)
+        live_send(mut r, .ToggleMerge)
+        assert r.st.app.merges.is_empty() && r.st.app.status_msg.contains("single cell")
+        live_send(mut r, .SelectCell { row: 1, col: 2, extend: true })
+        live_send(mut r, .ToggleMerge)
+        if who.doc_state(doc) is .Ok(state) { assert state.sheets[0].merges == [protocol.CellMergeDto { r0: 0, c0: 0, r1: 1, c1: 2 }] } else { assert false }
+        assert label(r) == "A1:C2" && r.st.app.status_msg == "Merged A1:C2" && !is_drawn(r, cell_id(1, 1))
+        live_pick(mut r, 1, 1)
+        assert label(r) == "A1:C2" && r.st.app.formula_input == "title"
+        live_input(mut r, .Key { key: .Right })
+        assert label(r) == "D1"
+        live_input(mut r, .Key { key: .Left })
+        live_enter(mut r, "new")
+        assert agent_sees(who, doc, 0, 0).text == "new" && label(r) == "A3"
+
+        // Its first cell is scrolled away, so it is read apart
+        live_send(mut r, .JumpTo { row: 1, col: 1 })
+        assert drawn(r, 1, 1).contains("new")
+        live_send(mut r, .JumpTo { row: 0, col: 0 })
+        live_pick(mut r, 0, 0)
+        live_send(mut r, .ToggleMerge)
+        assert r.st.app.merges.is_empty() && is_drawn(r, cell_id(1, 1))
+        live_ctrl(mut r, 'z')
+        assert r.st.app.merges.len() == 1
+        live_ctrl(mut r, 'y')
+        assert r.st.app.merges.is_empty()
+        let _ = agent_does(who, doc, "Merged", [.MergeCells { range: .Some("B5:B7") }])
+        live_send(mut r, .CloseOverlays)
+        assert app_merge_at(r.st.app, 6, 1).is_some()
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: hidden rows and columns, with SUBTOTAL following, and row groups" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("hide")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        let ops: Vec<protocol.PatchOp> = [agent_sets("B1", "=SUBTOTAL(109,A1:A8)")]
+        for i in 1..=8u32 { ops.push(agent_sets("A$i", "1")) }
+        let _ = agent_does(who, doc, "Numbers", move ops)
+        live_send(mut r, .CloseOverlays)
+        let rows = r.st.app.visible_rows
+        live_pick(mut r, 2, 0)
+        live_send(mut r, .SelectCell { row: 4, col: 0, extend: true })
+        live_send(mut r, .HideSelectedRows)
+        assert drawn(r, 0, 1).contains("5") && !is_drawn(r, row_id(3)) && r.st.app.rows[2].row == 5 && r.st.app.visible_rows == rows
+        live_pick(mut r, 1, 0)
+        live_input(mut r, .Key { key: .Down })
+        assert label(r) == "A6"
+        live_ctrl(mut r, 'z')
+        assert drawn(r, 0, 1).contains("8") && is_drawn(r, row_id(3))
+        live_ctrl(mut r, 'y')
+        live_send(mut r, .UnhideRows)
+        assert drawn(r, 0, 1).contains("8") && r.st.app.hidden_rows.is_empty()
+
+        live_pick(mut r, 0, 2)
+        live_send(mut r, .HideSelectedCols)
+        assert !is_drawn(r, cell_id(0, 2)) && r.st.app.view_cols[2] == 3
+        live_pick(mut r, 0, 1)
+        live_input(mut r, .Key { key: .Right })
+        assert label(r) == "D1"
+        live_send(mut r, .UnhideCols)
+        assert is_drawn(r, cell_id(0, 2))
+
+        live_pick(mut r, 2, 0)
+        live_send(mut r, .SelectCell { row: 3, col: 0, extend: true })
+        live_send(mut r, .GroupSelectedRows)
+        if who.doc_state(doc) is .Ok(state) { assert state.sheets[0].row_outlines.len() == 2 } else { assert false }
+        live_send(mut r, .CollapseAllRowGroups)
+        assert drawn(r, 0, 1).contains("6") && !is_drawn(r, row_id(2))
+        live_send(mut r, .ExpandAllRowGroups)
+        assert drawn(r, 0, 1).contains("8") && is_drawn(r, row_id(2))
+        live_send(mut r, .UngroupSelectedRows)
+        assert r.st.app.row_outlines.is_empty()
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: a view with much hidden in between is read in parts" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("gaps")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "sample_50k"))
+        let doc = r.st.app.remote.doc_id.clone()
+        let _ = agent_does(who, doc, "Hid most", [
+            .SetRowsHidden { r0: .Some(4), r1: .Some(39999), hidden: true },
+            .SetColsHidden { c0: .Some(remote_col(2)), c1: .Some(remote_col(400)), hidden: true },
+            agent_sets("OL40001", "far"), .MergeCells { range: .Some("A3:B40002") }, agent_sets("A3", "long"),
+        ])
+        live_send(mut r, .CloseOverlays)
+        assert r.st.app.rows[4].row == 40000 && r.st.app.rows.len() == r.st.app.visible_rows.to_u64()
+        assert r.st.app.rows[4].cells[2].col == 401 && drawn(r, 40000, 401).contains("far") && drawn(r, 2, 0).contains("long")
+        live_send(mut r, .JumpTo { row: 40000, col: 1 })
+        // The columns left all fit, so there is nowhere to scroll sideways
+        assert r.st.app.scroll_row == 40000 && r.st.app.scroll_col == 0 && r.st.app.frozen_rows.len() == 1
+        assert drawn(r, 40000, 0).contains("long")
+        assert r.scene.a11y.speak(grid_id().child("frozen").index(0).index(1).child("value")).contains("Units")
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: hidden sheets, by this window and by an agent" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("sheets")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        live_send(mut r, .HideActiveSheet)
+        assert !r.st.app.tabs[0].hidden && r.st.app.status_msg.contains("only visible sheet")
+        live_send(mut r, .AddSheet)
+        let (one, two) = (r.st.app.tabs[0].id, r.st.app.tabs[1].id)
+        live_send(mut r, .SwitchSheet { sheet: one })
+        live_send(mut r, .HideActiveSheet)
+        assert r.st.app.active_sheet == two && r.st.app.tabs[0].hidden && !is_drawn(r, tabs_id().child("tab").index(0))
+        live_ctrl(mut r, 'z')
+        assert !r.st.app.tabs[0].hidden && r.st.app.active_sheet == two
+        live_ctrl(mut r, 'y')
+        live_send(mut r, .UnhideSheet { sheet: one })
+        assert r.st.app.active_sheet == one && !r.st.app.tabs[0].hidden
+
+        // While typing, the window stays on the sheet, so that the text goes where it belongs
+        live_input(mut r, .Commit { text: "typed" })
+        let _ = agent_does(who, doc, "Hid it", [.SetSheetHidden { sheet_id: .Some(one.raw), hidden: true }])
+        live_send(mut r, .ServerNews { events: Vec.new(), lost: .None })
+        assert r.st.app.active_sheet == one && r.st.app.editing
+        live_input(mut r, .Key { key: .Enter })
+        assert r.st.app.active_sheet == two && agent_sees(who, doc, 0, 0).text == "typed"
+        assert stop_server(move srv)
+    }
+}

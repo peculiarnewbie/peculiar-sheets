@@ -212,6 +212,14 @@ priv fn op_name(op: protocol.PatchOp) -> str {
         .SetFormat { .. } => "set_format"
         .SetColFormat { .. } => "set_col_format"
         .SetFreeze { .. } => "set_freeze"
+        .MergeCells { .. } => "merge_cells"
+        .UnmergeCells { .. } => "unmerge_cells"
+        .SetRowsHidden { .. } => "set_rows_hidden"
+        .SetColsHidden { .. } => "set_cols_hidden"
+        .SetSheetHidden { .. } => "set_sheet_hidden"
+        .SetRowsOutline { .. } => "set_rows_outline"
+        .SetColsOutline { .. } => "set_cols_outline"
+        .SetOutlineVisibility { .. } => "set_outline_visibility"
         .AddSheet { .. } => "add_sheet"
         .RenameSheet { .. } => "rename_sheet"
         .DeleteSheet { .. } => "delete_sheet"
@@ -422,6 +430,50 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
             let cs = engine.workbook_set_freeze(mut d.wb, sid, new_rows, new_cols)
             run.note(cs)
         }
+        .MergeCells { sheet, sheet_id, range, r0, c0, r1, c1 } => {
+            let a = resolve_block(d, sheet, sheet_id, range, r0, col_of(c0), r1, col_of(c1))?
+            check_size(area_cells(a))?
+            let cs = checked(engine.workbook_merge_cells(mut d.wb, a.sheet, a.r0, a.c0, a.r1, a.c1))?
+            run.note(cs)
+        }
+        .UnmergeCells { sheet, sheet_id, range, r0, c0, r1, c1 } => {
+            let a = resolve_block(d, sheet, sheet_id, range, r0, col_of(c0), r1, col_of(c1))?
+            let cs = engine.workbook_unmerge_cells(mut d.wb, a.sheet, a.r0, a.c0, a.r1, a.c1)
+            run.note(cs)
+        }
+        .SetRowsHidden { sheet, sheet_id, range, r0, r1, hidden } => {
+            let (sid, first, last) = resolve_row_span(d, sheet, sheet_id, range, r0, r1)?
+            let cs = engine.workbook_set_rows_hidden(mut d.wb, sid, first, last, hidden)
+            run.note(cs)
+        }
+        .SetColsHidden { sheet, sheet_id, range, c0, c1, hidden } => {
+            let (sid, first, last) = resolve_col_span(d, sheet, sheet_id, range, col_of(c0), col_of(c1))?
+            let cs = engine.workbook_set_cols_hidden(mut d.wb, sid, first, last, hidden)
+            run.note(cs)
+        }
+        .SetSheetHidden { sheet, sheet_id, hidden } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            let cs = checked(engine.workbook_set_sheet_hidden(mut d.wb, sid, hidden))?
+            run.note(cs)
+            doc_fix_active(mut d)
+        }
+        .SetRowsOutline { sheet, sheet_id, range, r0, r1, level } => {
+            check_level(level)?
+            let (sid, first, last) = resolve_row_span(d, sheet, sheet_id, range, r0, r1)?
+            let cs = engine.workbook_set_rows_outline(mut d.wb, sid, first, last, level)
+            run.note(cs)
+        }
+        .SetColsOutline { sheet, sheet_id, range, c0, c1, level } => {
+            check_level(level)?
+            let (sid, first, last) = resolve_col_span(d, sheet, sheet_id, range, col_of(c0), col_of(c1))?
+            let cs = engine.workbook_set_cols_outline(mut d.wb, sid, first, last, level)
+            run.note(cs)
+        }
+        .SetOutlineVisibility { sheet, sheet_id, is_row, max_level } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            let cs = engine.workbook_set_outline_level_visibility(mut d.wb, sid, is_row, max_level)
+            run.note(cs)
+        }
         .AddSheet { name, rows, cols } => {
             let title = match name {
                 .Some(text) => text.trim().clone()
@@ -519,6 +571,49 @@ priv fn resolve_cols(
     if n == 0 { fail bad_request("count must be at least 1") }
     check_cell(0, at)?
     (sid, at, n)
+}
+
+/// Cells given as a range or by two opposite corners.
+priv fn resolve_block(
+    d: DocSession, sheet: Option<str>, sheet_id: Option<u32>, range: Option<str>,
+    r0: Option<u32>, c0: Option<u32>, r1: Option<u32>, c1: Option<u32>,
+) -> Area fails { ApiError } {
+    if range is .Some(text) { return resolve_area(d, sheet, sheet_id, text)? }
+    let .Some(top) = r0 else { fail bad_request("give the cells as a range such as A1:C2, or as r0, c0, r1 and c1") }
+    let .Some(left) = c0 else { fail bad_request("give the cells as a range such as A1:C2, or as r0, c0, r1 and c1") }
+    let (r, c): (u32, u32) = (r1 ?? top, c1 ?? left)
+    let a = Area {
+        sheet: resolve_sheet(d, sheet, sheet_id)?,
+        r0: std.num.min<u32>(top, r), c0: std.num.min<u32>(left, c), r1: std.num.max<u32>(top, r), c1: std.num.max<u32>(left, c),
+    }
+    check_cell(a.r1, a.c1)?
+    a
+}
+
+/// Sheet, first and last row, of which at least the first is in the sheet.
+priv fn resolve_row_span(
+    d: DocSession, sheet: Option<str>, sheet_id: Option<u32>, range: Option<str>, r0: Option<u32>, r1: Option<u32>,
+) -> (engine.SheetId, u32, u32) fails { ApiError } {
+    if range.is_none() && r0.is_none() { fail bad_request("give the rows as r0 and r1, or as a range such as 3:5") }
+    let a = resolve_block(d, sheet, sheet_id, range, r0, .Some(0), r1, .None)?
+    if a.whole_cols { fail bad_request("\"${range ?? ""}\" names columns, not rows such as 3:5") }
+    let total = engine.workbook_sheet_row_count(d.wb, a.sheet)
+    if a.r0 >= total { fail bad_request("the sheet has only $total rows") }
+    (a.sheet, a.r0, a.r1)
+}
+
+/// Sheet, first and last column, which may lie to the right of the sheet.
+priv fn resolve_col_span(
+    d: DocSession, sheet: Option<str>, sheet_id: Option<u32>, range: Option<str>, c0: Option<u32>, c1: Option<u32>,
+) -> (engine.SheetId, u32, u32) fails { ApiError } {
+    if range.is_none() && c0.is_none() { fail bad_request("give the columns as c0 and c1, or as a range such as B:D") }
+    let a = resolve_block(d, sheet, sheet_id, range, .Some(0), c0, .None, c1)?
+    if a.whole_rows { fail bad_request("\"${range ?? ""}\" names rows, not columns such as B:D") }
+    (a.sheet, a.c0, a.c1)
+}
+
+priv fn check_level(level: u8) fails { ApiError } {
+    if level > engine.MAX_OUTLINE_LEVEL { fail bad_request("an outline level goes from 0 to ${engine.MAX_OUTLINE_LEVEL}") }
 }
 
 /// A sheet by name or id; `.None` for the whole workbook.

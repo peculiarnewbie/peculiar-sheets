@@ -1,0 +1,966 @@
+namespace engine
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+const ST_A: SheetId = SheetId { raw: 0 }
+const ST_B: SheetId = SheetId { raw: 1 }
+
+/// Sheets "Data" and "Summary", the first with row * 10 + column + 1 in every cell.
+priv fn st_book(rows: u32) -> Workbook {
+    let wb = fz_two_sheets(rows)
+    for r in 0..rows {
+        for c in 0..FUZZ_COLS {
+            let _ = workbook_set_cell(mut wb, ST_A, r, c, CellInput.Int { val: (r * 10 + c + 1).to_i64() })
+        }
+    }
+    wb
+}
+
+/// Set a cell to a formula, a number or text.
+priv fn st_type(mut wb: Workbook, sheet: SheetId, row: u32, col: u32, text: str) {
+    let _ = workbook_set_cell(mut wb, sheet, row, col, csv_cell_input(text))
+}
+
+priv fn st_merges(wb: Workbook, sheet: SheetId) -> str {
+    let out: Vec<str> = Vec.new()
+    for m in workbook_get_merges(wb, sheet) { out.push("${fz_a1(m.c0, m.r0, 0)}:${fz_a1(m.c1, m.r1, 0)}") }
+    std.text.join(out, " ")
+}
+
+priv fn st_list(xs: Vec<u32>) -> str {
+    let out: Vec<str> = Vec.new()
+    for x in xs { out.push("${x}") }
+    std.text.join(out, " ")
+}
+
+priv fn st_rows(wb: Workbook) -> str {
+    st_list(workbook_list_hidden_rows(wb, ST_A))
+}
+
+priv fn st_cols(wb: Workbook) -> str {
+    st_list(workbook_list_hidden_cols(wb, ST_A))
+}
+
+priv fn st_row_levels(wb: Workbook) -> str {
+    st_list([workbook_get_row_outline(wb, ST_A, r).to_u32() for r in 0..workbook_sheet_row_count(wb, ST_A)])
+}
+
+priv fn st_col_levels(wb: Workbook, cols: u32) -> str {
+    st_list([workbook_get_col_outline(wb, ST_A, c).to_u32() for c in 0..cols])
+}
+
+/// Everything this file is about, one line per kind and sheet.
+priv fn st_structure(wb: Workbook) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..wb.sheets.len() {
+        let s = wb.sheets[i].id
+        out.push("sheet ${i} hidden ${workbook_is_sheet_hidden(wb, s)} merges ${st_merges(wb, s)}")
+        out.push("sheet ${i} hidden rows ${st_list(workbook_list_hidden_rows(wb, s))}")
+        out.push("sheet ${i} hidden columns ${st_list(workbook_list_hidden_cols(wb, s))}")
+        // Files do not keep empty rows at the end, so only rows with a level are listed
+        for r in 0..workbook_sheet_row_count(wb, s) {
+            let level = workbook_get_row_outline(wb, s, r)
+            if level > 0 { out.push("sheet ${i} row ${r} level ${level}") }
+        }
+        out.push("sheet ${i} column levels ${st_list([workbook_get_col_outline(wb, s, c).to_u32() for c in 0u32..24])}")
+    }
+    out
+}
+
+/// The same with all rows and cells.
+priv fn st_state(wb: Workbook) -> Vec<str> {
+    let out = fz_snapshot(wb)
+    for line in st_structure(wb) { out.push(line.clone()) }
+    out
+}
+
+/// Undo and redo the last step. "" when both restore everything.
+priv fn st_undo_redo(mut wb: Workbook, before: Vec<str>) -> str {
+    let after = st_state(wb)
+    if workbook_undo(mut wb).is_none() { return "nothing to undo" }
+    let undone = fz_diff(before, st_state(wb))
+    if undone != "" { return "undo: ${undone}" }
+    if workbook_redo(mut wb).is_none() { return "nothing to redo" }
+    let redone = fz_diff(after, st_state(wb))
+    if redone != "" { return "redo: ${redone}" }
+    ""
+}
+
+/// What must hold for the merges, hidden flags and levels of every sheet.
+priv fn st_check(wb: Workbook) -> str {
+    let visible: u64 = 0
+    for i in 0..wb.sheets.len() {
+        let s = wb.sheets[i]
+        if !s.hidden { visible = visible + 1 }
+        for k in 0..s.merges.len() {
+            let m = s.merges[k]
+            if m.r0 > m.r1 || m.c0 > m.c1 || merge_is_one_cell(m) { return "sheet ${i}: bad merge ${k}" }
+            if m.r1 >= sheet_row_count(s) || m.c1 >= s.col_count { return "sheet ${i}: merge ${k} leaves the sheet" }
+            for j in 0..k {
+                let o = s.merges[j]
+                if merges_overlap(o, m) { return "sheet ${i}: merges ${j} and ${k} overlap" }
+                if o.r0 > m.r0 || (o.r0 == m.r0 && o.c0 > m.c0) { return "sheet ${i}: merges ${j} and ${k} out of order" }
+            }
+        }
+        for id in s.hidden_rows.items_view() {
+            if !s.row_index_by_id.contains(id) { return "sheet ${i}: hidden row ${id.raw} does not exist" }
+        }
+        for id in s.row_outline_levels.keys_view() {
+            if !s.row_index_by_id.contains(id) { return "sheet ${i}: level of row ${id.raw}, which does not exist" }
+            let level = s.row_outline_levels.lookup(id) ?? 0
+            if level == 0 || level > MAX_OUTLINE_LEVEL { return "sheet ${i}: row level ${level}" }
+        }
+        for col in s.col_outline_levels.keys_view() {
+            let level = s.col_outline_levels.lookup(col) ?? 0
+            if level == 0 || level > MAX_OUTLINE_LEVEL { return "sheet ${i}: column level ${level}" }
+        }
+    }
+    if visible == 0 { return "no visible sheet" }
+    ""
+}
+
+priv fn st_error(res: Result<ChangeSet, str>) -> str {
+    match res {
+        .Ok(_) => "ok",
+        .Err(reason) => reason.clone(),
+    }
+}
+
+// ── Merges ──────────────────────────────────────────────────────────────────
+
+test "merge_keeps_only_the_first_cell_as_one_undo_step" {
+    let wb = st_book(6)
+    let _ = workbook_set_cell_str(mut wb, ST_B, 0, 0, "=SUM(Data!A1:E6)")
+    let bold = CellFormat { bold: true }
+    let _ = workbook_set_cell_formats(mut wb, ST_A, [CellFormatEdit { row: 2, col: 2, fmt: bold }])
+    let before = st_state(wb)
+    let depth = wb.history.undo_stack.len()
+    let revision = wb.revision
+
+    // Corners in any order
+    let .Ok(cs) = workbook_merge_cells(mut wb, ST_A, 2, 2, 1, 1) else {
+        assert false
+        return
+    }
+    assert cs.structural_changed
+    assert wb.revision == revision + 1 && cs.revision == wb.revision
+    assert wb.history.undo_stack.len() == depth + 1
+    assert st_merges(wb, ST_A) == "B2:C3"
+    assert xt_shown(wb, ST_A, 1, 1) == "12"
+    assert workbook_get_value(wb, ST_A, 1, 2) is CellValue.Empty
+    assert workbook_get_value(wb, ST_A, 2, 1) is CellValue.Empty
+    assert workbook_get_value(wb, ST_A, 2, 2) is CellValue.Empty
+    assert workbook_get_cell_format(wb, ST_A, 2, 2) == bold
+    // 840 without 13, 22 and 23
+    assert xt_shown(wb, ST_B, 0, 0) == "782"
+    assert st_undo_redo(mut wb, before) == ""
+
+    let hit = workbook_find_merge(wb, ST_A, 2, 1)
+    assert hit is .Some(m) && m == CellMerge { r0: 1, c0: 1, r1: 2, c1: 2 }
+    assert workbook_find_merge(wb, ST_A, 0, 1).is_none()
+    assert workbook_find_merge(wb, ST_A, 3, 1).is_none()
+    assert workbook_find_merge(wb, ST_A, 1, 3).is_none()
+    assert workbook_find_merge(wb, ST_B, 1, 1).is_none()
+    assert workbook_find_merge(wb, SheetId { raw: 9 }, 1, 1).is_none()
+
+    // The same merge again changes nothing
+    let merged = wb.revision
+    let same = workbook_merge_cells(mut wb, ST_A, 1, 1, 2, 2)
+    assert same is .Ok(again) && !again.structural_changed
+    assert wb.revision == merged
+    assert wb.history.undo_stack.len() == depth + 1
+}
+
+test "merge_rejects_bad_areas" {
+    let wb = st_book(3)
+    let before = st_state(wb)
+    let revision = wb.revision
+    let depth = wb.history.undo_stack.len()
+    assert st_error(workbook_merge_cells(mut wb, ST_A, 1, 1, 1, 1)) == "cannot merge a single cell"
+    assert st_error(workbook_merge_cells(mut wb, ST_A, 0, 0, MAX_REF_ROWS.to_u32(), 0)) == "cannot merge cells outside the grid"
+    assert st_error(workbook_merge_cells(mut wb, ST_A, 0, MAX_REF_COLS.to_u32(), 1, 0)) == "cannot merge cells outside the grid"
+    assert st_error(workbook_merge_cells(mut wb, SheetId { raw: 9 }, 0, 0, 1, 1)) == "unknown sheet"
+    assert fz_diff(before, st_state(wb)) == ""
+    assert wb.revision == revision && wb.history.undo_stack.len() == depth
+    assert workbook_get_merges(wb, SheetId { raw: 9 }).is_empty()
+}
+
+test "merge_replaces_the_merges_in_its_way" {
+    let wb = st_book(6)
+    assert workbook_merge_cells(mut wb, ST_A, 0, 0, 1, 1).is_ok()
+    assert workbook_merge_cells(mut wb, ST_A, 0, 3, 0, 4).is_ok()
+    assert workbook_merge_cells(mut wb, ST_A, 4, 0, 5, 0).is_ok()
+    assert st_merges(wb, ST_A) == "A1:B2 D1:E1 A5:A6"
+    let before = st_state(wb)
+    assert workbook_merge_cells(mut wb, ST_A, 1, 1, 4, 1).is_ok()
+    assert st_merges(wb, ST_A) == "D1:E1 B2:B5 A5:A6"
+    assert st_undo_redo(mut wb, before) == ""
+
+    // Around everything
+    let before_all = st_state(wb)
+    assert workbook_merge_cells(mut wb, ST_A, 0, 0, 5, 4).is_ok()
+    assert st_merges(wb, ST_A) == "A1:E6"
+    assert xt_shown(wb, ST_A, 0, 0) == "1"
+    assert st_undo_redo(mut wb, before_all) == ""
+    assert st_check(wb) == ""
+}
+
+test "merge_grows_the_sheet" {
+    let wb = st_book(2)
+    assert workbook_merge_cells(mut wb, ST_A, 1, 4, 4, 6).is_ok()
+    assert workbook_sheet_row_count(wb, ST_A) == 5
+    assert workbook_sheet_col_count(wb, ST_A) == 7
+    assert st_check(wb) == ""
+    assert workbook_undo(mut wb).is_some()
+    assert workbook_sheet_row_count(wb, ST_A) == 2
+    assert st_merges(wb, ST_A) == ""
+    assert workbook_redo(mut wb).is_some()
+    assert workbook_sheet_row_count(wb, ST_A) == 5
+    assert st_merges(wb, ST_A) == "E2:G5"
+}
+
+test "unmerge_removes_all_merges_touched" {
+    let wb = st_book(6)
+    assert workbook_merge_cells(mut wb, ST_A, 0, 0, 1, 1).is_ok()
+    assert workbook_merge_cells(mut wb, ST_A, 0, 3, 0, 4).is_ok()
+    assert workbook_merge_cells(mut wb, ST_A, 4, 0, 5, 0).is_ok()
+    let revision = wb.revision
+    assert !workbook_unmerge_cells(mut wb, ST_A, 2, 2, 3, 4).structural_changed
+    assert !workbook_unmerge_cells(mut wb, SheetId { raw: 9 }, 0, 0, 9, 9).structural_changed
+    assert wb.revision == revision
+
+    let before = st_state(wb)
+    let cs = workbook_unmerge_cells(mut wb, ST_A, 1, 1, 0, 3)
+    assert cs.structural_changed && cs.revision == revision + 1
+    assert st_merges(wb, ST_A) == "A5:A6"
+    // The cells that were covered stay empty
+    assert workbook_get_value(wb, ST_A, 1, 1) is CellValue.Empty
+    assert st_undo_redo(mut wb, before) == ""
+}
+
+test "merges_follow_inserted_and_deleted_rows" {
+    let wb = st_book(10)
+    assert workbook_merge_cells(mut wb, ST_A, 2, 1, 5, 2).is_ok()
+    assert workbook_merge_cells(mut wb, ST_A, 7, 0, 8, 0).is_ok()
+    // Where, how many, and the merges after inserting and after deleting
+    let cases: Vec<(u32, u32, str, str)> = [
+        (0, 2, "B5:C8 A10:A11", "B1:C4 A6:A7"),
+        (2, 1, "B4:C7 A9:A10", "B3:C5 A7:A8"),
+        (1, 2, "B5:C8 A10:A11", "B2:C4 A6:A7"),
+        (4, 3, "B3:C9 A11:A12", "B3:C4 A5:A6"),
+        (5, 1, "B3:C7 A9:A10", "B3:C5 A7:A8"),
+        (6, 1, "B3:C6 A9:A10", "B3:C6 A7:A8"),
+        (2, 4, "B7:C10 A12:A13", "A4:A5"),
+        (3, 3, "B3:C9 A11:A12", "B3:C3 A5:A6"),
+        // One cell is left of the second, which is no merge
+        (8, 2, "B3:C6 A8:A11", "B3:C6"),
+        (9, 1, "B3:C6 A8:A9", "B3:C6 A8:A9"),
+    ]
+    for i in 0..cases.len() {
+        let (at, count, inserted, deleted) = cases[i]
+        let before = st_state(wb)
+        let depth = wb.history.undo_stack.len()
+        let _ = workbook_insert_rows(mut wb, ST_A, at, count)
+        assert st_merges(wb, ST_A) == inserted
+        assert wb.history.undo_stack.len() == depth + 1
+        assert st_check(wb) == ""
+        assert st_undo_redo(mut wb, before) == ""
+        let _ = workbook_undo(mut wb)
+        let _ = workbook_delete_rows(mut wb, ST_A, at, count)
+        assert st_merges(wb, ST_A) == deleted
+        assert wb.history.undo_stack.len() == depth + 1
+        assert st_check(wb) == ""
+        assert st_undo_redo(mut wb, before) == ""
+        let _ = workbook_undo(mut wb)
+    }
+}
+
+test "merges_follow_inserted_and_deleted_columns" {
+    let wb = st_book(4)
+    assert workbook_merge_cells(mut wb, ST_A, 0, 1, 1, 3).is_ok()
+    let cases: Vec<(u32, u32, str, str)> = [
+        (0, 1, "C1:E2", "A1:C2"),
+        (1, 2, "D1:F2", "B1:B2"),
+        (2, 1, "B1:E2", "B1:C2"),
+        (3, 2, "B1:F2", "B1:C2"),
+        (4, 1, "B1:D2", "B1:D2"),
+        (1, 3, "E1:G2", ""),
+    ]
+    for i in 0..cases.len() {
+        let (at, count, inserted, deleted) = cases[i]
+        let before = st_state(wb)
+        let _ = workbook_insert_cols(mut wb, ST_A, at, count)
+        assert st_merges(wb, ST_A) == inserted
+        assert st_undo_redo(mut wb, before) == ""
+        let _ = workbook_undo(mut wb)
+        let _ = workbook_delete_cols(mut wb, ST_A, at, count)
+        assert st_merges(wb, ST_A) == deleted
+        assert st_check(wb) == ""
+        assert st_undo_redo(mut wb, before) == ""
+        let _ = workbook_undo(mut wb)
+    }
+}
+
+test "merges_follow_reordered_rows_that_stay_together" {
+    let wb = st_book(6)
+    assert workbook_merge_cells(mut wb, ST_A, 0, 0, 1, 1).is_ok()
+    assert workbook_merge_cells(mut wb, ST_A, 3, 2, 3, 4).is_ok()
+    let ids = [workbook_get_row_id(wb, ST_A, r) ?? RowId { raw: 0 } for r in 0u32..6]
+    let before = st_state(wb)
+    let _ = workbook_reorder_rows(mut wb, ST_A, [ids[3], ids[2], ids[4], ids[5], ids[0], ids[1]])
+    assert st_merges(wb, ST_A) == "C1:E1 A5:B6"
+    assert xt_shown(wb, ST_A, 4, 0) == "1"
+    assert st_undo_redo(mut wb, before) == ""
+    let _ = workbook_undo(mut wb)
+    // The rows of the first are torn apart, or swapped
+    let _ = workbook_reorder_rows(mut wb, ST_A, [ids[0], ids[2], ids[1], ids[3], ids[4], ids[5]])
+    assert st_merges(wb, ST_A) == "C4:E4"
+    assert st_undo_redo(mut wb, before) == ""
+    let _ = workbook_undo(mut wb)
+    let _ = workbook_reorder_rows(mut wb, ST_A, [ids[1], ids[0], ids[2], ids[3], ids[4], ids[5]])
+    assert st_merges(wb, ST_A) == "C4:E4"
+    assert st_undo_redo(mut wb, before) == ""
+}
+
+// ── Hidden Rows, Columns & Sheets ───────────────────────────────────────────
+
+test "hidden_rows_follow_their_rows" {
+    let wb = st_book(8)
+    let before = st_state(wb)
+    let cs = workbook_set_rows_hidden(mut wb, ST_A, 3, 2, true)
+    assert cs.structural_changed
+    assert st_rows(wb) == "2 3"
+    assert workbook_is_row_hidden(wb, ST_A, 2) && !workbook_is_row_hidden(wb, ST_A, 1)
+    assert !workbook_is_row_hidden(wb, ST_B, 2) && !workbook_is_row_hidden(wb, ST_A, 99)
+    assert st_undo_redo(mut wb, before) == ""
+
+    // Rows below the sheet do not count, and hiding hidden rows is nothing new
+    let revision = wb.revision
+    assert !workbook_set_rows_hidden(mut wb, ST_A, 2, 3, true).structural_changed
+    assert !workbook_set_rows_hidden(mut wb, ST_A, 8, 4000000000, true).structural_changed
+    assert !workbook_set_rows_hidden(mut wb, SheetId { raw: 9 }, 0, 1, true).structural_changed
+    assert wb.revision == revision
+    let partly = st_state(wb)
+    let _ = workbook_set_rows_hidden(mut wb, ST_A, 3, 5, true)
+    assert st_rows(wb) == "2 3 4 5"
+    // Only what it changed is undone
+    assert st_undo_redo(mut wb, partly) == ""
+    let _ = workbook_undo(mut wb)
+
+    let state = st_state(wb)
+    let _ = workbook_insert_rows(mut wb, ST_A, 3, 2)
+    assert st_rows(wb) == "2 5"
+    assert st_undo_redo(mut wb, state) == ""
+    let _ = workbook_undo(mut wb)
+    let _ = workbook_delete_rows(mut wb, ST_A, 1, 2)
+    assert st_rows(wb) == "1"
+    assert st_undo_redo(mut wb, state) == ""
+    let _ = workbook_undo(mut wb)
+    let ids = [workbook_get_row_id(wb, ST_A, r) ?? RowId { raw: 0 } for r in 0u32..8]
+    let _ = workbook_reorder_rows(mut wb, ST_A, [ids[7], ids[6], ids[5], ids[4], ids[3], ids[2], ids[1], ids[0]])
+    assert st_rows(wb) == "4 5"
+    assert st_undo_redo(mut wb, state) == ""
+    let _ = workbook_set_rows_hidden(mut wb, ST_A, 0, 7, false)
+    assert st_rows(wb) == ""
+}
+
+test "hidden_columns_follow_their_columns" {
+    let wb = st_book(3)
+    let before = st_state(wb)
+    let cs = workbook_set_cols_hidden(mut wb, ST_A, 3, 2, true)
+    assert cs.structural_changed
+    assert st_cols(wb) == "2 3"
+    assert workbook_is_col_hidden(wb, ST_A, 3) && !workbook_is_col_hidden(wb, ST_A, 4)
+    assert !workbook_is_col_hidden(wb, SheetId { raw: 9 }, 3)
+    assert st_undo_redo(mut wb, before) == ""
+    let revision = wb.revision
+    assert !workbook_set_cols_hidden(mut wb, ST_A, 2, 3, true).structural_changed
+    assert wb.revision == revision
+
+    // Also to the right of the used ones, but not outside of the grid
+    let _ = workbook_set_cols_hidden(mut wb, ST_A, 20, 21, true)
+    assert st_cols(wb) == "2 3 20 21"
+    assert workbook_sheet_col_count(wb, ST_A) == FUZZ_COLS
+    let _ = workbook_set_cols_hidden(mut wb, ST_B, 100, 4000000000, true)
+    assert workbook_list_hidden_cols(wb, ST_B).len() == MAX_REF_COLS - 100
+
+    let state = st_state(wb)
+    let _ = workbook_insert_cols(mut wb, ST_A, 3, 2)
+    assert st_cols(wb) == "2 5 22 23"
+    assert st_undo_redo(mut wb, state) == ""
+    let _ = workbook_undo(mut wb)
+    let _ = workbook_delete_cols(mut wb, ST_A, 1, 2)
+    assert st_cols(wb) == "1 18 19"
+    assert st_undo_redo(mut wb, state) == ""
+}
+
+test "viewport_marks_hidden_rows" {
+    let wb = st_book(4)
+    let _ = workbook_set_rows_hidden(mut wb, ST_A, 1, 1, true)
+    let .Some(view) = workbook_read_viewport(mut wb, ST_A, 0, 4, 0, 2) else {
+        assert false
+        return
+    }
+    assert [r.hidden for r in view.rows] == [false, true, false, false]
+}
+
+test "one_sheet_always_stays_visible" {
+    let wb = st_book(2)
+    let before = st_state(wb)
+    let res = workbook_set_sheet_hidden(mut wb, ST_A, true)
+    assert res is .Ok(cs) && cs.structural_changed
+    assert workbook_is_sheet_hidden(wb, ST_A) && !workbook_is_sheet_hidden(wb, ST_B)
+    assert st_undo_redo(mut wb, before) == ""
+    let revision = wb.revision
+    assert st_error(workbook_set_sheet_hidden(mut wb, ST_B, true)) == "cannot hide the only visible sheet"
+    assert st_error(workbook_set_sheet_hidden(mut wb, SheetId { raw: 9 }, true)) == "unknown sheet"
+    // Already hidden, already visible
+    assert st_error(workbook_set_sheet_hidden(mut wb, ST_A, true)) == "ok"
+    assert st_error(workbook_set_sheet_hidden(mut wb, ST_B, false)) == "ok"
+    assert wb.revision == revision
+
+    // Formulas read hidden sheets like others
+    let _ = workbook_set_cell_str(mut wb, ST_B, 0, 0, "=SUM(Data!A1:A2)")
+    assert xt_shown(wb, ST_B, 0, 0) == "12"
+
+    let third = workbook_create_sheet(mut wb, "Third", 1, 1)
+    assert workbook_set_sheet_hidden(mut wb, third, true).is_ok()
+    // Only hidden ones are left, so the first of them appears
+    let _ = workbook_delete_sheet(mut wb, ST_B)
+    assert !workbook_is_sheet_hidden(wb, ST_A) && workbook_is_sheet_hidden(wb, third)
+    assert st_check(wb) == ""
+}
+
+// ── SUBTOTAL ────────────────────────────────────────────────────────────────
+
+test "subtotal_has_all_functions" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "Data", 8, 6)
+    let values: Vec<str> = ["2", "4", "text", "9", "", "5"]
+    for i in 0..values.len() {
+        if values[i] != "" { st_type(mut wb, ST_A, i.to_u32(), 0, values[i]) }
+    }
+    let same: Vec<str> = ["AVERAGE", "COUNT", "COUNTA", "MAX", "MIN", "PRODUCT", "STDEV", "STDEVP", "SUM", "VAR", "VARP"]
+    for i in 0..same.len() {
+        let row = i.to_u32()
+        let _ = workbook_set_cell_str(mut wb, ST_A, row, 2, "=SUBTOTAL(${i + 1}, A1:A6)")
+        let _ = workbook_set_cell_str(mut wb, ST_A, row, 3, "=SUBTOTAL(${i + 101}, A1:A6)")
+        let _ = workbook_set_cell_str(mut wb, ST_A, row, 4, "=${same[i]}(A1:A6)")
+        let _ = workbook_set_cell_str(mut wb, ST_A, row, 5, "=${same[i]}(A1, A3:A6)")
+        if same[i] == "PRODUCT" {
+            // Not a function of its own here
+            let _ = workbook_set_cell_str(mut wb, ST_A, row, 4, "=A1*A2*A4*A6")
+            let _ = workbook_set_cell_str(mut wb, ST_A, row, 5, "=A1*A4*A6")
+        }
+        assert !(workbook_get_value(wb, ST_A, row, 4) is CellValue.Err { .. })
+        assert cell_value_exact_eq(workbook_get_value(wb, ST_A, row, 2), workbook_get_value(wb, ST_A, row, 4))
+        assert cell_value_exact_eq(workbook_get_value(wb, ST_A, row, 3), workbook_get_value(wb, ST_A, row, 4))
+    }
+    // Without the 4
+    let _ = workbook_set_rows_hidden(mut wb, ST_A, 1, 1, true)
+    for i in 0..same.len() {
+        let row = i.to_u32()
+        assert cell_value_exact_eq(workbook_get_value(wb, ST_A, row, 2), workbook_get_value(wb, ST_A, row, 4))
+        assert cell_value_exact_eq(workbook_get_value(wb, ST_A, row, 3), workbook_get_value(wb, ST_A, row, 5))
+    }
+}
+
+test "subtotal_edge_cases" {
+    let wb = st_book(4)
+    let cases: Vec<(str, str)> = [
+        ("=SUBTOTAL(0, Data!A1:A4)", "#VALUE!"),
+        ("=SUBTOTAL(12, Data!A1:A4)", "#VALUE!"),
+        ("=SUBTOTAL(100, Data!A1:A4)", "#VALUE!"),
+        ("=SUBTOTAL(112, Data!A1:A4)", "#VALUE!"),
+        ("=SUBTOTAL(-9, Data!A1:A4)", "#VALUE!"),
+        ("=SUBTOTAL(\"x\", Data!A1:A4)", "#VALUE!"),
+        ("=SUBTOTAL(9)", "#VALUE!"),
+        ("=SUBTOTAL(9, 5)", "#VALUE!"),
+        ("=SUBTOTAL(9.9, Data!A1:A4)", "64"),
+        ("=SUBTOTAL(9, Data!A1:A4, Data!B1)", "66"),
+        ("=subtotal(109, Data!A1)", "1"),
+        ("=SUBTOTAL(1, G1:G4)", "#DIV/0!"),
+        ("=SUBTOTAL(4, G1:G4)", "0"),
+        ("=SUBTOTAL(6, G1:G4)", "0"),
+        ("=SUBTOTAL(7, Data!A1)", "#DIV/0!"),
+        ("=SUBTOTAL(8, Data!A1)", "0"),
+    ]
+    for i in 0..cases.len() {
+        let _ = workbook_set_cell_str(mut wb, ST_B, 0, 0, cases[i].0)
+        assert "${cases[i].0} ${xt_shown(wb, ST_B, 0, 0)}" == "${cases[i].0} ${cases[i].1}"
+    }
+    let _ = workbook_set_cell_str(mut wb, ST_A, 1, 0, "=1/0")
+    let _ = workbook_set_cell_str(mut wb, ST_B, 0, 0, "=SUBTOTAL(109, Data!A1:A4)")
+    assert xt_shown(wb, ST_B, 0, 0) == "#DIV/0!"
+    // An error in a hidden row does not count either
+    let _ = workbook_set_rows_hidden(mut wb, ST_A, 1, 1, true)
+    assert xt_shown(wb, ST_B, 0, 0) == "53"
+}
+
+test "subtotal_skips_other_subtotals" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "Data", 8, 3)
+    let cells: Vec<str> = ["1", "2", "=SUBTOTAL(9, A1:A2)", "10", "20", "=1+SUBTOTAL(109, A4:A5)", "=SUM(A1:A2)", "=SUBTOTAL(9, A1:A7)"]
+    for i in 0..cells.len() { st_type(mut wb, ST_A, i.to_u32(), 0, cells[i]) }
+    assert xt_shown(wb, ST_A, 2, 0) == "3"
+    assert xt_shown(wb, ST_A, 5, 0) == "31"
+    // 1 + 2 + 10 + 20 + the plain SUM
+    assert xt_shown(wb, ST_A, 7, 0) == "36"
+    // A subtotal turned into a number counts, and back
+    st_type(mut wb, ST_A, 2, 0, "3")
+    assert xt_shown(wb, ST_A, 7, 0) == "39"
+    let _ = workbook_undo(mut wb)
+    assert xt_shown(wb, ST_A, 7, 0) == "36"
+    assert fz_check_caches(wb) == ""
+}
+
+test "subtotal_follows_hidden_rows" {
+    let wb = st_book(5)
+    let _ = workbook_set_cell_str(mut wb, ST_B, 0, 0, "=SUBTOTAL(9, Data!A1:A5)")
+    let _ = workbook_set_cell_str(mut wb, ST_B, 0, 1, "=SUBTOTAL(109, Data!A1:A5)")
+    let _ = workbook_set_cell_str(mut wb, ST_B, 0, 2, "=B1*2")
+    let _ = workbook_set_cell_str(mut wb, ST_B, 0, 3, "=SUBTOTAL(102, A1:C1)")
+    assert xt_shown(wb, ST_B, 0, 1) == "105"
+    let before = st_state(wb)
+    let cs = workbook_set_rows_hidden(mut wb, ST_A, 1, 2, true)
+    assert xt_shown(wb, ST_B, 0, 0) == "105"
+    assert xt_shown(wb, ST_B, 0, 1) == "73"
+    assert xt_shown(wb, ST_B, 0, 2) == "146"
+    // The change is reported to whoever shows the sheet
+    assert !cs.dirty_cells.is_empty()
+    assert st_undo_redo(mut wb, before) == ""
+    assert xt_shown(wb, ST_B, 0, 1) == "73"
+
+    // Hidden columns stay in
+    let _ = workbook_set_cols_hidden(mut wb, ST_A, 0, 0, true)
+    assert xt_shown(wb, ST_B, 0, 1) == "73"
+    st_type(mut wb, ST_A, 1, 0, "1000")
+    assert xt_shown(wb, ST_B, 0, 1) == "73"
+    assert xt_shown(wb, ST_B, 0, 0) == "1094"
+    let _ = workbook_set_rows_hidden(mut wb, ST_A, 1, 1, false)
+    assert xt_shown(wb, ST_B, 0, 1) == "1073"
+    // Deleting the last hidden row changes nothing visible, bringing it back neither
+    let _ = workbook_delete_rows(mut wb, ST_A, 2, 1)
+    assert xt_shown(wb, ST_B, 0, 1) == "1073"
+    assert workbook_undo(mut wb).is_some()
+    assert xt_shown(wb, ST_B, 0, 1) == "1073"
+    assert fz_check_caches(wb) == ""
+}
+
+test "subtotal_through_names_follows_hidden_rows" {
+    let wb = st_book(4)
+    assert workbook_set_defined_name(mut wb, "Area", .None, r"Data!$A$1:$A$4").is_ok()
+    assert workbook_set_defined_name(mut wb, "Shown", .None, r"=SUBTOTAL(109, Data!$A$1:$A$4)").is_ok()
+    let _ = workbook_set_cell_str(mut wb, ST_B, 0, 0, "=SUBTOTAL(109, Area)")
+    let _ = workbook_set_cell_str(mut wb, ST_B, 1, 0, "=Shown")
+    let _ = workbook_set_cell_str(mut wb, ST_B, 2, 0, "=SUBTOTAL(109, INDIRECT(\"Data!A1:A4\"))")
+    let _ = workbook_set_rows_hidden(mut wb, ST_A, 3, 3, true)
+    assert xt_shown(wb, ST_B, 0, 0) == "33"
+    assert xt_shown(wb, ST_B, 1, 0) == "33"
+    assert xt_shown(wb, ST_B, 2, 0) == "33"
+    assert workbook_undo(mut wb).is_some()
+    assert xt_shown(wb, ST_B, 0, 0) == "64"
+    assert xt_shown(wb, ST_B, 1, 0) == "64"
+    assert xt_shown(wb, ST_B, 2, 0) == "64"
+}
+
+// ── Outline Levels ──────────────────────────────────────────────────────────
+
+test "outline_levels_follow_rows_and_columns" {
+    let wb = st_book(8)
+    let before = st_state(wb)
+    assert workbook_set_rows_outline(mut wb, ST_A, 6, 1, 1).structural_changed
+    assert st_undo_redo(mut wb, before) == ""
+    let nested = st_state(wb)
+    let _ = workbook_set_rows_outline(mut wb, ST_A, 2, 4, 7)
+    assert st_row_levels(wb) == "0 1 7 7 7 1 1 0"
+    assert st_undo_redo(mut wb, nested) == ""
+    // No deeper than 7, and rows below the sheet have none
+    let revision = wb.revision
+    assert !workbook_set_rows_outline(mut wb, ST_A, 2, 4, 200).structural_changed
+    assert !workbook_set_rows_outline(mut wb, ST_A, 8, 20, 1).structural_changed
+    assert !workbook_set_rows_outline(mut wb, SheetId { raw: 9 }, 0, 1, 1).structural_changed
+    assert wb.revision == revision
+    assert workbook_get_row_outline(wb, ST_A, 99) == 0
+
+    let state = st_state(wb)
+    let _ = workbook_insert_rows(mut wb, ST_A, 3, 1)
+    assert st_row_levels(wb) == "0 1 7 0 7 7 1 1 0"
+    assert st_undo_redo(mut wb, state) == ""
+    let _ = workbook_undo(mut wb)
+    let _ = workbook_delete_rows(mut wb, ST_A, 0, 3)
+    assert st_row_levels(wb) == "7 7 1 1 0"
+    assert st_undo_redo(mut wb, state) == ""
+    let _ = workbook_undo(mut wb)
+    let ids = [workbook_get_row_id(wb, ST_A, r) ?? RowId { raw: 0 } for r in 0u32..8]
+    let _ = workbook_reorder_rows(mut wb, ST_A, [ids[2], ids[1], ids[0], ids[3], ids[4], ids[5], ids[6], ids[7]])
+    assert st_row_levels(wb) == "7 1 0 7 7 1 1 0"
+    assert st_undo_redo(mut wb, state) == ""
+
+    for level in 1u8..=7 { let _ = workbook_set_cols_outline(mut wb, ST_A, level.to_u32(), level.to_u32(), level) }
+    assert st_col_levels(wb, 9) == "0 1 2 3 4 5 6 7 0"
+    let cols = st_state(wb)
+    let _ = workbook_insert_cols(mut wb, ST_A, 2, 2)
+    assert st_col_levels(wb, 11) == "0 1 0 0 2 3 4 5 6 7 0"
+    assert st_undo_redo(mut wb, cols) == ""
+    let _ = workbook_undo(mut wb)
+    let _ = workbook_delete_cols(mut wb, ST_A, 0, 3)
+    assert st_col_levels(wb, 6) == "3 4 5 6 7 0"
+    assert st_undo_redo(mut wb, cols) == ""
+    let _ = workbook_undo(mut wb)
+    let _ = workbook_set_cols_outline(mut wb, ST_A, 0, 9, 0)
+    assert st_col_levels(wb, 9) == "0 0 0 0 0 0 0 0 0"
+    assert st_undo_redo(mut wb, cols) == ""
+}
+
+test "outline_visibility_collapses_and_expands" {
+    let wb = st_book(6)
+    let _ = workbook_set_cell_str(mut wb, ST_B, 0, 0, "=SUBTOTAL(109, Data!A1:A6)")
+    let _ = workbook_set_rows_outline(mut wb, ST_A, 0, 4, 1)
+    let _ = workbook_set_rows_outline(mut wb, ST_A, 1, 2, 2)
+    let _ = workbook_set_cols_outline(mut wb, ST_A, 1, 3, 1)
+    let _ = workbook_set_cols_outline(mut wb, ST_A, 8, 8, 3)
+
+    let before = st_state(wb)
+    let depth = wb.history.undo_stack.len()
+    let cs = workbook_set_outline_level_visibility(mut wb, ST_A, true, 1)
+    assert cs.structural_changed
+    assert wb.history.undo_stack.len() == depth + 1
+    assert st_rows(wb) == "1 2"
+    assert st_cols(wb) == ""
+    assert xt_shown(wb, ST_B, 0, 0) == "124"
+    assert st_undo_redo(mut wb, before) == ""
+    let one = st_state(wb)
+    let _ = workbook_set_outline_level_visibility(mut wb, ST_A, true, 0)
+    assert st_rows(wb) == "0 1 2 3 4"
+    assert xt_shown(wb, ST_B, 0, 0) == "51"
+    assert st_undo_redo(mut wb, one) == ""
+    let _ = workbook_set_outline_level_visibility(mut wb, ST_A, true, 7)
+    assert st_rows(wb) == ""
+    assert xt_shown(wb, ST_B, 0, 0) == "156"
+    let revision = wb.revision
+    assert !workbook_set_outline_level_visibility(mut wb, ST_A, true, 7).structural_changed
+    assert !workbook_set_outline_level_visibility(mut wb, SheetId { raw: 9 }, true, 0).structural_changed
+    assert wb.revision == revision
+
+    let cols = st_state(wb)
+    let _ = workbook_set_outline_level_visibility(mut wb, ST_A, false, 0)
+    assert st_cols(wb) == "1 2 3 8"
+    assert st_undo_redo(mut wb, cols) == ""
+    let _ = workbook_set_outline_level_visibility(mut wb, ST_A, false, 1)
+    assert st_cols(wb) == "8"
+    let _ = workbook_set_outline_level_visibility(mut wb, ST_A, false, 3)
+    assert st_cols(wb) == ""
+    // The levels stay all the while
+    assert st_col_levels(wb, 9) == "0 1 1 1 0 0 0 0 3"
+}
+
+// ── Files ───────────────────────────────────────────────────────────────────
+
+/// Everything there is, on two of three sheets.
+priv fn st_full_book() -> Workbook {
+    let wb = st_book(8)
+    let _ = workbook_create_sheet(mut wb, "Third", 2, 2)
+    let _ = workbook_set_cell_str(mut wb, ST_B, 0, 0, "=SUBTOTAL(109, Data!A1:A8)")
+    let _ = workbook_merge_cells(mut wb, ST_A, 0, 1, 1, 3)
+    let _ = workbook_merge_cells(mut wb, ST_A, 5, 0, 5, 2)
+    let _ = workbook_merge_cells(mut wb, ST_B, 1, 1, 4, 1)
+    let _ = workbook_set_rows_outline(mut wb, ST_A, 2, 6, 1)
+    let _ = workbook_set_rows_outline(mut wb, ST_A, 3, 4, 7)
+    let _ = workbook_set_cols_outline(mut wb, ST_A, 1, 2, 2)
+    let _ = workbook_set_cols_outline(mut wb, ST_A, 9, 9, 3)
+    let _ = workbook_set_rows_hidden(mut wb, ST_A, 3, 4, true)
+    let _ = workbook_set_rows_hidden(mut wb, ST_A, 7, 7, true)
+    let _ = workbook_set_cols_hidden(mut wb, ST_A, 2, 2, true)
+    let _ = workbook_set_cols_hidden(mut wb, ST_A, 12, 13, true)
+    let _ = workbook_set_sheet_hidden(mut wb, ST_A, true)
+    wb
+}
+
+test "snapshot_v5_round_trip" {
+    let wb = st_full_book()
+    assert st_check(wb) == ""
+    let saved = workbook_save_snapshot(wb)
+    assert saved[4] == 5
+    let .Ok(loaded) = workbook_load_snapshot(saved.view_of()) else {
+        assert false
+        return
+    }
+    assert fz_diff(st_state(wb), st_state(loaded)) == ""
+    assert workbook_save_snapshot(loaded) == saved
+    assert !workbook_can_undo(loaded)
+    // Loaded subtotals react to hiding, too
+    let _ = workbook_set_rows_hidden(mut loaded, ST_A, 0, 7, false)
+    let _ = workbook_set_rows_hidden(mut wb, ST_A, 0, 7, false)
+    assert xt_shown(loaded, ST_B, 0, 0) == xt_shown(wb, ST_B, 0, 0)
+    assert xt_shown(wb, ST_B, 0, 0) == "288"
+}
+
+/// Written by the version 4 code: sheet "Old" with 1234.5 as "0.000" and =A1*2 in italics, one
+/// row and one column of it frozen.
+const ST_V4: [u8; 162] = [
+    80, 83, 87, 66, 4, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0, 48, 46, 48, 48, 48, 0,
+    0, 0, 0, 3, 0, 0, 0, 79, 108, 100, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1,
+    0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 74, 147, 64, 2, 1, 0, 0, 0, 5,
+    5, 0, 0, 0, 61, 65, 49, 42, 50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 1, 32, 2, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0,
+]
+
+test "snapshot_v4_still_loads" {
+    let .Ok(wb) = workbook_load_snapshot(ST_V4) else {
+        assert false
+        return
+    }
+    assert workbook_find_sheet_name(wb, ST_A) is .Some(name) && name == "Old"
+    assert workbook_get_freeze(wb, ST_A) == (1, 1)
+    assert workbook_format_value(wb, ST_A, 0, 0) == "1234.500"
+    assert xt_shown(wb, ST_A, 1, 0) == "2469"
+    assert workbook_get_cell_format(wb, ST_A, 1, 0).italic
+    assert !workbook_is_sheet_hidden(wb, ST_A)
+    assert st_merges(wb, ST_A) == "" && st_rows(wb) == "" && st_cols(wb) == ""
+    assert st_row_levels(wb) == "0 0"
+
+    // Saved again it is version 5 and can hold the rest
+    assert workbook_merge_cells(mut wb, ST_A, 0, 1, 1, 2).is_ok()
+    let _ = workbook_set_rows_hidden(mut wb, ST_A, 1, 1, true)
+    let saved = workbook_save_snapshot(wb)
+    assert saved[4] == 5
+    assert workbook_load_snapshot(saved.view_of()) is .Ok(again) && fz_diff(st_state(wb), st_state(again)) == ""
+    // The same bytes are no complete version 5 file
+    let wrong = ST_V4.to_vec()
+    wrong[4] = 5
+    assert workbook_load_snapshot(wrong.view_of()).is_err()
+}
+
+/// Error of loading the snapshot of a damaged book.
+priv fn st_saved_error(wb: Workbook) -> str {
+    sn_error(workbook_save_snapshot(wb).view_of())
+}
+
+test "snapshot_rejects_impossible_structure" {
+    let bad: Vec<(Vec<CellMerge>, str)> = [
+        ([merge_of(0, 0, 0, 0)], "invalid snapshot: bad merged cells"),
+        ([merge_of(0, 0, 8, 0)], "invalid snapshot: bad merged cells"),
+        ([merge_of(0, 0, 0, 5)], "invalid snapshot: bad merged cells"),
+        ([CellMerge { r0: 1, c0: 0, r1: 0, c1: 0 }], "invalid snapshot: bad merged cells"),
+        ([merge_of(0, 0, 1, 1), merge_of(1, 1, 2, 2)], "invalid snapshot: overlapping merged cells"),
+    ]
+    for i in 0..bad.len() {
+        let wb = st_book(8)
+        wb.sheets[0].merges = bad[i].0.clone()
+        assert st_saved_error(wb) == bad[i].1
+    }
+    let hidden = st_book(2)
+    hidden.sheets[0].hidden = true
+    hidden.sheets[1].hidden = true
+    assert st_saved_error(hidden) == "invalid snapshot: all sheets are hidden"
+    let level = st_book(2)
+    level.sheets[0].col_outline_levels.insert(0, 8)
+    assert st_saved_error(level) == "invalid snapshot: bad outline level"
+    let far = st_book(2)
+    let _ = far.sheets[0].hidden_cols.insert(4000000000)
+    assert st_saved_error(far) == "invalid snapshot: hidden or grouped column out of range"
+}
+
+test "xlsx_structure_round_trip" {
+    let wb = st_full_book()
+    let _ = workbook_set_row_height(mut wb, ST_A, workbook_get_row_id(wb, ST_A, 3) ?? RowId { raw: 0 }, .Some(40.0))
+    let _ = workbook_set_col_width(mut wb, ST_A, 2, .Some(180.0))
+    let data = xt_save(wb, [])
+    let loaded = xt_load(data.view_of())
+    assert fz_diff(st_structure(wb), st_structure(loaded.wb)) == ""
+    assert st_check(loaded.wb) == ""
+    assert xt_same_cells(wb, loaded.wb, ST_A, 8, 5)
+    assert xt_formula(loaded.wb, ST_B, 0, 0) == "=SUBTOTAL(109, Data!A1:A8)"
+    assert xt_shown(loaded.wb, ST_B, 0, 0) == xt_shown(wb, ST_B, 0, 0)
+    // Hidden ones keep their size
+    let row = workbook_get_row_id(loaded.wb, ST_A, 3) ?? RowId { raw: 0 }
+    assert row_metrics_get_override(loaded.wb.sheets[0].metrics, row) == .Some(40.0)
+    assert loaded.wb.sheets[0].col_widths.lookup(2) == .Some(180.0)
+
+    let book = xt_part(data.view_of(), "xl/workbook.xml")
+    assert book.contains("<workbookView firstSheet=\"1\" activeTab=\"1\"/>")
+    assert book.contains("<sheet name=\"Data\" sheetId=\"1\" state=\"hidden\" r:id=\"rId1\"/>")
+    assert !xt_part(data.view_of(), "xl/worksheets/sheet1.xml").contains("tabSelected")
+    assert xt_part(data.view_of(), "xl/worksheets/sheet2.xml").contains("tabSelected=\"1\"")
+    let sheet = xt_part(data.view_of(), "xl/worksheets/sheet1.xml")
+    assert sheet.contains(" outlineLevelRow=\"7\" outlineLevelCol=\"3\"/>")
+    assert sheet.contains("</sheetData><mergeCells count=\"2\"><mergeCell ref=\"B1:D2\"/><mergeCell ref=\"A6:C6\"/></mergeCells></worksheet>")
+    assert !xt_part(data.view_of(), "xl/worksheets/sheet3.xml").contains("mergeCells")
+}
+
+test "xlsx_reads_structure_of_other_programs" {
+    let data = xt_sheet(r#"<worksheet><cols>
+        <col min="2" max="3" width="0" customWidth="1" hidden="1"/>
+        <col min="4" max="4" width="20" customWidth="1" hidden="true" outlineLevel="2"/>
+        <col min="5" max="5" outlineLevel="99" collapsed="1"/>
+        <col min="7" max="16384" hidden="1"/></cols><sheetData>
+        <row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row>
+        <row r="3" hidden="1" ht="0" customHeight="1"/>
+        <row r="4" hidden="1" ht="30" customHeight="1" outlineLevel="3"/>
+        <row r="6" outlineLevel="8"/><row r="7" hidden="0" outlineLevel="x"/></sheetData>
+        <mergeCells count="9"><mergeCell ref="C5:D9"/><mergeCell ref="A1:B2"/><mergeCell ref="B2:C3"/>
+        <mergeCell ref="A4"/><mergeCell ref="E1:E1"/><mergeCell ref="nonsense"/><mergeCell/>
+        <mergeCell ref="A1:ZZZZ9"/><mergeCell ref="$F$1:$F$2"/></mergeCells></worksheet>"#)
+    let wb = xt_load(data.view_of()).wb
+    assert wb.sheets.len() == 1
+    assert st_check(wb) == ""
+    // The one that overlaps an earlier merge is left out
+    assert st_merges(wb, ST_A).starts_with("A1:B2 ")
+    assert st_merges(wb, ST_A).ends_with("C5:D9")
+    assert !st_merges(wb, ST_A).contains("B2:C3")
+    assert xt_shown(wb, ST_A, 0, 1) == "2"
+    assert workbook_sheet_row_count(wb, ST_A) == 9
+    assert st_rows(wb) == "2 3"
+    assert st_row_levels(wb) == "0 0 0 3 0 7 0 0 0"
+    assert workbook_is_col_hidden(wb, ST_A, 1) && workbook_is_col_hidden(wb, ST_A, 3) && !workbook_is_col_hidden(wb, ST_A, 4)
+    assert workbook_is_col_hidden(wb, ST_A, 6)
+    assert st_col_levels(wb, 6) == "0 0 0 2 7 0"
+    // No size when hidden means no size of its own
+    assert wb.sheets[0].col_widths.lookup(1).is_none()
+    assert wb.sheets[0].col_widths.lookup(3).is_some()
+    let ids = [workbook_get_row_id(wb, ST_A, r) ?? RowId { raw: 0 } for r in 0u32..4]
+    assert row_metrics_get_override(wb.sheets[0].metrics, ids[2]).is_none()
+    assert row_metrics_get_override(wb.sheets[0].metrics, ids[3]) == .Some(40.0)
+    let again = xt_load(xt_save(wb, []).view_of()).wb
+    assert fz_diff(st_structure(wb), st_structure(again)) == ""
+}
+
+test "xlsx_sheet_states" {
+    let part = "<worksheet><sheetData/></worksheet>"
+    let rels = r#"<Relationships><Relationship Id="a" Type="http://x/worksheet" Target="1.xml"/><Relationship Id="b" Type="http://x/worksheet" Target="2.xml"/></Relationships>"#
+    let cases: Vec<(str, str, bool, bool)> = [
+        ("visible", "veryHidden", false, true),
+        ("hidden", "visible", true, false),
+        // Something must be there to look at
+        ("hidden", "veryHidden", false, true),
+    ]
+    for i in 0..cases.len() {
+        let (one, two, first, second) = cases[i]
+        let book = "<workbook xmlns:r=\"r\"><sheets><sheet name=\"One\" state=\"${one}\" r:id=\"a\"/><sheet name=\"Two\" state=\"${two}\" r:id=\"b\"/></sheets></workbook>"
+        let wb = xt_load(xt_zip([
+            ("xl/workbook.xml", book), ("xl/_rels/workbook.xml.rels", rels.clone()), ("xl/1.xml", part.clone()), ("xl/2.xml", part.clone()),
+        ]).view_of()).wb
+        assert wb.sheets.len() == 2
+        assert workbook_is_sheet_hidden(wb, ST_A) == first
+        assert workbook_is_sheet_hidden(wb, ST_B) == second
+    }
+}
+
+test "xlsx_leaves_out_hidden_columns_past_its_grid" {
+    let wb = st_book(2)
+    let _ = workbook_set_cols_hidden(mut wb, ST_A, 5, 4000000000, true)
+    let _ = workbook_set_cols_outline(mut wb, ST_A, 17000, 17001, 1)
+    let loaded = xt_load(xt_save(wb, []).view_of()).wb
+    assert loaded.sheets.len() == 2
+    assert workbook_is_col_hidden(loaded, ST_A, 5) && workbook_is_col_hidden(loaded, ST_A, 100)
+    assert !workbook_is_col_hidden(loaded, ST_A, 16384)
+}
+
+// ── Random Changes ──────────────────────────────────────────────────────────
+
+/// Aggregates of the first columns of Data, on Summary where they cannot form cycles.
+priv fn st_subtotal(mut t: std.Tape, rows: u32) -> str {
+    let kind = t.pick(11) + 1
+    let code = if t.bool() { kind + 100 } else { kind }
+    let a = fz_a1(0, fz_u32(mut t, rows.to_u64() + 1), 0)
+    let b = fz_a1(fz_u32(mut t, 3), fz_u32(mut t, rows.to_u64() + 1), 0)
+    if t.pick(4) == 3 { return "=SUBTOTAL(${code}, Data!${a}:${b}) + 1" }
+    "=SUBTOTAL(${code}, Data!${a}:${b})"
+}
+
+/// One change of any kind; may turn out to be none.
+priv fn st_random_op(mut t: std.Tape, mut wb: Workbook) {
+    let sheet = if t.pick(4) == 3 { ST_B } else { ST_A }
+    let rows = workbook_sheet_row_count(wb, sheet)
+    if rows < 2 {
+        let _ = workbook_insert_rows(mut wb, sheet, 0, 4)
+        return
+    }
+    let n = rows.to_u64()
+    let row = fz_u32(mut t, n)
+    let col = fz_u32(mut t, 5)
+    let count = 1 + fz_u32(mut t, 3)
+    match t.pick(16) {
+        0 | 1 => { let _ = workbook_merge_cells(mut wb, sheet, row, col, fz_u32(mut t, n), fz_u32(mut t, 5)) },
+        2 => { let _ = workbook_unmerge_cells(mut wb, sheet, row, col, row + count, col + count) },
+        3 | 4 => { let _ = workbook_set_rows_hidden(mut wb, sheet, row, row + count, !t.bool()) },
+        5 => { let _ = workbook_set_cols_hidden(mut wb, sheet, col, col + count, !t.bool()) },
+        6 => { let _ = workbook_set_sheet_hidden(mut wb, sheet, !t.bool()) },
+        7 => { let _ = workbook_set_rows_outline(mut wb, sheet, row, row + count, t.pick(9).to_u8()) },
+        8 => { let _ = workbook_set_cols_outline(mut wb, sheet, col, col + count, t.pick(9).to_u8()) },
+        9 => { let _ = workbook_set_outline_level_visibility(mut wb, sheet, t.bool(), t.pick(8).to_u8()) },
+        10 => { let _ = workbook_insert_rows(mut wb, sheet, fz_u32(mut t, n + 1), count) },
+        11 => { let _ = workbook_delete_rows(mut wb, sheet, row, count) },
+        12 => { let _ = workbook_reorder_rows(mut wb, sheet, fz_permutation(mut t, wb, sheet)) },
+        13 => { let _ = workbook_insert_cols(mut wb, sheet, col, count) },
+        14 => { let _ = workbook_delete_cols(mut wb, sheet, col, 1) },
+        _ => {
+            let text = if sheet == ST_B { st_subtotal(mut t, workbook_sheet_row_count(wb, ST_A)) } else { "${t.pick(50)}" }
+            st_type(mut wb, sheet, row, col, text)
+        },
+    }
+}
+
+test "fuzz_structure_survives_undo_redo_and_files" (seed: u64, mut random: std.Tape) {
+    let wb = st_book(6)
+    for r in 0u32..3 { let _ = workbook_set_cell_str(mut wb, ST_B, r, 0, st_subtotal(mut random, 6)) }
+    let states: Vec<Vec<str>> = [st_state(wb)]
+    let base = wb.history.undo_stack.len()
+    let ops = 10 + random.pick(21)
+    for _ in 0..ops {
+        let depth = wb.history.undo_stack.len()
+        let revision = wb.revision
+        st_random_op(mut random, mut wb)
+        assert st_check(wb) == ""
+        assert fz_check_rows(mut wb) == ""
+        assert fz_check_caches(wb) == ""
+        if wb.history.undo_stack.len() == depth {
+            assert wb.revision == revision
+            assert fz_diff(states[states.len() - 1], st_state(wb)) == ""
+            continue
+        }
+        assert wb.history.undo_stack.len() == depth + 1
+        states.push(st_state(wb))
+    }
+
+    let saved = workbook_save_snapshot(wb)
+    let .Ok(loaded) = workbook_load_snapshot(saved.view_of()) else {
+        assert false
+        return
+    }
+    assert fz_diff(st_state(wb), st_state(loaded)) == ""
+    assert workbook_save_snapshot(loaded) == saved
+    let file = xt_load(xt_save(wb, []).view_of()).wb
+    assert st_check(file) == ""
+    for s in 0..2 {
+        let sheet = SheetId { raw: s.to_u32() }
+        assert st_merges(file, sheet) == st_merges(wb, sheet)
+        assert workbook_is_sheet_hidden(file, sheet) == workbook_is_sheet_hidden(wb, sheet)
+        assert workbook_list_hidden_rows(file, sheet) == workbook_list_hidden_rows(wb, sheet)
+        assert workbook_list_hidden_cols(file, sheet) == workbook_list_hidden_cols(wb, sheet)
+        for i in 0u32..20 {
+            assert workbook_get_row_outline(file, sheet, i) == workbook_get_row_outline(wb, sheet, i)
+            assert workbook_get_col_outline(file, sheet, i) == workbook_get_col_outline(wb, sheet, i)
+        }
+        assert xt_same_cells(wb, file, sheet, workbook_sheet_row_count(wb, sheet), 5)
+    }
+
+    let k = states.len() - 1
+    assert wb.history.undo_stack.len() == base + k
+    while k > 0 {
+        k = k - 1
+        assert workbook_undo(mut wb).is_some()
+        assert st_check(wb) == ""
+        assert fz_check_caches(wb) == ""
+        assert fz_diff(states[k], st_state(wb)) == ""
+    }
+    while k + 1 < states.len() {
+        k = k + 1
+        assert workbook_redo(mut wb).is_some()
+        assert st_check(wb) == ""
+        assert fz_check_caches(wb) == ""
+        assert fz_diff(states[k], st_state(wb)) == ""
+    }
+    assert !workbook_can_redo(wb)
+}

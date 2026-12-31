@@ -165,6 +165,8 @@ pub struct DeletedRowData {
     pub height_override: Option<f64>
     /// Cell formats of the row by column
     pub formats: Vec<(u32, CellFormat)>
+    pub hidden: bool = false
+    pub outline_level: u8 = 0
 }
 
 /// A non-empty cell of a deleted column block.
@@ -201,6 +203,10 @@ pub struct DeletedColsData {
     pub widths: Vec<DeletedColWidth>
     pub cell_formats: Vec<DeletedCellFormat>
     pub col_formats: Vec<DeletedColFormat>
+    /// Offsets of hidden columns
+    pub hidden: Vec<u32>
+    /// Outline levels by offset
+    pub outline_levels: Vec<(u32, u8)>
 }
 
 /// Trim trailing blanks and go back to the packed form when only integers are left.
@@ -332,6 +338,17 @@ pub struct Sheet {
     /// Rows and columns that stay in view while the rest scrolls
     pub freeze_rows: u32 = 0
     pub freeze_cols: u32 = 0
+    /// Merged cells, ordered by first row and column. Each has at least two cells, all inside the
+    /// sheet, and no two overlap. Read only: change them with `workbook_merge_cells` and
+    /// `workbook_unmerge_cells`. The `sheet_*` functions leave them alone.
+    pub merges: Vec<CellMerge>
+    pub hidden_rows: Set<RowId>
+    pub hidden_cols: Set<u32>
+    /// The sheet itself is hidden
+    pub hidden: bool = false
+    /// Outline levels 1 to 7; rows and columns in no group are absent
+    pub row_outline_levels: Map<RowId, u8>
+    pub col_outline_levels: Map<u32, u8>
 }
 
 pub fn sheet_new(id: SheetId, move name: str, initial_rows: u32, initial_cols: u32) -> Sheet {
@@ -363,6 +380,11 @@ pub fn sheet_new(id: SheetId, move name: str, initial_rows: u32, initial_cols: u
         cell_formats: Map.new(),
         col_formats: Map.new(),
         next_row_id: initial_rows.to_u64() + 1,
+        merges: Vec.new(),
+        hidden_rows: Set.new(),
+        hidden_cols: Set.new(),
+        row_outline_levels: Map.new(),
+        col_outline_levels: Map.new(),
     }
 }
 
@@ -510,6 +532,74 @@ priv fn shift_formats_delete(mut s: Sheet, mut removed: DeletedColsData) {
     s.col_formats = move cols
 }
 
+// ── Hidden Rows & Columns, Outline Levels ───────────────────────────────────
+
+priv fn sheet_set_row_hidden(mut s: Sheet, row_id: RowId, hidden: bool) {
+    let _ = if hidden { s.hidden_rows.insert(row_id) } else { s.hidden_rows.remove(row_id) }
+}
+
+priv fn sheet_set_col_hidden(mut s: Sheet, col: u32, hidden: bool) {
+    let _ = if hidden { s.hidden_cols.insert(col) } else { s.hidden_cols.remove(col) }
+}
+
+/// Level 0 is stored as absence.
+priv fn sheet_set_row_outline(mut s: Sheet, row_id: RowId, level: u8) {
+    if level == 0 {
+        let _ = s.row_outline_levels.remove(row_id)
+    } else {
+        s.row_outline_levels.insert(row_id, level)
+    }
+}
+
+priv fn sheet_set_col_outline(mut s: Sheet, col: u32, level: u8) {
+    if level == 0 {
+        let _ = s.col_outline_levels.remove(col)
+    } else {
+        s.col_outline_levels.insert(col, level)
+    }
+}
+
+priv fn shift_col_state_insert(mut s: Sheet, at_col: u32, count: u32) {
+    let hidden: Set<u32> = Set.new()
+    for col in s.hidden_cols.items_view() { let _ = hidden.insert(if col >= at_col { col + count } else { col }) }
+    s.hidden_cols = move hidden
+    let levels: Map<u32, u8> = Map.new()
+    for col in s.col_outline_levels.keys_view() {
+        let .Some(level) = s.col_outline_levels.lookup(col) else { continue }
+        levels.insert(if col >= at_col { col + count } else { col }, level)
+    }
+    s.col_outline_levels = move levels
+}
+
+/// Close the gap of a deleted column block, handing the state inside it to `removed`.
+priv fn shift_col_state_delete(mut s: Sheet, mut removed: DeletedColsData) {
+    let at_col = removed.at_col
+    let count = removed.count
+    let hidden: Set<u32> = Set.new()
+    for col in s.hidden_cols.items_view() {
+        if col < at_col {
+            let _ = hidden.insert(col)
+        } else if col - at_col < count {
+            removed.hidden.push(col - at_col)
+        } else {
+            let _ = hidden.insert(col - count)
+        }
+    }
+    s.hidden_cols = move hidden
+    let levels: Map<u32, u8> = Map.new()
+    for col in s.col_outline_levels.keys_view() {
+        let .Some(level) = s.col_outline_levels.lookup(col) else { continue }
+        if col < at_col {
+            levels.insert(col, level)
+        } else if col - at_col < count {
+            removed.outline_levels.push((col - at_col, level))
+        } else {
+            levels.insert(col - count, level)
+        }
+    }
+    s.col_outline_levels = move levels
+}
+
 // ── Row & Column Structure ──────────────────────────────────────────────────
 
 priv fn sheet_alloc_slot(mut s: Sheet, move cells: RowCells) -> u32 {
@@ -623,6 +713,8 @@ pub fn sheet_restore_deleted_rows(mut s: Sheet, at_row: u32, rows_data: [Deleted
             let (col, fmt) = rows_data[i].formats[k]
             let _ = sheet_set_cell_format(mut s, rows_data[i].row_id, col, fmt)
         }
+        sheet_set_row_hidden(mut s, rows_data[i].row_id, rows_data[i].hidden)
+        sheet_set_row_outline(mut s, rows_data[i].row_id, rows_data[i].outline_level)
     }
     row_metrics_mark_dirty(mut s.metrics)
 }
@@ -650,6 +742,8 @@ pub fn sheet_delete_rows(mut s: Sheet, at_row: u32, count: u32) -> Vec<DeletedRo
             cells: move cells,
             height_override: height_ov,
             formats: Vec.new(),
+            hidden: s.hidden_rows.remove(rid),
+            outline_level: s.row_outline_levels.remove(rid) ?? 0,
         })
     }
     take_deleted_row_formats(mut s, mut deleted)
@@ -693,6 +787,7 @@ pub fn sheet_insert_cols(mut s: Sheet, at_col: u32, count: u32) {
     }
     s.col_widths = move widths
     shift_formats_insert(mut s, at_col, count)
+    shift_col_state_insert(mut s, at_col, count)
     s.col_count = std.num.max(s.col_count, at_col) + count
 }
 
@@ -728,8 +823,13 @@ pub fn sheet_delete_cols(mut s: Sheet, at_col: u32, count: u32) -> DeletedColsDa
         widths: move widths,
         cell_formats: Vec.new(),
         col_formats: Vec.new(),
+        hidden: Vec.new(),
+        outline_levels: Vec.new(),
     }
-    if actual > 0 { shift_formats_delete(mut s, mut deleted) }
+    if actual > 0 {
+        shift_formats_delete(mut s, mut deleted)
+        shift_col_state_delete(mut s, mut deleted)
+    }
     deleted
 }
 
@@ -752,6 +852,11 @@ pub fn sheet_restore_deleted_cols(mut s: Sheet, data: DeletedColsData) {
     for i in 0..data.col_formats.len() {
         let f = data.col_formats[i]
         let _ = sheet_set_col_format(mut s, data.at_col + f.col_offset, f.fmt)
+    }
+    for i in 0..data.hidden.len() { sheet_set_col_hidden(mut s, data.at_col + data.hidden[i], true) }
+    for i in 0..data.outline_levels.len() {
+        let (offset, level) = data.outline_levels[i]
+        sheet_set_col_outline(mut s, data.at_col + offset, level)
     }
     // Opening the gap unpacked integer rows; pack those that are complete again
     for i in 0..s.row_slots.len() {

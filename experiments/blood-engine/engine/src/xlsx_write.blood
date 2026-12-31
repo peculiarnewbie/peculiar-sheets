@@ -36,10 +36,18 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
     let _ = xlsx_xf(mut w, cell_format_default())
 
     let count = wb.sheets.len()
+    // The sheet shown first must be a visible one
+    let active: u64 = 0
+    for i in 0..count {
+        if !wb.sheets[i].hidden {
+            active = i
+            break
+        }
+    }
     let archive = zip.Archive.new()
     xlsx_put(mut archive, "[Content_Types].xml", xlsx_content_types(count))?
     xlsx_put(mut archive, "_rels/.rels", xlsx_root_rels())?
-    xlsx_put(mut archive, "xl/workbook.xml", xlsx_workbook_xml(wb, w.names))?
+    xlsx_put(mut archive, "xl/workbook.xml", xlsx_workbook_xml(wb, w.names, active))?
     xlsx_put(mut archive, "xl/_rels/workbook.xml.rels", xlsx_workbook_rels(count))?
     for i in 0..count {
         let (frozen_rows, frozen_cols) = workbook_get_freeze(wb, wb.sheets[i].id)
@@ -47,7 +55,7 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
             if id == wb.sheets[i].id { frozen_rows = std.num.max(frozen_rows, 1) }
         }
         let pane = xlsx_pane(frozen_rows, frozen_cols)
-        xlsx_put(mut archive, "xl/worksheets/sheet${i + 1}.xml", xlsx_sheet_xml(mut w, wb, wb.sheets[i], i == 0, pane)?)?
+        xlsx_put(mut archive, "xl/worksheets/sheet${i + 1}.xml", xlsx_sheet_xml(mut w, wb, wb.sheets[i], i == active, pane)?)?
     }
     xlsx_put(mut archive, "xl/styles.xml", xlsx_styles_xml(wb, w.formats.view_of()))?
     xlsx_put(mut archive, "xl/sharedStrings.xml", xlsx_strings_xml(w))?
@@ -170,15 +178,19 @@ priv fn xlsx_push_rel(mut out: std.bytes.Bytes, id: u64, kind: str, target: str)
     out.push_str("<Relationship Id=\"rId${id}\" Type=\"${XLSX_REL_NS}/${kind}\" Target=\"${target}\"/>")
 }
 
-priv fn xlsx_workbook_xml(wb: Workbook, names: Map<SheetId, str>) -> std.bytes.Bytes {
+priv fn xlsx_workbook_xml(wb: Workbook, names: Map<SheetId, str>, active: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str(XLSX_XML_HEAD)
     out.push_str("<workbook xmlns=\"${XLSX_MAIN_NS}\" xmlns:r=\"${XLSX_REL_NS}\">")
-    out.push_str("<bookViews><workbookView/></bookViews><sheets>")
+    out.push_str("<bookViews><workbookView")
+    if active > 0 { out.push_str(" firstSheet=\"${active}\" activeTab=\"${active}\"") }
+    out.push_str("/></bookViews><sheets>")
     for i in 0..wb.sheets.len() {
         out.push_str("<sheet name=\"")
         xml.escape_attr(mut out, names.lookup(wb.sheets[i].id) ?? "")
-        out.push_str("\" sheetId=\"${i + 1}\" r:id=\"rId${i + 1}\"/>")
+        out.push_str("\" sheetId=\"${i + 1}\"")
+        if wb.sheets[i].hidden { out.push_str(" state=\"hidden\"") }
+        out.push_str(" r:id=\"rId${i + 1}\"/>")
     }
     out.push_str("</sheets>")
     if !wb.name_records.is_empty() {
@@ -526,17 +538,29 @@ priv fn xlsx_cell_styles(mut w: XlsxWriter, s: Sheet) -> Vec<XlsxCellStyle> {
     styles
 }
 
-/// Columns with a width or a format of their own, ascending.
+/// Columns with a width, a format or an outline level of their own and hidden ones, ascending.
 priv fn xlsx_styled_cols(s: Sheet) -> Vec<u32> {
-    let cols: Vec<u32> = Vec.new()
-    for col in s.col_widths.keys_view() { cols.push(col) }
-    for col in s.col_formats.keys_view() {
-        if !s.col_widths.contains(col) { cols.push(col) }
+    let found: Set<u32> = Set.new()
+    for col in s.col_widths.keys_view() { let _ = found.insert(col) }
+    for col in s.col_formats.keys_view() { let _ = found.insert(col) }
+    // Hiding everything to the right reaches past the last column of the format. That is no reason
+    // to refuse the file.
+    for col in s.hidden_cols.items_view() {
+        if col.to_u64() < XLSX_MAX_COLS { let _ = found.insert(col) }
     }
-    cols.sort_by { a, b =>
-        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    for col in s.col_outline_levels.keys_view() {
+        if col.to_u64() < XLSX_MAX_COLS { let _ = found.insert(col) }
     }
+    let cols = found.items_view().to_vec()
+    sort_indices(mut cols)
     cols
+}
+
+/// Deepest of some outline levels.
+priv fn xlsx_deepest_level(levels: [u8]) -> u8 {
+    let deepest: u8 = 0
+    for level in levels { deepest = std.num.max(deepest, level) }
+    deepest
 }
 
 /// The `<pane>` of frozen rows and columns, "" without any.
@@ -572,6 +596,10 @@ priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, p
         rows = std.num.max(rows, styles[i].row.to_u64() + 1)
         width = std.num.max(width, styles[i].col.to_u64() + 1)
     }
+    for m in s.merges {
+        rows = std.num.max(rows, m.r1.to_u64() + 1)
+        width = std.num.max(width, m.c1.to_u64() + 1)
+    }
     let last_col = if cols.is_empty() { width } else { std.num.max(width, cols[cols.len() - 1].to_u64() + 1) }
     if rows > XLSX_MAX_ROWS || last_col > XLSX_MAX_COLS {
         fail XlsxError { reason: "sheet \"${s.name}\" is too large for xlsx, which ends at XFD1048576" }
@@ -593,7 +621,13 @@ priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, p
         out.push_str(pane)
         out.push_str("</sheetView>")
     }
-    out.push_str("</sheetViews><sheetFormatPr defaultRowHeight=\"21\"/>")
+    out.push_str("</sheetViews><sheetFormatPr defaultRowHeight=\"21\"")
+    // Without these Excel leaves no room for the buttons of the outline
+    let row_levels = [s.row_outline_levels.lookup(id) ?? 0 for id in s.row_outline_levels.keys_view()]
+    let col_levels = [s.col_outline_levels.lookup(col) ?? 0 for col in s.col_outline_levels.keys_view()]
+    if !row_levels.is_empty() { out.push_str(" outlineLevelRow=\"${xlsx_deepest_level(row_levels.view_of())}\"") }
+    if !col_levels.is_empty() { out.push_str(" outlineLevelCol=\"${xlsx_deepest_level(col_levels.view_of())}\"") }
+    out.push_str("/>")
 
     if !cols.is_empty() {
         out.push_str("<cols>")
@@ -606,6 +640,8 @@ priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, p
             }
             let xf = xlsx_xf(mut w, sheet_get_col_format(s, col))
             if xf != 0 { out.push_str(" style=\"${xf}\"") }
+            if s.hidden_cols.contains(col) { out.push_str(" hidden=\"1\"") }
+            if s.col_outline_levels.lookup(col) is .Some(level) { out.push_str(" outlineLevel=\"${level}\"") }
             out.push_str("/>")
         }
         out.push_str("</cols>")
@@ -619,19 +655,24 @@ priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, p
     }
     out.push_str("<sheetData>")
     let next_style: u64 = 0
-    // Only a height can be left beyond the last row of the format
+    // Beyond the last row of the format there are at most heights, hidden rows and outline levels
     for row in 0..std.num.min(sheet_row_count(s), XLSX_MAX_ROWS.to_u32()) {
-        let height = row_metrics_get_override(s.metrics, s.row_ids[row.to_u64()])
+        let row_id = s.row_ids[row.to_u64()]
+        let height = row_metrics_get_override(s.metrics, row_id)
+        let hidden = s.hidden_rows.contains(row_id)
+        let level = s.row_outline_levels.lookup(row_id)
         let own_end = used_width(s, row)
         let row_end = own_end
         for area in spills {
             if row >= area.row && row - area.row < area.rows { row_end = std.num.max(row_end, area.col + area.cols) }
         }
         let styled = next_style < styles.len() && styles[next_style].row == row
-        if row_end == 0 && height.is_none() && !styled { continue }
+        if row_end == 0 && height.is_none() && !styled && !hidden && level.is_none() { continue }
         out.push_str("<row r=\"")
         out.push_u64(row.to_u64() + 1)
         if height is .Some(px) { out.push_str("\" ht=\"${xlsx_height_from_px(px)}\" customHeight=\"1") }
+        if hidden { out.push_str("\" hidden=\"1") }
+        if level is .Some(depth) { out.push_str("\" outlineLevel=\"${depth}") }
         out.push_str("\">")
         for col in 0..row_end {
             let c = col.to_u64()
@@ -665,7 +706,15 @@ priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, p
         }
         out.push_str("</row>")
     }
-    out.push_str("</sheetData></worksheet>")
+    out.push_str("</sheetData>")
+    if !s.merges.is_empty() {
+        out.push_str("<mergeCells count=\"${s.merges.len()}\">")
+        for m in s.merges {
+            out.push_str("<mergeCell ref=\"${col_index_to_letters(m.c0)}${m.r0 + 1}:${col_index_to_letters(m.c1)}${m.r1 + 1}\"/>")
+        }
+        out.push_str("</mergeCells>")
+    }
+    out.push_str("</worksheet>")
     out
 }
 

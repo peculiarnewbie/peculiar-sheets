@@ -337,6 +337,82 @@ test "store: freezing is an edit with undo, and frozen rows stay put" {
     }
 }
 
+/// Reason and status of a refused patch of one op; 0 when it is taken.
+priv fn refused_with(mut st: ServerStore, op: str) -> (u16, str) {
+    match try patch(mut st, "[$op]") {
+        .Ok(_) => (0, "")
+        .Err(e) => (e.status, e.message.clone())
+    }
+}
+
+test "store: refused merges, hidden parts and outlines" {
+    provide { std.sys.MemFs } {
+        let st = ServerStore.new("t")
+        let _ = blank(mut st)?
+        for (op, reason) in [
+            ("{\"op\":\"merge_cells\",\"range\":\"B2\"}", "single cell"),
+            ("{\"op\":\"merge_cells\",\"r0\":1,\"c0\":1}", "single cell"),
+            ("{\"op\":\"merge_cells\",\"r0\":0,\"c0\":0,\"r1\":1048576,\"c1\":0}", "last possible row"),
+            ("{\"op\":\"merge_cells\",\"r0\":0,\"c0\":0,\"r1\":0,\"c1\":16384}", "last possible column"),
+            ("{\"op\":\"merge_cells\",\"range\":\"A1:XFD1048576\"}", "at most"),
+            ("{\"op\":\"merge_cells\",\"r1\":1,\"c1\":1}", "such as A1:C2"),
+            ("{\"op\":\"unmerge_cells\"}", "such as A1:C2"),
+            ("{\"op\":\"set_rows_hidden\",\"hidden\":true}", "such as 3:5"),
+            ("{\"op\":\"set_rows_hidden\",\"range\":\"B:D\",\"hidden\":true}", "names columns"),
+            ("{\"op\":\"set_rows_hidden\",\"r0\":500000,\"hidden\":true}", "has only"),
+            ("{\"op\":\"set_cols_hidden\",\"hidden\":true}", "such as B:D"),
+            ("{\"op\":\"set_cols_hidden\",\"range\":\"3:5\",\"hidden\":true}", "names rows"),
+            ("{\"op\":\"set_rows_outline\",\"range\":\"3:5\",\"level\":8}", "0 to 7"),
+            ("{\"op\":\"set_cols_outline\",\"range\":\"B:D\",\"level\":8}", "0 to 7"),
+            ("{\"op\":\"set_sheet_hidden\",\"hidden\":true}", "only visible sheet"),
+        ] {
+            let (status, message) = refused_with(mut st, op)
+            assert status == 400 && std.text.contains(message, reason)
+        }
+        assert st.docs[0].revision == 1 && !doc_can_undo(st.docs[0])
+        // A later op that fails takes the earlier ones back
+        assert refusal(mut st, "[{\"op\":\"merge_cells\",\"range\":\"A1:B2\"},{\"op\":\"set_rows_hidden\",\"r0\":1,\"hidden\":true},{\"op\":\"merge_cells\",\"range\":\"C1\"}]") != ""
+        let state = doc_state(st.docs[0]).sheets[0].clone()
+        assert state.merges.is_empty() && state.hidden_rows.is_empty()
+
+        // Nothing to do is no change
+        assert patch(mut st, "[{\"op\":\"unmerge_cells\",\"range\":\"A1:Z9\"},{\"op\":\"set_rows_hidden\",\"r0\":1,\"hidden\":false}]")?.revision == 1
+        // Corners in any order, letters for columns, and columns to the right of the sheet
+        let _ = patch(mut st, "[{\"op\":\"merge_cells\",\"r0\":3,\"c0\":\"C\",\"r1\":1,\"c1\":0},{\"op\":\"set_cols_hidden\",\"c0\":\"ZZ\",\"hidden\":true}]")?
+        let now = doc_state(st.docs[0]).sheets[0].clone()
+        assert now.merges == [protocol.CellMergeDto { r0: 1, c0: 0, r1: 3, c1: 2 }] && now.hidden_cols == [701]
+    }
+}
+
+test "store: the active sheet is always a visible one" {
+    provide { std.sys.MemFs } {
+        let st = ServerStore.new("t")
+        let _ = blank(mut st)?
+        let _ = patch(mut st, "[{\"op\":\"add_sheet\",\"name\":\"B\"},{\"op\":\"add_sheet\",\"name\":\"C\"}]")?
+        let first = st.docs[0].active_sheet
+        // Without a sheet, the active one
+        let _ = patch(mut st, "[{\"op\":\"set_sheet_hidden\",\"hidden\":true}]")?
+        assert sheet_name(st.docs[0].wb, st.docs[0].active_sheet) == "B"
+        let _ = patch(mut st, "[{\"op\":\"set_sheet_hidden\",\"sheet\":\"B\",\"hidden\":true}]")?
+        assert sheet_name(st.docs[0].wb, st.docs[0].active_sheet) == "C"
+        assert refused_with(mut st, "{\"op\":\"set_sheet_hidden\",\"sheet\":\"C\",\"hidden\":true}").0 == 400
+        // Undo shows B again; hiding it by redo must not leave it active
+        let _ = doc_undo_redo(mut st.docs[0], "a", true)?
+        assert !engine.workbook_is_sheet_hidden(st.docs[0].wb, st.docs[0].active_sheet)
+        st.docs[0].active_sheet = engine.workbook_find_sheet_id(st.docs[0].wb, "B") ?? first
+        let _ = doc_undo_redo(mut st.docs[0], "a", false)?
+        assert sheet_name(st.docs[0].wb, st.docs[0].active_sheet) == "C"
+        // Deleting the last visible sheet shows another one
+        let _ = patch(mut st, "[{\"op\":\"delete_sheet\",\"sheet\":\"C\"}]")?
+        assert st.docs[0].active_sheet == first && !engine.workbook_is_sheet_hidden(st.docs[0].wb, first)
+        let _ = doc_undo_redo(mut st.docs[0], "a", true)?
+        assert sheet_name(st.docs[0].wb, st.docs[0].active_sheet) == "C"
+        let state = doc_state(st.docs[0])
+        assert state.sheets.len() == 3 && state.sheets[0].hidden && state.sheets[1].hidden && !state.sheets[2].hidden
+        assert doc_inspect(st.docs[0]).sheets[0].hidden
+    }
+}
+
 test "main: options" {
     let words: Vec<str> = ["--port", "8080", "--host", "127.0.0.1", "--token", "abc", "--state-dir", "D:/x", "--no-discovery"]
     assert parse_options(words) == .Ok(ServerOptions { port: 8080, token: .Some("abc"), state_dir: .Some("D:/x"), discovery: false })
@@ -579,6 +655,197 @@ test "http: rich styles and frozen panes, with undo and files" {
         let (ran, outcome) = scope {
             let clients = fork {
                 let outcome = styled_client(base, path)
+                let _ = protocol.Client.new(base, TEST_TOKEN).shutdown()
+                outcome
+            }
+            let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
+            (ran, std.tasks.Task.join<Result<(), str>, std.tasks.NoError>(move clients).ok() ?? .Err("the client crashed"))
+        }
+        let _ = std.sync.Mutex.into_inner<HttpState>(move state)
+        assert outcome == .Ok(())
+        assert ran
+    }
+}
+
+/// The first sheet of a document, as its state lists it.
+priv fn first_sheet(client: protocol.Client, id: str) -> Result<protocol.SheetMetaDto, str> needs { protocol.Transport } {
+    .Ok(client.doc_state(id)?.sheets[0].clone())
+}
+
+/// What a cell shows.
+priv fn cell_of(client: protocol.Client, id: str, sheet: u32, row: u32, col: u32) -> Result<str, str> needs { protocol.Transport } {
+    let view = client.viewport(id, protocol.ViewportReq { sheet, start_row: row, row_count: 1, start_col: col, col_count: 1 })?
+    .Ok(cell_text(view, row, col))
+}
+
+/// Merges, hidden parts and outlines, as a client sees them. `path` is the file to save to.
+priv fn structure_client(base: str, path: str) -> Result<(), str> needs { protocol.Transport } {
+    let client = protocol.Client.new(base, TEST_TOKEN)
+    let doc = client.open_doc(protocol.OpenDocReq { mode: "blank" })?.doc
+    let id = doc.doc_id.clone()
+    let sheet = doc.active_sheet
+    let _ = client.patch(id, parsed_patch("""
+        {"ops":[{"op":"set_table","start":"A1","rows":[["Item","Qty"],["a",1],["b",2],["c",4],["d",8]]},
+                {"op":"set_cell","cell":"D1","value":"=SUBTOTAL(109, B2:B5)"},{"op":"add_sheet","name":"Other"}]}
+        """)?)?
+    assert cell_of(client, id, sheet, 0, 3)? == "15"
+
+    // Merging keeps the first cell only
+    let merged = client.patch(id, parsed_patch("{\"ops\":[{\"op\":\"merge_cells\",\"range\":\"A2:B3\"}]}")?)?
+    assert merged.structural_changed && merged.can_undo && cell_of(client, id, sheet, 0, 3)? == "12"
+    assert first_sheet(client, id)?.merges == [protocol.CellMergeDto { r0: 1, c0: 0, r1: 2, c1: 1 }]
+    let _ = client.undo(id, "a")?
+    assert first_sheet(client, id)?.merges.is_empty() && cell_of(client, id, sheet, 0, 3)? == "15"
+    let _ = client.redo(id, "a")?
+    assert first_sheet(client, id)?.merges.len() == 1
+    let _ = client.patch(id, parsed_patch("{\"ops\":[{\"op\":\"unmerge_cells\",\"r0\":2,\"c0\":1}]}")?)?
+    assert first_sheet(client, id)?.merges.is_empty()
+    let _ = client.undo(id, "a")?
+    assert first_sheet(client, id)?.merges.len() == 1
+    let _ = client.undo(id, "a")?
+
+    // Hiding rows calculates SUBTOTAL again, which a dry run tells in advance
+    let hide = "\"ops\":[{\"op\":\"set_rows_hidden\",\"range\":\"3:4\",\"hidden\":true}]"
+    let tried = client.patch(id, parsed_patch("{\"dry_run\":true,$hide}")?)?
+    assert tried.dry_run && tried.dirty_count == 1 && tried.dirty_cells[0].a1 == "D1"
+    assert first_sheet(client, id)?.hidden_rows.is_empty() && cell_of(client, id, sheet, 0, 3)? == "15"
+    let hidden = client.patch(id, parsed_patch("{$hide}")?)?
+    assert hidden.structural_changed && hidden.dirty_count == 1 && hidden.dirty_cells[0].a1 == "D1"
+    assert cell_of(client, id, sheet, 0, 3)? == "9" && first_sheet(client, id)?.hidden_rows == [2, 3]
+    let undone = client.undo(id, "a")?
+    assert undone.dirty_count == 1 && cell_of(client, id, sheet, 0, 3)? == "15" && first_sheet(client, id)?.hidden_rows.is_empty()
+    assert client.redo(id, "a")?.dirty_count == 1 && cell_of(client, id, sheet, 0, 3)? == "9"
+
+    let _ = client.patch(id, parsed_patch("{\"ops\":[{\"op\":\"set_cols_hidden\",\"range\":\"F:G\",\"hidden\":true}]}")?)?
+    assert first_sheet(client, id)?.hidden_cols == [5, 6]
+    let _ = client.undo(id, "a")?
+    assert first_sheet(client, id)?.hidden_cols.is_empty()
+    let _ = client.redo(id, "a")?
+    assert first_sheet(client, id)?.hidden_cols == [5, 6]
+
+    // Sheets: hidden ones stay listed, and one stays visible
+    let _ = client.patch(id, parsed_patch("{\"ops\":[{\"op\":\"set_sheet_hidden\",\"sheet\":\"Sheet1\",\"hidden\":true}]}")?)?
+    let state = client.doc_state(id)?
+    assert state.sheets.len() == 2 && state.sheets[0].hidden && !state.sheets[1].hidden && state.doc.active_sheet == state.sheets[1].id
+    for dry in ["false", "true"] {
+        let only = "{\"dry_run\":$dry,\"ops\":[{\"op\":\"set_sheet_hidden\",\"sheet\":\"Other\",\"hidden\":true}]}"
+        let (status, text) = raw_request(base, true, "/v1/docs/$id/patch", TEST_TOKEN, .Some(only))
+        assert status == 400 && std.text.contains(text, "cannot hide the only visible sheet")
+    }
+    let _ = client.undo(id, "a")?
+    assert !first_sheet(client, id)?.hidden
+    let _ = client.redo(id, "a")?
+    assert first_sheet(client, id)?.hidden
+    let _ = client.patch(id, parsed_patch("""
+        {"ops":[{"op":"set_sheet_hidden","sheet":"Sheet1","hidden":false},{"op":"set_sheet_hidden","sheet":"Other","hidden":true}]}
+        """)?)?
+    assert client.doc_state(id)?.doc.active_sheet == sheet
+
+    // Outlines, and collapsing them
+    let _ = client.patch(id, parsed_patch("{\"ops\":[{\"op\":\"set_rows_outline\",\"range\":\"3:5\",\"level\":1},{\"op\":\"set_rows_outline\",\"r0\":3,\"level\":2}]}")?)?
+    let rows = [
+        protocol.OutlineLevelDto { index: 2, level: 1 }, protocol.OutlineLevelDto { index: 3, level: 2 }, protocol.OutlineLevelDto { index: 4, level: 1 },
+    ]
+    assert first_sheet(client, id)?.row_outlines == rows
+    let _ = client.undo(id, "a")?
+    assert first_sheet(client, id)?.row_outlines.is_empty()
+    let _ = client.redo(id, "a")?
+    let _ = client.patch(id, parsed_patch("{\"ops\":[{\"op\":\"set_cols_outline\",\"range\":\"B:C\",\"level\":3}]}")?)?
+    let cols = [protocol.OutlineLevelDto { index: 1, level: 3 }, protocol.OutlineLevelDto { index: 2, level: 3 }]
+    assert first_sheet(client, id)?.col_outlines == cols
+    let _ = client.undo(id, "a")?
+    assert first_sheet(client, id)?.col_outlines.is_empty()
+    let _ = client.redo(id, "a")?
+    let _ = client.patch(id, parsed_patch("{\"ops\":[{\"op\":\"set_outline_visibility\",\"is_row\":true,\"max_level\":1}]}")?)?
+    assert first_sheet(client, id)?.hidden_rows == [3] && cell_of(client, id, sheet, 0, 3)? == "11"
+    let _ = client.undo(id, "a")?
+    assert first_sheet(client, id)?.hidden_rows == [2, 3] && cell_of(client, id, sheet, 0, 3)? == "9"
+    let _ = client.redo(id, "a")?
+    let _ = client.patch(id, parsed_patch("{\"ops\":[{\"op\":\"set_outline_visibility\",\"is_row\":false,\"max_level\":2}]}")?)?
+    assert first_sheet(client, id)?.hidden_cols == [1, 2]
+    let _ = client.undo(id, "a")?
+    assert first_sheet(client, id)?.hidden_cols == [5, 6]
+    let _ = client.redo(id, "a")?
+
+    // A dry run of every op
+    let revision = client.doc_state(id)?.doc.revision
+    let every = client.patch(id, parsed_patch("""
+        {"dry_run":true,"ops":[{"op":"merge_cells","range":"A1:B1"},{"op":"unmerge_cells","range":"A1:B1"},
+          {"op":"set_rows_hidden","range":"1:2","hidden":true},{"op":"set_cols_hidden","range":"A:B","hidden":true},
+          {"op":"set_sheet_hidden","sheet":"Other","hidden":false},{"op":"set_sheet_hidden","sheet":"Sheet1","hidden":true},
+          {"op":"set_rows_outline","sheet":"Sheet1","range":"3:5","level":0},{"op":"set_cols_outline","sheet":"Sheet1","range":"B:C","level":0},
+          {"op":"set_outline_visibility","sheet":"Sheet1","is_row":true,"max_level":7}]}
+        """)?)?
+    assert every.dry_run && every.structural_changed && client.doc_state(id)?.doc.revision == revision
+
+    // Hidden rows and levels in the panes, and all of it in files
+    let _ = client.patch(id, parsed_patch("{\"ops\":[{\"op\":\"merge_cells\",\"range\":\"D3:E5\"},{\"op\":\"set_freeze\",\"rows\":4,\"cols\":1}]}")?)?
+    check_structure(client, id)?
+    for file in ["$path.xlsx", "$path.pswb"] {
+        let now = client.list_docs()?.docs[0].doc_id.clone()
+        let saved = client.save(now, protocol.SaveReq { path: .Some(file.clone()) })?
+        let _ = client.close_doc(now, "a")?
+        let again = client.open_doc(protocol.OpenDocReq { path: .Some(saved.path) })?.doc
+        assert again.doc_id != now
+        check_structure(client, again.doc_id)?
+    }
+    // The first sheet of a file may be hidden
+    let last = client.list_docs()?.docs[0].doc_id.clone()
+    let _ = client.patch(last, parsed_patch("""
+        {"ops":[{"op":"set_sheet_hidden","sheet":"Other","hidden":false},{"op":"set_sheet_hidden","sheet":"Sheet1","hidden":true}]}
+        """)?)?
+    let saved = client.save(last, protocol.SaveReq { path: .Some("$path-2.xlsx") })?
+    let _ = client.close_doc(last, "a")?
+    let opened = client.open_doc(protocol.OpenDocReq { path: .Some(saved.path) })?.doc
+    let sheets = client.doc_state(opened.doc_id)?.sheets
+    assert sheets[0].hidden && !sheets[1].hidden && opened.active_sheet == sheets[1].id
+
+    let (_, tools) = raw_request(base, true, "/mcp", TEST_TOKEN, .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"))
+    assert (try std.json.Value.parse(tools)).is_ok()
+    for word in ["merge_cells", "unmerge_cells", "set_rows_hidden", "set_cols_hidden", "set_sheet_hidden", "set_rows_outline", "set_cols_outline", "set_outline_visibility"] {
+        assert std.text.contains(tools, word)
+    }
+    .Ok(())
+}
+
+/// What `structure_client` leaves: 4 rows and 1 column frozen, row 4 hidden on level 2, columns B
+/// and C hidden on level 3, D3:E5 merged and the second sheet hidden.
+priv fn check_structure(client: protocol.Client, id: str) -> Result<(), str> needs { protocol.Transport } {
+    let state = client.doc_state(id)?
+    assert state.sheets.len() == 2 && state.sheets[1].hidden && state.doc.active_sheet == state.sheets[0].id
+    let s = state.sheets[0].clone()
+    assert !s.hidden && s.merges == [protocol.CellMergeDto { r0: 2, c0: 3, r1: 4, c1: 4 }]
+    assert s.hidden_rows == [3] && s.hidden_cols == [1, 2]
+    assert s.row_outlines.len() == 3 && s.row_outlines[1] == protocol.OutlineLevelDto { index: 3, level: 2 }
+    assert s.col_outlines == [protocol.OutlineLevelDto { index: 1, level: 3 }, protocol.OutlineLevelDto { index: 2, level: 3 }]
+    assert cell_of(client, id, s.id, 0, 3)? == "11"
+    let seen = client.inspect(id)?.sheets
+    assert seen[0].merge_count == 1 && seen[0].hidden_row_count == 1 && seen[0].hidden_col_count == 2 && !seen[0].hidden && seen[1].hidden
+
+    let view = client.viewport(id, protocol.ViewportReq { sheet: s.id, start_row: 2, row_count: 3, start_col: 3, col_count: 2, include_frozen_panes: true })?
+    assert view.rows.len() == 3 && !view.rows[0].hidden && view.rows[0].outline_level == 1
+    // Row 4 in each of the panes
+    for row in [view.rows[1].clone(), view.frozen_rows[3].clone(), view.frozen_cols_rows[1].clone(), view.frozen_corner_rows[3].clone()] {
+        assert row.row == 3 && row.hidden && row.outline_level == 2
+    }
+    assert !view.frozen_rows[0].hidden && view.frozen_rows[0].outline_level == 0
+    .Ok(())
+}
+
+test "http: merges, hidden parts and outlines, with undo and files" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(temp, "blood-sheets-structure-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(0)?
+        defer handle.release()
+        let base = "http://127.0.0.1:${srv.port()}"
+        let path = std.path.join(dir, "structure")
+        let state = std.sync.Mutex.new<HttpState>(HttpState.new(TEST_TOKEN, "t", 42))
+        let (ran, outcome) = scope {
+            let clients = fork {
+                let outcome = structure_client(base, path)
                 let _ = protocol.Client.new(base, TEST_TOKEN).shutdown()
                 outcome
             }

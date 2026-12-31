@@ -188,8 +188,11 @@ priv fn is_decimal_number(text: str) -> bool {
 //
 //   "PSWB", version u32, sheet count u32, next sheet id u32, defined names list(name), custom
 //   number formats list(code str), then per sheet:
-//   id u32, name str, col count u32, frozen rows u32, frozen columns u32, next row id u64,
-//   row count u32, row ids u64..., rows...,
+//   id u32, name str, col count u32, frozen rows u32, frozen columns u32, hidden u8,
+//   next row id u64, row count u32, row ids u64..., rows...,
+//   merged cells list(first row u32, first column u32, last row u32, last column u32),
+//   hidden rows list(row id u64), hidden columns list(col u32),
+//   row outline levels list(row id u64, u8), column outline levels list(col u32, u8),
 //   row heights list(row id u64, f64), column widths list(col u32, f64),
 //   column formats list(col u32, format), cell formats list(row id u64, col u32, format)
 //
@@ -203,10 +206,11 @@ priv fn is_decimal_number(text: str) -> bool {
 // Older versions still load. Version 1 lacks both format lists, versions 1 and 2 the defined names,
 // and versions 1 to 3 the custom number formats and frozen rows and columns; their format is
 //   number format u8, alignment u8, bold u8, fill u8, text color u8
+// Versions 1 to 4 lack the hidden flag of sheets and everything from merged cells to outline levels.
 // Cached formula values and the undo history are not stored.
 
 const SNAPSHOT_MAGIC: str = "PSWB"
-const SNAPSHOT_VERSION: u32 = 4
+const SNAPSHOT_VERSION: u32 = 5
 
 // Flags of a format, and the field each brings along
 const SNAPSHOT_FMT_NUMBER: u16 = 1 // u8
@@ -270,6 +274,7 @@ priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
     out.push_u32_le(s.col_count)
     out.push_u32_le(s.freeze_rows)
     out.push_u32_le(s.freeze_cols)
+    out.push_byte(if s.hidden { 1 } else { 0 })
     out.push_u64_le(s.next_row_id)
     out.push_u32_le(sheet_row_count(s))
     for i in 0..s.row_ids.len() { out.push_u64_le(s.row_ids[i].raw) }
@@ -290,6 +295,8 @@ priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
             },
         }
     }
+
+    save_structure(mut out, s)
 
     // Heights can be set for row ids that do not exist; those have no meaning after loading
     let heights: Vec<RowId> = Vec.new()
@@ -317,6 +324,39 @@ priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
         out.push_u64_le(key.row_id.raw)
         out.push_u32_le(key.col)
         put_format(mut out, wb, s.cell_formats.lookup(key) ?? cell_format_default())
+    }
+}
+
+/// Merges, hidden rows and columns, and outline levels, each in ascending order.
+priv fn save_structure(mut out: std.bytes.Bytes, s: Sheet) {
+    out.push_u32_le(s.merges.len().to_u32())
+    for m in s.merges {
+        out.push_u32_le(m.r0)
+        out.push_u32_le(m.c0)
+        out.push_u32_le(m.r1)
+        out.push_u32_le(m.c1)
+    }
+    out.push_u32_le(s.hidden_rows.len().to_u32())
+    for id in s.row_ids {
+        if s.hidden_rows.contains(id) { out.push_u64_le(id.raw) }
+    }
+    let hidden_cols = s.hidden_cols.items_view().to_vec()
+    sort_indices(mut hidden_cols)
+    out.push_u32_le(hidden_cols.len().to_u32())
+    for col in hidden_cols { out.push_u32_le(col) }
+    out.push_u32_le(s.row_outline_levels.len().to_u32())
+    for id in s.row_ids {
+        if s.row_outline_levels.lookup(id) is .Some(level) {
+            out.push_u64_le(id.raw)
+            out.push_byte(level)
+        }
+    }
+    let outline_cols = s.col_outline_levels.keys_view().to_vec()
+    sort_indices(mut outline_cols)
+    out.push_u32_le(outline_cols.len().to_u32())
+    for col in outline_cols {
+        out.push_u32_le(col)
+        out.push_byte(s.col_outline_levels.lookup(col) ?? 0)
     }
 }
 
@@ -436,6 +476,14 @@ priv fn take_u64(mut r: std.bytes.Reader) -> u64 fails { SnapshotError } {
     r.u64_le() ?? fail bad_snapshot("truncated")
 }
 
+priv fn take_bool(mut r: std.bytes.Reader) -> bool fails { SnapshotError } {
+    match take_u8(mut r)? {
+        0 => false,
+        1 => true,
+        _ => fail bad_snapshot("bad boolean"),
+    }
+}
+
 /// Count of items taking at least `item_bytes` each, checked before anything is allocated.
 priv fn take_count(mut r: std.bytes.Reader, item_bytes: u64) -> u64 fails { SnapshotError } {
     let count = take_u32(mut r)?.to_u64()
@@ -492,6 +540,7 @@ priv fn load_workbook(data: [u8]) -> Workbook fails { SnapshotError } {
         wb.sheets.push(move s)
     }
     if !r.is_empty() { fail bad_snapshot("unexpected data at the end") }
+    if !wb.sheets.is_empty() && visible_sheet_count(wb) == 0 { fail bad_snapshot("all sheets are hidden") }
 
     // Now that the sheets they refer to exist
     for i in 0..names.len() {
@@ -545,6 +594,7 @@ priv fn load_sheet(
         s.freeze_rows = take_u32(mut r)?
         s.freeze_cols = take_u32(mut r)?
     }
+    if version >= 5 { s.hidden = take_bool(mut r)? }
     s.next_row_id = take_u64(mut r)?
 
     // A row takes its id and at least a tag
@@ -561,6 +611,7 @@ priv fn load_sheet(
         if row_cells_len(cells) > col_count { fail bad_snapshot("row wider than its sheet") }
         s.row_slots.push(move cells)
     }
+    if version >= 5 { load_structure(mut r, mut s)? }
 
     for _ in 0..take_count(mut r, 16)? {
         let row_id = RowId { raw: take_u64(mut r)? }
@@ -574,6 +625,48 @@ priv fn load_sheet(
     }
     if version >= 2 { load_formats(mut r, version, num_fmts, mut s)? }
     s
+}
+
+priv fn load_structure(mut r: std.bytes.Reader, mut s: Sheet) fails { SnapshotError } {
+    let merges: Vec<CellMerge> = Vec.new()
+    for _ in 0..take_count(mut r, 16)? {
+        let m = CellMerge { r0: take_u32(mut r)?, c0: take_u32(mut r)?, r1: take_u32(mut r)?, c1: take_u32(mut r)? }
+        let inside = m.r1 < sheet_row_count(s) && m.c1 < s.col_count && m.c1.to_u64() < MAX_REF_COLS
+        if m.r0 > m.r1 || m.c0 > m.c1 || merge_is_one_cell(m) || !inside { fail bad_snapshot("bad merged cells") }
+        merges.push(m)
+    }
+    let count = merges.len()
+    s.merges = disjoint_merges(move merges)
+    if s.merges.len() != count { fail bad_snapshot("overlapping merged cells") }
+
+    for _ in 0..take_count(mut r, 8)? {
+        let row_id = RowId { raw: take_u64(mut r)? }
+        if !s.row_index_by_id.contains(row_id) { fail bad_snapshot("unknown hidden row") }
+        sheet_set_row_hidden(mut s, row_id, true)
+    }
+    for _ in 0..take_count(mut r, 4)? { sheet_set_col_hidden(mut s, take_state_col(mut r)?, true) }
+    for _ in 0..take_count(mut r, 9)? {
+        let row_id = RowId { raw: take_u64(mut r)? }
+        if !s.row_index_by_id.contains(row_id) { fail bad_snapshot("outline level of an unknown row") }
+        sheet_set_row_outline(mut s, row_id, take_outline_level(mut r)?)
+    }
+    for _ in 0..take_count(mut r, 5)? {
+        let col = take_state_col(mut r)?
+        sheet_set_col_outline(mut s, col, take_outline_level(mut r)?)
+    }
+}
+
+/// Like formats, these may lie right of the last used column.
+priv fn take_state_col(mut r: std.bytes.Reader) -> u32 fails { SnapshotError } {
+    let col = take_u32(mut r)?
+    if col >= SNAPSHOT_MAX_COLS { fail bad_snapshot("hidden or grouped column out of range") }
+    col
+}
+
+priv fn take_outline_level(mut r: std.bytes.Reader) -> u8 fails { SnapshotError } {
+    let level = take_u8(mut r)?
+    if level == 0 || level > MAX_OUTLINE_LEVEL { fail bad_snapshot("bad outline level") }
+    level
 }
 
 priv fn load_formats(mut r: std.bytes.Reader, version: u32, num_fmts: u64, mut s: Sheet) fails { SnapshotError } {
@@ -654,11 +747,7 @@ priv fn take_old_format(mut r: std.bytes.Reader) -> CellFormat fails { SnapshotE
     CellFormat {
         num_fmt: number_format_from_code(take_u8(mut r)?) ?? fail bad_snapshot("bad number format"),
         align: cell_align_from_code(take_u8(mut r)?) ?? fail bad_snapshot("bad alignment"),
-        bold: match take_u8(mut r)? {
-            0 => false,
-            1 => true,
-            _ => fail bad_snapshot("bad boolean"),
-        },
+        bold: take_bool(mut r)?,
         fill_idx: take_u8(mut r)?,
         text_color_idx: take_u8(mut r)?,
     }
@@ -686,11 +775,7 @@ priv fn load_row(
                     0 => RawCell.Empty,
                     1 => RawCell.Int { val: r.i64_le() ?? fail bad_snapshot("truncated") },
                     2 => RawCell.Float { val: std.f64.from_bits(take_u64(mut r)?) },
-                    3 => match take_u8(mut r)? {
-                        0 => RawCell.Bool { val: false },
-                        1 => RawCell.Bool { val: true },
-                        _ => fail bad_snapshot("bad boolean"),
-                    },
+                    3 => RawCell.Bool { val: take_bool(mut r)? },
                     4 => RawCell.Text { val: take_str(mut r)? },
                     5 => {
                         let key = StableCellKey { sheet, row_id, col: col.to_u32() }

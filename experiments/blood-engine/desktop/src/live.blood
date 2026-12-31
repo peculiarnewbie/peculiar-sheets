@@ -13,6 +13,8 @@ pub const LIVE_ACTOR: str = "desktop"
 const HEIGHT_CHUNK: u32 = 200
 /// The server sends no more than this many rows at once.
 const MAX_VIEW_ROWS: u32 = 500
+/// And no more than this many columns.
+const MAX_VIEW_COLS: u32 = 200
 /// Reads of a view that the document changes under, before showing it as it is.
 const VIEW_TRIES: u32 = 3
 /// The most matches the server gives.
@@ -34,6 +36,8 @@ pub struct RemoteDoc {
     /// Why the server cannot be reached. The window then shows what it last read.
     pub lost: Option<str>
     pub sheets: Vec<protocol.SheetMetaDto>
+    /// The sheet that is active for the server, which is never a hidden one.
+    pub server_sheet: engine.SheetId
     /// What the active cell held when it was last read while not being edited.
     pub cell_text: str
     pub cell_fmt: engine.CellFormat
@@ -52,7 +56,7 @@ pub struct RemoteDoc {
 pub fn RemoteDoc.none() -> RemoteDoc {
     RemoteDoc {
         live: false, client: protocol.Client.new("", ""), doc_id: "", created_here: false, discard: false, lost: .None,
-        sheets: Vec.new(), cell_text: "", cell_fmt: engine.cell_format_default(), displays: Map.new(), agent_status: "", last_summary: "",
+        sheets: Vec.new(), server_sheet: engine.SheetId { raw: 0 }, cell_text: "", cell_fmt: engine.cell_format_default(), displays: Map.new(), agent_status: "", last_summary: "",
         own_save: 0, row_heights: Map.new(), heights_sheet: engine.SheetId { raw: 0 },
     }
 }
@@ -117,6 +121,7 @@ priv fn remote_take_state(mut s: DesktopApp, move state: protocol.DocStateResp) 
     if doc.revision != s.revision { s.remote.row_heights = Map.new() }
     s.remote.lost = .None
     s.remote.sheets = move sheets
+    s.remote.server_sheet = engine.SheetId { raw: doc.active_sheet }
     s.remote.last_summary = doc.last_summary.clone()
     s.file_path = doc.path.clone()
     s.unsaved = doc.unsaved
@@ -137,21 +142,40 @@ priv fn remote_sheet_name(s: DesktopApp, sheet: engine.SheetId) -> str {
     }
 }
 
-/// Size, widths and frozen panes of the active sheet, from the last `remote_pull`.
+/// Where the sheet is that the window shows: the active one, or where the server went if that is gone or
+/// hidden. A half-typed edit still belongs to the hidden sheet, so the window stays until it is done.
+priv fn remote_shown_sheet(s: DesktopApp) -> u64 {
+    if remote_sheet_at(s, s.active_sheet) is .Some(at) { if s.editing || !s.remote.sheets[at].hidden { return at } }
+    if remote_sheet_at(s, s.remote.server_sheet) is .Some(at) { if !s.remote.sheets[at].hidden { return at } }
+    shown_sheet_near(remote_sheets_hidden(s), 0)
+}
+
+/// Everything but the cells of the active sheet, from the last `remote_pull`.
 priv fn remote_sync_sheet(mut s: DesktopApp) {
-    let at: u64 = remote_sheet_at(s, s.active_sheet) ?? 0
+    let at = remote_shown_sheet(s)
     if at >= s.remote.sheets.len() { return }
-    s.active_sheet = engine.SheetId { raw: s.remote.sheets[at].id }
+    app_move_to_sheet(mut s, engine.SheetId { raw: s.remote.sheets[at].id })
     s.total_rows = s.remote.sheets[at].rows
     s.total_cols = s.remote.sheets[at].cols
     app_note_freeze(mut s, s.remote.sheets[at].freeze_rows, s.remote.sheets[at].freeze_cols)
     let widths: Map<u32, f32> = Map.new()
     for w in s.remote.sheets[at].col_widths { widths.insert(w.col, w.width.to_f32()) }
     s.col_widths = move widths
+    s.merges = [protocol.cell_merge_from_dto(m) for m in s.remote.sheets[at].merges]
+    s.hidden_rows = index_set(s.remote.sheets[at].hidden_rows)
+    s.hidden_cols = index_set(s.remote.sheets[at].hidden_cols)
+    s.row_outlines = remote_levels(s.remote.sheets[at].row_outlines)
+    s.col_outlines = remote_levels(s.remote.sheets[at].col_outlines)
     if s.remote.heights_sheet != s.active_sheet {
         s.remote.heights_sheet = s.active_sheet
         s.remote.row_heights = Map.new()
     }
+}
+
+priv fn remote_levels(items: Vec<protocol.OutlineLevelDto>) -> Map<u32, u8> {
+    let out: Map<u32, u8> = Map.new()
+    for o in items { out.insert(o.index, o.level) }
+    out
 }
 
 /// Codes of custom number formats are entered into the otherwise empty `wb`.
@@ -184,8 +208,13 @@ priv fn remote_value(c: protocol.ViewportCellDto) -> engine.CellValue {
     }
 }
 
-/// The first `max_rows` rows of a pane, with their first `max_cols` cells.
+/// The first `max_rows` rows of a pane, with their first `max_cols` cells, without what is hidden.
 priv fn remote_rows(mut s: DesktopApp, pane: Vec<protocol.ViewportRowDto>, max_rows: u32, max_cols: u32) -> Vec<engine.ViewportRow> {
+    let rows = remote_read_rows(mut s, pane, max_rows, max_cols)
+    drop_hidden(s, move rows)
+}
+
+priv fn remote_read_rows(mut s: DesktopApp, pane: Vec<protocol.ViewportRowDto>, max_rows: u32, max_cols: u32) -> Vec<engine.ViewportRow> {
     let out: Vec<engine.ViewportRow> = Vec.new()
     for i in 0..std.num.min<u64>(pane.len(), max_rows.to_u64()) {
         let row = pane[i].row
@@ -199,6 +228,7 @@ priv fn remote_rows(mut s: DesktopApp, pane: Vec<protocol.ViewportRowDto>, max_r
         }
         out.push(engine.ViewportRow {
             row, row_id: engine.RowId { raw: pane[i].row_id }, top: pane[i].top, height: pane[i].height, cells: move cells,
+            hidden: pane[i].hidden,
         })
     }
     out
@@ -220,15 +250,18 @@ priv fn remote_load_heights(mut s: DesktopApp, from: u32) needs { protocol.Trans
     }
 }
 
-/// Fetch the heights of a window full of rows that ends (`up`) or begins with `row`.
+/// Fetch the heights of a window full of rows that ends (`up`) or begins with `row`. Hidden rows take
+/// no room, whatever their height.
 /// Does nothing without a server: the workbook has them.
 priv fn app_need_heights(mut s: DesktopApp, row: u32, up: bool) needs { protocol.Transport } {
     if !s.remote.live || s.total_rows == 0 { return }
     let at = std.num.min<u32>(row, s.total_rows - 1)
     let used: f32 = 0.0
     while used <= app_grid_h(s) {
-        if !s.remote.row_heights.contains(at) { remote_load_heights(mut s, if up { std.u32.saturating_sub(at, HEIGHT_CHUNK - 1) } else { at }) }
-        used = used + (s.remote.row_heights.lookup(at) ?? 0.0)
+        if !s.hidden_rows.contains(at) {
+            if !s.remote.row_heights.contains(at) { remote_load_heights(mut s, if up { std.u32.saturating_sub(at, HEIGHT_CHUNK - 1) } else { at }) }
+            used = used + (s.remote.row_heights.lookup(at) ?? 0.0)
+        }
         if up {
             if at == 0 { break }
             at = at - 1
@@ -241,16 +274,83 @@ priv fn app_need_heights(mut s: DesktopApp, row: u32, up: bool) needs { protocol
 
 // ── Refresh ─────────────────────────────────────────────────────────────────
 
+/// The rows and columns that are drawn. `fresh` turns false if the document has changed since the last
+/// `remote_pull`.
+priv fn remote_panes(mut s: DesktopApp, mut fresh: bool) -> Result<ViewPanes, str> needs { protocol.Transport } {
+    let (rows, cols) = (s.view_rows.clone(), s.view_cols.clone())
+    let (top, left) = (app_frozen_row_list(s), app_frozen_col_list(s))
+    let (row_runs, col_runs) = (read_runs(rows, MAX_VIEW_ROWS), read_runs(cols, MAX_VIEW_COLS))
+    let panes = ViewPanes { main: Vec.new(), above: Vec.new(), beside: Vec.new(), corner: Vec.new(), tops: Vec.new() }
+    if row_runs.len() == 1 && col_runs.len() == 1 {
+        // One request has all panes
+        let (row, row_count) = row_runs[0]
+        let (col, col_count) = col_runs[0]
+        let view = s.remote.client.viewport(s.remote.doc_id, protocol.ViewportReq {
+            sheet: s.active_sheet.raw, start_row: row, row_count, start_col: col, col_count, include_frozen_panes: true,
+        })?
+        if view.revision != s.revision { fresh = false }
+        let (above, _) = app_fit_frozen_rows(s)
+        let (beside, _) = app_fit_frozen_cols(s)
+        panes.main = remote_rows(mut s, view.rows, row_count, col_count)
+        panes.above = remote_rows(mut s, view.frozen_rows, above, col_count)
+        panes.beside = remote_rows(mut s, view.frozen_cols_rows, row_count, beside)
+        panes.corner = remote_rows(mut s, view.frozen_corner_rows, above, beside)
+    } else {
+        // Much is hidden in between
+        panes.main = remote_pane(mut s, rows, cols, mut fresh)?
+        if s.scroll_row > 0 { panes.above = remote_pane(mut s, top, cols, mut fresh)? }
+        if s.scroll_col > 0 { panes.beside = remote_pane(mut s, rows, left, mut fresh)? }
+        if s.scroll_row > 0 || s.scroll_col > 0 { panes.corner = remote_pane(mut s, top, left, mut fresh)? }
+    }
+    panes.tops = remote_tops(mut s, mut fresh)?
+    .Ok(move panes)
+}
+
+/// `app_read_pane` for a document on the server.
+priv fn remote_pane(mut s: DesktopApp, rows: Vec<u32>, cols: Vec<u32>, mut fresh: bool) -> Result<Vec<engine.ViewportRow>, str> needs { protocol.Transport } {
+    let out: Vec<engine.ViewportRow> = Vec.new()
+    let col_runs = read_runs(cols, MAX_VIEW_COLS)
+    for (row, row_count) in read_runs(rows, MAX_VIEW_ROWS) {
+        let part: Vec<engine.ViewportRow> = Vec.new()
+        for (col, col_count) in col_runs {
+            let view = s.remote.client.viewport(s.remote.doc_id, protocol.ViewportReq {
+                sheet: s.active_sheet.raw, start_row: row, row_count, start_col: col, col_count,
+            })?
+            if view.revision != s.revision { fresh = false }
+            join_cells(mut part, remote_rows(mut s, view.rows, row_count, col_count))
+        }
+        for r in move part { out.push(move r) }
+    }
+    .Ok(move out)
+}
+
+/// The cells of `app_undrawn_tops`. Those of one column that are near each other come together.
+priv fn remote_tops(mut s: DesktopApp, mut fresh: bool) -> Result<Vec<engine.ViewportRow>, str> needs { protocol.Transport } {
+    let out: Vec<engine.ViewportRow> = Vec.new()
+    let left = app_undrawn_tops(s)
+    while !left.is_empty() {
+        let (first, col) = left[0]
+        let last = first
+        for (row, c) in left { if c == col && row >= first && row - first < MAX_VIEW_ROWS { last = std.num.max<u32>(last, row) } }
+        let view = s.remote.client.viewport(s.remote.doc_id, protocol.ViewportReq {
+            sheet: s.active_sheet.raw, start_row: first, row_count: last - first + 1, start_col: col, col_count: 1,
+        })?
+        if view.revision != s.revision { fresh = false }
+        for r in move remote_read_rows(mut s, view.rows, last - first + 1, 1) { out.push(move r) }
+        left.retain({ at => at.1 != col || at.0 < first || at.0 > last })
+    }
+    .Ok(move out)
+}
+
 /// Read the visible cells. False when the document has changed since the last `remote_pull`: what is
 /// visible may be different now, so the caller lays out again. `last` takes the cells anyway.
 priv fn remote_read_view(mut s: DesktopApp, last: bool) -> bool needs { protocol.Transport } {
     if s.remote.lost.is_some() { return true }
-    let req = protocol.ViewportReq {
-        sheet: s.active_sheet.raw, start_row: s.scroll_row, row_count: std.num.min<u32>(s.visible_rows, MAX_VIEW_ROWS),
-        start_col: s.scroll_col, col_count: s.visible_cols, include_frozen_panes: true,
-    }
-    match s.remote.client.viewport(s.remote.doc_id, req) {
+    let shown = std.mem.replace(mut s.remote.displays, Map.new())
+    let fresh = true
+    match move remote_panes(mut s, mut fresh) {
         .Err(reason) => {
+            s.remote.displays = move shown
             // The sheet may just have been deleted
             if last {
                 remote_lost(mut s, reason)
@@ -260,21 +360,13 @@ priv fn remote_read_view(mut s: DesktopApp, last: bool) -> bool needs { protocol
             app_sync_sheet(mut s)
             false
         }
-        .Ok(view) => {
-            if view.revision != s.revision && !last {
+        .Ok(panes) => {
+            if !fresh && !last {
                 if !remote_pull(mut s) { return true }
                 app_sync_sheet(mut s)
                 return false
             }
-            s.remote.displays.clear()
-            let (top, _) = app_fit_frozen_rows(s)
-            let (left, _) = app_fit_frozen_cols(s)
-            let (rows, cols) = (s.visible_rows, s.visible_cols)
-            let main = remote_rows(mut s, view.rows, rows, cols)
-            let above = remote_rows(mut s, view.frozen_rows, top, cols)
-            let beside = remote_rows(mut s, view.frozen_cols_rows, rows, left)
-            let corner = remote_rows(mut s, view.frozen_corner_rows, top, left)
-            app_take_panes(mut s, move main, move above, move beside, move corner)
+            app_take_panes(mut s, move panes)
             true
         }
     }
@@ -291,7 +383,8 @@ priv fn remote_refresh_selection(mut s: DesktopApp) needs { protocol.Transport }
             count: st.count, num_count: st.num_count, sum: st.sum, avg: st.avg, min: st.min, max: st.max, capped: st.capped,
         }
     }
-    let at = protocol.CellInputReq { sheet, row: s.anchor_row, col: s.anchor_col }
+    let (row, col) = app_active_cell(s)
+    let at = protocol.CellInputReq { sheet, row, col }
     if s.remote.client.cell_input(s.remote.doc_id, at) is .Ok(cell) {
         s.remote.cell_fmt = remote_format(mut s, cell.fmt)
         // Someone else may change the cell while it is edited here. The old text still tells whether
@@ -416,9 +509,10 @@ priv fn remote_format_range(s: DesktopApp) -> str {
 /// False when the server did not take the text. It is then still being edited, so it is not lost.
 priv fn remote_commit(mut s: DesktopApp) -> bool needs { protocol.Transport } {
     if s.formula_input == s.remote.cell_text { return true }
-    let label = cell_ref_label(s.anchor_row, s.anchor_col)
+    let (row, col) = app_active_cell(s)
+    let label = cell_ref_label(row, col)
     let op = protocol.PatchOp.SetCell {
-        sheet_id: remote_sheet_id(s), row: .Some(s.anchor_row), col: .Some(remote_col(s.anchor_col)), value: protocol.CellText.new(s.formula_input),
+        sheet_id: remote_sheet_id(s), row: .Some(row), col: .Some(remote_col(col)), value: protocol.CellText.new(s.formula_input),
     }
     let out = remote_patch(mut s, [move op], "Set $label")
     if !out.ok {
@@ -612,7 +706,7 @@ priv fn remote_delete_sheet(mut s: DesktopApp) needs { protocol.Transport } {
     let at: u64 = remote_sheet_at(s, s.active_sheet) ?? 0
     let out = remote_patch(mut s, [.DeleteSheet { sheet_id: remote_sheet_id(s) }], "Deleted $name")
     if !out.ok || s.remote.sheets.is_empty() { return }
-    let next = s.remote.sheets[std.num.min<u64>(at, s.remote.sheets.len() - 1)].id
+    let next = s.remote.sheets[shown_sheet_near(remote_sheets_hidden(s), at)].id
     app_open_sheet(mut s, engine.SheetId { raw: next })
     s.status_msg = "Deleted $name"
 }

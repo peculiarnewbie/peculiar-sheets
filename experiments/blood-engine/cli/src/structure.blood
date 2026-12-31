@@ -1,0 +1,87 @@
+/// What the `merge`, `hide` and `outline` commands ask for, checked before a daemon is needed.
+namespace cli
+
+/// Rows or columns, the two things that can be hidden or grouped inside a sheet.
+@derive(Eq, Show)
+pub enum Axis { Rows, Cols }
+
+priv fn parse_axis(word: str) -> Option<Axis> {
+    match word {
+        "rows" | "row" => .Some(.Rows)
+        "cols" | "col" | "columns" | "column" => .Some(.Cols)
+        _ => .None
+    }
+}
+
+/// `3:5`, `B:D`, or a single `3` or `B`, with or without a sheet, as what it names and as a range
+/// that the daemon reads.
+pub fn parse_span(text: str) -> Option<(Axis, str)> {
+    let rest = after_sheet(text)
+    let sheet = text[0..text.len() - rest.len()].clone()
+    let ends = rest.replace("$$", "").split(":")
+    if ends.len() > 2 { return .None }
+    let (a, b) = (ends[0].clone(), ends[ends.len() - 1].clone())
+    if (std.num.parse_u32(a) ?? 0) > 0 && (std.num.parse_u32(b) ?? 0) > 0 { return .Some((.Rows, "$sheet$a:$b")) }
+    if engine.letters_to_col_index(a).is_some() && engine.letters_to_col_index(b).is_some() { return .Some((.Cols, "$sheet$a:$b")) }
+    .None
+}
+
+/// The range of `rows 3:5` or `cols B:D`.
+priv fn span_on(axis: Axis, text: str) -> Result<str, str> {
+    if parse_span(text) is .Some((found, range)) { if found == axis { return .Ok(range) } }
+    .Err(if axis == .Rows { "\"$text\" does not name rows, such as 3:5 or Data!3:5" } else { "\"$text\" does not name columns, such as B:D or Data!B:D" })
+}
+
+/// A first word of `hide`, `unhide` or `outline` that is not a workbook.
+pub fn is_structure_word(word: str) -> bool {
+    word == "sheet" || parse_axis(word).is_some() || (word.contains(":") && parse_span(word).is_some())
+}
+
+pub fn merge_op(o: CliArgs, range: str) -> Result<protocol.PatchOp, str> {
+    if !is_range_word(range) { return .Err("\"$range\" is not a range such as A1:D2 or Data!A1:D2") }
+    .Ok(if o.command == "merge" {
+        protocol.PatchOp.MergeCells { sheet: o.sheet.clone(), sheet_id: .None, range: .Some(range.clone()), r0: .None, c0: .None, r1: .None, c1: .None }
+    } else {
+        protocol.PatchOp.UnmergeCells { sheet: o.sheet.clone(), sheet_id: .None, range: .Some(range.clone()), r0: .None, c0: .None, r1: .None, c1: .None }
+    })
+}
+
+/// `rows 3:5`, `cols B:D`, `sheet Data`, or a range alone that can only mean one of them.
+pub fn hide_op(o: CliArgs, words: Vec<str>) -> Result<protocol.PatchOp, str> {
+    let hidden = o.command == "hide"
+    if words.len() == 2 && words[0] == "sheet" {
+        if o.sheet.is_some() { return .Err("name the sheet once: ${o.command} sheet <name>, without --sheet") }
+        return .Ok(protocol.PatchOp.SetSheetHidden { sheet: .Some(words[1].clone()), sheet_id: .None, hidden })
+    }
+    let usage = "say what to ${o.command}: rows 3:5, cols B:D or sheet <name>"
+    let (axis, range): (Axis, str) = if words.len() == 1 && words[0].contains(":") {
+        parse_span(words[0]) ?? return .Err("\"${words[0]}\" is neither rows such as 3:5 nor columns such as B:D")
+    } else {
+        if words.len() != 2 { return .Err(usage) }
+        let named: Axis = parse_axis(words[0]) ?? return .Err(usage)
+        (named, span_on(named, words[1])?)
+    }
+    .Ok(match axis {
+        .Rows => protocol.PatchOp.SetRowsHidden { sheet: o.sheet.clone(), sheet_id: .None, range: .Some(range), r0: .None, r1: .None, hidden }
+        .Cols => protocol.PatchOp.SetColsHidden { sheet: o.sheet.clone(), sheet_id: .None, range: .Some(range), c0: .None, c1: .None, hidden }
+    })
+}
+
+/// `rows 2:5 1` sets a level; `rows show 1` hides what is on deeper levels and shows the rest.
+pub fn outline_op(o: CliArgs, words: Vec<str>) -> Result<protocol.PatchOp, str> {
+    let usage = "use outline rows|cols <range> <level>, or outline rows|cols show <max_level>"
+    if words.len() != 3 { return .Err(usage) }
+    let axis: Axis = parse_axis(words[0]) ?? return .Err(usage)
+    let max = engine.MAX_OUTLINE_LEVEL
+    let n: u32 = std.num.parse_u32(words[2]) ?? std.u32.MAX
+    if n > max.to_u32() { return .Err("an outline level goes from 0 to $max, not \"${words[2]}\"") }
+    let level = n.to_u8()
+    if words[1] == "show" {
+        return .Ok(protocol.PatchOp.SetOutlineVisibility { sheet: o.sheet.clone(), sheet_id: .None, is_row: axis == .Rows, max_level: level })
+    }
+    let range = span_on(axis, words[1])?
+    .Ok(match axis {
+        .Rows => protocol.PatchOp.SetRowsOutline { sheet: o.sheet.clone(), sheet_id: .None, range: .Some(range), r0: .None, r1: .None, level }
+        .Cols => protocol.PatchOp.SetColsOutline { sheet: o.sheet.clone(), sheet_id: .None, range: .Some(range), c0: .None, c1: .None, level }
+    })
+}

@@ -1,6 +1,6 @@
 namespace engine
 
-// Statistics, and MAXIFS / MINIFS.
+// Statistics, MAXIFS / MINIFS and SUBTOTAL.
 
 priv fn sort_numbers(mut xs: Vec<f64>) {
     xs.sort_by { a, b =>
@@ -61,7 +61,10 @@ priv fn fn_mode(c: FnCall) -> CellValue fails { CellError } {
 
 /// VAR of a sample or a whole `population`, or with `root` the standard deviation.
 priv fn fn_variance(c: FnCall, population: bool, root: bool) -> CellValue fails { CellError } {
-    let xs = number_args(c, 0)?
+    variance_of(number_args(c, 0)?.view_of(), population, root)?
+}
+
+priv fn variance_of(xs: [f64], population: bool, root: bool) -> CellValue fails { CellError } {
     let n = xs.len().to_f64()
     let divisor = if population { n } else { n - 1.0 }
     if divisor <= 0.0 { fail CellError.DivZero }
@@ -143,4 +146,71 @@ priv fn fn_extreme_ifs(c: FnCall, largest: bool) -> CellValue fails { CellError 
         }
     }
     workbook_normalize_num(best ?? 0.0)
+}
+
+// ── SUBTOTAL ────────────────────────────────────────────────────────────────
+
+priv fn ast_has_subtotal(a: ExprArena) -> bool {
+    for i in 0..a.nodes.len() {
+        if a.nodes[i] is ExprNode.Call { name, .. } {
+            if name == "SUBTOTAL" { return true }
+        }
+    }
+    false
+}
+
+/// Aggregate of references, chosen by number: 1 to 11 take all rows, 101 to 111 leave out hidden
+/// ones. Cells that contain a SUBTOTAL themselves never count, so that totals can include the area
+/// of subtotals.
+priv fn fn_subtotal(c: FnCall) -> CellValue fails { CellError } {
+    if c.count < 2 { fail CellError.Value }
+    let code = int_arg(c, 0)?
+    let visible_only = code > 100.0
+    let kind = if visible_only { code - 100.0 } else { code }
+    if kind < 1.0 || kind > 11.0 { fail CellError.Value }
+
+    let st = agg_state_new()
+    let xs: Vec<f64> = Vec.new()
+    for k in 1..c.count {
+        let g = range_arg(c, k)?
+        let agg = range_agg_empty()
+        for row in 0..g.used_rows {
+            let phys_row = g.row0 + row.to_u32()
+            if visible_only && workbook_is_row_hidden(c.wb, g.sheet, phys_row) { continue }
+            let .Some(row_id) = workbook_get_row_id(c.wb, g.sheet, phys_row) else { continue }
+            for col in 0..g.used_cols {
+                let key = StableCellKey { sheet: g.sheet, row_id, col: g.col0 + col.to_u32() }
+                if c.wb.subtotal_formulas.contains(key) { continue }
+                let v = grid_get(c, g, row, col)
+                if v is CellValue.Err { err } { fail err }
+                if number_in(v) is .Some(x) { xs.push(x) }
+                scan_value(mut agg, v)
+            }
+        }
+        // Range by range, which gives exactly what SUM does
+        agg_push_range(mut st, agg)
+    }
+
+    match kind.to_u64() {
+        1 => {
+            if st.num_count == 0 { fail CellError.DivZero }
+            workbook_normalize_num(st.sum / st.num_count.to_f64())
+        },
+        2 => CellValue.Int { val: st.num_count.to_i64() },
+        3 => CellValue.Int { val: st.non_empty_count.to_i64() },
+        // Both are 0 without numbers
+        4 => workbook_normalize_num(st.max_val),
+        5 => workbook_normalize_num(st.min_val),
+        6 => {
+            if xs.is_empty() { return CellValue.Int { val: 0 } }
+            let product = 1.0
+            for x in xs { product = product * x }
+            workbook_normalize_num(product)
+        },
+        7 => variance_of(xs.view_of(), false, true)?,
+        8 => variance_of(xs.view_of(), true, true)?,
+        9 => workbook_normalize_num(st.sum),
+        10 => variance_of(xs.view_of(), false, false)?,
+        _ => variance_of(xs.view_of(), true, false)?,
+    }
 }

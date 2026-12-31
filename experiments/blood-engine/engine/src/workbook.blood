@@ -43,6 +43,8 @@ pub struct Workbook {
     /// Formulas with INDIRECT, ROW() or COLUMN(), and those the next recalculation must include.
     priv live_formulas: Set<StableCellKey>
     priv live_pending: Vec<StableCellKey>
+    /// Formulas with a SUBTOTAL, which skips the results of others and can skip hidden rows.
+    priv subtotal_formulas: Set<StableCellKey>
     /// Arrays that fill several cells.
     pub spills: SpillTable
     priv next_stamp: u64
@@ -67,6 +69,7 @@ pub fn workbook_new() -> Workbook {
         num_fmt_ids: Map.new(),
         live_formulas: Set.new(),
         live_pending: Vec.new(),
+        subtotal_formulas: Set.new(),
         spills: spill_table_new(),
         next_stamp: 1,
         history: history_log_new(),
@@ -155,16 +158,17 @@ priv fn install_formula(
         dep_graph_register_names(mut wb.deps, key, move names)
         resolved = .Some(move expanded)
     }
-    let (live, array) = match resolved {
+    let (live, array, subtotal) = match resolved {
         .Some(program) => {
             dep_graph_register(mut wb.deps, key, program)
-            (ast_is_live(program), may_be_array(program, program.root))
+            (ast_is_live(program), may_be_array(program, program.root), ast_has_subtotal(program))
         },
         .None => {
             dep_graph_register(mut wb.deps, key, ast)
-            (ast_is_live(ast), may_be_array(ast, ast.root))
+            (ast_is_live(ast), may_be_array(ast, ast.root), ast_has_subtotal(ast))
         },
     }
+    if subtotal { let _ = wb.subtotal_formulas.insert(key) }
     if array { let _ = wb.spills.formulas.insert(key) }
     if live {
         // Its live references are not registered yet
@@ -194,6 +198,9 @@ priv fn uninstall_formula(mut wb: Workbook, key: StableCellKey) -> Option<Formul
     }
     if wb.live_formulas.len() > 0 {
         let _ = wb.live_formulas.remove(key)
+    }
+    if wb.subtotal_formulas.len() > 0 {
+        let _ = wb.subtotal_formulas.remove(key)
     }
     spill_drop_formula(mut wb, key)
     wb.formulas.remove(key)
@@ -524,6 +531,10 @@ priv struct AggState {
     first_err: Option<CellError>
 }
 
+priv fn agg_state_new() -> AggState {
+    AggState { sum: 0.0, min_val: 0.0, max_val: 0.0, num_count: 0, non_empty_count: 0, first_err: .None }
+}
+
 /// Add one computed (non-range) argument.
 priv fn agg_push_value(mut st: AggState, v: CellValue) {
     match v {
@@ -569,14 +580,7 @@ priv fn agg_eval_args(
     arg_count: u32,
     need: AggNeed,
 ) -> AggState {
-    let st = AggState {
-        sum: 0.0,
-        min_val: 0.0,
-        max_val: 0.0,
-        num_count: 0,
-        non_empty_count: 0,
-        first_err: .None,
-    }
+    let st = agg_state_new()
     let start = arg_start.to_u64()
     for k in 0..arg_count.to_u64() {
         if st.first_err.is_some() {
@@ -1365,6 +1369,7 @@ pub fn workbook_insert_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count
     let insert_at = if at_row > old_len { old_len } else { at_row }
 
     let inserted_ids = sheet_insert_rows(mut wb.sheets[sidx], insert_at, count, .None)
+    let merges = shift_merges(mut wb.sheets[sidx], true, true, insert_at, count)
     cells_moved(mut wb, sheet)
 
     wb.revision = wb.revision + 1
@@ -1394,14 +1399,14 @@ pub fn workbook_insert_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count
         mut dirty_formulas,
     )
 
-    push_history(mut wb, HistoryEntry.InsertRows {
+    push_moved_history(mut wb, sheet, HistoryEntry.InsertRows {
         sheet,
         at_row: insert_at,
         count,
         inserted_ids: move inserted_ids,
         formula_patches: move patches,
         name_patches: move name_patches,
-    })
+    }, move merges)
     cs
 }
 
@@ -1437,6 +1442,7 @@ pub fn workbook_delete_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count
     }
 
     let deleted_rows = sheet_delete_rows(mut wb.sheets[sidx], at_row, actual)
+    let merges = shift_merges(mut wb.sheets[sidx], true, false, at_row, actual)
     cells_moved(mut wb, sheet)
 
     wb.revision = wb.revision + 1
@@ -1485,14 +1491,14 @@ pub fn workbook_delete_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count
         mut cs,
     )
 
-    push_history(mut wb, HistoryEntry.DeleteRows {
+    push_moved_history(mut wb, sheet, HistoryEntry.DeleteRows {
         sheet,
         at_row,
         deleted_rows: move deleted_rows,
         deleted_formulas: move deleted_formulas,
         formula_patches: move patches,
         name_patches: move name_patches,
-    })
+    }, move merges)
     cs
 }
 
@@ -1505,6 +1511,7 @@ pub fn workbook_reorder_rows(mut wb: Workbook, sheet: SheetId, move new_order: V
     let .Some(old_to_new) = perm_opt else {
         return empty_change_set(wb.revision)
     }
+    let merges = reorder_merges(mut wb.sheets[sidx], old_to_new.view_of())
     cells_moved(mut wb, sheet)
 
     wb.revision = wb.revision + 1
@@ -1552,13 +1559,13 @@ pub fn workbook_reorder_rows(mut wb: Workbook, sheet: SheetId, move new_order: V
         mut cs,
     )
 
-    push_history(mut wb, HistoryEntry.ReorderRows {
+    push_moved_history(mut wb, sheet, HistoryEntry.ReorderRows {
         sheet,
         old_order: move old_order,
         new_order: move new_order,
         formula_patches: move patches,
         name_patches: move name_patches,
-    })
+    }, move merges)
     cs
 }
 
@@ -1679,6 +1686,7 @@ pub fn workbook_insert_cols(mut wb: Workbook, sheet: SheetId, at_col: u32, count
     let insert_at = std.num.min(at_col, old_cols)
 
     sheet_insert_cols(mut wb.sheets[sidx], insert_at, count)
+    let merges = shift_merges(mut wb.sheets[sidx], false, true, insert_at, count)
     rekey_formula_cols(mut wb, sheet, insert_at, count, true)
     cells_moved(mut wb, sheet)
 
@@ -1690,13 +1698,13 @@ pub fn workbook_insert_cols(mut wb: Workbook, sheet: SheetId, at_col: u32, count
     let name_patches = edit_names(mut wb, sheet, edit, mut dirty_formulas)
     let patches = shift_and_recalc_cols(mut wb, sheet, insert_at, count, true, mut cs, mut dirty_formulas)
 
-    push_history(mut wb, HistoryEntry.InsertCols {
+    push_moved_history(mut wb, sheet, HistoryEntry.InsertCols {
         sheet,
         at_col: insert_at,
         count,
         formula_patches: move patches,
         name_patches: move name_patches,
-    })
+    }, move merges)
     cs
 }
 
@@ -1726,6 +1734,7 @@ pub fn workbook_delete_cols(mut wb: Workbook, sheet: SheetId, at_col: u32, count
     }
 
     let deleted_cols = sheet_delete_cols(mut wb.sheets[sidx], at_col, actual)
+    let merges = shift_merges(mut wb.sheets[sidx], false, false, at_col, actual)
     rekey_formula_cols(mut wb, sheet, at_col, actual, false)
     cells_moved(mut wb, sheet)
 
@@ -1737,13 +1746,13 @@ pub fn workbook_delete_cols(mut wb: Workbook, sheet: SheetId, at_col: u32, count
     let name_patches = edit_names(mut wb, sheet, edit, mut dirty_formulas)
     let patches = shift_and_recalc_cols(mut wb, sheet, at_col, actual, false, mut cs, mut dirty_formulas)
 
-    push_history(mut wb, HistoryEntry.DeleteCols {
+    push_moved_history(mut wb, sheet, HistoryEntry.DeleteCols {
         sheet,
         deleted_cols: move deleted_cols,
         deleted_formulas: move deleted_formulas,
         formula_patches: move patches,
         name_patches: move name_patches,
-    })
+    }, move merges)
     cs
 }
 
@@ -1803,7 +1812,8 @@ priv fn rename_sheet(mut wb: Workbook, sheet: SheetId, move new_name: str) -> Op
     .Some(move cs)
 }
 
-/// Delete a sheet; references to it become `#REF!`. This cannot be undone and clears the
+/// Delete a sheet; references to it become `#REF!`. If only hidden sheets are left, the first of
+/// them is shown. This cannot be undone and clears the
 /// undo/redo history, whose entries may involve the deleted sheet.
 pub fn workbook_delete_sheet(mut wb: Workbook, sheet: SheetId) -> ChangeSet {
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else {
@@ -1821,6 +1831,7 @@ pub fn workbook_delete_sheet(mut wb: Workbook, sheet: SheetId) -> ChangeSet {
     for i in sidx..wb.sheets.len() {
         wb.sheet_index_by_id.insert(wb.sheets[i].id, i)
     }
+    ensure_visible_sheet(mut wb)
     history_clear(mut wb.history)
     cells_moved(mut wb, sheet)
 
@@ -2242,6 +2253,12 @@ priv fn history_entry_moves_cells(entry: HistoryEntry) -> Option<SheetId> {
         HistoryEntry.FormatBatch { .. } => .None,
         HistoryEntry.ColFormat { .. } => .None,
         HistoryEntry.Freeze { .. } => .None,
+        HistoryEntry.Merges { .. } => .None,
+        HistoryEntry.RowsHidden { .. } => .None,
+        HistoryEntry.ColsHidden { .. } => .None,
+        HistoryEntry.SheetHidden { .. } => .None,
+        HistoryEntry.RowOutline { .. } => .None,
+        HistoryEntry.ColOutline { .. } => .None,
         HistoryEntry.RenameSheet { .. } => .None,
         HistoryEntry.DefinedNames { .. } => .None,
     }
@@ -2411,6 +2428,31 @@ priv fn revert_history_entry(
             structural_changed = true
             apply_freeze(mut wb, sheet, old_rows, old_cols)
         },
+        HistoryEntry.Merges { sheet, old_merges, new_merges: _ } => {
+            structural_changed = true
+            apply_merges(mut wb, sheet, old_merges)
+        },
+        HistoryEntry.RowsHidden { sheet, changes } => {
+            structural_changed = true
+            apply_rows_hidden(mut wb, sheet, changes.view_of(), true)
+            push_subtotals_reading(wb, sheet, mut dirty_formulas)
+        },
+        HistoryEntry.ColsHidden { sheet, changes } => {
+            structural_changed = true
+            apply_cols_hidden(mut wb, sheet, changes.view_of(), true)
+        },
+        HistoryEntry.SheetHidden { sheet, hidden } => {
+            structural_changed = true
+            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) { wb.sheets[sidx].hidden = !hidden }
+        },
+        HistoryEntry.RowOutline { sheet, changes } => {
+            structural_changed = true
+            apply_row_outline(mut wb, sheet, changes.view_of(), true)
+        },
+        HistoryEntry.ColOutline { sheet, changes } => {
+            structural_changed = true
+            apply_col_outline(mut wb, sheet, changes.view_of(), true)
+        },
         HistoryEntry.ColWidth { sheet, col, old_width, new_width: _ } => {
             structural_changed = true
             if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
@@ -2577,6 +2619,31 @@ priv fn replay_history_entry(
             structural_changed = true
             apply_freeze(mut wb, sheet, new_rows, new_cols)
         },
+        HistoryEntry.Merges { sheet, old_merges: _, new_merges } => {
+            structural_changed = true
+            apply_merges(mut wb, sheet, new_merges)
+        },
+        HistoryEntry.RowsHidden { sheet, changes } => {
+            structural_changed = true
+            apply_rows_hidden(mut wb, sheet, changes.view_of(), false)
+            push_subtotals_reading(wb, sheet, mut dirty_formulas)
+        },
+        HistoryEntry.ColsHidden { sheet, changes } => {
+            structural_changed = true
+            apply_cols_hidden(mut wb, sheet, changes.view_of(), false)
+        },
+        HistoryEntry.SheetHidden { sheet, hidden } => {
+            structural_changed = true
+            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) { wb.sheets[sidx].hidden = hidden }
+        },
+        HistoryEntry.RowOutline { sheet, changes } => {
+            structural_changed = true
+            apply_row_outline(mut wb, sheet, changes.view_of(), false)
+        },
+        HistoryEntry.ColOutline { sheet, changes } => {
+            structural_changed = true
+            apply_col_outline(mut wb, sheet, changes.view_of(), false)
+        },
         HistoryEntry.ColWidth { sheet, col, old_width: _, new_width } => {
             structural_changed = true
             if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
@@ -2721,6 +2788,7 @@ pub fn workbook_read_viewport(
                 top,
                 height,
                 cells: move cells_out,
+                hidden: wb.sheets[sidx].hidden_rows.contains(rid),
             })
         }
     }

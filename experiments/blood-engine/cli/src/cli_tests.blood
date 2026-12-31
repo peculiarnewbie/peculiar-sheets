@@ -68,17 +68,23 @@ test "args: mistakes are refused" {
 }
 
 test "args: every command has help" {
-    for name in ["docs", "open", "close", "inspect", "audit", "read", "set", "fill", "format", "freeze", "patch", "eval", "find", "undo", "redo", "save", "convert", "server", "mcp"] {
+    for name in ["docs", "open", "close", "inspect", "audit", "read", "set", "fill", "format", "freeze", "merge", "unmerge", "hide", "unhide", "outline", "patch", "eval", "find", "undo", "redo", "save", "convert", "server", "mcp"] {
         assert own_flags(name).is_some()
         assert help_text(name).starts_with("Usage: ps_cli $name")
         assert help_text("").contains(name)
     }
 }
 
-/// The JSON of the edit that `format` or `freeze` sends.
+/// The JSON of the edit that `format`, `freeze` or a command about structure sends.
 priv fn op_json(args: Vec<str>) -> str {
     let o: CliArgs = match parse_args(args) { .Ok(parsed) => move parsed, .Err(reason) => return "refused: $reason" }
-    let made = if o.command == "format" { format_op(o, o.words[0]) } else { freeze_op(o, o.words) }
+    let made = match o.command {
+        "format" => format_op(o, o.words[0])
+        "merge" | "unmerge" => merge_op(o, o.words[0])
+        "hide" | "unhide" => hide_op(o, o.words)
+        "outline" => outline_op(o, o.words)
+        _ => freeze_op(o, o.words)
+    }
     match made { .Ok(op) => std.json.encode(op), .Err(reason) => "refused: $reason" }
 }
 
@@ -124,6 +130,59 @@ test "args: freeze" {
     }
 }
 
+/// Whether the JSON of `op_json` has every part.
+priv fn sends(args: Vec<str>, parts: Vec<str>) -> bool {
+    let sent = op_json(args)
+    for part in parts { if !sent.contains(part) { return false } }
+    true
+}
+
+test "args: merge and unmerge" {
+    assert sends(["merge", "Data!A1:D2"], ["\"op\":\"merge_cells\"", "\"range\":\"Data!A1:D2\""])
+    assert sends(["unmerge", "A1:D2", "--sheet", "Data"], ["\"op\":\"unmerge_cells\"", "\"range\":\"A1:D2\"", "\"sheet\":\"Data\""])
+    assert op_json(["merge", "budget"]).contains("is not a range")
+}
+
+test "args: hide and unhide" {
+    let rows: Vec<Vec<str>> = [["rows", "3:5"], ["row", "$$3:$$5"], ["3:5"]]
+    for words in rows {
+        let all: Vec<str> = ["hide"]
+        for w in words { all.push(w.clone()) }
+        assert sends(all, ["\"op\":\"set_rows_hidden\"", "\"range\":\"3:5\"", "\"hidden\":true"])
+        all[0] = "unhide"
+        assert sends(all, ["\"op\":\"set_rows_hidden\"", "\"range\":\"3:5\"", "\"hidden\":false"])
+    }
+    let cols: Vec<Vec<str>> = [["cols", "B:D"], ["columns", "B:D"], ["B:D"]]
+    for words in cols {
+        let all: Vec<str> = ["unhide", "--sheet", "Data"]
+        for w in words { all.push(w.clone()) }
+        assert sends(all, ["\"op\":\"set_cols_hidden\"", "\"range\":\"B:D\"", "\"hidden\":false", "\"sheet\":\"Data\""])
+    }
+    assert sends(["hide", "Data!3:5"], ["set_rows_hidden", "\"range\":\"Data!3:5\""])
+    assert sends(["hide", "'My: Data'!B:D"], ["set_cols_hidden", "\"range\":\"'My: Data'!B:D\""])
+    assert sends(["hide", "rows", "Data!4"], ["set_rows_hidden", "\"range\":\"Data!4:4\""])
+    assert sends(["hide", "cols", "C"], ["set_cols_hidden", "\"range\":\"C:C\""])
+    assert sends(["hide", "sheet", "My Data"], ["\"op\":\"set_sheet_hidden\"", "\"sheet\":\"My Data\"", "\"hidden\":true"])
+    assert sends(["unhide", "sheet", "3:5"], ["set_sheet_hidden", "\"sheet\":\"3:5\"", "\"hidden\":false"])
+    let refused: Vec<Vec<str>> = [
+        ["hide"], ["hide", "rows"], ["hide", "sheet"], ["hide", "rows", "B:D"], ["hide", "cols", "3:5"], ["hide", "A1:B2"], ["hide", "0:3"],
+        ["hide", "rows", "1:2:3"], ["hide", "3:5", "B:D"], ["hide", "sheet", "A", "--sheet", "B"],
+    ]
+    for bad in refused { assert op_json(bad).starts_with("refused") }
+}
+
+test "args: outline" {
+    assert sends(["outline", "rows", "2:5", "1"], ["\"op\":\"set_rows_outline\"", "\"range\":\"2:5\"", "\"level\":1"])
+    assert sends(["outline", "cols", "Data!B:D", "0"], ["\"op\":\"set_cols_outline\"", "\"range\":\"Data!B:D\"", "\"level\":0"])
+    assert sends(["outline", "rows", "show", "0", "--sheet", "Data"], ["\"op\":\"set_outline_visibility\"", "\"is_row\":true", "\"max_level\":0", "\"sheet\":\"Data\""])
+    assert sends(["outline", "cols", "show", "7"], ["\"is_row\":false", "\"max_level\":7"])
+    let refused: Vec<Vec<str>> = [
+        ["outline"], ["outline", "rows", "2:5"], ["outline", "2:5", "1"], ["outline", "rows", "2:5", "8"], ["outline", "rows", "show", "x"],
+        ["outline", "rows", "B:D", "1"], ["outline", "cols", "2:5", "1"], ["outline", "sheet", "2:5", "1"], ["outline", "rows", "show", "256"],
+    ]
+    for bad in refused { assert op_json(bad).starts_with("refused") }
+}
+
 test "args: CELL=VALUE" {
     assert parse_assignment("A1=5") == .Some(("A1", "5"))
     assert parse_assignment("A1=") == .Some(("A1", ""))
@@ -153,6 +212,15 @@ test "args: which word is the workbook" {
         assert split_of(["freeze", "off"]) == "-|off"
         assert split_of(["freeze", "doc_1", "off"]) == "doc_1|off"
         assert split_of(["freeze", "b.xlsx", "2", "1"]) == "b.xlsx|2|1"
+        assert split_of(["merge", "A1:B2"]) == "-|A1:B2"
+        assert split_of(["unmerge", "doc_1", "A1:B2"]) == "doc_1|A1:B2"
+        assert split_of(["hide", "3:5"]) == "-|3:5"
+        assert split_of(["hide", "Data!B:D"]) == "-|Data!B:D"
+        assert split_of(["hide", "rows", "3:5"]) == "-|rows|3:5"
+        assert split_of(["unhide", "b.xlsx", "sheet", "Data"]) == "b.xlsx|sheet|Data"
+        assert split_of(["unhide", "C:/w/b.xlsx", "3:5"]) == "C:/w/b.xlsx|3:5"
+        assert split_of(["outline", "cols", "show", "0"]) == "-|cols|show|0"
+        assert split_of(["outline", "doc_1", "rows", "2:5", "1"]) == "doc_1|rows|2:5|1"
         assert split_of(["eval", "SUM(A1:A2)", "=1"]) == "-|SUM(A1:A2)|=1"
         assert split_of(["eval", "A1/B1"]) == "-|A1/B1"
         assert split_of(["eval", "x/b.xlsx", "A1/B1"]) == "x/b.xlsx|A1/B1"
@@ -224,6 +292,21 @@ test "render: frozen rows and columns" {
     s.used_rows = 1
     s.freeze_cols = 0
     assert inspect_sheet_text(s).contains("(grid 9 x 9), frozen 2R, 0 formulas")
+}
+
+test "render: merges and hidden things" {
+    let s = protocol.InspectSheetDto {
+        id: 1, name: "S", total_rows: 9, total_cols: 9, used_rows: 0, used_cols: 0, formula_count: 0, error_count: 0, columns: [], preview_rows: [],
+    }
+    s.hidden = true
+    s.hidden_col_count = 2
+    assert inspect_sheet_text(s) == "\n## Sheet: S [hidden]\n\nEmpty (grid 9 x 9)\nhidden: 2 cols\n"
+    s.hidden = false
+    s.used_rows = 1
+    s.merge_count = 3
+    s.hidden_row_count = 1
+    let text = inspect_sheet_text(s)
+    assert text.starts_with("\n## Sheet: S\n") && text.contains("0 errors\nmerges: 3; hidden: 1 row, 2 cols\n\n|")
 }
 
 test "render: failures as text and as JSON" {
@@ -604,6 +687,112 @@ test "daemon: format, freeze and convert with both" {
     provide { std.sys.Host, protocol.Transport.Live } {
         let rig = new_rig("format")?
         let outcome = check_formatting(rig)
+        rig.finish()
+        assert outcome == .Ok(())
+    }
+}
+
+priv fn check_structure(rig: Rig) -> Result<(), str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let (csv, id) = open_parts(rig)?
+    let plain = rig.ok(["inspect"])?
+    if plain.contains("merges:") || plain.contains("hidden") { return .Err("nothing is merged or hidden yet: $plain") }
+
+    // Merging keeps the first cell only
+    let _ = rig.ok(["set", "E1=Notes", "F1=lost"])?
+    want(rig.ok(["merge", "E1:F2", "--dry-run"])?, "Dry run")?
+    if rig.ok(["inspect"])?.contains("merges:") { return .Err("a dry run merged cells") }
+    want(rig.ok(["merge", csv, "Parts!E1:F2", "--summary", "Head"])?, "Head\n$id: revision")?
+    want(rig.ok(["inspect"])?, "\nmerges: 1\n")?
+    want(rig.ok(["inspect", "--json"])?, "\"merge_count\":1")?
+    same(rig.ok(["read", "E1:F1", "--csv"])?, "Notes,\n")?
+    let _ = rig.ok(["merge", "--sheet", "Parts", "A6:C6"])?
+    want(rig.ok(["inspect"])?, "\nmerges: 2\n")?
+    let _ = rig.ok(["unmerge", id.clone(), "F2"])?
+    want(rig.ok(["inspect"])?, "\nmerges: 1\n")?
+    let _ = rig.ok(["unmerge", "A1:F9"])?
+    if rig.ok(["inspect"])?.contains("merges:") { return .Err("the cells are still merged") }
+    want(rig.refused(["merge", "A1"])?, "single cell")?
+    want(rig.refused(["merge", "B2:B2"])?, "single cell")?
+    want(rig.refused(["merge", "Nope!A1:B2"])?, "no sheet")?
+
+    // Hidden rows leave SUBTOTAL(109, ...) at once
+    let _ = rig.ok(["set", "B5=100", "D1==SUBTOTAL(109, B2:B5)", "D2==SUM(B2:B5)"])?
+    same(rig.ok(["read", "D1:D2", "--csv"])?, "114\n114\n")?
+    let _ = rig.ok(["hide", "rows", "3:4", "--dry-run"])?
+    same(rig.ok(["read", "D1", "--csv"])?, "114\n")?
+    let _ = rig.ok(["hide", "rows", "3:4"])?
+    same(rig.ok(["read", "D1:D2", "--csv"])?, "105\n114\n")?
+    want(rig.ok(["inspect"])?, "\nhidden: 2 rows\n")?
+    let _ = rig.ok(["unhide", id.clone(), "Parts!3:3"])?
+    same(rig.ok(["read", "D1", "--csv"])?, "112\n")?
+    let _ = rig.ok(["unhide", "rows", "3:4"])?
+    same(rig.ok(["read", "D1", "--csv"])?, "114\n")?
+
+    let _ = rig.ok(["hide", "B:C"])?
+    let _ = rig.ok(["hide", "rows", "5"])?
+    want(rig.ok(["inspect"])?, "\nhidden: 1 row, 2 cols\n")?
+    want(rig.ok(["inspect", "--json"])?, "\"hidden_row_count\":1,\"hidden_col_count\":2")?
+    let _ = rig.ok(["unhide", "cols", "B"])?
+    want(rig.ok(["inspect"])?, "\nhidden: 1 row, 1 col\n")?
+    let _ = rig.ok(["unhide", "cols", "B:D"])?
+    let _ = rig.ok(["unhide", "5:5"])?
+    if rig.ok(["inspect"])?.contains("\nhidden:") { return .Err("something is still hidden") }
+
+    // Sheets
+    want(rig.refused(["hide", "sheet", "Parts"])?, "only visible sheet")?
+    let file = std.path.join(rig.dir, "sheet.json")
+    if (try std.sys.write_text(file, "{\"op\":\"add_sheet\",\"name\":\"My Data\"}")).is_err() { return .Err("cannot write $file") }
+    let _ = rig.ok(["patch", "--file", file])?
+    let _ = rig.ok(["hide", "sheet", "My Data"])?
+    let seen = rig.ok(["inspect"])?
+    want(seen, "## Sheet: My Data [hidden]\n")?
+    want(seen, "## Sheet: Parts\n")?
+    want(rig.refused(["hide", id.clone(), "sheet", "Parts"])?, "only visible sheet")?
+    want(rig.refused(["hide", "sheet", "Nope"])?, "no sheet")?
+    let _ = rig.ok(["unhide", "sheet", "My Data"])?
+    if rig.ok(["inspect"])?.contains("[hidden]") { return .Err("the sheet is still hidden") }
+
+    // Outlines
+    let _ = rig.ok(["outline", "rows", "Parts!2:4", "1"])?
+    let _ = rig.ok(["outline", "rows", "3:3", "2", "--sheet", "Parts"])?
+    let _ = rig.ok(["outline", id.clone(), "rows", "show", "0", "--sheet", "Parts"])?
+    want(rig.ok(["inspect"])?, "\nhidden: 3 rows\n")?
+    same(rig.ok(["read", "Parts!D1", "--csv"])?, "100\n")?
+    let _ = rig.ok(["outline", "rows", "show", "1", "--sheet", "Parts"])?
+    same(rig.ok(["read", "Parts!D1", "--csv"])?, "107\n")?
+    let _ = rig.ok(["outline", "rows", "show", "7", "--sheet", "Parts"])?
+    same(rig.ok(["read", "Parts!D1", "--csv"])?, "114\n")?
+    let _ = rig.ok(["outline", "cols", "Parts!B:C", "1"])?
+    let _ = rig.ok(["outline", "cols", "show", "0", "--sheet", "Parts"])?
+    want(rig.ok(["inspect"])?, "\nhidden: 2 cols\n")?
+    let _ = rig.ok(["undo"])?
+    if rig.ok(["inspect"])?.contains("hidden:") { return .Err("undo did not expand the columns") }
+
+    // Into a file with --save
+    let book = std.path.join(rig.dir, "Parts.xlsx")
+    let _ = rig.ok(["save", book.clone()])?
+    let _ = rig.ok(["merge", "Parts!A7:B8", "--save"])?
+    let _ = rig.ok(["hide", book.clone(), "Parts!3:4", "--save"])?
+    let _ = rig.ok(["hide", "sheet", "My Data", "--save"])?
+    match load_book(book) {
+        .Ok(wb) => {
+            let sheet = wb.sheets[0].id
+            if engine.workbook_get_merges(wb, sheet).len() != 1 { return .Err("the merge was not saved") }
+            if engine.workbook_list_hidden_rows(wb, sheet) != [2, 3] { return .Err("the hidden rows were not saved") }
+            if engine.workbook_get_row_outline(wb, sheet, 2) != 2 { return .Err("the outline was not saved") }
+            if !engine.workbook_is_sheet_hidden(wb, wb.sheets[1].id) { return .Err("the hidden sheet was not saved") }
+        }
+        .Err(reason) => return .Err(reason.clone())
+    }
+    .Ok(())
+}
+
+@timeout(ms: 60000)
+test "daemon: merge, hide, unhide and outline" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let rig = new_rig("structure")?
+        let outcome = check_structure(rig)
         rig.finish()
         assert outcome == .Ok(())
     }

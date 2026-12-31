@@ -1400,3 +1400,211 @@ test "core: a sort leaves all frozen rows in place" {
     core_do(mut s, .SortActiveCol { ascending: true })
     assert core_col_a(s, 4) == "Title,Name,a,b"
 }
+
+// ── Merged Cells ────────────────────────────────────────────────────────────
+
+priv fn core_cursor(s: DesktopApp) -> (u32, u32, u32, u32) { (s.anchor_row, s.anchor_col, s.focus_row, s.focus_col) }
+priv fn core_pick(mut s: DesktopApp, row: u32, col: u32) { core_do(mut s, .SelectCell { row, col, extend: false }) }
+priv fn core_move(mut s: DesktopApp, drow: i32, dcol: i32, extend: bool) -> str {
+    core_do(mut s, .MoveCursor { drow, dcol, extend })
+    app_selection_label(s)
+}
+
+test "core: merging, moving past a merge, editing it, and unmerging" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 0, "title")
+    core_type(mut s, 0, 1, "lost")
+    core_select(mut s, 0, 0, 0, 2)
+    core_do(mut s, .MergeSelection)
+    let title = engine.CellMerge { r0: 0, c0: 0, r1: 0, c1: 2 }
+    assert s.merges == [title] && s.status_msg == "Merged A1:C1" && s.unsaved
+    assert core_value(s, 0, 0) == "title" && core_value(s, 0, 1) == ""
+    assert app_merge_at(s, 0, 2) == .Some(title) && app_merge_at(s, 1, 0) is .None
+
+    // Any of its cells selects it, and arrows step past it
+    core_pick(mut s, 0, 1)
+    assert core_cursor(s) == (0, 0, 0, 2) && s.formula_input == "title"
+    assert core_move(mut s, 0, 1, false) == "D1"
+    assert core_move(mut s, 0, -1, false) == "A1:C1"
+    assert core_move(mut s, 1, 0, false) == "A2"
+    core_pick(mut s, 1, 2)
+    assert core_move(mut s, -1, 0, false) == "A1:C1"
+    assert core_move(mut s, 0, -1, false) == "A1:C1"
+
+    core_pick(mut s, 0, 2)
+    core_do(mut s, .StartEditWithChar { ch: "x" })
+    core_do(mut s, .CommitEdit { move_row: 1, move_col: 0 })
+    assert core_value(s, 0, 0) == "x" && core_value(s, 0, 2) == "" && app_selection_label(s) == "A2"
+
+    core_pick(mut s, 0, 1)
+    core_do(mut s, .ToggleMerge)
+    assert s.merges.is_empty() && s.status_msg == "Unmerged A1:C1"
+    core_do(mut s, .UnmergeSelection)
+    assert s.status_msg == "There are no merged cells in A1:C1"
+    core_do(mut s, .Undo)
+    assert s.merges == [title]
+    for _ in 0..2 { core_do(mut s, .Undo) }
+    assert s.merges.is_empty() && core_value(s, 0, 1) == "lost"
+    core_do(mut s, .Redo)
+    assert s.merges == [title] && core_value(s, 0, 1) == ""
+}
+
+test "core: a selection takes merges whole, and one cell cannot be merged" {
+    let s = desktop_app_new_blank()
+    core_pick(mut s, 5, 5)
+    let revision = s.wb.revision
+    core_do(mut s, .ToggleMerge)
+    assert s.merges.is_empty() && s.wb.revision == revision && s.status_msg == "cannot merge a single cell"
+
+    core_select(mut s, 2, 1, 3, 2)
+    core_do(mut s, .ToggleMerge)
+    assert app_selection_label(s) == "B3:C4"
+    // Into it from outside, and out of it to every side
+    core_pick(mut s, 2, 0)
+    assert core_move(mut s, 0, 1, true) == "A3:C4"
+    assert core_move(mut s, 0, 1, true) == "A3:D4"
+    assert core_move(mut s, 0, -1, true) == "A3:C4"
+    assert core_move(mut s, 0, -1, true) == "A3"
+    core_pick(mut s, 3, 2)
+    assert core_move(mut s, -1, 0, true) == "B2:C4" && app_active_cell(s) == (2, 1)
+    core_pick(mut s, 3, 2)
+    assert core_move(mut s, 1, 0, true) == "B3:C5"
+    // Merging more than the merge takes its place
+    core_do(mut s, .ToggleMerge)
+    assert s.merges == [engine.CellMerge { r0: 2, c0: 1, r1: 4, c1: 2 }]
+    // A column header picks only that column
+    core_do(mut s, .SelectCol { col: 2, extend: false })
+    assert app_selection_label(s) == "C1:C1000"
+    core_do(mut s, .HideSelectedCols)
+    assert s.hidden_cols.len() == 1 && s.hidden_cols.contains(2)
+}
+
+// ── Hidden Rows, Columns & Sheets ───────────────────────────────────────────
+
+test "core: hidden rows take no room, and the cursor and the view skip them" {
+    let s = desktop_app_new_blank()
+    for r in 0..12u32 { core_type(mut s, r, 0, "1") }
+    core_type(mut s, 0, 3, "=SUBTOTAL(109,A1:A12)")
+    let (rows, height) = (s.visible_rows, app_grid_h(s))
+    core_select(mut s, 2, 0, 9, 0)
+    core_do(mut s, .HideSelectedRows)
+    assert s.status_msg == "Hid 8 rows" && s.hidden_rows.len() == 8 && core_num(s, 0, 3) == 4.0
+    // The window is as full as before
+    assert s.visible_rows == rows && s.rows.len() == rows.to_u64()
+    assert [s.rows[i].row for i in 0..4u64] == [0, 1, 10, 11]
+    let used = 0.0
+    for r in s.rows { used = used + r.height }
+    assert used.to_f32() >= height
+
+    core_pick(mut s, 1, 0)
+    assert core_move(mut s, 1, 0, false) == "A11"
+    assert core_move(mut s, -1, 0, false) == "A2"
+    assert core_move(mut s, 1, 0, true) == "A2:A11"
+    core_do(mut s, .ScrollRows { delta: 2 })
+    assert s.scroll_row == 10
+    core_do(mut s, .ScrollRows { delta: -1 })
+    assert s.scroll_row == 1
+    core_do(mut s, .JumpTo { row: 5, col: 0 })
+    assert s.scroll_row == 10 && s.rows[0].row == 10
+
+    core_do(mut s, .Undo)
+    assert s.hidden_rows.is_empty() && core_num(s, 0, 3) == 12.0
+    core_do(mut s, .Redo)
+    // Next to the selection, not inside it
+    core_pick(mut s, 10, 0)
+    core_do(mut s, .UnhideRows)
+    assert s.hidden_rows.is_empty() && s.status_msg == "Showed 8 rows"
+    core_do(mut s, .UnhideRows)
+    assert s.status_msg == "There are no hidden rows"
+}
+
+test "core: hidden columns collapse, and unhiding from afar shows all" {
+    let s = desktop_app_new_blank()
+    let cols = s.visible_cols
+    for (a, b) in [(1u32, 2u32), (4u32, 4u32)] {
+        core_select(mut s, 0, a, 0, b)
+        core_do(mut s, .HideSelectedCols)
+    }
+    assert [s.view_cols[i] for i in 0..3u64] == [0, 3, 5] && s.visible_cols == cols
+    assert [s.rows[0].cells[i].col for i in 0..3u64] == [0, 3, 5] && app_col_width(s, 1) == 0.0
+    core_pick(mut s, 0, 0)
+    assert core_move(mut s, 0, 1, false) == "D1" && core_move(mut s, 0, 1, false) == "F1" && core_move(mut s, 0, -1, false) == "D1"
+    core_pick(mut s, 0, 10)
+    core_do(mut s, .UnhideCols)
+    assert s.hidden_cols.is_empty() && s.status_msg == "Showed 3 columns"
+    core_do(mut s, .Undo)
+    core_pick(mut s, 0, 3)
+    core_do(mut s, .UnhideCols)
+    // Both neighbors
+    assert s.hidden_cols.is_empty()
+}
+
+test "core: everything hidden, or the first and last rows, does no harm" {
+    let s = desktop_app_new_blank()
+    core_do(mut s, .SelectAll)
+    core_do(mut s, .HideSelectedRows)
+    core_do(mut s, .HideSelectedCols)
+    assert s.rows.is_empty()
+    for msg in [AppMsg.MoveCursor { drow: 1, dcol: 1, extend: false }, .Home { ctrl: true }, .End { ctrl: true }, .Page { down: true, extend: false }, .ScrollRows { delta: 3 }] {
+        core_do(mut s, msg.clone())
+    }
+    core_do(mut s, .UnhideRows)
+    core_do(mut s, .UnhideCols)
+    assert s.hidden_rows.is_empty() && s.hidden_cols.is_empty() && !s.rows.is_empty()
+
+    core_do(mut s, .SelectRow { row: 0, extend: false })
+    core_do(mut s, .HideSelectedRows)
+    core_do(mut s, .SelectRow { row: 998, extend: false })
+    core_do(mut s, .SelectRow { row: 999, extend: true })
+    core_do(mut s, .HideSelectedRows)
+    core_do(mut s, .Home { ctrl: true })
+    assert app_selection_label(s) == "A2" && s.rows[0].row == 1
+    core_do(mut s, .End { ctrl: true })
+    assert app_selection_label(s) == "Z998" && s.rows[s.rows.len() - 1].row == 997
+}
+
+test "core: a hidden sheet is left, kept off the tabs, and shown again" {
+    let s = desktop_app_new_blank()
+    core_do(mut s, .HideActiveSheet)
+    assert !s.tabs[0].hidden && s.status_msg == "cannot hide the only visible sheet"
+    core_do(mut s, .AddSheet)
+    let (one, two) = (s.tabs[0].id, s.tabs[1].id)
+    core_type(mut s, 4, 1, "on two")
+    core_do(mut s, .HideActiveSheet)
+    assert s.active_sheet == one && s.tabs[1].hidden && s.status_msg == "Hid Sheet2"
+    core_do(mut s, .SwitchSheet { sheet: two })
+    assert s.active_sheet == one
+    core_do(mut s, .HideActiveSheet)
+    assert s.active_sheet == one && !s.tabs[0].hidden
+    core_do(mut s, .UnhideSheet { sheet: two })
+    assert s.active_sheet == two && !s.tabs[1].hidden && core_value(s, 4, 1) == "on two"
+    core_do(mut s, .Undo)
+    assert s.active_sheet == one && s.tabs[1].hidden
+    core_do(mut s, .Undo)
+    assert !s.tabs[1].hidden
+}
+
+// ── Row Groups ──────────────────────────────────────────────────────────────
+
+test "core: rows are grouped, collapsed and expanded" {
+    let s = desktop_app_new_blank()
+    core_do(mut s, .CollapseAllRowGroups)
+    assert s.status_msg == "There are no row groups"
+    core_select(mut s, 1, 0, 4, 0)
+    core_do(mut s, .GroupSelectedRows)
+    core_select(mut s, 3, 0, 5, 0)
+    core_do(mut s, .GroupSelectedRows)
+    assert [s.row_outlines.lookup(r) ?? 0 for r in 0..7u32] == [0, 1, 1, 2, 2, 1, 0]
+    // One undo step, though the rows go to different levels
+    core_do(mut s, .Undo)
+    assert [s.row_outlines.lookup(r) ?? 0 for r in 0..7u32] == [0, 1, 1, 1, 1, 0, 0]
+    core_do(mut s, .Redo)
+    core_do(mut s, .CollapseAllRowGroups)
+    assert s.hidden_rows.len() == 5 && s.rows[1].row == 6
+    core_do(mut s, .ExpandAllRowGroups)
+    assert s.hidden_rows.is_empty() && s.rows[1].row == 1
+    for _ in 0..9 { core_do(mut s, .GroupSelectedRows) }
+    assert s.row_outlines.lookup(3) == .Some(7) && s.status_msg == "Rows can be grouped 7 levels deep"
+    for _ in 0..9 { core_do(mut s, .UngroupSelectedRows) }
+    assert s.row_outlines.len() == 2 && s.status_msg == "These rows are in no group"
+}
