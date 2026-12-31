@@ -24,6 +24,9 @@ priv struct XlsxWriter {
     /// Formats of conditional formats, by index into `dxfs`
     dxf_index: Map<XlsxDxf, u64>
     dxfs: Vec<XlsxDxf>
+    /// Parts of tables and charts, numbered through the workbook
+    tables: Vec<std.bytes.Bytes> = []
+    charts: Vec<std.bytes.Bytes> = []
 }
 
 priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { XlsxError } {
@@ -51,7 +54,7 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
     }
     let noted = [!xlsx_notes(wb, wb.sheets[i].id).is_empty() for i in 0..count]
     let archive = zip.Archive.new()
-    xlsx_put(mut archive, "[Content_Types].xml", xlsx_content_types(noted.view_of()))?
+    xlsx_put(mut archive, "[Content_Types].xml", xlsx_content_types(wb, noted.view_of()))?
     xlsx_put(mut archive, "_rels/.rels", xlsx_root_rels())?
     xlsx_put(mut archive, "xl/workbook.xml", xlsx_workbook_xml(wb, w.names, active))?
     xlsx_put(mut archive, "xl/_rels/workbook.xml.rels", xlsx_workbook_rels(count))?
@@ -65,6 +68,13 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
         let rels = std.bytes.Bytes.new()
         let sheet = xlsx_sheet_xml(mut w, wb, i, i == active, pane, mut rels)?
         xlsx_put(mut archive, "xl/worksheets/sheet${i + 1}.xml", sheet)?
+        if !wb.sheets[i].charts.is_empty() {
+            // Charts are numbered as they are written, so this one's rels name the next ones
+            let links = std.bytes.Bytes.new()
+            let drawing = xlsx_drawing_xml(mut w, wb, wb.sheets[i], mut links)
+            xlsx_put(mut archive, "xl/drawings/drawing${i + 1}.xml", drawing)?
+            xlsx_put(mut archive, "xl/drawings/_rels/drawing${i + 1}.xml.rels", xlsx_rels_xml(links))?
+        }
         if !rels.is_empty() { xlsx_put(mut archive, "xl/worksheets/_rels/sheet${i + 1}.xml.rels", xlsx_rels_xml(rels))? }
         if noted[i] {
             let notes = xlsx_notes(wb, wb.sheets[i].id)
@@ -72,6 +82,9 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
             xlsx_put(mut archive, "xl/drawings/vmlDrawing${i + 1}.vml", xlsx_notes_drawing(notes, mut shape_block))?
         }
     }
+    let XlsxWriter { tables, charts, .. } = w
+    for i in 0..tables.len() { xlsx_put(mut archive, "xl/tables/table${i + 1}.xml", tables[i].clone())? }
+    for i in 0..charts.len() { xlsx_put(mut archive, "xl/charts/chart${i + 1}.xml", charts[i].clone())? }
     xlsx_put(mut archive, "xl/styles.xml", xlsx_styles_xml(wb, w.formats.view_of(), w.dxfs.view_of()))?
     xlsx_put(mut archive, "xl/sharedStrings.xml", xlsx_strings_xml(w))?
     zip.Archive.to_bytes(archive)
@@ -148,7 +161,7 @@ priv fn xlsx_truncate_name(name: str, max: u64) -> str {
 // ── Package Parts ───────────────────────────────────────────────────────────
 
 /// `noted` tells for each sheet whether it has notes.
-priv fn xlsx_content_types(noted: [bool]) -> std.bytes.Bytes {
+priv fn xlsx_content_types(wb: Workbook, noted: [bool]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str(XLSX_XML_HEAD)
     out.push_str(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#)
@@ -163,6 +176,19 @@ priv fn xlsx_content_types(noted: [bool]) -> std.bytes.Bytes {
     for i in 0..noted.len() {
         xlsx_push_override(mut out, "worksheets/sheet${i + 1}.xml", "worksheet")
         if noted[i] { xlsx_push_override(mut out, "comments${i + 1}.xml", "comments") }
+    }
+    let tables: u64 = 0
+    let charts: u64 = 0
+    for i in 0..wb.sheets.len() {
+        tables = tables + xlsx_table_count(wb.sheets[i])
+        charts = charts + wb.sheets[i].charts.len()
+        if !wb.sheets[i].charts.is_empty() {
+            out.push_str("<Override PartName=\"/xl/drawings/drawing${i + 1}.xml\" ContentType=\"${XLSX_DRAWING_TYPE}.drawing+xml\"/>")
+        }
+    }
+    for i in 0..tables { xlsx_push_override(mut out, "tables/table${i + 1}.xml", "table") }
+    for i in 0..charts {
+        out.push_str("<Override PartName=\"/xl/charts/chart${i + 1}.xml\" ContentType=\"${XLSX_DRAWING_TYPE}.drawingml.chart+xml\"/>")
     }
     out.push_str("</Types>")
     out
@@ -644,6 +670,12 @@ priv fn xlsx_sheet_xml(
         rows = std.num.max(rows, m.r1.to_u64() + 1)
         width = std.num.max(width, m.c1.to_u64() + 1)
     }
+    for i in 0..s.tables.len() {
+        let t = s.tables[i]
+        if !t.header_row || !xlsx_table_fits(t) { continue }
+        rows = std.num.max(rows, t.r0.to_u64() + 1)
+        width = std.num.max(width, t.c1.to_u64() + 1)
+    }
     let last_col = if cols.is_empty() { width } else { std.num.max(width, cols[cols.len() - 1].to_u64() + 1) }
     if rows > XLSX_MAX_ROWS || last_col > XLSX_MAX_COLS {
         fail XlsxError { reason: "sheet \"${s.name}\" is too large for xlsx, which ends at XFD1048576" }
@@ -652,7 +684,8 @@ priv fn xlsx_sheet_xml(
     let out = std.bytes.Bytes.with_capacity(std.num.min(1024 + rows * (32 + width * 24), 67108864))
     out.push_str(XLSX_XML_HEAD)
     out.push_str("<worksheet xmlns=\"${XLSX_MAIN_NS}\"")
-    if !s.hyperlinks.is_empty() || !s.comments.is_empty() { out.push_str(" xmlns:r=\"${XLSX_REL_NS}\"") }
+    let related = !s.hyperlinks.is_empty() || !s.comments.is_empty() || !s.tables.is_empty() || !s.charts.is_empty()
+    if related { out.push_str(" xmlns:r=\"${XLSX_REL_NS}\"") }
     out.push_str("><dimension ref=\"A1")
     if rows > 1 || width > 1 {
         out.push_str(":${col_index_to_letters(std.num.max(width, 1).to_u32() - 1)}${std.num.max(rows, 1)}")
@@ -708,7 +741,8 @@ priv fn xlsx_sheet_xml(
         let hidden = s.hidden_rows.contains(row_id) || s.filter_hidden_rows.contains(row_id)
         let level = s.row_outline_levels.lookup(row_id)
         let own_end = used_width(s, row)
-        let row_end = own_end
+        let row_end = std.num.max(own_end, xlsx_header_end(s, row))
+        let headers = row_end > own_end || xlsx_header_end(s, row) > 0
         for area in spills {
             if row >= area.row && row - area.row < area.rows { row_end = std.num.max(row_end, area.col + area.cols) }
         }
@@ -727,6 +761,13 @@ priv fn xlsx_sheet_xml(
             if own {
                 xf = styles[next_style].xf
                 next_style = next_style + 1
+            }
+            if headers {
+                if xlsx_header_name(s, row, col) is .Some(name) {
+                    xlsx_push_cell_start(mut out, letters[c], row, xf)
+                    xlsx_push_shared(mut out, mut w, name)
+                    continue
+                }
             }
             let value = if spills.is_empty() || workbook_get_spill_anchor(wb, s.id, row, col).is_none() {
                 CellValue.Empty
@@ -753,10 +794,12 @@ priv fn xlsx_sheet_xml(
         out.push_str("</row>")
     }
     out.push_str("</sheetData>")
-    xlsx_push_filter(mut out, s)
-    if !s.merges.is_empty() {
-        out.push_str("<mergeCells count=\"${s.merges.len()}\">")
-        for m in s.merges {
+    if xlsx_sheet_filter(s) is .Some(f) { xlsx_push_filter(mut out, f) }
+    // A table cannot have merged cells
+    let merges = [m for m in s.merges if !xlsx_on_table(s, RuleArea { r0: m.r0, c0: m.c0, r1: m.r1, c1: m.c1 })]
+    if !merges.is_empty() {
+        out.push_str("<mergeCells count=\"${merges.len()}\">")
+        for m in merges {
             out.push_str("<mergeCell ref=\"${col_index_to_letters(m.c0)}${m.r0 + 1}:${col_index_to_letters(m.c1)}${m.r1 + 1}\"/>")
         }
         out.push_str("</mergeCells>")
@@ -765,10 +808,29 @@ priv fn xlsx_sheet_xml(
     xlsx_push_validations(mut out, w, wb, s)
     let rel_count: u64 = 0
     xlsx_push_links(mut out, mut rels, mut rel_count, wb, s.id)
+    if !s.charts.is_empty() {
+        rel_count = rel_count + 1
+        xlsx_push_rel(mut rels, rel_count, "drawing", "../drawings/drawing${sidx + 1}.xml")
+        out.push_str("<drawing r:id=\"rId${rel_count}\"/>")
+    }
     if !xlsx_notes(wb, s.id).is_empty() {
         xlsx_push_rel(mut rels, rel_count + 1, "comments", "../comments${sidx + 1}.xml")
         xlsx_push_rel(mut rels, rel_count + 2, "vmlDrawing", "../drawings/vmlDrawing${sidx + 1}.vml")
         out.push_str("<legacyDrawing r:id=\"rId${rel_count + 2}\"/>")
+        rel_count = rel_count + 2
+    }
+    if xlsx_table_count(s) > 0 {
+        out.push_str("<tableParts count=\"${xlsx_table_count(s)}\">")
+        for i in 0..s.tables.len() {
+            if !xlsx_table_fits(s.tables[i]) { continue }
+            let id = w.tables.len() + 1
+            let part = xlsx_table_xml(w, wb, s, s.tables[i], id)
+            w.tables.push(move part)
+            rel_count = rel_count + 1
+            xlsx_push_rel(mut rels, rel_count, "table", "../tables/table${id}.xml")
+            out.push_str("<tablePart r:id=\"rId${rel_count}\"/>")
+        }
+        out.push_str("</tableParts>")
     }
     out.push_str("</worksheet>")
     out
@@ -850,22 +912,31 @@ priv fn xlsx_push_shared(mut out: std.bytes.Bytes, mut w: XlsxWriter, text: str)
     out.push_str("</v></c>")
 }
 
+/// Formula of a cell for a file, without its `=`.
+priv fn xlsx_cell_formula(w: XlsxWriter, wb: Workbook, key: StableCellKey) -> str {
+    let .Some(rec) = wb.formulas.get_view(key) else { return "" }
+    let source = match rec.raw_source {
+        .Some(text) => text.clone(),
+        .None => {
+            let ast = expr_arena_clone(rec.ast)
+            xlsx_file_table_refs(wb, key, mut ast)
+            xlsx_formula_text(ast, w.names)
+        },
+    }
+    xlsx_prefix_functions(if source.starts_with("=") { source[1..source.len()].clone() } else { move source }, true)
+}
+
 priv fn xlsx_push_formula(mut out: std.bytes.Bytes, mut w: XlsxWriter, wb: Workbook, key: StableCellKey) {
     let .Some(rec) = wb.formulas.get_view(key) else {
         out.push_str("/>")
         return
     }
-    let source = match rec.raw_source {
-        .Some(text) => text.clone(),
-        .None => xlsx_formula_text(rec.ast, w.names),
-    }
-    let body = if source.starts_with("=") { source[1..source.len()].clone() } else { source.clone() }
-    if body.trim().is_empty() {
+    let formula = xlsx_cell_formula(w, wb, key)
+    if formula.trim().is_empty() {
         // An empty `<f>` would be no formula at all
-        xlsx_push_shared(mut out, mut w, source)
+        xlsx_push_shared(mut out, mut w, rec.raw_source.clone() ?? "=")
         return
     }
-    let formula = xlsx_prefix_functions(body, true)
     xlsx_push_value_type(mut out, rec.cached)
     let array = match rec.resolved {
         .Some(program) => ast_uses_arrays(program),

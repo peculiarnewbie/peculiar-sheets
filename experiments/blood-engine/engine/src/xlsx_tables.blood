@@ -1,0 +1,213 @@
+namespace engine
+
+// Tables in `.xlsx`: a part of their own for each, listed by its sheet. Excel repairs a file whose
+// tables do not agree with the cells, so header cells are written as the names of the columns, and
+// what cannot go together with a table (a filter across it, merged cells) is left out.
+//
+// A table part always names its filter area, for Excel shows the buttons then. Only a filter with
+// conditions is read back as the filter of the sheet, of which there is one.
+
+const XLSX_MAX_TABLE_NAME: u64 = 255
+
+/// Whether a table lies in the grid of the format.
+priv fn xlsx_table_fits(t: SheetTable) -> bool {
+    t.r1.to_u64() < XLSX_MAX_ROWS && t.c1.to_u64() < XLSX_MAX_COLS && t.name.len() <= XLSX_MAX_TABLE_NAME
+}
+
+priv fn xlsx_table_count(s: Sheet) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.tables.len() { if xlsx_table_fits(s.tables[i]) { count = count + 1 } }
+    count
+}
+
+/// Text that a cell must have in the file for being a header, if it is one.
+priv fn xlsx_header_name(s: Sheet, row: u32, col: u32) -> Option<str> {
+    for i in 0..s.tables.len() {
+        let t = s.tables[i]
+        if t.header_row && row == t.r0 && col >= t.c0 && col <= t.c1 && xlsx_table_fits(t) {
+            return .Some(t.columns[(col - t.c0).to_u64()].clone())
+        }
+    }
+    .None
+}
+
+/// Column behind the last header cell in a row, 0 without any.
+priv fn xlsx_header_end(s: Sheet, row: u32) -> u32 {
+    let end: u32 = 0
+    for i in 0..s.tables.len() {
+        let t = s.tables[i]
+        if t.header_row && row == t.r0 && xlsx_table_fits(t) { end = std.num.max(end, t.c1 + 1) }
+    }
+    end
+}
+
+priv fn xlsx_on_table(s: Sheet, a: RuleArea) -> bool {
+    for i in 0..s.tables.len() {
+        if xlsx_table_fits(s.tables[i]) && rule_areas_overlap(a, table_area(s.tables[i])) { return true }
+    }
+    false
+}
+
+/// The filter that belongs to a table: that of the sheet if it is on the same columns.
+priv fn xlsx_table_filter(s: Sheet, t: SheetTable) -> AutoFilter {
+    let (_, end) = table_data_rows(t)
+    let filter = AutoFilter { r0: t.r0, c0: t.c0, r1: end - 1, c1: t.c1, col_filters: Vec.new() }
+    if s.auto_filter.clone() is .Some(own) {
+        if own.r0 == t.r0 && own.c0 == t.c0 && own.c1 == t.c1 { filter.col_filters = own.col_filters.clone() }
+    }
+    filter
+}
+
+/// Column names have line breaks in the way cells have control characters.
+priv fn xlsx_push_column_name(mut out: std.bytes.Bytes, name: str) {
+    let start: u64 = 0
+    for i in 0..name.len() {
+        if name.byte(i) != 10 { continue }
+        xlsx_push_attr(mut out, name[start..i])
+        out.push_str("_x000a_")
+        start = i + 1
+    }
+    xlsx_push_attr(mut out, name[start..name.len()])
+}
+
+priv fn xlsx_table_xml(w: XlsxWriter, wb: Workbook, s: Sheet, t: SheetTable, id: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<table xmlns=\"${XLSX_MAIN_NS}\" id=\"${id}\" name=\"")
+    xlsx_push_attr(mut out, t.name)
+    out.push_str("\" displayName=\"")
+    xlsx_push_attr(mut out, t.name)
+    out.push_str("\" ref=\"${xlsx_area_text(table_area(t)) ?? ""}\"")
+    if !t.header_row { out.push_str(" headerRowCount=\"0\"") }
+    out.push_str(if t.total_row { " totalsRowCount=\"1\">" } else { " totalsRowShown=\"0\">" })
+    if t.header_row { xlsx_push_filter(mut out, xlsx_table_filter(s, t)) }
+    out.push_str("<tableColumns count=\"${t.columns.len()}\">")
+    for i in 0..t.columns.len() {
+        out.push_str("<tableColumn id=\"${i + 1}\" name=\"")
+        xlsx_push_column_name(mut out, t.columns[i])
+        out.push_str("\"")
+        let col = t.c0 + i.to_u32()
+        if t.total_row && workbook_is_formula(wb, s.id, t.r1, col) {
+            let key = StableCellKey { sheet: s.id, row_id: s.row_ids[t.r1.to_u64()], col }
+            out.push_str(" totalsRowFunction=\"custom\"><totalsRowFormula>")
+            xml.escape_text(mut out, xlsx_cell_formula(w, wb, key))
+            out.push_str("</totalsRowFormula></tableColumn>")
+            continue
+        }
+        if t.total_row && workbook_get_value(wb, s.id, t.r1, col) is CellValue.Text { val } {
+            out.push_str(" totalsRowLabel=\"")
+            xlsx_push_column_name(mut out, val)
+            out.push_str("\"")
+        }
+        out.push_str("/>")
+    }
+    out.push_str("</tableColumns><tableStyleInfo")
+    if !t.style_name.is_empty() {
+        out.push_str(" name=\"")
+        xlsx_push_attr(mut out, t.style_name)
+        out.push_str("\"")
+    }
+    out.push_str(" showFirstColumn=\"0\" showLastColumn=\"0\" showRowStripes=\"${if t.banded_rows { "1" } else { "0" }}\"")
+    out.push_str(" showColumnStripes=\"${if t.banded_cols { "1" } else { "0" }}\"/></table>")
+    out
+}
+
+/// Structured references as files have them: always with their table, and `@` spelled out.
+priv fn xlsx_file_table_refs(wb: Workbook, key: StableCellKey, mut a: ExprArena) {
+    let cell: Option<CellAddr> = match workbook_get_physical_row(wb, key.sheet, key.row_id) {
+        .Some(row) => .Some(CellAddr { sheet: key.sheet, row, col: key.col }),
+        .None => .None,
+    }
+    for i in 0..a.nodes.len() {
+        let implicit = a.nodes[i] is ExprNode.TableRef { r } && r.table.is_empty()
+        if !implicit { continue }
+        let .Some((s, t)) = own_table(wb, cell) else { return }
+        if a.nodes[i] is ExprNode.TableRef { r } {
+            let named = table_ref_clone(r)
+            named.table = wb.sheets[s].tables[t].name.clone()
+            a.nodes[i] = ExprNode.TableRef { r: move named }
+        }
+    }
+}
+
+// ── Reading ─────────────────────────────────────────────────────────────────
+
+priv fn xlsx_read_table(mut ld: XlsxLoad, mut pkg: XlsxPackage, sidx: u64, part: u64) fails { XlsxError } {
+    let x = xlsx_open_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "table")?
+    let name = xlsx_attr(x, root, "displayName") ?? xlsx_attr(x, root, "name") ?? ""
+    let .Some(a) = xlsx_one_area((xlsx_attr(x, root, "ref") ?? "").trim()) else { return }
+    let header_row = (xlsx_attr_u64(x, root, "headerRowCount") ?? 1) > 0
+    let total_row = (xlsx_attr_u64(x, root, "totalsRowCount") ?? 0) > 0
+    let width = (a.c1 - a.c0).to_u64() + 1
+    let columns: Vec<str> = Vec.new()
+    let style_name = ""
+    let banded_rows = false
+    let banded_cols = false
+    let filter: Option<AutoFilter> = .None
+    while xlsx_child(mut x, root)? is .Some(node) {
+        if xlsx_named(x, node, "autoFilter") {
+            // The sheet may have one of its own
+            let own = std.mem.replace(mut ld.wb.sheets[sidx].auto_filter, .None)
+            let read: Result<(), XlsxError> = try xlsx_read_filter(mut ld, sidx, mut x, node)
+            filter = std.mem.replace(mut ld.wb.sheets[sidx].auto_filter, move own)
+            read?
+        } else if xlsx_named(x, node, "tableColumns") {
+            while xlsx_child(mut x, node)? is .Some(column) {
+                if xlsx_named(x, column, "tableColumn") && columns.len() < width {
+                    columns.push(xlsx_unescape(std.bytes.of_str(xlsx_attr(x, column, "name") ?? "")))
+                }
+            }
+        } else if xlsx_named(x, node, "tableStyleInfo") {
+            style_name = xlsx_attr(x, node, "name") ?? ""
+            banded_rows = xlsx_attr_bool(x, node, "showRowStripes", false)
+            banded_cols = xlsx_attr_bool(x, node, "showColumnStripes", false)
+        }
+    }
+    xlsx_finish(mut x)?
+    xlsx_charge(mut ld, width * XLSX_BLANK_BYTES)?
+    while columns.len() < width { columns.push("") }
+    let t = SheetTable {
+        name: xlsx_unescape(std.bytes.of_str(name)),
+        r0: a.r0,
+        c0: a.c0,
+        r1: a.r1,
+        c1: a.c1,
+        header_row,
+        total_row,
+        banded_rows,
+        banded_cols,
+        style_name: move style_name,
+        columns: unique_columns(columns),
+    }
+    xlsx_ensure_rows(mut ld, sidx, a.r1.to_u64() + 1)?
+    ld.wb.sheets[sidx].col_count = std.num.max(ld.wb.sheets[sidx].col_count, a.c1 + 1)
+    if table_name_problem(ld.wb, t.name).is_some() || table_problem(ld.wb.sheets[sidx], t).is_some() { return }
+    ld.wb.sheets[sidx].tables.push(move t)
+    if ld.wb.sheets[sidx].auto_filter.is_none() && filter.clone() is .Some(f) {
+        if !f.col_filters.is_empty() { ld.wb.sheets[sidx].auto_filter = move filter }
+    }
+}
+
+/// Show `Sales[[#This Row],[Units]]` as `[@Units]`, or as `Sales[@Units]` outside of the table.
+priv fn xlsx_shorten_table_refs(mut wb: Workbook) {
+    for key in move wb.live_formulas.items_view().to_vec() {
+        let row = workbook_get_physical_row(wb, key.sheet, key.row_id) ?? continue
+        let own = ""
+        if own_table(wb, .Some(CellAddr { sheet: key.sheet, row, col: key.col })) is .Some((s, t)) {
+            own = wb.sheets[s].tables[t].name.clone()
+        }
+        wb.formulas.modify(key) { mut rec =>
+            for i in 0..rec.ast.nodes.len() {
+                let short: Option<TableRefNode> = match rec.ast.nodes[i] {
+                    ExprNode.TableRef { r } => if r.area == TableArea.ThisRow { Option.Some(table_ref_clone(r)) } else { Option.None },
+                    _ => .None,
+                }
+                let .Some(r) = move short else { continue }
+                r.spelled_out = false
+                if std.text.eq_ignore_ascii_case(r.table, own) { r.table = "" }
+                rec.ast.nodes[i] = ExprNode.TableRef { r: move r }
+            }
+        }
+    }
+}

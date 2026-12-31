@@ -187,7 +187,7 @@ priv fn is_decimal_number(text: str) -> bool {
 // Little-endian; `str` is a u32 byte length and UTF-8, `f64` its bits, `list` a u32 count and items.
 //
 //   "PSWB", version u32, sheet count u32, next sheet id u32, defined names list(name), custom
-//   number formats list(code str), then per sheet:
+//   number formats list(code str), next chart id u32, next pivot table id u32, then per sheet:
 //   id u32, name str, col count u32, frozen rows u32, frozen columns u32, hidden u8,
 //   next row id u64, row count u32, row ids u64..., rows...,
 //   merged cells list(first row u32, first column u32, last row u32, last column u32),
@@ -201,6 +201,13 @@ priv fn is_decimal_number(text: str) -> bool {
 //     str, error message str, prompt title str, prompt message str),
 //   links list(row id u64, col u32, address str, tooltip str),
 //   notes list(row id u64, col u32, author str, text str),
+//   tables list(name str, area, flags u8 (1 header row, 2 total row, 4 banded rows, 8 banded
+//     columns), style str, columns list(str)),
+//   charts list(id u32, kind u8, title str, categories str, series list(name str, values str,
+//     opt color), first row u32, first column u32, width f64, height f64, legend u8),
+//   pivot tables list(id u32, name str, source sheet u32, source area, first row u32, first column
+//     u32, rows filled u32, columns filled u32, row fields list(str), column fields list(str), value
+//     fields list(column str, aggregate u8, label str), row totals u8, column totals u8),
 //   row heights list(row id u64, f64), column widths list(col u32, f64),
 //   column formats list(col u32, format), cell formats list(row id u64, col u32, format)
 //
@@ -223,11 +230,12 @@ priv fn is_decimal_number(text: str) -> bool {
 // and versions 1 to 3 the custom number formats and frozen rows and columns; their format is
 //   number format u8, alignment u8, bold u8, fill u8, text color u8
 // Versions 1 to 4 lack the hidden flag of sheets and everything from merged cells to outline levels,
-// and versions 1 to 5 everything from the filter to the notes.
+// versions 1 to 5 everything from the filter to the notes, and versions 1 to 6 the next chart and
+// pivot table ids and everything from tables to pivot tables.
 // Cached formula values and the undo history are not stored.
 
 const SNAPSHOT_MAGIC: str = "PSWB"
-const SNAPSHOT_VERSION: u32 = 6
+const SNAPSHOT_VERSION: u32 = 7
 
 // Flags of a format, and the field each brings along
 const SNAPSHOT_FMT_NUMBER: u16 = 1 // u8
@@ -279,6 +287,8 @@ pub fn workbook_save_snapshot(wb: Workbook) -> Vec<u8> {
     }
     out.push_u32_le(wb.custom_num_fmts.len().to_u32())
     for i in 0..wb.custom_num_fmts.len() { put_str(mut out, wb.custom_num_fmts[i]) }
+    out.push_u32_le(wb.next_chart_id)
+    out.push_u32_le(wb.next_pivot_id)
     for i in 0..wb.sheets.len() {
         save_sheet(mut out, wb, wb.sheets[i])
     }
@@ -315,6 +325,7 @@ priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
 
     save_structure(mut out, s)
     save_rules(mut out, s)
+    save_objects(mut out, s)
 
     // Heights can be set for row ids that do not exist; those have no meaning after loading
     let heights: Vec<RowId> = Vec.new()
@@ -548,9 +559,13 @@ priv fn load_workbook(data: [u8]) -> Workbook fails { SnapshotError } {
             let _ = add_num_fmt(mut wb, take_str(mut r)?)
         }
     }
+    if version >= 7 {
+        wb.next_chart_id = take_u32(mut r)?
+        wb.next_pivot_id = take_u32(mut r)?
+    }
     let num_fmts = wb.custom_num_fmts.len()
     for _ in 0..sheet_count {
-        let s = load_sheet(mut r, version, num_fmts, mut formulas)?
+        let s = load_sheet(mut r, wb, version, num_fmts, mut formulas)?
         if s.id.raw >= wb.next_sheet_id || wb.sheet_index_by_id.contains(s.id) { fail bad_snapshot("bad sheet id") }
         wb.sheet_index_by_id.insert(s.id, wb.sheets.len())
         wb.sheet_id_by_lower_name.insert(std.text.ascii_lower_str(s.name), s.id)
@@ -597,8 +612,15 @@ priv fn install_saved_formulas(mut wb: Workbook, move formulas: Vec<SavedFormula
     recalc_formulas(mut wb, keys.view_of())
 }
 
+/// Whether a row height or column width can be right. A damaged one is passed over, since positions
+/// on the sheet could no longer be told apart behind it.
+priv fn is_cell_size(px: f64) -> bool {
+    std.f64.is_finite(px) && px >= 0.0 && px <= 1000000.0
+}
+
 priv fn load_sheet(
     mut r: std.bytes.Reader,
+    wb: Workbook,
     version: u32,
     num_fmts: u64,
     mut formulas: Vec<SavedFormula>,
@@ -631,16 +653,18 @@ priv fn load_sheet(
     }
     if version >= 5 { load_structure(mut r, mut s)? }
     if version >= 6 { load_rules(mut r, mut s)? }
+    if version >= 7 { load_objects(mut r, wb, mut s)? }
 
     for _ in 0..take_count(mut r, 16)? {
         let row_id = RowId { raw: take_u64(mut r)? }
         let height = std.f64.from_bits(take_u64(mut r)?)
         if !s.row_index_by_id.contains(row_id) { fail bad_snapshot("height of an unknown row") }
-        let _ = row_metrics_set_height(mut s.metrics, row_id, .Some(height))
+        if is_cell_size(height) && height >= 1.0 { let _ = row_metrics_set_height(mut s.metrics, row_id, .Some(height)) }
     }
     for _ in 0..take_count(mut r, 12)? {
         let col = take_u32(mut r)?
-        s.col_widths.insert(col, std.f64.from_bits(take_u64(mut r)?))
+        let width = std.f64.from_bits(take_u64(mut r)?)
+        if is_cell_size(width) { s.col_widths.insert(col, width) }
     }
     if version >= 2 { load_formats(mut r, version, num_fmts, mut s)? }
     s

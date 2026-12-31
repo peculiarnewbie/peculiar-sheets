@@ -1,0 +1,164 @@
+namespace engine
+
+// `=SPARKLINE(data, [options])`, as in Google Sheets. The cell itself stays empty; what to draw is
+// kept next to it in `Workbook.sparklines` and follows every recalculation of the formula.
+
+@derive(Copy, Eq, Hash)
+pub enum SparklineKind { Line, Column, Bar, WinLoss }
+
+@derive(Eq)
+pub struct SparklineData {
+    pub kind: SparklineKind = SparklineKind.Line
+    /// `.None` for cells without a number
+    pub values: Vec<Option<f64>>
+    pub color_rgb: Option<u32> = .None
+    pub neg_rgb: Option<u32> = .None
+    pub min_val: Option<f64> = .None
+    pub max_val: Option<f64> = .None
+}
+
+/// What a cell with a SPARKLINE formula draws; `.None` for other cells and failed formulas.
+pub fn workbook_get_sparkline(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<SparklineData> {
+    if wb.sparklines.is_empty() { return .None }
+    let row_id = workbook_get_row_id(wb, sheet, row)?
+    wb.sparklines.lookup(StableCellKey { sheet, row_id, col })
+}
+
+priv fn ast_has_sparkline(a: ExprArena) -> bool {
+    for i in 0..a.nodes.len() {
+        if a.nodes[i] is ExprNode.Call { name, .. } { if name == "SPARKLINE" { return true } }
+    }
+    false
+}
+
+/// Take over what a formula draws now. True if that is something else than before.
+priv fn set_sparkline(mut wb: Workbook, key: StableCellKey, move data: Option<SparklineData>) -> bool {
+    if wb.sparklines.lookup(key) == data { return false }
+    match move data {
+        .Some(d) => wb.sparklines.insert(key, move d),
+        .None => { let _ = wb.sparklines.remove(key) },
+    }
+    true
+}
+
+/// What an evaluated formula draws: the SPARKLINE it consists of, or that its IF, IFERROR or LET
+/// leads to.
+priv fn sparkline_of(wb: Workbook, sheet: SheetId, a: ExprArena, node: u32) -> Option<SparklineData> {
+    let ExprNode.Call { name, arg_start, arg_count } = a.nodes[node.to_u64()] else { return .None }
+    let start = arg_start.to_u64()
+    let count = arg_count.to_u64()
+    match name {
+        "SPARKLINE" => {
+            let data: Option<SparklineData> = try sparkline_data(FnCall { wb, sheet, arena: a, start, count })
+            data
+        },
+        "IF" => {
+            if count < 2 || count > 3 { return .None }
+            let holds = cell_value_as_bool(eval_node(wb, sheet, a, a.call_args[start]))?
+            if !holds && count == 2 { return .None }
+            sparkline_of(wb, sheet, a, a.call_args[start + (if holds { 1u64 } else { 2 })])
+        },
+        "IFERROR" => {
+            if count != 2 { return .None }
+            let failed = eval_node(wb, sheet, a, a.call_args[start]) is CellValue.Err { .. }
+            sparkline_of(wb, sheet, a, a.call_args[start + (if failed { 1u64 } else { 0 })])
+        },
+        "LET" => if count == 0 { Option.None } else { sparkline_of(wb, sheet, a, a.call_args[start + count - 1]) },
+        _ => .None,
+    }
+}
+
+priv fn fn_sparkline(c: FnCall) -> CellValue fails { CellError } {
+    let _ = sparkline_data(c)?
+    CellValue.Empty
+}
+
+priv fn sparkline_data(c: FnCall) -> SparklineData fails { CellError } {
+    need_args(c, 1, 2)?
+    let g = grid_arg(c, 0)?
+    if g.rows != 1 && g.cols != 1 { fail CellError.Value }
+    let lane = first_lane(g, g.cols == 1)
+    // Whole columns end with the sheet, and no range needs more than a cell can show
+    let len = if g.open_rows || g.open_cols { lane.used } else { lane.len }
+    if len > MAX_ARRAY_CELLS { fail CellError.Num }
+    let out = SparklineData { values: Vec.with_capacity(len) }
+    for i in 0..len {
+        let v = lane_get(c, lane, i, 0)
+        if v is CellValue.Err { err } { fail err }
+        out.values.push(number_in(v))
+    }
+    if !has_arg(c, 1) { return out }
+    let o = grid_arg(c, 1)?
+    if o.rows == 1 && o.cols == 1 {
+        let v = grid_get(c, o, 0, 0)
+        if v is CellValue.Err { err } { fail err }
+        if !value_is_blank(v) { out.kind = sparkline_kind(cell_value_to_display(v))? }
+        return out
+    }
+    if o.cols != 2 { fail CellError.Value }
+    for i in 0..o.used_rows {
+        let key = grid_get(c, o, i, 0)
+        let v = grid_get(c, o, i, 1)
+        if key is CellValue.Err { err } { fail err }
+        if v is CellValue.Err { err } { fail err }
+        if value_is_blank(v) { continue }
+        match std.text.lower(cell_value_to_display(key).trim()) {
+            "charttype" => { out.kind = sparkline_kind(cell_value_to_display(v))? },
+            "color" | "color1" => { out.color_rgb = .Some(color_in(cell_value_to_display(v)) ?? fail CellError.Value) },
+            "negcolor" => { out.neg_rgb = .Some(color_in(cell_value_to_display(v)) ?? fail CellError.Value) },
+            "ymin" => { out.min_val = .Some(cell_value_as_f64(v) ?? fail CellError.Value) },
+            "ymax" | "max" => { out.max_val = .Some(cell_value_as_f64(v) ?? fail CellError.Value) },
+            // Google Sheets has more options, none of which changes the kind of chart
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn sparkline_kind(text: str) -> SparklineKind fails { CellError } {
+    match std.text.lower(text.trim()) {
+        "line" => SparklineKind.Line,
+        "column" => SparklineKind.Column,
+        "bar" => SparklineKind.Bar,
+        "winloss" => SparklineKind.WinLoss,
+        _ => fail CellError.Value,
+    }
+}
+
+/// `#RRGGBB`, `#RGB` or one of the basic color names.
+priv fn color_in(text: str) -> Option<u32> {
+    let t = text.trim()
+    if !t.starts_with("#") {
+        return match std.text.lower(t) {
+            "black" => .Some(0x000000),
+            "white" => .Some(0xFFFFFF),
+            "red" => .Some(0xFF0000),
+            "green" => .Some(0x008000),
+            "blue" => .Some(0x0000FF),
+            "yellow" => .Some(0xFFFF00),
+            "orange" => .Some(0xFFA500),
+            "purple" => .Some(0x800080),
+            "gray" | "grey" => .Some(0x808080),
+            "pink" => .Some(0xFFC0CB),
+            "brown" => .Some(0xA52A2A),
+            "cyan" | "aqua" => .Some(0x00FFFF),
+            "magenta" | "fuchsia" => .Some(0xFF00FF),
+            "teal" => .Some(0x008080),
+            "navy" => .Some(0x000080),
+            "maroon" => .Some(0x800000),
+            "olive" => .Some(0x808000),
+            "lime" => .Some(0x00FF00),
+            "silver" => .Some(0xC0C0C0),
+            _ => .None,
+        }
+    }
+    if t.len() != 4 && t.len() != 7 { return .None }
+    let rgb: u32 = 0
+    for i in 1..t.len() {
+        let b = std.text.ascii_upper(t.byte(i))
+        let digit = if is_digit(b) { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else { return .None }
+        rgb = rgb * 16 + digit.to_u32()
+        if t.len() == 4 { rgb = rgb * 16 + digit.to_u32() }
+    }
+    .Some(rgb)
+}

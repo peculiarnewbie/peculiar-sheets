@@ -1,0 +1,200 @@
+namespace engine
+
+// The part of a snapshot that holds the tables, charts and pivot tables of a sheet; the layout is
+// described in snapshot.blood.
+
+const SNAPSHOT_TABLE_HEADER: u8 = 1
+const SNAPSHOT_TABLE_TOTALS: u8 = 2
+const SNAPSHOT_TABLE_ROWS: u8 = 4
+const SNAPSHOT_TABLE_COLS: u8 = 8
+
+priv fn save_objects(mut out: std.bytes.Bytes, s: Sheet) {
+    out.push_u32_le(s.tables.len().to_u32())
+    for i in 0..s.tables.len() {
+        let t = s.tables[i]
+        put_str(mut out, t.name)
+        put_area(mut out, table_area(t))
+        let flags: u8 = 0
+        if t.header_row { flags = flags | SNAPSHOT_TABLE_HEADER }
+        if t.total_row { flags = flags | SNAPSHOT_TABLE_TOTALS }
+        if t.banded_rows { flags = flags | SNAPSHOT_TABLE_ROWS }
+        if t.banded_cols { flags = flags | SNAPSHOT_TABLE_COLS }
+        out.push_byte(flags)
+        put_str(mut out, t.style_name)
+        put_strs(mut out, t.columns)
+    }
+
+    out.push_u32_le(s.charts.len().to_u32())
+    for i in 0..s.charts.len() {
+        let c = s.charts[i]
+        out.push_u32_le(c.id)
+        out.push_byte(chart_kind_code(c.kind))
+        put_str(mut out, c.title)
+        put_str(mut out, c.categories_ref)
+        out.push_u32_le(c.series.len().to_u32())
+        for k in 0..c.series.len() {
+            put_str(mut out, c.series[k].name)
+            put_str(mut out, c.series[k].values_ref)
+            put_opt_rgb(mut out, c.series[k].color_rgb)
+        }
+        out.push_u32_le(c.anchor_row)
+        out.push_u32_le(c.anchor_col)
+        put_f64(mut out, c.width_px)
+        put_f64(mut out, c.height_px)
+        put_bool(mut out, c.show_legend)
+    }
+
+    out.push_u32_le(s.pivots.len().to_u32())
+    for i in 0..s.pivots.len() {
+        let p = s.pivots[i]
+        out.push_u32_le(p.id)
+        put_str(mut out, p.name)
+        out.push_u32_le(p.source_sheet.raw)
+        put_area(mut out, pivot_source_area(p))
+        out.push_u32_le(p.dest_r0)
+        out.push_u32_le(p.dest_c0)
+        out.push_u32_le(p.last_rows)
+        out.push_u32_le(p.last_cols)
+        put_strs(mut out, p.row_fields)
+        put_strs(mut out, p.col_fields)
+        out.push_u32_le(p.value_fields.len().to_u32())
+        for k in 0..p.value_fields.len() {
+            put_str(mut out, p.value_fields[k].col_name)
+            out.push_byte(pivot_agg_code(p.value_fields[k].agg))
+            put_str(mut out, p.value_fields[k].label)
+        }
+        put_bool(mut out, p.show_row_totals)
+        put_bool(mut out, p.show_col_totals)
+    }
+}
+
+priv fn put_strs(mut out: std.bytes.Bytes, texts: Vec<str>) {
+    out.push_u32_le(texts.len().to_u32())
+    for i in 0..texts.len() { put_str(mut out, texts[i]) }
+}
+
+const CHART_KINDS: [ChartKind; 6] = [
+    ChartKind.Column, ChartKind.Bar, ChartKind.Line, ChartKind.Area, ChartKind.Pie, ChartKind.Scatter,
+]
+
+const PIVOT_AGGS: [PivotAgg; 5] = [PivotAgg.Sum, PivotAgg.Count, PivotAgg.Average, PivotAgg.Min, PivotAgg.Max]
+
+priv fn chart_kind_code(kind: ChartKind) -> u8 {
+    for i in 0..CHART_KINDS.len() { if CHART_KINDS[i] == kind { return i.to_u8() } }
+    0
+}
+
+priv fn pivot_agg_code(agg: PivotAgg) -> u8 {
+    for i in 0..PIVOT_AGGS.len() { if PIVOT_AGGS[i] == agg { return i.to_u8() } }
+    0
+}
+
+/// Names and ids seen in the sheets before are in `wb`.
+priv fn load_objects(mut r: std.bytes.Reader, wb: Workbook, mut s: Sheet) fails { SnapshotError } {
+    for _ in 0..take_count(mut r, 33)? {
+        let name = take_str(mut r)?
+        let a = take_object_area(mut r)?
+        let flags = take_u8(mut r)?
+        if flags > 15 { fail bad_snapshot("bad table flags") }
+        let t = SheetTable {
+            name: move name,
+            r0: a.r0,
+            c0: a.c0,
+            r1: a.r1,
+            c1: a.c1,
+            header_row: flags & SNAPSHOT_TABLE_HEADER != 0,
+            total_row: flags & SNAPSHOT_TABLE_TOTALS != 0,
+            banded_rows: flags & SNAPSHOT_TABLE_ROWS != 0,
+            banded_cols: flags & SNAPSHOT_TABLE_COLS != 0,
+            style_name: take_str(mut r)?,
+            columns: take_strs(mut r)?,
+        }
+        if table_problem(s, t).is_some() { fail bad_snapshot("bad table area") }
+        if name_problem(t.name).is_some() || table_position(wb, t.name).is_some() || table_names(s.tables).contains(std.text.ascii_lower_str(t.name)) {
+            fail bad_snapshot("bad table name")
+        }
+        if t.columns.len() != (a.c1 - a.c0).to_u64() + 1 || unique_columns(t.columns) != t.columns { fail bad_snapshot("bad table columns") }
+        s.tables.push(move t)
+    }
+
+    for _ in 0..take_count(mut r, 42)? {
+        let id = take_u32(mut r)?
+        let kind = take_u8(mut r)?.to_u64()
+        if kind >= CHART_KINDS.len() { fail bad_snapshot("bad chart kind") }
+        let title = take_str(mut r)?
+        let categories_ref = take_str(mut r)?
+        let series: Vec<ChartSeries> = Vec.new()
+        for _ in 0..take_count(mut r, 9)? {
+            series.push(ChartSeries { name: take_str(mut r)?, values_ref: take_str(mut r)?, color_rgb: take_opt_rgb(mut r)? })
+        }
+        let anchor_row = take_u32(mut r)?
+        let anchor_col = take_u32(mut r)?
+        let c = SheetChart {
+            id,
+            kind: CHART_KINDS[kind],
+            title: move title,
+            categories_ref: move categories_ref,
+            series: move series,
+            anchor_col,
+            anchor_row,
+            width_px: std.f64.from_bits(take_u64(mut r)?),
+            height_px: std.f64.from_bits(take_u64(mut r)?),
+            show_legend: take_bool(mut r)?,
+        }
+        if chart_problem(c).is_some() { fail bad_snapshot("bad chart") }
+        let taken = chart_index(s.charts, id).is_some()
+        for i in 0..wb.sheets.len() { if chart_index(wb.sheets[i].charts, id).is_some() { taken = true } }
+        if taken || id >= wb.next_chart_id { fail bad_snapshot("bad chart id") }
+        s.charts.push(move c)
+    }
+
+    for _ in 0..take_count(mut r, 54)? {
+        let id = take_u32(mut r)?
+        let name = take_str(mut r)?
+        let source_sheet = SheetId { raw: take_u32(mut r)? }
+        let source = take_object_area(mut r)?
+        let dest_r0 = take_u32(mut r)?
+        let dest_c0 = take_u32(mut r)?
+        let last_rows = take_u32(mut r)?
+        let last_cols = take_u32(mut r)?
+        if dest_r0.to_u64() + std.num.max(last_rows, 1).to_u64() > MAX_REF_ROWS || dest_c0.to_u64() + std.num.max(last_cols, 1).to_u64() > MAX_REF_COLS {
+            fail bad_snapshot("bad pivot table area")
+        }
+        let row_fields = take_strs(mut r)?
+        let col_fields = take_strs(mut r)?
+        let value_fields: Vec<PivotValueField> = Vec.new()
+        for _ in 0..take_count(mut r, 9)? {
+            let col_name = take_str(mut r)?
+            let agg = take_u8(mut r)?.to_u64()
+            if agg >= PIVOT_AGGS.len() { fail bad_snapshot("bad pivot table value") }
+            value_fields.push(PivotValueField { col_name: move col_name, agg: PIVOT_AGGS[agg], label: take_str(mut r)? })
+        }
+        let taken = pivot_index(s.pivots, id).is_some()
+        for i in 0..wb.sheets.len() { if pivot_index(wb.sheets[i].pivots, id).is_some() { taken = true } }
+        if taken || id >= wb.next_pivot_id { fail bad_snapshot("bad pivot table id") }
+        s.pivots.push(PivotTableSpec {
+            id,
+            name: move name,
+            source_sheet,
+            source_r0: source.r0,
+            source_c0: source.c0,
+            source_r1: source.r1,
+            source_c1: source.c1,
+            dest_r0,
+            dest_c0,
+            last_rows,
+            last_cols,
+            row_fields: move row_fields,
+            col_fields: move col_fields,
+            value_fields: move value_fields,
+            show_row_totals: take_bool(mut r)?,
+            show_col_totals: take_bool(mut r)?,
+        })
+    }
+}
+
+priv fn take_object_area(mut r: std.bytes.Reader) -> RuleArea fails { SnapshotError } {
+    let a = RuleArea { r0: take_u32(mut r)?, c0: take_u32(mut r)?, r1: take_u32(mut r)?, c1: take_u32(mut r)? }
+    if !area_in_grid(a) { fail bad_snapshot("bad area") }
+    a
+}

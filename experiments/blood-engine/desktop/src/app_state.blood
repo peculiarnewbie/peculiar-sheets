@@ -174,6 +174,15 @@ pub struct DesktopApp {
     pub filtered_rows: Set<u32>
     pub cond_format_count: u64
 
+    pub tables: Vec<engine.SheetTable>
+    pub pivots: Vec<engine.PivotTableSpec>
+    /// The lowest first, with what they show in the revision of `charts_at`.
+    pub charts: Vec<engine.EvaluatedChart>
+    pub charts_at: Option<(engine.SheetId, u64)>
+    pub chart_drag: Option<ChartDrag>
+    /// Of the drawn cells, by row and column.
+    pub sparklines: Map<(u32, u32), engine.SparklineData>
+
     /// Of the active cell.
     pub active_hyperlink: Option<engine.CellHyperlink>
     pub active_comment: Option<engine.CellComment>
@@ -324,6 +333,18 @@ pub enum AppMsg {
     AddCondFormatHighlightPositive
     /// Those of the whole sheet.
     ClearCondFormats
+
+    // Tables, charts and pivot tables of the active sheet
+    /// Named Table1 and so on. A single selected cell stands for the cells around it, here and below.
+    CreateTableFromSelection
+    /// The one with the active cell. Its cells stay.
+    RemoveTableAtSelection
+    InsertChartFromSelection { kind: engine.ChartKind }
+    RemoveChart { chart_id: u32 }
+    MoveChart { chart_id: u32, anchor_col: u32, anchor_row: u32 }
+    /// Shows the chart this far from its place, until `MoveChart` gives it a new one.
+    DragChart { chart_id: u32, dx: f32, dy: f32 }
+    RefreshActivePivots
 
     // Validation
     /// The list of the active cell, or without one the filter of its column.
@@ -515,6 +536,12 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         auto_filter: .None,
         filtered_rows: Set.new(),
         cond_format_count: 0,
+        tables: Vec.new(),
+        pivots: Vec.new(),
+        charts: Vec.new(),
+        charts_at: .None,
+        chart_drag: .None,
+        sparklines: Map.new(),
         active_hyperlink: .None,
         active_comment: .None,
         active_validation: .None,
@@ -781,6 +808,7 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
         } for i in 0..s.remote.sheets.len()]
         remote_refresh_selection(mut s)
         remote_read_meta(mut s)
+        app_read_charts(mut s)
         return
     }
 
@@ -803,6 +831,7 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
     }
     app_read_meta(mut s)
     app_refresh_viewport(mut s)
+    app_read_charts(mut s)
 }
 
 /// Sheet size, row offsets, column widths and a selection inside the sheet. Moving the view to a
@@ -843,6 +872,7 @@ priv fn app_read_sheet(mut s: DesktopApp) {
     s.hidden_rows = index_set(engine.workbook_list_hidden_rows(s.wb, s.active_sheet))
     s.hidden_cols = index_set(engine.workbook_list_hidden_cols(s.wb, s.active_sheet))
     app_read_rules(mut s)
+    app_read_objects(mut s)
     let widths: Map<u32, f32> = Map.new()
     let row_levels: Map<u32, u8> = Map.new()
     let col_levels: Map<u32, u8> = Map.new()
@@ -917,6 +947,7 @@ priv fn app_take_panes(mut s: DesktopApp, move panes: ViewPanes) {
     s.frozen_row = if s.frozen_rows.is_empty() { .None } else { .Some(s.frozen_rows[0].clone()) }
     s.frozen_cols_rows = if right && s.freeze_cols > 0 { app_preview_heights(s, move beside) } else { Vec.new() }
     s.frozen_corner_rows = if (down || right) && s.freeze_cols > 0 { app_preview_heights(s, move corner) } else { Vec.new() }
+    if !s.remote.live { app_read_sparklines(mut s) }
 }
 
 /// How many frozen rows are drawn, and their height together: all, or as many as the window has room for.
@@ -955,6 +986,8 @@ priv fn app_fit_view(mut s: DesktopApp) needs { protocol.Transport } {
     if s.scroll_col > 0 { s.scroll_col = shown_from(s.scroll_col, engine.MAX_REF_COLS.to_u32(), s.hidden_cols) ?? s.scroll_col }
 
     app_need_heights(mut s, s.scroll_row, false)
+    // A chart that begins above the view is placed by the rows in between
+    if s.scroll_row > 0 && !s.charts.is_empty() { app_need_heights(mut s, s.scroll_row - 1, true) }
 
     let room = app_grid_h(s)
     if s.scroll_row > 0 { room = room - app_fit_frozen_rows(s).1 }
@@ -1910,7 +1943,7 @@ priv enum AppMsgKind {
 priv fn app_msg_kind(msg: AppMsg) -> AppMsgKind {
     match msg {
         .Resized { .. } | .Wheel { .. } | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
-            | .UpdateColResize { .. } | .UpdateRowResize { .. } => .View
+            | .UpdateColResize { .. } | .UpdateRowResize { .. } | .DragChart { .. } => .View
         .StartEdit | .StartEditWithChar { .. } | .UpdateFormulaInput { .. } | .CancelEdit | .Undo | .Redo
             | .UpdateRenameInput { .. } | .CancelRenameSheet
             | .ToggleFind | .UpdateFindInput { .. } | .CloseFind
@@ -1940,6 +1973,7 @@ priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
     if view_only { return }
     if !(msg is .UpdateNameBox { .. } | .CommitNameBox) { s.name_box_editing = false }
     if !(msg is .UpdateFillDrag { .. } | .EndFillDrag) { s.fill_drag_active = false }
+    s.chart_drag = .None
     if !(msg is .EndColResize) { s.resizing_col = .None }
     if !(msg is .EndRowResize) { s.resizing_row = .None }
     // A save that was cancelled or failed must not close the document after a later one
@@ -2137,6 +2171,13 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         }
         .AddCondFormatHighlightPositive => app_add_cond_format(mut s, .CellIs { op: .Gt, val1: "0", val2: .None }, "Highlight above 0")
         .ClearCondFormats => app_clear_cond_formats(mut s)
+        .CreateTableFromSelection => app_create_table(mut s)
+        .RemoveTableAtSelection => app_remove_table(mut s)
+        .InsertChartFromSelection { kind } => app_insert_chart(mut s, kind)
+        .RemoveChart { chart_id } => app_remove_chart(mut s, chart_id)
+        .MoveChart { chart_id, anchor_col, anchor_row } => app_move_chart(mut s, chart_id, anchor_col, anchor_row)
+        .DragChart { chart_id, dx, dy } => { s.chart_drag = .Some(ChartDrag { id: chart_id, dx, dy }) }
+        .RefreshActivePivots => app_refresh_pivots(mut s)
         .ToggleValidationDropdown => app_toggle_dropdown(mut s)
         .PickValidationOption { value } => app_pick_option(mut s, move value)
         .ClearValidation => app_clear_validation(mut s)

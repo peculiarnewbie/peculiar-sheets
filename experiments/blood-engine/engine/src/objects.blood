@@ -1,0 +1,109 @@
+namespace engine
+
+// Tables, charts and pivot tables of a sheet. Like the rules in `rules.blood` they cover places
+// given by index and follow inserted and deleted rows and columns; sorting rows leaves them where
+// they are. History keeps the objects of a sheet before and after a change
+// (`HistoryEntry.Objects`).
+
+@derive(Eq)
+pub struct SheetObjects {
+    pub tables: Vec<SheetTable>
+    pub charts: Vec<SheetChart>
+    pub pivots: Vec<PivotTableSpec>
+}
+
+priv fn sheet_objects(s: Sheet) -> SheetObjects {
+    SheetObjects { tables: s.tables.clone(), charts: s.charts.clone(), pivots: s.pivots.clone() }
+}
+
+priv fn sheet_has_objects(s: Sheet) -> bool {
+    !s.tables.is_empty() || !s.charts.is_empty() || !s.pivots.is_empty()
+}
+
+/// Replace the objects of a sheet, without recalculating. Formulas that mention a table which came
+/// or went are bound anew and end up in `dirty_formulas`.
+priv fn put_objects(mut wb: Workbook, sheet: SheetId, objects: SheetObjects, mut dirty_formulas: Vec<StableCellKey>) {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    wb.sheets[sidx].charts = objects.charts.clone()
+    wb.sheets[sidx].pivots = objects.pivots.clone()
+    if wb.sheets[sidx].tables == objects.tables { return }
+    let old = std.mem.replace(mut wb.sheets[sidx].tables, objects.tables.clone())
+    let before = table_names(old)
+    let after = table_names(objects.tables)
+    let changed: Vec<str> = Vec.new()
+    for i in 0..before.len() { if !after.contains(before[i]) { changed.push(before[i].clone()) } }
+    for i in 0..after.len() { if !before.contains(after[i]) { changed.push(after[i].clone()) } }
+    rebind_name_users(mut wb, changed.view_of(), mut dirty_formulas)
+    mark_live_formulas(mut wb)
+}
+
+/// Replace the objects of a sheet as one undo step. Changes nothing if they are the same.
+priv fn change_objects(mut wb: Workbook, sheet: SheetId, move next: SheetObjects) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let old = sheet_objects(wb.sheets[sidx])
+    if old == next { return empty_change_set(wb.revision) }
+    let dirty: Vec<StableCellKey> = Vec.new()
+    put_objects(mut wb, sheet, next, mut dirty)
+    wb.revision = wb.revision + 1
+    let cs = empty_change_set(wb.revision)
+    cs.structural_changed = true
+    recalc_into(mut wb, dirty.view_of(), mut cs)
+    push_history(mut wb, objects_entry(sheet, move old, move next))
+    cs
+}
+
+priv fn objects_entry(sheet: SheetId, move old: SheetObjects, move new: SheetObjects) -> HistoryEntry {
+    HistoryEntry.Objects {
+        sheet,
+        old_objects: move old,
+        new_objects: move new,
+        formula_patches: Vec.new(),
+        name_patches: Vec.new(),
+    }
+}
+
+// ── Following Edits ─────────────────────────────────────────────────────────
+
+/// The objects of `owner` after an edit of `sheet`; without an `edit` that sheet got another name.
+priv fn edit_objects(
+    wb: Workbook,
+    owner: SheetId,
+    objects: SheetObjects,
+    sheet: SheetId,
+    edit: Option<RefEdit>,
+    known: Map<str, SheetId>,
+) -> SheetObjects {
+    let own: Option<RefEdit> = if owner == sheet { edit } else { .None }
+    let tables: Vec<SheetTable> = Vec.with_capacity(objects.tables.len())
+    for i in 0..objects.tables.len() {
+        if edit_table(objects.tables[i], own) is .Some(t) { tables.push(t.clone()) }
+    }
+    let charts: Vec<SheetChart> = Vec.with_capacity(objects.charts.len())
+    for i in 0..objects.charts.len() {
+        charts.push(edit_chart(wb, objects.charts[i], own, FormulaEdit { owner, sheet, edit, known, down: 0, right: 0 }))
+    }
+    let pivots: Vec<PivotTableSpec> = Vec.with_capacity(objects.pivots.len())
+    for i in 0..objects.pivots.len() {
+        let source: Option<RefEdit> = if objects.pivots[i].source_sheet == sheet { edit } else { .None }
+        if edit_pivot(objects.pivots[i], source, own) is .Some(p) { pivots.push(p.clone()) }
+    }
+    SheetObjects { tables: move tables, charts: move charts, pivots: move pivots }
+}
+
+/// Have the objects of all sheets follow an edit of `sheet` that was just made. Gives the history
+/// entries for it; the caller recalculates.
+priv fn move_objects(mut wb: Workbook, sheet: SheetId, edit: Option<RefEdit>, known: Map<str, SheetId>) -> Vec<HistoryEntry> {
+    let entries: Vec<HistoryEntry> = Vec.new()
+    for i in 0..wb.sheets.len() {
+        if !sheet_has_objects(wb.sheets[i]) { continue }
+        let owner = wb.sheets[i].id
+        let old = sheet_objects(wb.sheets[i])
+        let new = edit_objects(wb, owner, old, sheet, edit, known)
+        if new == old { continue }
+        let dirty: Vec<StableCellKey> = Vec.new()
+        put_objects(mut wb, owner, new, mut dirty)
+        for key in dirty { wb.live_pending.push(key) }
+        entries.push(objects_entry(owner, move old, move new))
+    }
+    entries
+}

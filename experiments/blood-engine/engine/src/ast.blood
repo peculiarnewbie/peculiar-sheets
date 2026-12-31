@@ -107,6 +107,32 @@ pub struct RangeRefNode {
     pub end_row_abs: bool
 }
 
+/// Part of a table that a structured reference takes.
+@derive(Copy, Eq, Hash)
+pub enum TableArea {
+    /// The rows between the header and the totals
+    Data
+    All
+    Headers
+    Totals
+    /// The row of the formula
+    ThisRow
+    HeadersData
+    DataTotals
+}
+
+/// `Sales[Revenue]`, `Sales[[#All],[Units]:[Price]]` or `[@Units]`.
+pub struct TableRefNode {
+    /// Empty: the table that the formula lies in
+    pub table: str
+    pub area: TableArea = TableArea.Data
+    /// Both `.None`: all columns. A single column is only in `first_col`.
+    pub first_col: Option<str> = .None
+    pub last_col: Option<str> = .None
+    /// Written `[#This Row]` instead of `@`, as files do
+    pub spelled_out: bool = false
+}
+
 pub enum ExprNode {
     Num { val: f64 }
     Bool { val: bool }
@@ -118,6 +144,9 @@ pub enum ExprNode {
     SpillRef { r: CellRefNode }
     /// Defined name or LET variable, resolved by `expand_names` before evaluation
     NameRef { name: str }
+    /// Structured reference to a table, replaced by a cell or range before evaluation
+    /// (`live_refs.blood`)
+    TableRef { r: TableRefNode }
     /// Argument left out: `F(1, , 2)`
     EmptyArg
     /// `{1,2;3,4}` in row-major order. During evaluation also any computed value.
@@ -182,6 +211,16 @@ pub fn range_ref_clone(r: RangeRefNode) -> RangeRefNode {
     }
 }
 
+pub fn table_ref_clone(r: TableRefNode) -> TableRefNode {
+    TableRefNode {
+        table: r.table.clone(),
+        area: r.area,
+        first_col: clone_opt_str(r.first_col),
+        last_col: clone_opt_str(r.last_col),
+        spelled_out: r.spelled_out,
+    }
+}
+
 pub fn expr_node_clone(n: ExprNode) -> ExprNode {
     match n {
         ExprNode.Num { val } => ExprNode.Num { val },
@@ -192,6 +231,7 @@ pub fn expr_node_clone(n: ExprNode) -> ExprNode {
         ExprNode.RangeRef { r } => ExprNode.RangeRef { r: range_ref_clone(r) },
         ExprNode.SpillRef { r } => ExprNode.SpillRef { r: cell_ref_clone(r) },
         ExprNode.NameRef { name } => ExprNode.NameRef { name: name.clone() },
+        ExprNode.TableRef { r } => ExprNode.TableRef { r: table_ref_clone(r) },
         ExprNode.EmptyArg => ExprNode.EmptyArg,
         ExprNode.ArrayLit { rows, cols, items } => ExprNode.ArrayLit { rows, cols, items: cell_values_clone(items) },
         ExprNode.Unary { op, operand } => ExprNode.Unary { op, operand },
@@ -371,6 +411,75 @@ priv fn format_cell_ref(r: CellRefNode, sheet_names: Map<SheetId, str>, mut out:
     push_a1(mut out, r.col, r.row, r.col_abs, r.row_abs)
 }
 
+/// A column name with the characters escaped that mean something in a structured reference.
+priv fn push_column_name(mut out: std.bytes.Bytes, name: str) {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 91 || b == 93 || b == 35 || b == 39 || b == 64 { out.push_byte(39) } // [ ] # ' @
+        out.push_byte(b)
+    }
+}
+
+priv fn push_bracketed(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte(91) // [
+    push_column_name(mut out, name)
+    out.push_byte(93) // ]
+}
+
+/// Whether a column name can stand in a structured reference without brackets of its own.
+priv fn is_plain_column(name: str, spaces: bool) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if is_ident_cont(b) || b >= 128 { continue }
+        if b != 32 || !spaces || i == 0 || i + 1 == name.len() { return false }
+    }
+    true
+}
+
+priv fn table_area_text(area: TableArea) -> str {
+    match area {
+        TableArea.Data => "#Data",
+        TableArea.All => "#All",
+        TableArea.Headers => "#Headers",
+        TableArea.Totals => "#Totals",
+        TableArea.ThisRow => "#This Row",
+        TableArea.HeadersData => "[#Headers],[#Data]",
+        TableArea.DataTotals => "[#Data],[#Totals]",
+    }
+}
+
+priv fn push_table_ref(mut out: std.bytes.Bytes, r: TableRefNode) {
+    out.push_str(r.table)
+    out.push_byte(91) // [
+    let at_sign = r.area == TableArea.ThisRow && !r.spelled_out
+    if at_sign { out.push_byte(64) } // @
+    let double = r.area == TableArea.HeadersData || r.area == TableArea.DataTotals
+    let area = table_area_text(r.area)
+    match r.first_col {
+        .None => { if !at_sign { out.push_str(area) } },
+        .Some(first) => {
+            let named = r.area != TableArea.Data && !at_sign
+            if named {
+                if !double { out.push_byte(91) }
+                out.push_str(area)
+                if !double { out.push_byte(93) }
+                out.push_byte(44) // ,
+            }
+            if r.last_col is .Some(last) {
+                push_bracketed(mut out, first)
+                out.push_byte(58) // :
+                push_bracketed(mut out, last)
+            } else if !named && is_plain_column(first, !at_sign) {
+                out.push_str(first)
+            } else {
+                push_bracketed(mut out, first)
+            }
+        },
+    }
+    out.push_byte(93) // ]
+}
+
 priv fn format_node(
     a: ExprArena,
     idx: u32,
@@ -429,6 +538,7 @@ priv fn format_node(
             }
         },
         ExprNode.NameRef { name } => out.push_str(name),
+        ExprNode.TableRef { r } => push_table_ref(mut out, r),
         ExprNode.Unary { op, operand } => {
             if op == UnaryOp.Percent {
                 format_node(a, operand, PERCENT_PREC, sheet_names, mut out)

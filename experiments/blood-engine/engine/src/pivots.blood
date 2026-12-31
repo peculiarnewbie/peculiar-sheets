@@ -1,0 +1,500 @@
+namespace engine
+
+// Pivot tables. The result is written into ordinary cells, so formulas, files and the undo history
+// see nothing special; the sheet only remembers how it was made, to make it again on request.
+//
+// The layout has one column per row field, with every label repeated, and one header row. With
+// column fields there is a column per combination of their values and value field.
+
+@derive(Copy, Eq, Hash)
+pub enum PivotAgg { Sum, Count, Average, Min, Max }
+
+@derive(Eq)
+pub struct PivotValueField {
+    pub col_name: str
+    pub agg: PivotAgg = PivotAgg.Sum
+    /// "" gives `Sum of <column>` and so on
+    pub label: str = ""
+}
+
+@derive(Eq)
+pub struct PivotTableSpec {
+    pub id: u32
+    pub name: str
+    pub source_sheet: SheetId
+    pub source_r0: u32
+    pub source_c0: u32
+    pub source_r1: u32
+    pub source_c1: u32
+    pub dest_r0: u32
+    pub dest_c0: u32
+    /// Last materialized footprint (for clean overwrite on refresh)
+    pub last_rows: u32 = 0
+    pub last_cols: u32 = 0
+    pub row_fields: Vec<str>
+    pub col_fields: Vec<str>
+    pub value_fields: Vec<PivotValueField>
+    /// A column at the right that totals each row; there is none without column fields, where it
+    /// would repeat the values
+    pub show_row_totals: bool = true
+    /// A row at the bottom that totals each column
+    pub show_col_totals: bool = true
+}
+
+const PIVOT_HEADER_FILL: u32 = 0xF1F5F9
+
+/// Most cells a pivot table may fill.
+const MAX_PIVOT_CELLS: u64 = 1000000
+
+// ── Public API ──────────────────────────────────────────────────────────────
+
+/// Work out a pivot table and write it to `dest_sheet`, as one undo step. Its `id` is assigned and
+/// returned. Cells in the way are overwritten, but not those of the source, a table or another
+/// pivot table. If the source sheet has a filter, rows that are hidden do not count.
+pub fn workbook_create_pivot(mut wb: Workbook, dest_sheet: SheetId, spec: PivotTableSpec) -> Result<(u32, ChangeSet), str> {
+    if !wb.sheet_index_by_id.contains(dest_sheet) { return .Err("unknown sheet") }
+    let next = spec.clone()
+    let source = rule_area(spec.source_r0, spec.source_c0, spec.source_r1, spec.source_c1)?
+    next.source_r0 = source.r0
+    next.source_c0 = source.c0
+    next.source_r1 = source.r1
+    next.source_c1 = source.c1
+    next.last_rows = 0
+    next.last_cols = 0
+    next.id = wb.next_pivot_id
+    if next.id == std.u32.MAX { return .Err("too many pivot tables") }
+    if next.name.trim().is_empty() { next.name = "PivotTable${next.id}" }
+    let cs = write_pivot(mut wb, dest_sheet, move next)?
+    let id = wb.next_pivot_id
+    wb.next_pivot_id = id + 1
+    .Ok((id, move cs))
+}
+
+/// Work a pivot table out again from the cells its source has now, as one undo step. What it filled
+/// before and does not fill any more is emptied.
+pub fn workbook_refresh_pivot(mut wb: Workbook, dest_sheet: SheetId, pivot_id: u32) -> Result<ChangeSet, str> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(dest_sheet) else { return .Err("unknown sheet") }
+    let .Some(at) = pivot_index(wb.sheets[sidx].pivots, pivot_id) else {
+        return .Err("the sheet has no pivot table ${pivot_id}")
+    }
+    let spec = wb.sheets[sidx].pivots[at].clone()
+    write_pivot(mut wb, dest_sheet, move spec)
+}
+
+/// Forget how a pivot table was made, as one undo step. Its cells stay as they are. Does nothing if
+/// the sheet has no such pivot table.
+pub fn workbook_remove_pivot(mut wb: Workbook, dest_sheet: SheetId, pivot_id: u32) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(dest_sheet) else { return empty_change_set(wb.revision) }
+    let objects = sheet_objects(wb.sheets[sidx])
+    objects.pivots = [p.clone() for p in objects.pivots if p.id != pivot_id]
+    change_objects(mut wb, dest_sheet, move objects)
+}
+
+pub fn workbook_get_pivots(wb: Workbook, sheet: SheetId) -> Vec<PivotTableSpec> {
+    match wb.sheet_index_by_id.lookup(sheet) {
+        .Some(sidx) => wb.sheets[sidx].pivots.clone(),
+        .None => Vec.new(),
+    }
+}
+
+// ── Places ──────────────────────────────────────────────────────────────────
+
+priv fn pivot_index(pivots: Vec<PivotTableSpec>, id: u32) -> Option<u64> {
+    for i in 0..pivots.len() { if pivots[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn pivot_area(p: PivotTableSpec) -> RuleArea {
+    RuleArea {
+        r0: p.dest_r0,
+        c0: p.dest_c0,
+        r1: p.dest_r0 + (std.num.max(p.last_rows, 1) - 1),
+        c1: p.dest_c0 + (std.num.max(p.last_cols, 1) - 1),
+    }
+}
+
+priv fn pivot_source_area(p: PivotTableSpec) -> RuleArea {
+    RuleArea { r0: p.source_r0, c0: p.source_c0, r1: p.source_r1, c1: p.source_c1 }
+}
+
+/// A pivot table after an edit of the sheet of its source, its own, or both. It is gone once either
+/// place is.
+priv fn edit_pivot(p: PivotTableSpec, source: Option<RefEdit>, own: Option<RefEdit>) -> Option<PivotTableSpec> {
+    let (from, _, _) = edit_area(pivot_source_area(p), source)?
+    let (to, _, _) = edit_area(pivot_area(p), own)?
+    let next = p.clone()
+    next.source_r0 = from.r0
+    next.source_c0 = from.c0
+    next.source_r1 = from.r1
+    next.source_c1 = from.c1
+    next.dest_r0 = to.r0
+    next.dest_c0 = to.c0
+    if p.last_rows > 0 { next.last_rows = to.r1 - to.r0 + 1 }
+    if p.last_cols > 0 { next.last_cols = to.c1 - to.c0 + 1 }
+    .Some(move next)
+}
+
+// ── Grouping ────────────────────────────────────────────────────────────────
+
+/// Values of some fields that rows have in common.
+priv struct PivotKey {
+    /// Compared ignoring case
+    text: str
+    values: Vec<CellValue>
+    /// Shown for them, in the format of the source
+    labels: Vec<str>
+}
+
+/// Running result of one value field.
+@derive(Copy)
+priv struct PivotTally {
+    numbers: u64 = 0
+    filled: u64 = 0
+    sum: f64 = 0.0
+    low: f64 = 0.0
+    high: f64 = 0.0
+    err: Option<CellError> = .None
+}
+
+priv fn tally_add(mut t: PivotTally, v: CellValue) {
+    if value_is_blank(v) { return }
+    t.filled = t.filled + 1
+    if v is CellValue.Err { err } {
+        if t.err.is_none() { t.err = .Some(err) }
+        return
+    }
+    let .Some(x) = number_in(v) else { return }
+    t.sum = t.sum + x
+    if t.numbers == 0 || x < t.low { t.low = x }
+    if t.numbers == 0 || x > t.high { t.high = x }
+    t.numbers = t.numbers + 1
+}
+
+/// As in Excel: Count counts whatever is not blank, the others work on numbers.
+priv fn tally_result(t: PivotTally, agg: PivotAgg) -> CellValue {
+    if agg == PivotAgg.Count { return CellValue.Int { val: t.filled.to_i64() } }
+    if t.err is .Some(err) { return CellValue.Err { err } }
+    match agg {
+        PivotAgg.Average => {
+            if t.numbers == 0 { CellValue.Err { err: CellError.DivZero } } else { workbook_normalize_num(t.sum / t.numbers.to_f64()) }
+        },
+        PivotAgg.Min => workbook_normalize_num(t.low),
+        PivotAgg.Max => workbook_normalize_num(t.high),
+        _ => workbook_normalize_num(t.sum),
+    }
+}
+
+priv fn pivot_value_rank(v: CellValue) -> u8 {
+    match v {
+        CellValue.Int { .. } | CellValue.Float { .. } => 0,
+        CellValue.Text { val } => if val.is_empty() { 4 } else { 1 },
+        CellValue.Bool { .. } => 2,
+        CellValue.Err { .. } => 3,
+        CellValue.Empty => 4,
+    }
+}
+
+/// Numbers, then text, logical values, errors and blanks.
+priv fn pivot_key_order(a: PivotKey, b: PivotKey) -> Ordering {
+    for i in 0..a.values.len() {
+        let x = pivot_value_rank(a.values[i])
+        let y = pivot_value_rank(b.values[i])
+        if x != y { return if x < y { Ordering.Less } else { Ordering.Greater } }
+        let order: i32 = if x == 4 { 0 } else { workbook_compare_values(a.values[i], b.values[i]) }
+        if order != 0 { return if order < 0 { Ordering.Less } else { Ordering.Greater } }
+    }
+    if a.text == b.text { Ordering.Equal } else if a.text < b.text { Ordering.Less } else { Ordering.Greater }
+}
+
+priv fn pivot_key(wb: Workbook, p: PivotTableSpec, row: u32, cols: Vec<u32>) -> PivotKey {
+    let key = PivotKey { text: "", values: Vec.with_capacity(cols.len()), labels: Vec.with_capacity(cols.len()) }
+    for col in cols {
+        let v = workbook_get_value(wb, p.source_sheet, row, col)
+        let blank = value_is_blank(v)
+        let plain = std.text.lower(cell_value_to_display(v))
+        // The length keeps neighboring values apart
+        key.text.push("${pivot_value_rank(v)}:${plain.len()}:${plain}")
+        key.labels.push(if blank { "(blank)" } else {
+            workbook_format_cell_value(wb, v, workbook_get_cell_format(wb, p.source_sheet, row, col))
+        })
+        key.values.push(if blank { CellValue.Empty } else { move v })
+    }
+    key
+}
+
+/// Different keys, numbered as they turn up.
+priv struct PivotKeys {
+    index: Map<str, u64>
+    keys: Vec<PivotKey>
+}
+
+priv fn pivot_key_index(mut found: PivotKeys, move key: PivotKey) -> u64 {
+    if found.index.lookup_str(key.text) is .Some(i) { return i }
+    let i = found.keys.len()
+    found.index.insert(key.text.clone(), i)
+    found.keys.push(move key)
+    i
+}
+
+priv fn pivot_sorted(found: PivotKeys) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..found.keys.len()]
+    order.sort_by { a, b => pivot_key_order(found.keys[a], found.keys[b]) }
+    order
+}
+
+// ── Making the Cells ────────────────────────────────────────────────────────
+
+/// Cells of a finished pivot table, row by row.
+priv struct PivotOutput {
+    rows: u64
+    cols: u64
+    cells: Vec<(CellInput, CellFormat)>
+}
+
+priv fn pivot_fields(wb: Workbook, p: PivotTableSpec, names: Vec<str>) -> Result<Vec<u32>, str> {
+    let out: Vec<u32> = Vec.with_capacity(names.len())
+    for name in names {
+        let found: Option<u32> = .None
+        for col in p.source_c0..=p.source_c1 {
+            if found.is_none() && std.text.lower(workbook_format_value(wb, p.source_sheet, p.source_r0, col).trim()) == std.text.lower(name.trim()) {
+                found = .Some(col)
+            }
+        }
+        if name.trim().is_empty() { found = .None }
+        out.push(found ?? return .Err("the source has no column \"${name}\""))
+    }
+    .Ok(move out)
+}
+
+priv fn pivot_label(f: PivotValueField) -> str {
+    if !f.label.is_empty() { return f.label.clone() }
+    let what = match f.agg {
+        PivotAgg.Sum => "Sum",
+        PivotAgg.Count => "Count",
+        PivotAgg.Average => "Average",
+        PivotAgg.Min => "Min",
+        PivotAgg.Max => "Max",
+    }
+    "${what} of ${f.col_name.trim()}"
+}
+
+/// A value as it is typed into a cell. An error can only be written as a formula.
+priv fn pivot_input(v: CellValue) -> CellInput {
+    match v {
+        CellValue.Empty => CellInput.Empty,
+        CellValue.Int { val } => CellInput.Int { val },
+        CellValue.Float { val } => CellInput.Float { val },
+        CellValue.Bool { val } => CellInput.Bool { val },
+        CellValue.Text { val } => CellInput.Text { val: val.clone() },
+        CellValue.Err { err } => CellInput.Formula { source: "=${cell_error_code(err)}" },
+    }
+}
+
+/// Only what concerns numbers, for a value of the pivot table shown like its source.
+priv fn number_look(f: CellFormat) -> CellFormat {
+    CellFormat { num_fmt: f.num_fmt, custom_num_fmt_id: f.custom_num_fmt_id }
+}
+
+priv fn text_input(t: str) -> CellInput { CellInput.Text { val: t.clone() } }
+
+priv fn build_pivot(wb: Workbook, p: PivotTableSpec) -> Result<PivotOutput, str> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(p.source_sheet) else { return .Err("the sheet of the source does not exist") }
+    if p.value_fields.is_empty() { return .Err("a pivot table needs at least one value field") }
+    let row_cols = pivot_fields(wb, p, p.row_fields)?
+    let col_cols = pivot_fields(wb, p, p.col_fields)?
+    let value_cols = pivot_fields(wb, p, [f.col_name.clone() for f in p.value_fields])?
+    let n = value_cols.len()
+
+    let row_keys = PivotKeys { index: Map.new(), keys: Vec.new() }
+    let col_keys = PivotKeys { index: Map.new(), keys: Vec.new() }
+    let cells: Map<(u64, u64), Vec<PivotTally>> = Map.new()
+    let row_sums: Vec<Vec<PivotTally>> = Vec.new()
+    let col_sums: Vec<Vec<PivotTally>> = Vec.new()
+    let all: Vec<PivotTally> = [PivotTally {} for _ in 0..n]
+    let formats: Vec<Option<CellFormat>> = [Option.None for _ in 0..n]
+    let key_formats: Vec<Option<CellFormat>> = [Option.None for _ in 0..row_cols.len()]
+    let filtered = wb.sheets[sidx].auto_filter.is_some()
+    let used = [c for c in row_cols]
+    for c in col_cols { used.push(c) }
+    for c in value_cols { used.push(c) }
+    let end = std.num.min(p.source_r1 + 1, sheet_row_count(wb.sheets[sidx]))
+    for row in p.source_r0 + 1..std.num.max(end, p.source_r0 + 1) {
+        if filtered && workbook_is_row_hidden(wb, p.source_sheet, row) { continue }
+        let blank = true
+        for col in used { if blank && !value_is_blank(workbook_get_value(wb, p.source_sheet, row, col)) { blank = false } }
+        if blank { continue }
+        let r = pivot_key_index(mut row_keys, pivot_key(wb, p, row, row_cols))
+        let c = pivot_key_index(mut col_keys, pivot_key(wb, p, row, col_cols))
+        if r == row_sums.len() { row_sums.push([PivotTally {} for _ in 0..n]) }
+        if c == col_sums.len() { col_sums.push([PivotTally {} for _ in 0..n]) }
+        let here = cells.lookup((r, c)) ?? [PivotTally {} for _ in 0..n]
+        for k in 0..n {
+            let v = workbook_get_value(wb, p.source_sheet, row, value_cols[k])
+            tally_add(mut here[k], v)
+            tally_add(mut row_sums[r][k], v)
+            tally_add(mut col_sums[c][k], v)
+            tally_add(mut all[k], v)
+            if formats[k].is_none() && number_in(v).is_some() {
+                formats[k] = .Some(number_look(workbook_get_cell_format(wb, p.source_sheet, row, value_cols[k])))
+            }
+        }
+        cells.insert((r, c), move here)
+        for k in 0..row_cols.len() {
+            if key_formats[k].is_none() && number_in(workbook_get_value(wb, p.source_sheet, row, row_cols[k])).is_some() {
+                key_formats[k] = .Some(number_look(workbook_get_cell_format(wb, p.source_sheet, row, row_cols[k])))
+            }
+        }
+    }
+
+    let row_order = pivot_sorted(row_keys)
+    let col_order = pivot_sorted(col_keys)
+    let across = !col_cols.is_empty()
+    let row_totals = across && p.show_row_totals
+    // With nothing to group by, the one row of values already is the total
+    let col_totals = p.show_col_totals && !row_cols.is_empty()
+    let label_cols = if row_cols.is_empty() { if across || col_totals { 1 } else { 0u64 } } else { row_cols.len() }
+    let blocks = if across { col_order.len() } else { 1 }
+    let width = label_cols + (blocks + (if row_totals { 1u64 } else { 0 })) * n
+    let height = 1 + row_order.len() + (if col_totals { 1u64 } else { 0 })
+    if width == 0 { return .Err("the source has no data") }
+    if width > MAX_REF_COLS || height > MAX_REF_ROWS || width * height > MAX_PIVOT_CELLS {
+        return .Err("the pivot table would be too large: ${height} rows and ${width} columns")
+    }
+
+    let out = PivotOutput { rows: height, cols: width, cells: Vec.with_capacity(width * height) }
+    let head = CellFormat { bold: true, fill_rgb: .Some(PIVOT_HEADER_FILL) }
+    // Header
+    for name in p.row_fields { out.cells.push((text_input(name.trim()), head)) }
+    if row_cols.is_empty() && label_cols == 1 { out.cells.push((CellInput.Empty, head)) }
+    if across {
+        for c in col_order {
+            let title = std.text.join(col_keys.keys[c].labels, " / ")
+            for k in 0..n {
+                out.cells.push((text_input(if n == 1 { title.clone() } else { "${title} - ${pivot_label(p.value_fields[k])}" }), head))
+            }
+        }
+        if row_totals {
+            for k in 0..n {
+                out.cells.push((text_input(if n == 1 { "Grand Total" } else { "Grand Total - ${pivot_label(p.value_fields[k])}" }), head))
+            }
+        }
+    } else {
+        for k in 0..n { out.cells.push((text_input(pivot_label(p.value_fields[k])), head)) }
+    }
+    // Groups
+    for r in row_order {
+        for k in 0..row_cols.len() {
+            let v = row_keys.keys[r].values[k]
+            if v is CellValue.Empty {
+                out.cells.push((text_input("(blank)"), CellFormat {}))
+            } else {
+                out.cells.push((pivot_input(v), if number_in(v).is_some() { key_formats[k] ?? CellFormat {} } else { CellFormat {} }))
+            }
+        }
+        if row_cols.is_empty() && label_cols == 1 { out.cells.push((text_input("Total"), CellFormat {})) }
+        if across {
+            for c in col_order { push_tallies(mut out, p, cells.lookup((r, c)), formats, CellFormat {}) }
+            if row_totals { push_tallies(mut out, p, .Some(row_sums[r].clone()), formats, CellFormat { bold: true }) }
+        } else {
+            push_tallies(mut out, p, .Some(row_sums[r].clone()), formats, CellFormat {})
+        }
+    }
+    // Grand total
+    if col_totals {
+        let line = CellFormat {
+            bold: true,
+            borders: CellBorders { top: BorderSide { style: BorderStyle.Thin } },
+        }
+        out.cells.push((text_input("Grand Total"), line))
+        for _ in 1..label_cols { out.cells.push((CellInput.Empty, line)) }
+        if across {
+            for c in col_order { push_tallies(mut out, p, .Some(col_sums[c].clone()), formats, line) }
+        }
+        if !across || row_totals { push_tallies(mut out, p, .Some(all.clone()), formats, line) }
+    }
+    .Ok(move out)
+}
+
+/// One cell per value field, empty ones where no row of the source belongs.
+priv fn push_tallies(
+    mut out: PivotOutput,
+    p: PivotTableSpec,
+    tallies: Option<Vec<PivotTally>>,
+    formats: Vec<Option<CellFormat>>,
+    look: CellFormat,
+) {
+    for k in 0..p.value_fields.len() {
+        let fmt = look
+        let input = CellInput.Empty
+        if tallies is .Some(ts) { input = pivot_input(tally_result(ts[k], p.value_fields[k].agg)) }
+        if p.value_fields[k].agg != PivotAgg.Count && formats[k] is .Some(f) {
+            fmt.num_fmt = f.num_fmt
+            fmt.custom_num_fmt_id = f.custom_num_fmt_id
+        }
+        out.cells.push((move input, fmt))
+    }
+}
+
+/// Make the cells of a pivot table and put them in place, clearing what it filled before.
+priv fn write_pivot(mut wb: Workbook, sheet: SheetId, move spec: PivotTableSpec) -> Result<ChangeSet, str> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err("unknown sheet") }
+    let made = build_pivot(wb, spec)?
+    let old = pivot_area(spec)
+    let had_cells = spec.last_rows > 0 && spec.last_cols > 0
+    if spec.dest_r0.to_u64() + made.rows > MAX_REF_ROWS || spec.dest_c0.to_u64() + made.cols > MAX_REF_COLS {
+        return .Err("the pivot table does not fit there")
+    }
+    spec.last_rows = made.rows.to_u32()
+    spec.last_cols = made.cols.to_u32()
+    let area = pivot_area(spec)
+    if sheet == spec.source_sheet && rule_areas_overlap(area, pivot_source_area(spec)) {
+        return .Err("the pivot table would cover its source")
+    }
+    for i in 0..wb.sheets[sidx].tables.len() {
+        let t = wb.sheets[sidx].tables[i]
+        if rule_areas_overlap(area, table_area(t)) { return .Err("the pivot table would cover the table \"${t.name}\"") }
+    }
+    for i in 0..wb.sheets[sidx].pivots.len() {
+        let other = wb.sheets[sidx].pivots[i]
+        if other.id != spec.id && rule_areas_overlap(area, pivot_area(other)) {
+            return .Err("the pivot table would cover the pivot table \"${other.name}\"")
+        }
+    }
+
+    let writes: Vec<CellWriteOp> = Vec.new()
+    let looks: Vec<CellFormatEdit> = Vec.new()
+    if had_cells {
+        for row in old.r0..=old.r1 {
+            for col in old.c0..=old.c1 {
+                if rule_area_has(area, row, col) || row >= sheet_row_count(wb.sheets[sidx]) { continue }
+                writes.push(CellWriteOp { sheet, row, col, input: CellInput.Empty })
+                looks.push(CellFormatEdit { row, col, fmt: CellFormat {} })
+            }
+        }
+    }
+    let at: u64 = 0
+    for (input, fmt) in move made.cells {
+        let row = spec.dest_r0 + (at / made.cols).to_u32()
+        let col = spec.dest_c0 + (at % made.cols).to_u32()
+        writes.push(CellWriteOp { sheet, row, col, input: move input })
+        looks.push(CellFormatEdit { row, col, fmt })
+        at = at + 1
+    }
+
+    let nested = wb.history.grouping
+    if !nested { history_begin_group(mut wb.history) }
+    let cs = empty_change_set(wb.revision)
+    let seen_cells: Set<DirtyCell> = Set.new()
+    let seen_rows: Set<DirtyRow> = Set.new()
+    merge_change_set(mut cs, workbook_set_cells(mut wb, move writes), mut seen_cells, mut seen_rows)
+    merge_change_set(mut cs, workbook_set_cell_formats(mut wb, sheet, move looks), mut seen_cells, mut seen_rows)
+    let objects = sheet_objects(wb.sheets[sidx])
+    match pivot_index(objects.pivots, spec.id) {
+        .Some(i) => { objects.pivots[i] = move spec },
+        .None => objects.pivots.push(move spec),
+    }
+    merge_change_set(mut cs, change_objects(mut wb, sheet, move objects), mut seen_cells, mut seen_rows)
+    if !nested { history_end_group(mut wb.history) }
+    cs.revision = wb.revision
+    .Ok(move cs)
+}

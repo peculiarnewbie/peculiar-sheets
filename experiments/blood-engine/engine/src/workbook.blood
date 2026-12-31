@@ -45,9 +45,15 @@ pub struct Workbook {
     priv live_pending: Vec<StableCellKey>
     /// Formulas with a SUBTOTAL, which skips the results of others and can skip hidden rows.
     priv subtotal_formulas: Set<StableCellKey>
+    /// Formulas with a SPARKLINE, and what those that work draw. Read `workbook_get_sparkline`.
+    priv sparkline_formulas: Set<StableCellKey>
+    priv sparklines: Map<StableCellKey, SparklineData>
     /// Arrays that fill several cells.
     pub spills: SpillTable
     priv next_stamp: u64
+    /// Ids of charts and pivot tables count up over the whole workbook
+    pub next_chart_id: u32 = 1
+    pub next_pivot_id: u32 = 1
     pub history: HistoryLog
     pub revision: u64
     priv next_sheet_id: u32
@@ -70,6 +76,8 @@ pub fn workbook_new() -> Workbook {
         live_formulas: Set.new(),
         live_pending: Vec.new(),
         subtotal_formulas: Set.new(),
+        sparkline_formulas: Set.new(),
+        sparklines: Map.new(),
         spills: spill_table_new(),
         next_stamp: 1,
         history: history_log_new(),
@@ -158,17 +166,18 @@ priv fn install_formula(
         dep_graph_register_names(mut wb.deps, key, move names)
         resolved = .Some(move expanded)
     }
-    let (live, array, subtotal) = match resolved {
+    let (live, array, subtotal, sparkline) = match resolved {
         .Some(program) => {
             dep_graph_register(mut wb.deps, key, program)
-            (ast_is_live(program), may_be_array(program, program.root), ast_has_subtotal(program))
+            (ast_is_live(program), may_be_array(program, program.root), ast_has_subtotal(program), ast_has_sparkline(program))
         },
         .None => {
             dep_graph_register(mut wb.deps, key, ast)
-            (ast_is_live(ast), may_be_array(ast, ast.root), ast_has_subtotal(ast))
+            (ast_is_live(ast), may_be_array(ast, ast.root), ast_has_subtotal(ast), ast_has_sparkline(ast))
         },
     }
     if subtotal { let _ = wb.subtotal_formulas.insert(key) }
+    if sparkline { let _ = wb.sparkline_formulas.insert(key) }
     if array { let _ = wb.spills.formulas.insert(key) }
     if live {
         // Its live references are not registered yet
@@ -201,6 +210,9 @@ priv fn uninstall_formula(mut wb: Workbook, key: StableCellKey) -> Option<Formul
     }
     if wb.subtotal_formulas.len() > 0 {
         let _ = wb.subtotal_formulas.remove(key)
+    }
+    if wb.sparkline_formulas.len() > 0 && wb.sparkline_formulas.remove(key) {
+        let _ = wb.sparklines.remove(key)
     }
     spill_drop_formula(mut wb, key)
     wb.formulas.remove(key)
@@ -853,6 +865,8 @@ priv fn eval_node(wb: Workbook, owner_sheet: SheetId, arena: ExprArena, node_idx
         },
         // Names are expanded before evaluation
         ExprNode.NameRef { .. } => CellValue.Err { err: CellError.Name },
+        // Resolved before evaluation as well
+        ExprNode.TableRef { .. } => CellValue.Err { err: CellError.Ref },
         ExprNode.EmptyArg => CellValue.Empty,
         // Where only one value fits, an array has to be a single one. A plain range never is,
         // whatever its size.
@@ -983,6 +997,8 @@ priv fn recalc_round(
         if is_array && pass.cyclic.contains(key) { is_cyclic = true }
         let is_live = wb.live_formulas.len() > 0 && wb.live_formulas.contains(key)
         let again = false
+        let is_sparkline = wb.sparkline_formulas.len() > 0 && wb.sparkline_formulas.contains(key)
+        let drawn: Option<SparklineData> = .None
         if !is_cyclic || is_live {
             let ast_opt: Option<ExprArena> = match wb.formulas.get_view(key) {
                 .Some(rec) => match rec.resolved {
@@ -1015,6 +1031,7 @@ priv fn recalc_round(
                 } else {
                     eval_node(wb, key.sheet, ast, ast.root)
                 }
+                if is_sparkline { drawn = sparkline_of(wb, key.sheet, ast, ast.root) }
             }
         }
         if is_array && is_cyclic && !again { spill_mark_cyclic(mut wb, key, mut pass, mut seen_cells, mut seen_rows, mut cs) }
@@ -1026,7 +1043,9 @@ priv fn recalc_round(
                 changed = true
             }
         }
-        if !changed { continue }
+        // The value of a sparkline stays empty whatever it draws
+        let redrawn = is_sparkline && set_sparkline(mut wb, key, move drawn)
+        if !changed && !redrawn { continue }
         if workbook_get_physical_row(wb, key.sheet, key.row_id) is .Some(row) {
             range_cache_note_change(
                 mut wb.range_agg_cache,
@@ -1269,6 +1288,8 @@ pub fn workbook_set_cells(mut wb: Workbook, move writes: Vec<CellWriteOp>) -> Ch
         }
     }
 
+    let renames = sync_table_headers(mut wb, dirty_addrs.view_of(), mut dirty_formulas)
+    if !renames.is_empty() { cs.structural_changed = true }
     recalc_incremental(
         mut wb,
         dirty_addrs.view_of(),
@@ -1282,7 +1303,11 @@ pub fn workbook_set_cells(mut wb: Workbook, move writes: Vec<CellWriteOp>) -> Ch
         for id in g.row_ids { note_appended_row(mut appended, g.sheet, id) }
     }
     if !undo_items.is_empty() {
+        let nested = wb.history.grouping || renames.is_empty()
+        if !nested { history_begin_group(mut wb.history) }
         history_push(mut wb.history, HistoryEntry.CellBatch { items: move undo_items, appended_rows: move appended })
+        for e in move renames { history_push(mut wb.history, move e) }
+        if !nested { history_end_group(mut wb.history) }
     }
     cs
 }
@@ -1293,12 +1318,15 @@ priv fn workbook_replace_formula_ast(mut wb: Workbook, key: StableCellKey, move 
     let cached = CellValue.Empty
     let raw_source: Option<str> = .None
     let stamp: u64 = 0
+    // Like the cached value, what it draws holds until the next recalculation
+    let drawn = wb.sparklines.lookup(key)
     if uninstall_formula(mut wb, key) is .Some(rec) {
         cached = move rec.cached
         raw_source = move rec.raw_source
         stamp = rec.stamp
     }
     install_formula(mut wb, key, move ast, move raw_source, move cached, stamp)
+    if drawn.is_some() && wb.sparkline_formulas.contains(key) { let _ = set_sparkline(mut wb, key, move drawn) }
 }
 
 /// Forget what does not survive cells of `sheet` changing places.
@@ -1515,8 +1543,6 @@ pub fn workbook_reorder_rows(mut wb: Workbook, sheet: SheetId, move new_order: V
     }
     let merges = reorder_merges(mut wb.sheets[sidx], old_to_new.view_of())
     cells_moved(mut wb, sheet)
-    // Rules cover places rather than rows
-    let rules = MovedRules { entries: Vec.new(), refilter: false }
 
     wb.revision = wb.revision + 1
     let cs = empty_change_set(wb.revision)
@@ -1552,6 +1578,13 @@ pub fn workbook_reorder_rows(mut wb: Workbook, sheet: SheetId, move new_order: V
             dirty_formulas.push(key)
         }
     }
+    // Rules and objects cover places rather than rows, but tables can have another header now
+    let headers: Vec<CellAddr> = Vec.new()
+    for i in 0..wb.sheets[sidx].tables.len() {
+        let t = wb.sheets[sidx].tables[i]
+        for col in t.c0..=t.c1 { headers.push(CellAddr { sheet, row: t.r0, col }) }
+    }
+    let rules = MovedRules { entries: sync_table_headers(mut wb, headers.view_of(), mut dirty_formulas), refilter: false }
 
     let empty_addrs: Vec<CellAddr> = Vec.new()
     recalc_incremental(
@@ -1615,6 +1648,7 @@ priv fn shift_key_cols(mut keys: Vec<StableCellKey>, sheet: SheetId, at_col: u32
 priv struct RekeyedFormula {
     key: StableCellKey
     rec: FormulaRecord
+    drawn: Option<SparklineData>
 }
 
 /// Move formula records to the keys their cells have after a column insert or delete. ASTs stay
@@ -1623,14 +1657,17 @@ priv fn rekey_formula_cols(mut wb: Workbook, sheet: SheetId, at_col: u32, count:
     let keys = formula_keys_from_col(wb, sheet, at_col)
     let moved: Vec<RekeyedFormula> = Vec.with_capacity(keys.len())
     for i in 0..keys.len() {
+        let drawn = wb.sparklines.lookup(keys[i])
         let .Some(rec) = uninstall_formula(mut wb, keys[i]) else { continue }
         if shift_key_col(keys[i], sheet, at_col, count, insert) is .Some(key) {
-            moved.push(RekeyedFormula { key, rec: move rec })
+            moved.push(RekeyedFormula { key, rec: move rec, drawn: move drawn })
         }
     }
     for m in move moved {
-        let FormulaRecord { ast, cached, raw_source, stamp, .. } = move m.rec
-        install_formula(mut wb, m.key, move ast, move raw_source, move cached, stamp)
+        let RekeyedFormula { key, rec, drawn } = move m
+        let FormulaRecord { ast, cached, raw_source, stamp, .. } = move rec
+        install_formula(mut wb, key, move ast, move raw_source, move cached, stamp)
+        if drawn.is_some() { let _ = set_sparkline(mut wb, key, move drawn) }
     }
 }
 
@@ -1837,6 +1874,7 @@ pub fn workbook_delete_sheet(mut wb: Workbook, sheet: SheetId) -> ChangeSet {
     }
 
     let known = wb.sheet_id_by_lower_name.clone()
+    let tables = table_names(wb.sheets[sidx].tables)
     forget_sheet_name(mut wb, sheet, sidx)
     let _ = wb.sheet_names_by_id.remove(sheet)
     let _ = wb.sheet_index_by_id.remove(sheet)
@@ -1852,6 +1890,7 @@ pub fn workbook_delete_sheet(mut wb: Workbook, sheet: SheetId) -> ChangeSet {
     drop_names_of_sheet(mut wb, sheet)
     let dirty_formulas: Vec<StableCellKey> = Vec.new()
     let _ = edit_names(mut wb, sheet, RefEdit.DeleteSheet, mut dirty_formulas)
+    rebind_name_users(mut wb, tables.view_of(), mut dirty_formulas)
     let refs = dep_graph_referencers_of_sheet(wb.deps, sheet)
     for i in 0..refs.len() {
         dirty_formulas.push(refs[i])
@@ -2097,6 +2136,20 @@ pub fn workbook_extract_formula_highlights(
                     push_highlight(mut out, rect.start_row, rect.end_row, rect.start_col, rect.end_col)
                 }
             },
+            ExprNode.TableRef { r } => {
+                let found = try table_ref_target(wb, .None, r)
+                match found {
+                    .Ok(ExprNode.CellRef { r: c }) => {
+                        if c.target_sheet == .Some(owner_sheet) { push_highlight(mut out, c.row, c.row, c.col, c.col) }
+                    },
+                    .Ok(ExprNode.RangeRef { r: c }) => {
+                        if c.target_sheet == .Some(owner_sheet) {
+                            push_highlight(mut out, c.start_row, c.end_row, c.start_col, c.end_col)
+                        }
+                    },
+                    _ => {},
+                }
+            },
             _ => {},
         }
     }
@@ -2274,6 +2327,7 @@ priv fn history_entry_moves_cells(entry: HistoryEntry) -> Option<SheetId> {
         HistoryEntry.RowOutline { .. } => .None,
         HistoryEntry.ColOutline { .. } => .None,
         HistoryEntry.Rules { .. } => .None,
+        HistoryEntry.Objects { .. } => .None,
         HistoryEntry.RowsFiltered { .. } => .None,
         HistoryEntry.Hyperlink { .. } => .None,
         HistoryEntry.Comment { .. } => .None,
@@ -2474,6 +2528,11 @@ priv fn revert_history_entry(
         HistoryEntry.Rules { sheet, old_rules, new_rules: _ } => {
             structural_changed = true
             apply_rules(mut wb, sheet, old_rules)
+        },
+        HistoryEntry.Objects { sheet, old_objects, new_objects: _, formula_patches, name_patches } => {
+            structural_changed = true
+            put_objects(mut wb, sheet, old_objects, mut dirty_formulas)
+            apply_patches(mut wb, formula_patches.view_of(), name_patches.view_of(), true, mut dirty_formulas)
         },
         HistoryEntry.RowsFiltered { sheet, changes } => {
             structural_changed = true
@@ -2687,6 +2746,11 @@ priv fn replay_history_entry(
             structural_changed = true
             apply_rules(mut wb, sheet, new_rules)
         },
+        HistoryEntry.Objects { sheet, old_objects: _, new_objects, formula_patches, name_patches } => {
+            structural_changed = true
+            put_objects(mut wb, sheet, new_objects, mut dirty_formulas)
+            apply_patches(mut wb, formula_patches.view_of(), name_patches.view_of(), false, mut dirty_formulas)
+        },
         HistoryEntry.RowsFiltered { sheet, changes } => {
             structural_changed = true
             apply_rows_filtered(mut wb, sheet, changes.view_of(), false)
@@ -2854,6 +2918,7 @@ pub fn workbook_read_viewport(
                     data_bar_rgb: look.data_bar_rgb,
                     has_hyperlink: linked && wb.sheets[sidx].hyperlinks.contains(CellFmtKey { row_id: rid, col: c }),
                     has_comment: noted && wb.sheets[sidx].comments.contains(CellFmtKey { row_id: rid, col: c }),
+                    has_sparkline: !wb.sparklines.is_empty() && is_f && wb.sparklines.contains(StableCellKey { sheet, row_id: rid, col: c }),
                 })
             }
             rows_out.push(ViewportRow {

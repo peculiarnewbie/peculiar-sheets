@@ -1,0 +1,418 @@
+/// Tables, sparklines, charts and pivot tables of the active sheet: what the window keeps of them, and
+/// the edits that make, move and remove them. `bi_render.blood` draws them.
+namespace desktop
+
+/// Rows looked at to tell which columns of a new chart have numbers.
+const CHART_SCAN_ROWS: u32 = 500
+/// Size of a new chart, that of the engine and the server.
+const CHART_W: f32 = 480.0
+const CHART_H: f32 = 280.0
+/// Names of series that the title of a new chart lists.
+const MAX_TITLE_NAMES: u64 = 3
+
+/// A chart that is being dragged, and how far.
+@derive(Copy, Eq)
+pub struct ChartDrag { pub id: u32, pub dx: f32, pub dy: f32 }
+
+// ── Reading State ───────────────────────────────────────────────────────────
+
+/// The tables and pivot tables, from the last `remote_pull`.
+priv fn remote_sync_objects(mut s: DesktopApp, at: u64) {
+    s.tables = [protocol.table_from_dto(s.remote.sheets[at].tables[i]) for i in 0..s.remote.sheets[at].tables.len()]
+    let pivots: Vec<engine.PivotTableSpec> = Vec.new()
+    for i in 0..s.remote.sheets[at].pivots.len() {
+        if move protocol.pivot_from_dto(s.remote.sheets[at].pivots[i]) is .Ok(spec) { pivots.push(move spec) }
+    }
+    s.pivots = move pivots
+}
+
+priv fn app_read_objects(mut s: DesktopApp) {
+    s.tables = engine.workbook_get_tables(s.wb, s.active_sheet)
+    s.pivots = engine.workbook_get_pivots(s.wb, s.active_sheet)
+}
+
+/// What the charts show. Any edit can change that, also one that changes no structure, so they are read
+/// again for every revision, but not when only the cursor has moved.
+priv fn app_read_charts(mut s: DesktopApp) needs { protocol.Transport } {
+    let now = (s.active_sheet, s.revision)
+    if s.charts_at == .Some(now) { return }
+    let charts: Vec<engine.EvaluatedChart> = Vec.new()
+    if s.remote.live {
+        if s.remote.lost.is_some() { return }
+        let .Some(at) = remote_sheet_at(s, s.active_sheet) else { return }
+        if !s.remote.sheets[at].charts.is_empty() {
+            match s.remote.client.eval_charts(s.remote.doc_id, s.active_sheet.raw) {
+                .Ok(got) => for i in 0..got.charts.len() {
+                    if move remote_chart(got.charts[i]) is .Some(c) { charts.push(move c) }
+                }
+                // The sheet may just have been deleted; the event about that brings the next refresh
+                .Err(reason) => {
+                    s.status_msg = "Cannot read the charts: $reason"
+                    return
+                }
+            }
+        }
+    } else {
+        let there = engine.workbook_get_charts(s.wb, s.active_sheet)
+        for i in 0..there.len() {
+            if move engine.workbook_eval_chart(s.wb, s.active_sheet, there[i].id) is .Some(c) { charts.push(move c) }
+        }
+    }
+    s.charts = move charts
+    s.charts_at = .Some(now)
+}
+
+/// `.None` for a kind that this window does not know.
+priv fn remote_chart(d: protocol.EvaluatedChartDto) -> Option<engine.EvaluatedChart> {
+    let kind = protocol.chart_kind_from_name(d.kind)?
+    .Some(engine.EvaluatedChart {
+        id: d.id, kind, title: d.title.clone(), categories: d.categories.clone(),
+        series: [engine.EvaluatedSeries {
+            name: d.series[i].name.clone(), color_rgb: protocol.parse_hex_rgb(d.series[i].color_rgb) ?? 0x2563EB, values: d.series[i].values.clone(),
+        } for i in 0..d.series.len()],
+        anchor_col: d.anchor_col, anchor_row: d.anchor_row, width_px: d.width_px, height_px: d.height_px, show_legend: d.show_legend,
+    })
+}
+
+/// The sparklines of the drawn cells of `wb`. Those of the server come with the cells.
+priv fn app_read_sparklines(mut s: DesktopApp) {
+    let cells: Vec<(u32, u32)> = Vec.new()
+    note_sparklines(s.rows, mut cells)
+    note_sparklines(s.frozen_rows, mut cells)
+    note_sparklines(s.frozen_cols_rows, mut cells)
+    note_sparklines(s.frozen_corner_rows, mut cells)
+    // The first cell of a merge can be scrolled away
+    for m in s.view_merges { cells.push((m.r0, m.c0)) }
+    let out: Map<(u32, u32), engine.SparklineData> = Map.new()
+    for (row, col) in cells {
+        if move engine.workbook_get_sparkline(s.wb, s.active_sheet, row, col) is .Some(sp) { out.insert((row, col), move sp) }
+    }
+    s.sparklines = move out
+}
+
+priv fn note_sparklines(rows: Vec<engine.ViewportRow>, mut cells: Vec<(u32, u32)>) {
+    for i in 0..rows.len() {
+        for k in 0..rows[i].cells.len() { if rows[i].cells[k].has_sparkline { cells.push((rows[i].row, rows[i].cells[k].col)) } }
+    }
+}
+
+/// Index of the table that a cell is part of.
+priv fn table_index_at(s: DesktopApp, row: u32, col: u32) -> Option<u64> {
+    for i in 0..s.tables.len() {
+        if row >= s.tables[i].r0 && row <= s.tables[i].r1 && col >= s.tables[i].c0 && col <= s.tables[i].c1 { return .Some(i) }
+    }
+    .None
+}
+
+pub fn app_table_at(s: DesktopApp, row: u32, col: u32) -> Option<engine.SheetTable> {
+    match table_index_at(s, row, col) {
+        .Some(i) => .Some(s.tables[i].clone())
+        .None => .None
+    }
+}
+
+pub fn chart_kind_label(kind: engine.ChartKind) -> str {
+    match kind {
+        .Column => "Column"
+        .Bar => "Bar"
+        .Line => "Line"
+        .Area => "Area"
+        .Pie => "Pie"
+        .Scatter => "Scatter"
+    }
+}
+
+// ── Tables ──────────────────────────────────────────────────────────────────
+
+/// The first of Table1, Table2 and so on that neither a table nor a defined name of the workbook has.
+priv fn free_table_name(s: DesktopApp) -> Result<str, str> needs { protocol.Transport } {
+    let taken: Set<str> = Set.new()
+    if s.remote.live {
+        let state = s.remote.client.doc_state(s.remote.doc_id)?
+        for i in 0..state.sheets.len() {
+            for k in 0..state.sheets[i].tables.len() { let _ = taken.insert(std.text.lower(state.sheets[i].tables[k].name)) }
+        }
+        for i in 0..state.defined_names.len() { let _ = taken.insert(std.text.lower(state.defined_names[i].name)) }
+    } else {
+        for i in 0..s.wb.sheets.len() {
+            for k in 0..s.wb.sheets[i].tables.len() { let _ = taken.insert(std.text.lower(s.wb.sheets[i].tables[k].name)) }
+        }
+        for known in engine.workbook_list_defined_names(s.wb) { let _ = taken.insert(std.text.lower(known.name)) }
+    }
+    let n: u64 = 1
+    while taken.contains("table$n") { n = n + 1 }
+    .Ok("Table$n")
+}
+
+/// What a new table or chart covers: the selection, or the cells around a single selected one.
+priv fn app_data_range(s: DesktopApp) -> Result<(u32, u32, u32, u32), str> needs { protocol.Transport } {
+    let (r0, r1, _, _) = app_selection(s)
+    if r0 == r1 {
+        let (row, col) = app_active_cell(s)
+        if !app_is_table_cell(s, row, col)? { return .Err("Select the cells with the data first") }
+    }
+    app_filter_range(s)
+}
+
+priv fn app_create_table(mut s: DesktopApp) needs { protocol.Transport } {
+    match app_make_table(mut s) {
+        .Ok(_) => {}
+        .Err(reason) => { s.status_msg = reason.clone() }
+    }
+}
+
+priv fn app_make_table(mut s: DesktopApp) -> Result<(), str> needs { protocol.Transport } {
+    let (row, col) = app_active_cell(s)
+    if app_table_at(s, row, col) is .Some(t) { return .Err("${cell_ref_label(row, col)} is in ${t.name} already") }
+    let (r0, r1, c0, c1) = app_data_range(s)?
+    if r0 == r1 { return .Err("A table needs rows below its header") }
+    let name = free_table_name(s)?
+    let done = "Created $name on ${range_ref_label(r0, c0, r1, c1)}"
+    if s.remote.live {
+        let op = protocol.PatchOp.AddTable {
+            sheet_id: remote_sheet_id(s), table_name: .Some(name.clone()),
+            r0: .Some(r0), c0: .Some(remote_col(c0)), r1: .Some(r1), c1: .Some(remote_col(c1)),
+        }
+        let _ = remote_edit(mut s, [move op], done.clone(), done)
+        return .Ok(())
+    }
+    let before = s.wb.revision
+    let result = engine.workbook_add_table(mut s.wb, s.active_sheet, engine.SheetTable { name, r0, c0, r1, c1, columns: [] })
+    let _ = app_note_edit(mut s, before, result, done, done)
+    .Ok(())
+}
+
+priv fn app_remove_table(mut s: DesktopApp) needs { protocol.Transport } {
+    let (row, col) = app_active_cell(s)
+    let .Some(t) = app_table_at(s, row, col) else {
+        s.status_msg = "${cell_ref_label(row, col)} is not in a table"
+        return
+    }
+    let done = "Removed ${t.name}; its cells stay"
+    if s.remote.live {
+        let _ = remote_edit(mut s, [.RemoveTable { sheet_id: remote_sheet_id(s), table_name: .Some(t.name.clone()) }], done.clone(), done)
+        return
+    }
+    let before = s.wb.revision
+    let cs = engine.workbook_remove_table(mut s.wb, s.active_sheet, t.name)
+    let _ = app_note_edit(mut s, before, .Ok(move cs), done, done)
+}
+
+// ── Charts ──────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+priv enum CellSort { Blank, Number, Text }
+
+/// What the cells hold, row by row. Ends early where the sheet does.
+priv fn app_cell_sorts(s: DesktopApp, r0: u32, r1: u32, c0: u32, c1: u32) -> Result<Vec<Vec<CellSort>>, str> needs { protocol.Transport } {
+    let out: Vec<Vec<CellSort>> = Vec.new()
+    if !s.remote.live {
+        for row in r0..=r1 { out.push([value_sort(engine.workbook_get_value(s.wb, s.active_sheet, row, col)) for col in c0..=c1]) }
+        return .Ok(move out)
+    }
+    let part = s.remote.client.read_range(s.remote.doc_id, protocol.ReadRangeReq {
+        sheet: .Some(remote_sheet_name(s, s.active_sheet)), range: .Some(range_ref_label(r0, c0, r1, c1)), max_rows: .Some(CHART_SCAN_ROWS),
+    })?
+    for i in 0..part.rows.len() {
+        out.push([match part.rows[i][k].kind {
+            "empty" => CellSort.Blank
+            "int" | "float" => CellSort.Number
+            _ => CellSort.Text
+        } for k in 0..part.rows[i].len()])
+    }
+    .Ok(move out)
+}
+
+priv fn value_sort(v: engine.CellValue) -> CellSort {
+    match v {
+        .Empty => .Blank
+        .Int { .. } | .Float { .. } => .Number
+        _ => .Text
+    }
+}
+
+/// The first column has the categories if there are more, the first row the names if it has texts.
+priv fn app_plan_chart(s: DesktopApp, kind: engine.ChartKind) -> Result<engine.SheetChart, str> needs { protocol.Transport } {
+    let (row, col) = app_active_cell(s)
+    let (sel_r0, sel_r1, sel_c0, sel_c1) = app_selection(s)
+    let (r0, r1, c0, c1) = if sel_r0 == sel_r1 && sel_c0 == sel_c1 && app_table_at(s, row, col).is_some() {
+        let t = app_table_at(s, row, col) ?? return .Err("Select the cells with the data first")
+        (t.r0, t.r1, t.c0, t.c1)
+    } else {
+        app_data_range(s)?
+    }
+    // Totals would dwarf what they add up
+    if app_table_at(s, r1, c0) is .Some(t) { if t.total_row && t.r1 == r1 && r1 > r0 + 1 { r1 = r1 - 1 } }
+
+    let sorts = app_cell_sorts(s, r0, std.num.min<u32>(r1, r0 + CHART_SCAN_ROWS - 1), c0, c1)?
+    if sorts.is_empty() { return .Err("Select the cells with the data first") }
+    let first = if c1 > c0 { c0 + 1 } else { c0 }
+    let (texts, numbers) = (false, false)
+    for c in first..=c1 {
+        let sort = sort_at(sorts, 0, c - c0)
+        if sort == .Text { texts = true }
+        if sort == .Number { numbers = true }
+    }
+    let named = r1 > r0 && texts && !numbers
+    let top = if named { r0 + 1 } else { r0 }
+
+    let series: Vec<engine.ChartSeries> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    for c in first..=c1 {
+        // Columns without a number, such as one of sparklines, would only be names in the legend
+        let from = (top - r0).to_u64()
+        let has_number = false
+        for i in from..sorts.len() { if sort_at(sorts, i, c - c0) == .Number { has_number = true } }
+        if !has_number { continue }
+        let titled = named && sort_at(sorts, 0, c - c0) == .Text
+        if titled { names.push(app_text_at(s, r0, c)?) }
+        series.push(engine.ChartSeries { name: if titled { cell_ref_label(r0, c) } else { "" }, values_ref: range_ref_label(top, c, r1, c) })
+        // A pie shows one series
+        if kind == .Pie { break }
+    }
+    if series.is_empty() { return .Err("The selected cells have no numbers to chart") }
+
+    let title = chart_title(names)
+    if named && c1 > c0 && !title.is_empty() && sort_at(sorts, 0, 0) == .Text { title = "$title by ${app_text_at(s, r0, c0)?}" }
+    let anchor_col = std.num.min<u32>(c1 + 1, engine.MAX_REF_COLS.to_u32() - 1)
+    .Ok(engine.SheetChart {
+        id: 0, kind, title: move title, categories_ref: if c1 > c0 { range_ref_label(top, c0, r1, c0) } else { "" }, series: move series,
+        anchor_col, anchor_row: free_chart_row(s, r0, anchor_col), width_px: CHART_W.to_f64(), height_px: CHART_H.to_f64(),
+    })
+}
+
+priv fn sort_at(sorts: Vec<Vec<CellSort>>, row: u64, col: u32) -> CellSort {
+    if row >= sorts.len() || col.to_u64() >= sorts[row].len() { return .Blank }
+    sorts[row][col.to_u64()]
+}
+
+priv fn app_text_at(s: DesktopApp, row: u32, col: u32) -> Result<str, str> needs { protocol.Transport } {
+    if !s.remote.live { return .Ok(engine.workbook_format_value(s.wb, s.active_sheet, row, col)) }
+    let part = s.remote.client.read_range(s.remote.doc_id, protocol.ReadRangeReq {
+        sheet: .Some(remote_sheet_name(s, s.active_sheet)), range: .Some(cell_ref_label(row, col)), max_rows: .Some(1),
+    })?
+    if part.rows.is_empty() || part.rows[0].is_empty() { return .Ok("") }
+    .Ok(part.rows[0][0].raw.clone())
+}
+
+/// "Q1, Q2 and 2 more"
+priv fn chart_title(names: Vec<str>) -> str {
+    if names.len() <= MAX_TITLE_NAMES { return std.text.join(names, ", ") }
+    "${names[0]}, ${names[1]} and ${names.len() - 2} more"
+}
+
+/// First row from `row` on where a new chart in this column covers no other one.
+priv fn free_chart_row(s: DesktopApp, row: u32, col: u32) -> u32 {
+    let at = row
+    let last_col = index_past(col, CHART_W, { c => app_col_width(s, c) })
+    let moved = true
+    while moved {
+        moved = false
+        for i in 0..s.charts.len() {
+            let (top, left) = (s.charts[i].anchor_row, s.charts[i].anchor_col)
+            let bottom = index_past(top, s.charts[i].height_px.to_f32(), { r => app_row_height(s, r) })
+            let right = index_past(left, s.charts[i].width_px.to_f32(), { c => app_col_width(s, c) })
+            let end = index_past(at, CHART_H, { r => app_row_height(s, r) })
+            if left < last_col && right > col && top < end && bottom > at {
+                at = bottom
+                moved = true
+            }
+        }
+    }
+    std.num.min<u32>(at, std.u32.saturating_sub(s.total_rows, 1))
+}
+
+/// The first row or column that lies beyond `len` points after the start of `from`.
+priv fn index_past(from: u32, len: f32, size: |u32| -> f32) -> u32 {
+    let at = from
+    let left = len + CARD_INSET
+    while left > 0.0 && at < engine.MAX_REF_ROWS.to_u32() - 1 {
+        left = left - size(at)
+        at = at + 1
+    }
+    at
+}
+
+priv fn app_insert_chart(mut s: DesktopApp, kind: engine.ChartKind) needs { protocol.Transport } {
+    match move app_plan_chart(s, kind) {
+        .Err(reason) => { s.status_msg = move reason }
+        .Ok(chart) => {
+            let done = "Inserted a ${std.text.lower(chart_kind_label(kind))} chart at ${cell_ref_label(chart.anchor_row, chart.anchor_col)}"
+            if s.remote.live {
+                let d = protocol.chart_to_dto(chart)
+                let op = protocol.PatchOp.AddChart {
+                    sheet_id: remote_sheet_id(s), chart_kind: .Some(d.kind.clone()), title: .Some(d.title.clone()),
+                    categories_ref: .Some(d.categories_ref.clone()), series: d.series.clone(),
+                    anchor_col: .Some(remote_col(d.anchor_col)), anchor_row: .Some(d.anchor_row),
+                    width_px: .Some(d.width_px), height_px: .Some(d.height_px), show_legend: .Some(d.show_legend),
+                }
+                let _ = remote_edit(mut s, [move op], done.clone(), done)
+                return
+            }
+            let before = s.wb.revision
+            let result: Result<engine.ChangeSet, str> = match move engine.workbook_add_chart(mut s.wb, s.active_sheet, chart) {
+                .Ok((_, cs)) => .Ok(move cs)
+                .Err(reason) => .Err(move reason)
+            }
+            let _ = app_note_edit(mut s, before, result, done, done)
+        }
+    }
+}
+
+priv fn app_remove_chart(mut s: DesktopApp, chart_id: u32) needs { protocol.Transport } {
+    let (done, same) = ("Removed the chart", "The chart is gone already")
+    if s.remote.live {
+        let _ = remote_edit(mut s, [.RemoveChart { sheet_id: remote_sheet_id(s), chart_id: .Some(chart_id) }], done, same)
+        return
+    }
+    let before = s.wb.revision
+    let cs = engine.workbook_remove_chart(mut s.wb, s.active_sheet, chart_id)
+    let _ = app_note_edit(mut s, before, .Ok(move cs), done, same)
+}
+
+priv fn app_move_chart(mut s: DesktopApp, chart_id: u32, anchor_col: u32, anchor_row: u32) needs { protocol.Transport } {
+    let label = cell_ref_label(anchor_row, anchor_col)
+    let (done, same) = ("Moved the chart to $label", "The chart is at $label already")
+    if s.remote.live {
+        let op = protocol.PatchOp.UpdateChart {
+            sheet_id: remote_sheet_id(s), chart_id: .Some(chart_id), anchor_col: .Some(remote_col(anchor_col)), anchor_row: .Some(anchor_row),
+        }
+        let _ = remote_edit(mut s, [move op], done, same)
+        return
+    }
+    let there = engine.workbook_get_charts(s.wb, s.active_sheet)
+    for i in 0..there.len() {
+        if there[i].id != chart_id { continue }
+        let before = s.wb.revision
+        let result = engine.workbook_update_chart(mut s.wb, s.active_sheet, engine.SheetChart { anchor_col, anchor_row, ..there[i].clone() })
+        let _ = app_note_edit(mut s, before, result, done, same)
+        return
+    }
+    s.status_msg = "The chart is gone already"
+}
+
+// ── Pivot Tables ────────────────────────────────────────────────────────────
+
+/// All of the active sheet, as one undo step.
+priv fn app_refresh_pivots(mut s: DesktopApp) needs { protocol.Transport } {
+    if s.pivots.is_empty() {
+        s.status_msg = "This sheet has no pivot tables"
+        return
+    }
+    let ids = [s.pivots[i].id for i in 0..s.pivots.len()]
+    let (done, same) = ("Refreshed ${app_count(ids.len(), "pivot table")}", "The pivot tables are up to date")
+    if s.remote.live {
+        let ops: Vec<protocol.PatchOp> = Vec.new()
+        for id in ids { ops.push(.RefreshPivot { sheet_id: remote_sheet_id(s), pivot_id: .Some(id) }) }
+        let _ = remote_edit(mut s, move ops, done, same)
+        return
+    }
+    let before = s.wb.revision
+    let problem: Option<str> = .None
+    engine.history_begin_group(mut s.wb.history)
+    for id in ids {
+        if engine.workbook_refresh_pivot(mut s.wb, s.active_sheet, id) is .Err(reason) { problem = .Some(reason.clone()) }
+    }
+    engine.history_end_group(mut s.wb.history)
+    s.status_msg = if problem is .Some(reason) { reason.clone() } else if s.wb.revision == before { same } else { done }
+}

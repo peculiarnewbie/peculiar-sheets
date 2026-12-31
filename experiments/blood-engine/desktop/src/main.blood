@@ -125,7 +125,7 @@ priv fn focus_target_for(msg: AppMsg) -> FocusTarget {
         .Resized { .. } | .Wheel { .. } | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
             | .UpdateFormulaInput { .. } | .UpdateFindInput { .. } | .UpdateRenameInput { .. } | .RunFindOrGoto
             | .UpdateNoteInput { .. } | .UpdateLinkInput { .. }
-            | .UpdateNameBox { .. } | .ApplyPaste { .. } | .FileSaved { .. } | .FileError { .. } | .ServerNews { .. } => .Keep
+            | .DragChart { .. } | .UpdateNameBox { .. } | .ApplyPaste { .. } | .FileSaved { .. } | .FileError { .. } | .ServerNews { .. } => .Keep
         .ToggleFind => .Find
         .OpenNoteEditor | .CommitNote => .Note
         .OpenLinkEditor | .CommitLink => .Link
@@ -883,6 +883,8 @@ priv fn draw_open_menu(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
                     draw_structure_items(s, mut v, l)
                     draw_rule(mut v, l, "rule_sheet")
                     draw_item(mut v, l, Item { key: "sheet", name: "New Sheet" }, .AddSheet)
+                    draw_rule(mut v, l, "rule_objects")
+                    draw_object_items(s, mut v, l)
                     draw_rule(mut v, l, "rule_meta")
                     draw_meta_items(s, mut v, l)
                 }
@@ -896,6 +898,8 @@ priv fn draw_open_menu(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
                     draw_item(mut v, l, Item { key: "filter_again", name: "Reapply Filter", enabled: s.auto_filter.is_some() }, .ReapplyAutoFilter)
                     draw_rule(mut v, l, "rule_validation")
                     draw_item(mut v, l, Item { key: "clear_validation", name: "Clear Validation" }, .ClearValidation)
+                    draw_rule(mut v, l, "rule_pivots")
+                    draw_item(mut v, l, Item { key: "refresh_pivots", name: "Refresh Pivot Tables", enabled: !s.pivots.is_empty() }, .RefreshActivePivots)
                 }
                 .View => draw_view_menu(s, mut v, l)
                 .None => {}
@@ -1268,10 +1272,14 @@ priv fn span_sides(at: CellSpan, r0: u32, r1: u32, c0: u32, c1: u32) -> Sides {
 priv fn span_overlaps(at: CellSpan, r0: u32, r1: u32, c0: u32, c1: u32) -> bool { at.r0 <= r1 && at.r1 >= r0 && at.c0 <= c1 && at.c1 >= c0 }
 
 /// Background of a cell and the marks below its borders, from back to front.
-priv fn paint_cell(s: DesktopApp, p: Palette, l: GridLooks, at: CellSpan, w: f32, h: f32, c: engine.ViewportCell, mut v: ui.View<AppMsg>) {
+/// `tint` is the background of a cell without a fill of its own, if it has one.
+priv fn paint_cell(
+    s: DesktopApp, p: Palette, l: GridLooks, at: CellSpan, w: f32, h: f32, c: engine.ViewportCell, tint: Option<ui.Color>, mut v: ui.View<AppMsg>,
+) {
     // What is behind shows through as the grid line
     let inner = ui.Rect { x: 0.0, y: 0.0, w: w - 1.0, h: h - 1.0 }
-    let fill = format_fill(p, c.fmt)
+    let own = format_fill(p, c.fmt)
+    let fill = if own.is_some() { own } else { tint }
     let (r0, r1, c0, c1) = l.sel
     let washed = span_overlaps(at, r0, r1, c0, c1) && !l.is_active(at)
     // Tints are mixed here: blending on the GPU works in linear light, which is glaring on dark
@@ -1427,8 +1435,11 @@ priv fn draw_cell(s: DesktopApp, p: Palette, l: GridLooks, rows: Vec<engine.View
     let chip = cell_chip(s, row, c.col)
     let text_w = if chip.is_some() { w - CHIP_ROOM } else { w }
     if c.has_hyperlink { c.fmt.underline = true }
+    let look = table_look(s, p, row, c.col)
+    if look.bold { c.fmt.bold = true }
     v.row_ix(c.col.to_u64(), cell_box(l, c.fmt, typing, text_w, h, full_w)) { mut v =>
-        paint_cell(s, p, l, span, w, h, c, mut v)
+        paint_cell(s, p, l, span, w, h, c, look.tint, mut v)
+        paint_table_lines(s, p, span, w, h, mut v)
         paint_borders(mut v, ui.Rect { x: 0.0, y: 0.0, w, h }, drawn_borders(rows, r, at), plain_ink(p, c.fmt))
         paint_outline(s, p, l, span, w, h, mut v)
         if c.has_comment { paint_note_mark(p, w, mut v) }
@@ -1451,6 +1462,8 @@ priv fn cell_box(l: GridLooks, fmt: engine.CellFormat, typing: bool, w: f32, h: 
 priv fn draw_cell_content(s: DesktopApp, p: Palette, typing: bool, row: u32, w: f32, h: f32, c: engine.ViewportCell, mut v: ui.View<AppMsg>) {
     if typing {
         draw_inline_editor(s, p, w, h, c.fmt, mut v)
+    } else if s.sparklines.lookup((row, c.col)) is .Some(sp) {
+        draw_sparkline(p, sp, format_fill(p, c.fmt) ?? p.canvas, w, h, mut v)
     } else if !(c.value is .Empty) {
         draw_cell_text(s, p, row, w, h, c, mut v)
     }
@@ -1486,8 +1499,11 @@ priv fn draw_merge(
     let chip: Option<Chip> = if in_corner { cell_chip(s, m.r0, m.c0) } else { .None }
     let text_w = if chip.is_some() { w - CHIP_ROOM } else { w }
     if top.has_hyperlink { top.fmt.underline = true }
+    let look = table_look(s, p, m.r0, m.c0)
+    if look.bold { top.fmt.bold = true }
     v.row_ix(col.to_u64(), cell_box(l, top.fmt, typing, text_w, h, full_w)) { mut v =>
-        paint_cell(s, p, looks, span, w, h, top, mut v)
+        paint_cell(s, p, looks, span, w, h, top, look.tint, mut v)
+        paint_table_lines(s, p, span, w, h, mut v)
         paint_merge_borders(s, p, rows, part, w, h, plain_ink(p, top.fmt), mut v)
         paint_outline(s, p, looks, span, w, h, mut v)
         if in_corner && top.has_comment { paint_note_mark(p, w, mut v) }
@@ -1910,6 +1926,7 @@ pub fn draw(s: DesktopApp, mut v: ui.View<AppMsg>) {
             draw_bottom(s, p, mut v)
             draw_shortcuts(mut v)
         }
+        if !s.charts.is_empty() { draw_charts(s, p, mut v) }
         if s.pending_confirm is .Some(action) {
             draw_confirm(s, p, action, mut v)
         } else if s.context_menu is .Some(cm) {

@@ -306,3 +306,103 @@ test "client: a missing server is an error, not a crash" {
 priv fn connect_or_spawn_missing() -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     find_server_exe(.Some("Z:/none/ps_server.exe"))
 }
+
+test "bi: sparklines go both ways" {
+    let full = SparklineDto {
+        kind: "column", values: [.Some(1.5), .None, .Some(-2.0)], color_rgb: .Some("#10B981"), neg_rgb: .Some("#EF4444"),
+        min_val: .Some(-5.0), max_val: .Some(10.0),
+    }
+    for kind in ["line", "column", "bar", "winloss"] {
+        let dto = SparklineDto { kind: kind.clone(), ..full.clone() }
+        assert std.json.decode<SparklineDto>(std.json.encode(dto))? == dto
+        match sparkline_from_dto(dto) {
+            .Ok(data) => assert sparkline_to_dto(data) == dto
+            .Err(reason) => assert reason == ""
+        }
+    }
+    assert std.text.contains(std.json.encode(full), "[1.5,null,-2")
+    assert sparkline_from_dto(SparklineDto { kind: "pie" }).is_err() && sparkline_from_dto(SparklineDto { color_rgb: .Some("red") }).is_err()
+
+    // A cell without one says so and no more, and an older server says nothing
+    let cell = std.json.decode<ViewportCellDto>("{\"col\":0,\"kind\":\"int\",\"display\":\"1\",\"raw\":\"1\",\"is_formula\":false,\"is_error\":false,\"fmt\":{}}")?
+    assert !cell.has_sparkline && cell.sparkline.is_none() && !std.text.contains(std.json.encode(cell), "\"sparkline\"")
+    let drawn = ViewportCellDto { has_sparkline: true, sparkline: .Some(full.clone()), ..cell }
+    assert std.json.decode<ViewportCellDto>(std.json.encode(drawn))? == drawn
+}
+
+test "bi: tables and charts go both ways" {
+    let table = SheetTableDto {
+        name: "Sales", r0: 1, c0: 2, r1: 9, c1: 3, header_row: false, total_row: true, banded_rows: false, banded_cols: true,
+        style_name: "TableStyleLight1", columns: ["Region", "é \"x\""],
+    }
+    assert std.json.decode<SheetTableDto>(std.json.encode(table))? == table && table_to_dto(table_from_dto(table)) == table
+    let small = std.json.decode<SheetTableDto>("{\"name\":\"T\",\"r0\":0,\"c0\":0,\"r1\":1,\"c1\":0}")?
+    assert small.header_row && !small.total_row && small.banded_rows && !small.banded_cols && small.style_name == "TableStyleMedium2"
+
+    let chart = SheetChartDto {
+        id: 7, title: "Q1", categories_ref: "Data!A2:A5",
+        series: [ChartSeriesDto { name: "Data!B1", values_ref: "Data!B2:B5", color_rgb: .Some("#2563EB") }, ChartSeriesDto { values_ref: "C2:C5" }],
+        anchor_col: 4, anchor_row: 0, width_px: 300.5, height_px: 200.0, show_legend: false,
+    }
+    for kind in ["column", "bar", "line", "area", "pie", "scatter"] {
+        let dto = SheetChartDto { kind: kind.clone(), ..chart.clone() }
+        assert std.json.decode<SheetChartDto>(std.json.encode(dto))? == dto
+        match chart_from_dto(dto) {
+            .Ok(made) => assert chart_to_dto(made) == dto
+            .Err(reason) => assert reason == ""
+        }
+    }
+    assert std.json.decode<SheetChartDto>("{}")? == SheetChartDto {}
+    assert chart_from_dto(SheetChartDto { kind: "donut" }).is_err()
+    assert chart_from_dto(SheetChartDto { series: [ChartSeriesDto { values_ref: "A1", color_rgb: .Some("blue") }] }).is_err()
+
+    let shown = evaluated_chart_to_dto(engine.EvaluatedChart {
+        id: 7, kind: .Pie, title: "Q1", categories: ["a", "b"], series: [engine.EvaluatedSeries { name: "S", color_rgb: 0x10B981, values: [.Some(1.0), .None] }],
+        anchor_col: 4, anchor_row: 0, width_px: 300.5, height_px: 200.0, show_legend: true,
+    })
+    assert shown.kind == "pie" && shown.series == [EvaluatedSeriesDto { name: "S", color_rgb: "#10B981", values: [.Some(1.0), .None] }]
+    let resp = EvalChartsResp { charts: [shown.clone()] }
+    assert std.json.decode<EvalChartsResp>(std.json.encode(resp))? == resp
+}
+
+test "bi: pivot tables go both ways, and older peers are read" {
+    let spec = PivotTableSpecDto {
+        id: 3, name: "P", source_sheet: 2, source_r0: 1, source_c0: 2, source_r1: 30, source_c1: 6, dest_r0: 4, dest_c0: 5, last_rows: 6, last_cols: 7,
+        row_fields: ["Region"], col_fields: ["Quarter"], show_row_totals: false, show_col_totals: false,
+        value_fields: [PivotValueFieldDto { col_name: "Qty", agg: agg.clone(), label: "L" } for agg in ["sum", "count", "average", "min", "max"]],
+    }
+    assert std.json.decode<PivotTableSpecDto>(std.json.encode(spec))? == spec
+    match pivot_from_dto(spec) {
+        .Ok(made) => assert pivot_to_dto(made) == spec
+        .Err(reason) => assert reason == ""
+    }
+    assert pivot_from_dto(PivotTableSpecDto { value_fields: [PivotValueFieldDto { col_name: "Qty", agg: "median" }], ..spec.clone() }).is_err()
+    assert std.json.decode<PivotValueFieldDto>("{\"col_name\":\"Qty\"}")? == PivotValueFieldDto { col_name: "Qty" }
+
+    let sheet = std.json.decode<SheetMetaDto>("{\"id\":1,\"name\":\"S\",\"rows\":1,\"cols\":1,\"col_widths\":[],\"col_formats\":[]}")?
+    assert sheet.tables.is_empty() && sheet.charts.is_empty() && sheet.pivots.is_empty()
+    let seen = std.json.decode<InspectSheetDto>("""
+        {"id":1,"name":"S","total_rows":1,"total_cols":1,"used_rows":0,"used_cols":0,"formula_count":0,"error_count":0,"columns":[],"preview_rows":[]}
+        """)?
+    assert seen.table_count == 0 && seen.chart_count == 0 && seen.pivot_count == 0
+}
+
+test "bi: ops" {
+    let req = std.json.decode<PatchReq>("""
+        {"ops":[{"op":"add_table","name":"Sales","range":"A1:C9","total_row":true},{"op":"remove_table","table_name":"Sales"},
+          {"op":"add_chart","chart_kind":"line","series":[{"values_ref":"B2:B9"}],"anchor_col":"G","width_px":300},
+          {"op":"update_chart","chart_id":1,"title":""},{"op":"remove_chart","chart_id":1},
+          {"op":"create_pivot","source_range":"Data!A1:C9","dest":"H1","row_fields":["Region"],"value_fields":[{"col_name":"Qty"}]},
+          {"op":"refresh_pivot","pivot_id":2},{"op":"remove_pivot","sheet_id":4,"pivot_id":2}]}
+        """)?
+    assert req.ops[0] is .AddTable { table_name: .None, name: .Some(n), header_row: .None, total_row: .Some(true), .. } && n == "Sales"
+    assert req.ops[2] is .AddChart { series, anchor_col: .Some(at), anchor_row: .None, width_px, .. } && width_px == .Some(300.0) && at.index == 6 && series[0].values_ref == "B2:B9"
+    assert req.ops[3] is .UpdateChart { chart_id: .Some(1), title: .Some(t), series, show_legend: .None, .. } && t == "" && series.is_empty()
+    assert req.ops[5] is .CreatePivot { value_fields, col_fields, show_row_totals: .None, .. } && value_fields[0].agg == "sum" && col_fields.is_empty()
+    assert req.ops[7] is .RemovePivot { sheet_id: .Some(4), pivot_id: .Some(2), .. }
+    let text = std.json.encode(req)
+    assert std.json.encode(std.json.decode<PatchReq>(text)?) == text
+    for bad in ["{\"op\":\"add_chart\",\"kind\":\"line\"}", "{\"op\":\"add_chart\",\"series\":[{\"name\":\"x\"}]}", "{\"op\":\"create_pivot\",\"value_fields\":[{\"agg\":\"sum\"}]}"] {
+        assert (try std.json.decode<PatchReq>("{\"ops\":[$bad]}")).is_err()
+    }
+}

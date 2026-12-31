@@ -1,0 +1,396 @@
+namespace engine
+
+// Tables: named areas whose columns formulas can refer to by their header, as in
+// `=SUM(Sales[Revenue])` or `=[@Units]*[@Price]`. A formula keeps such a reference as it is written.
+// Before each evaluation it is replaced by the cells it means (`live_refs.blood`), and those enter
+// the dependency graph, so changing a table only takes recalculating the formulas with live
+// references. A table name on its own stands for the data of the table.
+//
+// Column names are part of the table. Typing over a header renames its column, and formulas follow.
+
+@derive(Eq)
+pub struct SheetTable {
+    pub name: str
+    pub r0: u32
+    pub c0: u32
+    pub r1: u32
+    pub c1: u32
+    pub header_row: bool = true
+    pub total_row: bool = false
+    pub banded_rows: bool = true
+    pub banded_cols: bool = false
+    pub style_name: str = "TableStyleMedium2"
+    /// Column names aligned with `c0..=c1`.
+    pub columns: Vec<str>
+}
+
+priv fn table_area(t: SheetTable) -> RuleArea {
+    RuleArea { r0: t.r0, c0: t.c0, r1: t.r1, c1: t.c1 }
+}
+
+/// First row of data, and the row after the last one.
+priv fn table_data_rows(t: SheetTable) -> (u32, u32) {
+    (if t.header_row { t.r0 + 1 } else { t.r0 }, if t.total_row { t.r1 } else { t.r1 + 1 })
+}
+
+/// Lowercase names.
+priv fn table_names(tables: Vec<SheetTable>) -> Vec<str> {
+    [std.text.ascii_lower_str(t.name) for t in tables]
+}
+
+// ── Public API ──────────────────────────────────────────────────────────────
+
+/// Make an area of a sheet a table, as one undo step. Its corners may come in any order. Columns
+/// without a name in `columns` take the text of their header cell, or `Column1` and so on; repeated
+/// names get a number. The cells stay as they are. `.Err` says why the table is refused.
+pub fn workbook_add_table(mut wb: Workbook, sheet: SheetId, table: SheetTable) -> Result<ChangeSet, str> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err("unknown sheet") }
+    let a = rule_area(table.r0, table.c0, table.r1, table.c1)?
+    let next = SheetTable { r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, ..table.clone() }
+    if table_problem(wb.sheets[sidx], next) is .Some(reason) { return .Err(move reason) }
+    if table_name_problem(wb, next.name) is .Some(reason) { return .Err(move reason) }
+    let width = (a.c1 - a.c0).to_u64() + 1
+    if next.columns.len() > width { return .Err("the table has fewer columns than names for them") }
+    for i in next.columns.len()..width {
+        next.columns.push(if next.header_row { header_text(wb, sheet, next.r0, next.c0 + i.to_u32()) } else { "" })
+    }
+    next.columns = unique_columns(next.columns)
+    let objects = sheet_objects(wb.sheets[sidx])
+    objects.tables.push(move next)
+    .Ok(change_objects(mut wb, sheet, move objects))
+}
+
+/// Turn a table back into plain cells, as one undo step. Formulas with references to it become
+/// `#NAME?`, or `#REF!` where they do not name it. Does nothing if the sheet has no such table.
+pub fn workbook_remove_table(mut wb: Workbook, sheet: SheetId, name: str) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let objects = sheet_objects(wb.sheets[sidx])
+    objects.tables = [t.clone() for t in objects.tables if !std.text.eq_ignore_ascii_case(t.name, name)]
+    change_objects(mut wb, sheet, move objects)
+}
+
+pub fn workbook_get_tables(wb: Workbook, sheet: SheetId) -> Vec<SheetTable> {
+    match wb.sheet_index_by_id.lookup(sheet) {
+        .Some(sidx) => wb.sheets[sidx].tables.clone(),
+        .None => Vec.new(),
+    }
+}
+
+/// The table with this name, ignoring case, and its sheet.
+pub fn workbook_find_table(wb: Workbook, name: str) -> Option<(SheetId, SheetTable)> {
+    let (s, t) = table_position(wb, name)?
+    .Some((wb.sheets[s].id, wb.sheets[s].tables[t].clone()))
+}
+
+// ── Checks ──────────────────────────────────────────────────────────────────
+
+/// Index of the sheet and of the table on it.
+priv fn table_position(wb: Workbook, name: str) -> Option<(u64, u64)> {
+    for s in 0..wb.sheets.len() {
+        for t in 0..wb.sheets[s].tables.len() {
+            if std.text.eq_ignore_ascii_case(wb.sheets[s].tables[t].name, name) { return .Some((s, t)) }
+        }
+    }
+    .None
+}
+
+priv fn table_at(s: Sheet, row: u32, col: u32) -> Option<u64> {
+    for t in 0..s.tables.len() {
+        if rule_area_has(table_area(s.tables[t]), row, col) { return .Some(t) }
+    }
+    .None
+}
+
+priv fn table_name_problem(wb: Workbook, name: str) -> Option<str> {
+    if name_problem(name) is .Some(reason) { return .Some(move reason) }
+    if table_position(wb, name).is_some() { return .Some("there already is a table \"${name}\"") }
+    for i in 0..wb.name_records.len() {
+        if std.text.eq_ignore_ascii_case(wb.name_records[i].name, name) { return .Some("\"${name}\" is a defined name") }
+    }
+    .None
+}
+
+/// Why a table cannot lie where it does.
+priv fn table_problem(s: Sheet, t: SheetTable) -> Option<str> {
+    let a = table_area(t)
+    if a.r1 >= sheet_row_count(s) || a.c1 >= s.col_count { return .Some("the table reaches beyond the sheet") }
+    let (first, end) = table_data_rows(t)
+    if first >= end { return .Some("a table needs at least one row of data") }
+    for i in 0..s.tables.len() {
+        if rule_areas_overlap(a, table_area(s.tables[i])) { return .Some("the table overlaps the table \"${s.tables[i].name}\"") }
+    }
+    for i in 0..s.pivots.len() {
+        if rule_areas_overlap(a, pivot_area(s.pivots[i])) { return .Some("the table overlaps the pivot table \"${s.pivots[i].name}\"") }
+    }
+    .None
+}
+
+// ── Column Names ────────────────────────────────────────────────────────────
+
+/// Text of a header cell, "" for a blank one.
+priv fn header_text(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> str {
+    let shown = workbook_format_value(wb, sheet, row, col)
+    if shown.trim().is_empty() { "" } else { move shown }
+}
+
+/// The names with a number behind those that repeat an earlier one, and `Column1` and so on for
+/// empty ones. Case does not make a difference.
+priv fn unique_columns(names: Vec<str>) -> Vec<str> {
+    let taken: Set<str> = Set.new()
+    // Names written out keep them, whatever the empty ones before would be called
+    for name in names { if !name.is_empty() { let _ = taken.insert(std.text.ascii_lower_str(name)) } }
+    let used: Set<str> = Set.new()
+    let numbers: Map<str, u64> = Map.new()
+    let out: Vec<str> = Vec.with_capacity(names.len())
+    for name in names {
+        if !name.is_empty() && used.insert(std.text.ascii_lower_str(name)) {
+            out.push(name.clone())
+            continue
+        }
+        let base = if name.is_empty() { "Column" } else { name.clone() }
+        let lower = std.text.ascii_lower_str(base)
+        let n = numbers.lookup_str(lower) ?? (if name.is_empty() { 1 } else { 2 })
+        while taken.contains("${lower}${n}") { n = n + 1 }
+        let _ = taken.insert("${lower}${n}")
+        let _ = used.insert("${lower}${n}")
+        out.push("${base}${n}")
+        numbers.insert(move lower, n + 1)
+    }
+    out
+}
+
+priv fn column_index(t: SheetTable, name: str) -> Option<u32> {
+    for i in 0..t.columns.len() {
+        if std.text.eq_ignore_ascii_case(t.columns[i], name) { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Columns of a table that got another name.
+priv struct ColumnRenames {
+    sheet: SheetId
+    old: SheetTable
+    new: SheetTable
+}
+
+/// Put the new names into the references of a formula. Those that do not name a table count when the
+/// formula lies in it.
+priv fn ast_rename_columns(mut a: ExprArena, cell: Option<CellAddr>, change: ColumnRenames) -> bool {
+    let changed = false
+    let inside = cell is .Some(at) && at.sheet == change.sheet && rule_area_has(table_area(change.old), at.row, at.col)
+    for i in 0..a.nodes.len() {
+        let updated: Option<TableRefNode> = match a.nodes[i] {
+            ExprNode.TableRef { r } => {
+                let same = if r.table.is_empty() { inside } else { std.text.eq_ignore_ascii_case(r.table, change.old.name) }
+                if same { Option.Some(table_ref_clone(r)) } else { Option.None }
+            },
+            _ => .None,
+        }
+        let .Some(r) = move updated else { continue }
+        let first = renamed_column(r.first_col, change)
+        let last = renamed_column(r.last_col, change)
+        if first == r.first_col && last == r.last_col { continue }
+        r.first_col = move first
+        r.last_col = move last
+        a.nodes[i] = ExprNode.TableRef { r: move r }
+        changed = true
+    }
+    changed
+}
+
+priv fn renamed_column(name: Option<str>, change: ColumnRenames) -> Option<str> {
+    let .Some(text) = name else { return .None }
+    match column_index(change.old, text) {
+        .Some(i) => {
+            let same = change.old.columns[i.to_u64()] == change.new.columns[i.to_u64()]
+            .Some(if same { text.clone() } else { change.new.columns[i.to_u64()].clone() })
+        },
+        .None => .Some(text.clone()),
+    }
+}
+
+/// Rename the columns whose header is among the cells just written, and rewrite the formulas and
+/// names that mention them. A header that is blank or a formula leaves the name alone. Gives the
+/// history entries; the caller recalculates.
+priv fn sync_table_headers(mut wb: Workbook, cells: [CellAddr], mut dirty_formulas: Vec<StableCellKey>) -> Vec<HistoryEntry> {
+    let entries: Vec<HistoryEntry> = Vec.new()
+    for s in 0..wb.sheets.len() {
+        for t in 0..wb.sheets[s].tables.len() {
+            let sheet = wb.sheets[s].id
+            let old = wb.sheets[s].tables[t].clone()
+            if !old.header_row { continue }
+            let wanted: Map<u64, str> = Map.new()
+            for i in 0..cells.len() {
+                let c = cells[i]
+                if c.sheet != sheet || c.row != old.r0 || c.col < old.c0 || c.col > old.c1 { continue }
+                if workbook_is_formula(wb, sheet, c.row, c.col) { continue }
+                let text = header_text(wb, sheet, c.row, c.col)
+                let at = (c.col - old.c0).to_u64()
+                if !text.is_empty() && text != old.columns[at] { wanted.insert(at, move text) }
+            }
+            if wanted.is_empty() { continue }
+            let new = old.clone()
+            new.columns = renamed_columns(old.columns, wanted)
+            if new == old { continue }
+            let before = sheet_objects(wb.sheets[s])
+            wb.sheets[s].tables[t] = new.clone()
+            let after = sheet_objects(wb.sheets[s])
+            let change = ColumnRenames { sheet, old: move old, new: move new }
+            let name_patches: Vec<NamePatch> = Vec.new()
+            for i in 0..wb.name_records.len() {
+                let ast = expr_arena_clone(wb.name_records[i].ast)
+                if ast_rename_columns(mut ast, .None, change) { name_patches.push(replace_name_ast(mut wb, i, move ast)) }
+            }
+            rebind_patched_names(mut wb, name_patches.view_of(), mut dirty_formulas)
+            let patches = rename_in_formulas(mut wb, change)
+            for i in 0..patches.len() { dirty_formulas.push(patches[i].key) }
+            mark_live_formulas(mut wb)
+            entries.push(HistoryEntry.Objects {
+                sheet,
+                old_objects: move before,
+                new_objects: move after,
+                formula_patches: move patches,
+                name_patches: move name_patches,
+            })
+        }
+    }
+    entries
+}
+
+/// Column names with some replaced. The others keep theirs, so a replacement that repeats one gets
+/// a number.
+priv fn renamed_columns(old: Vec<str>, wanted: Map<u64, str>) -> Vec<str> {
+    // Kept names first, for `unique_columns` leaves the first of equal ones as it is
+    let order: Vec<u64> = [i for i in 0..old.len() if !wanted.contains(i)]
+    for i in 0..old.len() { if wanted.contains(i) { order.push(i) } }
+    let names = unique_columns([wanted.lookup(i) ?? old[i].clone() for i in order])
+    let out = old.clone()
+    for k in 0..order.len() { out[order[k]] = names[k].clone() }
+    out
+}
+
+priv fn rename_in_formulas(mut wb: Workbook, change: ColumnRenames) -> Vec<FormulaPatch> {
+    let patches: Vec<FormulaPatch> = Vec.new()
+    let keys = wb.live_formulas.items_view().to_vec()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let ast_opt: Option<ExprArena> = match wb.formulas.get_view(key) {
+            .Some(rec) => .Some(expr_arena_clone(rec.ast)),
+            .None => .None,
+        }
+        let .Some(old_ast) = move ast_opt else { continue }
+        let ast = expr_arena_clone(old_ast)
+        let cell: Option<CellAddr> = match workbook_get_physical_row(wb, key.sheet, key.row_id) {
+            .Some(row) => .Some(CellAddr { sheet: key.sheet, row, col: key.col }),
+            .None => .None,
+        }
+        if !ast_rename_columns(mut ast, cell, change) { continue }
+        let new_ast = expr_arena_clone(ast)
+        workbook_replace_formula_ast(mut wb, key, move ast)
+        patches.push(FormulaPatch { key, old_ast: move old_ast, new_ast: move new_ast })
+    }
+    patches
+}
+
+// ── Following Edits ─────────────────────────────────────────────────────────
+
+/// The table after an edit of its sheet. Without its header row, or without any data, it is gone.
+priv fn edit_table(t: SheetTable, edit: Option<RefEdit>) -> Option<SheetTable> {
+    let .Some(e) = edit else { return .Some(t.clone()) }
+    let (a, down, _) = edit_area(table_area(t), edit)?
+    if down > 0 && t.header_row { return .None }
+    let next = SheetTable { r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, ..t.clone() }
+    match e {
+        RefEdit.DeleteRows { at, count } => {
+            if t.total_row && t.r1 >= at && t.r1 < at + count { next.total_row = false }
+            let (first, end) = table_data_rows(next)
+            if first >= end { return .None }
+        },
+        RefEdit.InsertRows { .. } => {
+            // Clipped at the last row there can be
+            if a.r1 - a.r0 < t.r1 - t.r0 && t.total_row { next.total_row = false }
+            let (first, end) = table_data_rows(next)
+            if first >= end { return .None }
+        },
+        RefEdit.InsertCols { at, count } => {
+            if at > t.c0 && at <= t.c1 {
+                let names = [name.clone() for name in t.columns[0..(at - t.c0).to_u64()]]
+                for _ in 0..count { names.push("") }
+                for name in t.columns[(at - t.c0).to_u64()..t.columns.len()] { names.push(name.clone()) }
+                next.columns = unique_columns(names)
+            }
+            next.columns.truncate((a.c1 - a.c0).to_u64() + 1)
+        },
+        RefEdit.DeleteCols { at, count } => {
+            let names: Vec<str> = Vec.new()
+            for i in 0..t.columns.len() {
+                let col = t.c0 + i.to_u32()
+                if col < at || col >= at + count { names.push(t.columns[i].clone()) }
+            }
+            next.columns = move names
+        },
+        _ => {},
+    }
+    .Some(move next)
+}
+
+// ── Structured References ───────────────────────────────────────────────────
+
+/// The cell or range a structured reference means for a formula in `cell`. A single cell of the
+/// formula's row, the header or the totals is a cell; anything else is a range.
+priv fn table_ref_target(wb: Workbook, cell: Option<CellAddr>, r: TableRefNode) -> ExprNode fails { CellError } {
+    let place: Option<(u64, u64)> = if r.table.is_empty() { own_table(wb, cell) } else { table_position(wb, r.table) }
+    let .Some((s, k)) = place else { fail if r.table.is_empty() { CellError.Ref } else { CellError.Name } }
+    let t = wb.sheets[s].tables[k]
+    let c0: u32 = 0
+    let c1 = t.c1 - t.c0
+    if r.first_col is .Some(first) {
+        c0 = column_index(t, first) ?? fail CellError.Ref
+        c1 = c0
+        if r.last_col is .Some(last) { c1 = column_index(t, last) ?? fail CellError.Ref }
+    }
+    let (first, end) = table_data_rows(t)
+    if (r.area is TableArea.Headers | TableArea.HeadersData) && !t.header_row { fail CellError.Ref }
+    if (r.area is TableArea.Totals | TableArea.DataTotals) && !t.total_row { fail CellError.Ref }
+    let (r0, r1) = match r.area {
+        TableArea.Data => (first, end - 1),
+        TableArea.All => (t.r0, t.r1),
+        TableArea.Headers => (t.r0, t.r0),
+        TableArea.Totals => (t.r1, t.r1),
+        TableArea.HeadersData => (t.r0, end - 1),
+        TableArea.DataTotals => (first, t.r1),
+        TableArea.ThisRow => {
+            let .Some(own) = cell else { fail CellError.Value }
+            if own.sheet != wb.sheets[s].id || own.row < first || own.row >= end { fail CellError.Value }
+            (own.row, own.row)
+        },
+    }
+    let sheet_name: Option<str> = .Some(wb.sheets[s].name.clone())
+    let target_sheet: Option<SheetId> = .Some(wb.sheets[s].id)
+    let single = r.area is TableArea.ThisRow | TableArea.Headers | TableArea.Totals
+    if single && c0 == c1 {
+        return ExprNode.CellRef {
+            r: CellRefNode { sheet_name: move sheet_name, target_sheet, col: t.c0 + c0, row: r0, col_abs: true, row_abs: true },
+        }
+    }
+    ExprNode.RangeRef {
+        r: RangeRefNode {
+            sheet_name: move sheet_name,
+            target_sheet,
+            start_col: t.c0 + std.num.min(c0, c1),
+            start_row: r0,
+            end_col: t.c0 + std.num.max(c0, c1),
+            end_row: r1,
+            start_col_abs: true,
+            start_row_abs: true,
+            end_col_abs: true,
+            end_row_abs: true,
+        },
+    }
+}
+
+priv fn own_table(wb: Workbook, cell: Option<CellAddr>) -> Option<(u64, u64)> {
+    let at = cell?
+    let s = wb.sheet_index_by_id.lookup(at.sheet)?
+    .Some((s, table_at(wb.sheets[s], at.row, at.col)?))
+}

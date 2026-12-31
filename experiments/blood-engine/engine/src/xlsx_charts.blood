@@ -1,0 +1,690 @@
+namespace engine
+
+// Charts in `.xlsx`: each sheet with charts has a drawing part, which places the chart parts on the
+// cells. Charts of other kinds, such as radar or stock charts, are left out when reading; those with
+// depth and rings become their plain relatives.
+
+const XLSX_DRAWING_TYPE: str = "application/vnd.openxmlformats-officedocument"
+const XLSX_CHART_NS: str = "http://schemas.openxmlformats.org/drawingml/2006/chart"
+const XLSX_ART_NS: str = "http://schemas.openxmlformats.org/drawingml/2006/main"
+const XLSX_PLACE_NS: str = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+
+/// English Metric Units, 1/914400 of an inch, in a pixel.
+const XLSX_EMU: f64 = 9525.0
+
+/// Width of a column for which a file says nothing.
+const XLSX_PLAIN_COL_PX: f64 = 64.0
+
+/// Points up to which values are stored along with their reference. Applications read them from the
+/// cells anyway.
+const XLSX_MAX_CACHED_POINTS: u64 = 10000
+
+/// Slices of a pie that get a color; later ones are up to the application.
+const XLSX_MAX_SLICES: u64 = 100
+
+/// Rows or columns under a chart that are measured one by one.
+const XLSX_MAX_MEASURED: u32 = 10000
+
+// ── Places ──────────────────────────────────────────────────────────────────
+
+/// Size of a row or column on screen. With `file`, as an application shows it that opens the file.
+priv fn xlsx_cell_px(s: Sheet, columns: bool, file: bool, at: u32) -> f64 {
+    if columns {
+        if s.hidden_cols.contains(at) { return 0.0 }
+        if s.col_widths.lookup(at) is .Some(px) { return px }
+        let written = s.col_formats.contains(at) || s.col_outline_levels.contains(at)
+        return if file && !written { XLSX_PLAIN_COL_PX } else { DEFAULT_COL_WIDTH }
+    }
+    if at >= sheet_row_count(s) { return DEFAULT_ROW_HEIGHT }
+    let id = s.row_ids[at.to_u64()]
+    if s.hidden_rows.contains(id) || s.filter_hidden_rows.contains(id) { return 0.0 }
+    row_metrics_get_override(s.metrics, id) ?? DEFAULT_ROW_HEIGHT
+}
+
+/// Row or column that is `px` behind the start of another, and how far into it.
+priv fn xlsx_walk(s: Sheet, columns: bool, file: bool, start: u32, px: f64) -> (u32, f64) {
+    let end = (if columns { XLSX_MAX_COLS } else { XLSX_MAX_ROWS }).to_u32() - 1
+    let at = std.num.min(start, end)
+    let left = px
+    while at < end {
+        let size = xlsx_cell_px(s, columns, file, at)
+        if left < size { break }
+        left = left - size
+        at = at + 1
+    }
+    (at, if at == end { 0.0 } else { left })
+}
+
+priv fn xlsx_emu(px: f64) -> u64 {
+    std.f64.round(px * XLSX_EMU).to_u64()
+}
+
+// ── Writing ─────────────────────────────────────────────────────────────────
+
+/// The drawing part of a sheet, and in `rels` its relationships. The charts go to `w`.
+priv fn xlsx_drawing_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, mut rels: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<xdr:wsDr xmlns:xdr=\"${XLSX_PLACE_NS}\" xmlns:a=\"${XLSX_ART_NS}\">")
+    for i in 0..s.charts.len() {
+        let c = s.charts[i]
+        let part = xlsx_chart_xml(w, wb, s.id, c)
+        w.charts.push(move part)
+        xlsx_push_rel(mut rels, i + 1, "chart", "../charts/chart${w.charts.len()}.xml")
+        let col = std.num.min(c.anchor_col, XLSX_MAX_COLS.to_u32() - 1)
+        let row = std.num.min(c.anchor_row, XLSX_MAX_ROWS.to_u32() - 1)
+        let (last_col, col_px) = xlsx_walk(s, true, true, col, c.width_px)
+        let (last_row, row_px) = xlsx_walk(s, false, true, row, c.height_px)
+        out.push_str("<xdr:twoCellAnchor editAs=\"oneCell\">")
+        out.push_str("<xdr:from><xdr:col>${col}</xdr:col><xdr:colOff>0</xdr:colOff>")
+        out.push_str("<xdr:row>${row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>")
+        out.push_str("<xdr:to><xdr:col>${last_col}</xdr:col><xdr:colOff>${xlsx_emu(col_px)}</xdr:colOff>")
+        out.push_str("<xdr:row>${last_row}</xdr:row><xdr:rowOff>${xlsx_emu(row_px)}</xdr:rowOff></xdr:to>")
+        out.push_str("<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr>")
+        out.push_str("<xdr:cNvPr id=\"${i + 2}\" name=\"Chart ${i + 1}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>")
+        out.push_str("<xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"${xlsx_emu(c.width_px)}\" cy=\"${xlsx_emu(c.height_px)}\"/></xdr:xfrm>")
+        out.push_str("<a:graphic><a:graphicData uri=\"${XLSX_CHART_NS}\">")
+        out.push_str("<c:chart xmlns:c=\"${XLSX_CHART_NS}\" xmlns:r=\"${XLSX_REL_NS}\" r:id=\"rId${i + 1}\"/>")
+        out.push_str("</a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>")
+    }
+    out.push_str("</xdr:wsDr>")
+    out
+}
+
+/// A reference for a chart part, which takes them absolute and with their sheet.
+priv fn xlsx_chart_ref(w: XlsxWriter, wb: Workbook, sheet: SheetId, text: str) -> str {
+    let lost = "#REF!"
+    let .Some(ast) = rule_ast(wb, "=${text}") else { return lost }
+    let node: Option<ExprNode> = match ast.nodes[ast.root.to_u64()] {
+        ExprNode.CellRef { r } => {
+            let sid = resolve_ref_sheet(r.sheet_name, r.target_sheet, sheet, wb) ?? return lost
+            .Some(ExprNode.CellRef { r: CellRefNode { sheet_name: .Some(""), target_sheet: .Some(sid), col: r.col, row: r.row, col_abs: true, row_abs: true } })
+        },
+        ExprNode.RangeRef { r } => {
+            let sid = resolve_ref_sheet(r.sheet_name, r.target_sheet, sheet, wb) ?? return lost
+            .Some(xlsx_absolute_range(r.kind, sid, (r.start_row, r.start_col, r.end_row, r.end_col)))
+        },
+        _ => match chart_target(wb, sheet, text) {
+            .Some(t) => .Some(xlsx_absolute_range(RangeKind.Bounded, t.sheet, (t.start_row, t.start_col, t.end_row, t.end_col))),
+            .None => .None,
+        },
+    }
+    let .Some(root) = move node else { return lost }
+    let out = expr_arena_new()
+    out.root = expr_arena_push(mut out, move root)
+    let shown = format_formula(out, w.names)
+    shown[1..shown.len()].clone()
+}
+
+priv fn xlsx_absolute_range(kind: RangeKind, sheet: SheetId, cells: (u32, u32, u32, u32)) -> ExprNode {
+    ExprNode.RangeRef {
+        r: RangeRefNode {
+            kind,
+            sheet_name: .Some(""),
+            target_sheet: .Some(sheet),
+            start_row: cells.0,
+            start_col: cells.1,
+            end_row: cells.2,
+            end_col: cells.3,
+            start_col_abs: true,
+            start_row_abs: true,
+            end_col_abs: true,
+            end_row_abs: true,
+        },
+    }
+}
+
+/// Text in a drawing. It has no way to hold control characters.
+priv fn xlsx_push_label(mut out: std.bytes.Bytes, text: str) {
+    xml.escape_text(mut out, xlsx_clean_code(text))
+}
+
+priv fn xlsx_push_fill(mut out: std.bytes.Bytes, rgb: u32) {
+    out.push_str("<a:solidFill><a:srgbClr val=\"")
+    out.push_hex((rgb % 16777216).to_u64(), 6, .Upper)
+    out.push_str("\"/></a:solidFill>")
+}
+
+/// `<c:strRef>` with the texts the cells have now.
+priv fn xlsx_push_str_ref(mut out: std.bytes.Bytes, source: str, texts: Vec<str>) {
+    out.push_str("<c:strRef><c:f>")
+    xml.escape_text(mut out, source)
+    out.push_str("</c:f>")
+    if texts.len() <= XLSX_MAX_CACHED_POINTS {
+        out.push_str("<c:strCache><c:ptCount val=\"${texts.len()}\"/>")
+        for i in 0..texts.len() {
+            if texts[i].is_empty() { continue }
+            out.push_str("<c:pt idx=\"${i}\"><c:v>")
+            xlsx_push_label(mut out, texts[i])
+            out.push_str("</c:v></c:pt>")
+        }
+        out.push_str("</c:strCache>")
+    }
+    out.push_str("</c:strRef>")
+}
+
+priv fn xlsx_push_num_ref(mut out: std.bytes.Bytes, source: str, values: Vec<Option<f64>>) {
+    out.push_str("<c:numRef><c:f>")
+    xml.escape_text(mut out, source)
+    out.push_str("</c:f>")
+    if values.len() <= XLSX_MAX_CACHED_POINTS {
+        out.push_str("<c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"${values.len()}\"/>")
+        for i in 0..values.len() {
+            let .Some(val) = values[i] else { continue }
+            if !std.f64.is_finite(val) { continue }
+            out.push_str("<c:pt idx=\"${i}\"><c:v>${cell_value_to_display(CellValue.Float { val })}</c:v></c:pt>")
+        }
+        out.push_str("</c:numCache>")
+    }
+    out.push_str("</c:numRef>")
+}
+
+/// The texts as numbers, if there are only numbers and blanks.
+priv fn xlsx_label_numbers(texts: Vec<str>) -> Option<Vec<Option<f64>>> {
+    let out: Vec<Option<f64>> = Vec.with_capacity(texts.len())
+    for i in 0..texts.len() {
+        if texts[i].is_empty() {
+            out.push(.None)
+            continue
+        }
+        let val: Option<f64> = try std.num.parse_f64(texts[i])
+        out.push(.Some(val?))
+    }
+    .Some(move out)
+}
+
+priv fn xlsx_chart_xml(w: XlsxWriter, wb: Workbook, sheet: SheetId, c: SheetChart) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<c:chartSpace xmlns:c=\"${XLSX_CHART_NS}\" xmlns:a=\"${XLSX_ART_NS}\" xmlns:r=\"${XLSX_REL_NS}\">")
+    out.push_str("<c:roundedCorners val=\"0\"/><c:chart>")
+    if c.title.is_empty() {
+        out.push_str("<c:autoTitleDeleted val=\"1\"/>")
+    } else {
+        out.push_str("<c:title><c:tx><c:rich><a:bodyPr/>")
+        let start: u64 = 0
+        for i in 0..c.title.len() + 1 {
+            if i < c.title.len() && c.title.byte(i) != 10 { continue }
+            out.push_str("<a:p><a:r><a:rPr lang=\"en-US\"/><a:t>")
+            xlsx_push_label(mut out, c.title[start..i])
+            out.push_str("</a:t></a:r></a:p>")
+            start = i + 1
+        }
+        out.push_str("</c:rich></c:tx><c:overlay val=\"0\"/></c:title><c:autoTitleDeleted val=\"0\"/>")
+    }
+    let (element, head) = match c.kind {
+        ChartKind.Column => ("barChart", "<c:barDir val=\"col\"/><c:grouping val=\"clustered\"/>"),
+        ChartKind.Bar => ("barChart", "<c:barDir val=\"bar\"/><c:grouping val=\"clustered\"/>"),
+        ChartKind.Line => ("lineChart", "<c:grouping val=\"standard\"/>"),
+        ChartKind.Area => ("areaChart", "<c:grouping val=\"standard\"/>"),
+        ChartKind.Pie => ("pieChart", ""),
+        ChartKind.Scatter => ("scatterChart", "<c:scatterStyle val=\"lineMarker\"/>"),
+    }
+    out.push_str("<c:plotArea><c:layout/><c:${element}>${head}<c:varyColors val=\"${if c.kind == ChartKind.Pie { "1" } else { "0" }}\"/>")
+    if workbook_eval_chart(wb, sheet, c.id) is .Some(now) {
+        for i in 0..c.series.len() { xlsx_push_series(mut out, w, wb, sheet, c, now, i) }
+    }
+    out.push_str(match c.kind {
+        ChartKind.Column | ChartKind.Bar => "<c:gapWidth val=\"80\"/>",
+        ChartKind.Line => "<c:marker val=\"1\"/>",
+        ChartKind.Pie => "<c:firstSliceAng val=\"0\"/>",
+        _ => "",
+    })
+    if c.kind != ChartKind.Pie { out.push_str("<c:axId val=\"111111111\"/><c:axId val=\"222222222\"/>") }
+    out.push_str("</c:${element}>")
+    if c.kind != ChartKind.Pie { xlsx_push_axes(mut out, c.kind) }
+    out.push_str("</c:plotArea>")
+    if c.show_legend { out.push_str("<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/></c:legend>") }
+    // Charts here show hidden rows as well
+    out.push_str("<c:plotVisOnly val=\"0\"/><c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>")
+    out
+}
+
+/// Children in the order of the schema, which differs a little by kind.
+priv fn xlsx_push_series(
+    mut out: std.bytes.Bytes,
+    w: XlsxWriter,
+    wb: Workbook,
+    sheet: SheetId,
+    c: SheetChart,
+    now: EvaluatedChart,
+    i: u64,
+) {
+    let s = c.series[i]
+    let rgb = now.series[i].color_rgb
+    out.push_str("<c:ser><c:idx val=\"${i}\"/><c:order val=\"${i}\"/>")
+    if series_name_cell(wb, sheet, s.name).is_some() {
+        out.push_str("<c:tx>")
+        xlsx_push_str_ref(mut out, xlsx_chart_ref(w, wb, sheet, s.name), [now.series[i].name.clone()])
+        out.push_str("</c:tx>")
+    } else if !s.name.is_empty() {
+        out.push_str("<c:tx><c:v>")
+        xlsx_push_label(mut out, s.name)
+        out.push_str("</c:v></c:tx>")
+    }
+    match c.kind {
+        ChartKind.Column | ChartKind.Bar | ChartKind.Area => {
+            out.push_str("<c:spPr>")
+            xlsx_push_fill(mut out, rgb)
+            out.push_str("</c:spPr>")
+            if c.kind != ChartKind.Area { out.push_str("<c:invertIfNegative val=\"0\"/>") }
+        },
+        ChartKind.Line => {
+            out.push_str("<c:spPr><a:ln w=\"28575\" cap=\"rnd\">")
+            xlsx_push_fill(mut out, rgb)
+            out.push_str("<a:round/></a:ln></c:spPr><c:marker><c:symbol val=\"none\"/></c:marker>")
+        },
+        ChartKind.Scatter => {
+            out.push_str("<c:spPr><a:ln w=\"19050\"><a:noFill/></a:ln></c:spPr>")
+            out.push_str("<c:marker><c:symbol val=\"circle\"/><c:size val=\"6\"/><c:spPr>")
+            xlsx_push_fill(mut out, rgb)
+            out.push_str("</c:spPr></c:marker>")
+        },
+        ChartKind.Pie => {
+            if s.color_rgb is .Some(own) {
+                out.push_str("<c:spPr>")
+                xlsx_push_fill(mut out, own)
+                out.push_str("</c:spPr>")
+            }
+            for k in 0..std.num.min(now.series[i].values.len(), XLSX_MAX_SLICES) {
+                out.push_str("<c:dPt><c:idx val=\"${k}\"/><c:bubble3D val=\"0\"/><c:spPr>")
+                xlsx_push_fill(mut out, if k == 0 { s.color_rgb ?? CHART_PALETTE[0] } else { CHART_PALETTE[k % CHART_PALETTE.len()] })
+                out.push_str("</c:spPr></c:dPt>")
+            }
+        },
+    }
+    let scatter = c.kind == ChartKind.Scatter
+    if !c.categories_ref.is_empty() {
+        let source = xlsx_chart_ref(w, wb, sheet, c.categories_ref)
+        out.push_str(if scatter { "<c:xVal>" } else { "<c:cat>" })
+        let numbers: Option<Vec<Option<f64>>> = if scatter { xlsx_label_numbers(now.categories) } else { .None }
+        match move numbers {
+            .Some(values) => xlsx_push_num_ref(mut out, source, values),
+            .None => xlsx_push_str_ref(mut out, source, now.categories),
+        }
+        out.push_str(if scatter { "</c:xVal>" } else { "</c:cat>" })
+    }
+    out.push_str(if scatter { "<c:yVal>" } else { "<c:val>" })
+    xlsx_push_num_ref(mut out, xlsx_chart_ref(w, wb, sheet, s.values_ref), now.series[i].values)
+    out.push_str(if scatter { "</c:yVal>" } else { "</c:val>" })
+    if scatter || c.kind == ChartKind.Line { out.push_str("<c:smooth val=\"0\"/>") }
+    out.push_str("</c:ser>")
+}
+
+priv fn xlsx_push_axes(mut out: std.bytes.Bytes, kind: ChartKind) {
+    let lying = kind == ChartKind.Bar
+    let scatter = kind == ChartKind.Scatter
+    let first = if scatter { "valAx" } else { "catAx" }
+    out.push_str("<c:${first}><c:axId val=\"111111111\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling>")
+    out.push_str("<c:delete val=\"0\"/><c:axPos val=\"${if lying { "l" } else { "b" }}\"/>")
+    out.push_str("<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/>")
+    out.push_str("<c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"222222222\"/><c:crosses val=\"autoZero\"/>")
+    out.push_str(if scatter {
+        "<c:crossBetween val=\"midCat\"/>"
+    } else {
+        "<c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/>"
+    })
+    out.push_str("</c:${first}><c:valAx><c:axId val=\"222222222\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling>")
+    out.push_str("<c:delete val=\"0\"/><c:axPos val=\"${if lying { "b" } else { "l" }}\"/><c:majorGridlines/>")
+    out.push_str("<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/>")
+    out.push_str("<c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"111111111\"/><c:crosses val=\"autoZero\"/>")
+    out.push_str("<c:crossBetween val=\"${if scatter || kind == ChartKind.Area { "midCat" } else { "between" }}\"/></c:valAx>")
+}
+
+// ── Reading ─────────────────────────────────────────────────────────────────
+
+/// Corner of a chart: a cell, and pixels into it.
+@derive(Copy)
+priv struct XlsxCorner {
+    row: u32 = 0
+    col: u32 = 0
+    down: f64 = 0.0
+    right: f64 = 0.0
+}
+
+priv struct XlsxPlacedChart {
+    rel: str
+    from: XlsxCorner
+    width: f64
+    height: f64
+}
+
+priv fn xlsx_px(emu: Option<f64>) -> f64 {
+    std.f64.clamp((emu ?? 0.0) / XLSX_EMU, 0.0, MAX_CHART_SIZE)
+}
+
+priv fn xlsx_read_corner(mut x: XlsxXml, node: XlsxNode, mut buf: std.bytes.Bytes) -> XlsxCorner fails { XlsxError } {
+    let c = XlsxCorner {}
+    while xlsx_child(mut x, node)? is .Some(child) {
+        let is_col = xlsx_named(x, child, "col")
+        let is_row = xlsx_named(x, child, "row")
+        let is_right = xlsx_named(x, child, "colOff")
+        let is_down = xlsx_named(x, child, "rowOff")
+        if !is_col && !is_row && !is_right && !is_down { continue }
+        buf.clear()
+        xlsx_text(mut x, child, mut buf)?
+        let text = buf.to_str() ?? ""
+        let value: Option<f64> = try std.num.parse_f64(text.trim())
+        if is_right { c.right = xlsx_px(value) }
+        if is_down { c.down = xlsx_px(value) }
+        let at = xlsx_u64(text.trim()) ?? 0
+        if is_col { c.col = std.num.min(at, XLSX_MAX_COLS - 1).to_u32() }
+        if is_row { c.row = std.num.min(at, XLSX_MAX_ROWS - 1).to_u32() }
+    }
+    c
+}
+
+/// Pixels between two corners along rows or columns.
+priv fn xlsx_distance(s: Sheet, columns: bool, from: XlsxCorner, to: XlsxCorner) -> f64 {
+    let (start, before) = if columns { (from.col, from.right) } else { (from.row, from.down) }
+    let (end, after) = if columns { (to.col, to.right) } else { (to.row, to.down) }
+    if end < start { return 0.0 }
+    if end - start > XLSX_MAX_MEASURED { return MAX_CHART_SIZE }
+    let px = after - before
+    for at in start..end { px = px + xlsx_cell_px(s, columns, false, at) }
+    px
+}
+
+/// Read the drawing at `path` and the charts in it.
+priv fn xlsx_read_drawing(mut ld: XlsxLoad, mut pkg: XlsxPackage, sidx: u64, path: str) fails { XlsxError } {
+    let part = xlsx_find_part(pkg, path) ?? return
+    let slash = xlsx_dir_len(path)
+    let dir = path[0..slash].clone()
+    let rels_part = xlsx_find_part(pkg, "${dir}_rels/${path[slash..path.len()]}.rels") ?? return
+    let targets: Map<str, str> = Map.new()
+    let rels = xlsx_read_rels(mut pkg, rels_part)?
+    for i in 0..rels.len() {
+        if rels[i].kind.ends_with("/chart") { targets.insert(rels[i].id.clone(), rels[i].target.clone()) }
+    }
+    let x = xlsx_open_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "wsDr")?
+    let placed: Vec<XlsxPlacedChart> = Vec.new()
+    while xlsx_child(mut x, root)? is .Some(anchor) {
+        if xlsx_read_anchor(ld.wb.sheets[sidx], mut x, anchor)? is .Some(found) { placed.push(found) }
+    }
+    xlsx_finish(mut x)?
+
+    for i in 0..placed.len() {
+        let target = targets.lookup_str(placed[i].rel) ?? continue
+        let chart_part = xlsx_find_part(pkg, xlsx_target_path(pkg, dir, target)) ?? continue
+        let read: Option<Option<SheetChart>> = try xlsx_read_chart(ld.theme, mut pkg, chart_part)
+        let .Some(.Some(chart)) = move read else { continue }
+        chart.anchor_row = placed[i].from.row
+        chart.anchor_col = placed[i].from.col
+        if placed[i].width >= 1.0 { chart.width_px = placed[i].width }
+        if placed[i].height >= 1.0 { chart.height_px = placed[i].height }
+        ld.charts.push((sidx, move chart))
+    }
+}
+
+/// Place of the chart in an anchor, if there is one in it.
+priv fn xlsx_read_anchor(s: Sheet, mut x: XlsxXml, anchor: XlsxNode) -> Option<XlsxPlacedChart> fails { XlsxError } {
+    let from = XlsxCorner {}
+    let to: Option<XlsxCorner> = .None
+    let size: (f64, f64) = (0.0, 0.0)
+    let rel = ""
+    let buf = std.bytes.Bytes.new()
+    while xlsx_child(mut x, anchor)? is .Some(node) {
+        if xlsx_named(x, node, "from") {
+            from = xlsx_read_corner(mut x, node, mut buf)?
+        } else if xlsx_named(x, node, "to") {
+            to = .Some(xlsx_read_corner(mut x, node, mut buf)?)
+        } else if xlsx_named(x, node, "pos") {
+            let (col, right) = xlsx_walk(s, true, false, 0, xlsx_px(xlsx_attr_f64(x, node, "x")))
+            let (row, down) = xlsx_walk(s, false, false, 0, xlsx_px(xlsx_attr_f64(x, node, "y")))
+            from = XlsxCorner { row, col, down, right }
+        } else if xlsx_named(x, node, "ext") {
+            size = (xlsx_px(xlsx_attr_f64(x, node, "cx")), xlsx_px(xlsx_attr_f64(x, node, "cy")))
+        } else if xlsx_named(x, node, "graphicFrame") {
+            while xlsx_child(mut x, node)? is .Some(child) {
+                if xlsx_named(x, child, "xfrm") {
+                    // Excel has zeros here
+                    while xlsx_child(mut x, child)? is .Some(entry) {
+                        if !xlsx_named(x, entry, "ext") || size.0 >= 1.0 { continue }
+                        size = (xlsx_px(xlsx_attr_f64(x, entry, "cx")), xlsx_px(xlsx_attr_f64(x, entry, "cy")))
+                    }
+                } else if xlsx_named(x, child, "graphic") {
+                    while xlsx_child(mut x, child)? is .Some(data) {
+                        while xlsx_child(mut x, data)? is .Some(entry) {
+                            if xlsx_named(x, entry, "chart") { rel = xlsx_attr(x, entry, "id") ?? "" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if rel.is_empty() { return .None }
+    let (width, height) = size
+    if width < 1.0 || height < 1.0 {
+        if to is .Some(end) {
+            width = xlsx_distance(s, true, from, end)
+            height = xlsx_distance(s, false, from, end)
+        }
+    }
+    .Some(XlsxPlacedChart {
+        rel: move rel,
+        from,
+        width: std.f64.clamp(width, 0.0, MAX_CHART_SIZE),
+        height: std.f64.clamp(height, 0.0, MAX_CHART_SIZE),
+    })
+}
+
+/// Kind of a chart element, except for the direction of bars.
+priv fn xlsx_chart_kind(x: XlsxXml, node: XlsxNode) -> Option<ChartKind> {
+    for name in ["barChart", "bar3DChart"] { if xlsx_named(x, node, name) { return .Some(ChartKind.Column) } }
+    for name in ["lineChart", "line3DChart"] { if xlsx_named(x, node, name) { return .Some(ChartKind.Line) } }
+    for name in ["areaChart", "area3DChart"] { if xlsx_named(x, node, name) { return .Some(ChartKind.Area) } }
+    for name in ["pieChart", "pie3DChart", "doughnutChart", "ofPieChart"] {
+        if xlsx_named(x, node, name) { return .Some(ChartKind.Pie) }
+    }
+    if xlsx_named(x, node, "scatterChart") { .Some(ChartKind.Scatter) } else { .None }
+}
+
+/// A chart part. References are as in the file; `xlsx_place_charts` makes them ours. The kinds of a
+/// combined chart become the first one.
+priv fn xlsx_read_chart(theme: Vec<Option<u32>>, mut pkg: XlsxPackage, part: u64) -> Option<SheetChart> fails { XlsxError } {
+    let x = xlsx_open_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "chartSpace")?
+    let chart = SheetChart { id: 0, series: Vec.new(), show_legend: false }
+    let kind: Option<ChartKind> = .None
+    let buf = std.bytes.Bytes.new()
+    while xlsx_child(mut x, root)? is .Some(space) {
+        if !xlsx_named(x, space, "chart") { continue }
+        while xlsx_child(mut x, space)? is .Some(node) {
+            if xlsx_named(x, node, "title") {
+                while xlsx_child(mut x, node)? is .Some(child) {
+                    if xlsx_named(x, child, "tx") { chart.title = xlsx_read_label(mut x, child, mut buf)?.1 }
+                }
+            } else if xlsx_named(x, node, "legend") {
+                chart.show_legend = true
+            } else if xlsx_named(x, node, "plotArea") {
+                while xlsx_child(mut x, node)? is .Some(plot) {
+                    let .Some(found) = xlsx_chart_kind(x, plot) else { continue }
+                    while xlsx_child(mut x, plot)? is .Some(child) {
+                        if xlsx_named(x, child, "barDir") {
+                            if (xlsx_attr(x, child, "val") ?? "col") == "bar" { found = ChartKind.Bar }
+                        } else if xlsx_named(x, child, "ser") {
+                            if chart.series.len() >= XLSX_MAX_CACHED_POINTS { continue }
+                            xlsx_read_series(theme, mut x, child, found, mut chart, mut buf)?
+                        }
+                    }
+                    if kind.is_none() { kind = .Some(found) }
+                }
+            }
+        }
+    }
+    xlsx_finish(mut x)?
+    chart.kind = kind?
+    .Some(move chart)
+}
+
+/// Reference and text of a `<c:tx>`, either "" if it is missing.
+priv fn xlsx_read_label(mut x: XlsxXml, node: XlsxNode, mut buf: std.bytes.Bytes) -> (str, str) fails { XlsxError } {
+    let source = ""
+    let text = std.bytes.Bytes.new()
+    let paragraphs: u64 = 0
+    while xlsx_child(mut x, node)? is .Some(child) {
+        if xlsx_named(x, child, "v") {
+            xlsx_text(mut x, child, mut text)?
+        } else if xlsx_named(x, child, "strRef") {
+            source = xlsx_read_source(mut x, child, mut buf, mut text)?
+        } else if xlsx_named(x, child, "rich") {
+            while xlsx_child(mut x, child)? is .Some(paragraph) {
+                if !xlsx_named(x, paragraph, "p") { continue }
+                if paragraphs > 0 { text.push_byte(10) }
+                paragraphs = paragraphs + 1
+                while xlsx_child(mut x, paragraph)? is .Some(run) {
+                    if xlsx_named(x, run, "br") { text.push_byte(10) }
+                    if !xlsx_named(x, run, "r") && !xlsx_named(x, run, "fld") { continue }
+                    while xlsx_child(mut x, run)? is .Some(entry) {
+                        if xlsx_named(x, entry, "t") { xlsx_text(mut x, entry, mut text)? }
+                    }
+                }
+            }
+        }
+    }
+    (move source, std.bytes.Bytes.into_str_lossy(move text))
+}
+
+/// The `<c:f>` of a `<c:strRef>` or `<c:numRef>`, and the first of the stored texts.
+priv fn xlsx_read_source(mut x: XlsxXml, node: XlsxNode, mut buf: std.bytes.Bytes, mut first: std.bytes.Bytes) -> str fails { XlsxError } {
+    let source = ""
+    while xlsx_child(mut x, node)? is .Some(child) {
+        if xlsx_named(x, child, "f") {
+            buf.clear()
+            xlsx_text(mut x, child, mut buf)?
+            source = (buf.to_str() ?? "").trim().clone()
+        } else if xlsx_named(x, child, "strCache") {
+            while xlsx_child(mut x, child)? is .Some(point) {
+                if !xlsx_named(x, point, "pt") || !first.is_empty() { continue }
+                while xlsx_child(mut x, point)? is .Some(entry) {
+                    if xlsx_named(x, entry, "v") { xlsx_text(mut x, entry, mut first)? }
+                }
+            }
+        }
+    }
+    source
+}
+
+priv fn xlsx_read_series(
+    theme: Vec<Option<u32>>,
+    mut x: XlsxXml,
+    node: XlsxNode,
+    kind: ChartKind,
+    mut chart: SheetChart,
+    mut buf: std.bytes.Bytes,
+) fails { XlsxError } {
+    let s = ChartSeries { name: "", values_ref: "" }
+    let fill: Option<u32> = .None
+    let line: Option<u32> = .None
+    let marker: Option<u32> = .None
+    while xlsx_child(mut x, node)? is .Some(child) {
+        if xlsx_named(x, child, "tx") {
+            let (source, text) = xlsx_read_label(mut x, child, mut buf)?
+            s.name = if source.is_empty() { move text } else { "=${source}" }
+        } else if xlsx_named(x, child, "spPr") {
+            let (area, stroke) = xlsx_read_paint(theme, mut x, child)?
+            fill = area
+            line = stroke
+        } else if xlsx_named(x, child, "marker") {
+            while xlsx_child(mut x, child)? is .Some(entry) {
+                if xlsx_named(x, entry, "spPr") { marker = xlsx_read_paint(theme, mut x, entry)?.0 }
+            }
+        } else if xlsx_named(x, child, "cat") || xlsx_named(x, child, "xVal") {
+            while xlsx_child(mut x, child)? is .Some(entry) {
+                let source = xlsx_read_source(mut x, entry, mut buf, mut std.bytes.Bytes.new())?
+                if chart.categories_ref.is_empty() { chart.categories_ref = move source }
+            }
+        } else if xlsx_named(x, child, "val") || xlsx_named(x, child, "yVal") {
+            while xlsx_child(mut x, child)? is .Some(entry) {
+                s.values_ref = xlsx_read_source(mut x, entry, mut buf, mut std.bytes.Bytes.new())?
+            }
+        }
+    }
+    let drawn = kind == ChartKind.Line || kind == ChartKind.Scatter
+    if drawn {
+        s.color_rgb = if line.is_some() { line } else if marker.is_some() { marker } else { fill }
+    } else {
+        s.color_rgb = if fill.is_some() { fill } else { line }
+    }
+    // What a series without a color gets anyway
+    if s.color_rgb == .Some(CHART_PALETTE[chart.series.len() % CHART_PALETTE.len()]) { s.color_rgb = .None }
+    chart.series.push(move s)
+}
+
+/// Color of the area and of the line in a `<c:spPr>`.
+priv fn xlsx_read_paint(theme: Vec<Option<u32>>, mut x: XlsxXml, node: XlsxNode) -> (Option<u32>, Option<u32>) fails { XlsxError } {
+    let fill: Option<u32> = .None
+    let line: Option<u32> = .None
+    while xlsx_child(mut x, node)? is .Some(child) {
+        if xlsx_named(x, child, "solidFill") {
+            fill = xlsx_read_solid(theme, mut x, child)?
+        } else if xlsx_named(x, child, "ln") {
+            while xlsx_child(mut x, child)? is .Some(entry) {
+                if xlsx_named(x, entry, "solidFill") { line = xlsx_read_solid(theme, mut x, entry)? }
+            }
+        }
+    }
+    (fill, line)
+}
+
+priv fn xlsx_read_solid(theme: Vec<Option<u32>>, mut x: XlsxXml, node: XlsxNode) -> Option<u32> fails { XlsxError } {
+    let color: Option<u32> = .None
+    while xlsx_child(mut x, node)? is .Some(child) {
+        if xlsx_named(x, child, "srgbClr") {
+            color = xlsx_rgb(x, child, "val")
+        } else if xlsx_named(x, child, "sysClr") {
+            color = xlsx_rgb(x, child, "lastClr")
+        } else if xlsx_named(x, child, "schemeClr") {
+            let name = xlsx_attr(x, child, "val") ?? ""
+            for i in 0..std.num.min(theme.len(), XLSX_THEME_SLOTS.len()) {
+                if XLSX_THEME_SLOTS[i] == name { color = theme[i] }
+            }
+        }
+    }
+    color
+}
+
+/// A reference of a file without `$`, which charts here do not need.
+priv fn xlsx_plain_ref(wb: Workbook, sheet: SheetId, text: str) -> Option<str> {
+    let source = xlsx_prefix_functions(text, false)
+    let ast = rule_ast(wb, "=${source}")?
+    let at = ast.root.to_u64()
+    let plain: Option<ExprNode> = match expr_node_clone(ast.nodes[at]) {
+        ExprNode.CellRef { r } => .Some(ExprNode.CellRef { r: CellRefNode { col_abs: false, row_abs: false, ..r } }),
+        ExprNode.RangeRef { r } => .Some(ExprNode.RangeRef {
+            r: RangeRefNode { start_col_abs: false, start_row_abs: false, end_col_abs: false, end_row_abs: false, ..r },
+        }),
+        _ => .None,
+    }
+    if move plain is .Some(node) {
+        ast.nodes[at] = move node
+        let shown = format_formula(ast, wb.sheet_names_by_id)
+        source = shown[1..shown.len()].clone()
+    }
+    match move checked_chart_ref(wb, sheet, source) {
+        .Ok(checked) => if checked.is_empty() { .None } else { .Some(move checked) },
+        .Err(_) => .None,
+    }
+}
+
+/// Put the charts read on their sheets. Series whose values are no cells of this workbook are left
+/// out, and so are charts without any series.
+priv fn xlsx_place_charts(mut wb: Workbook, move charts: Vec<(u64, SheetChart)>) {
+    for (sidx, chart) in move charts {
+        let sheet = wb.sheets[sidx].id
+        let next = chart.clone()
+        next.categories_ref = xlsx_plain_ref(wb, sheet, chart.categories_ref) ?? ""
+        next.series = Vec.new()
+        for i in 0..chart.series.len() {
+            let s = chart.series[i].clone()
+            s.values_ref = xlsx_plain_ref(wb, sheet, s.values_ref) ?? continue
+            if s.name.starts_with("=") { s.name = xlsx_plain_ref(wb, sheet, s.name[1..s.name.len()]) ?? "" }
+            next.series.push(move s)
+        }
+        if chart_problem(next).is_some() || wb.next_chart_id == std.u32.MAX { continue }
+        next.id = wb.next_chart_id
+        wb.next_chart_id = wb.next_chart_id + 1
+        wb.sheets[sidx].charts.push(move next)
+    }
+}

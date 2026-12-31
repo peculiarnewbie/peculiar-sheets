@@ -1,0 +1,165 @@
+/// Tables, charts and pivot tables: reading them, and what the edits of a patch need for them.
+namespace server
+
+/// Most values that `sheets_objects` lists of each series; `/charts` sends all.
+const MAX_LISTED_POINTS: u64 = 500
+
+/// All of them on one sheet, as in `protocol.SheetMetaDto`.
+pub struct SheetObjectsDto {
+    pub tables: Vec<protocol.SheetTableDto>
+    pub charts: Vec<protocol.SheetChartDto>
+    pub pivots: Vec<protocol.PivotTableSpecDto>
+}
+
+pub fn sheet_objects_dto(wb: engine.Workbook, sheet: engine.SheetId) -> SheetObjectsDto {
+    let tables = engine.workbook_get_tables(wb, sheet)
+    let charts = engine.workbook_get_charts(wb, sheet)
+    let pivots = engine.workbook_get_pivots(wb, sheet)
+    SheetObjectsDto {
+        tables: [protocol.table_to_dto(tables[i]) for i in 0..tables.len()],
+        charts: [protocol.chart_to_dto(charts[i]) for i in 0..charts.len()],
+        pivots: [protocol.pivot_to_dto(pivots[i]) for i in 0..pivots.len()],
+    }
+}
+
+// ── Queries ─────────────────────────────────────────────────────────────────
+
+pub fn eval_charts(wb: engine.Workbook, sheet: engine.SheetId) -> Vec<protocol.EvaluatedChartDto> {
+    let charts = engine.workbook_get_charts(wb, sheet)
+    let out: Vec<protocol.EvaluatedChartDto> = Vec.new()
+    for i in 0..charts.len() {
+        if engine.workbook_eval_chart(wb, sheet, charts[i].id) is .Some(c) { out.push(protocol.evaluated_chart_to_dto(c)) }
+    }
+    out
+}
+
+pub fn doc_eval_charts(d: DocSession, req: protocol.EvalChartsReq) -> protocol.EvalChartsResp fails { ApiError } {
+    protocol.EvalChartsResp { charts: eval_charts(d.wb, resolve_sheet(d, .None, .Some(req.sheet))?) }
+}
+
+/// Answer of the MCP tool `sheets_objects`.
+@derive(std.Json)
+pub struct ObjectsResp {
+    pub sheet_id: u32
+    pub sheet: str
+    pub tables: Vec<protocol.SheetTableDto>
+    /// What the charts show now
+    pub charts: Vec<protocol.EvaluatedChartDto>
+    /// The references they read it from, in the same order
+    pub chart_sources: Vec<protocol.SheetChartDto>
+    /// Ids of charts with more values than are listed
+    pub shortened_charts: Vec<u32>
+    pub pivots: Vec<protocol.PivotTableSpecDto>
+}
+
+pub fn list_objects(wb: engine.Workbook, sheet: engine.SheetId) -> ObjectsResp {
+    let objects = sheet_objects_dto(wb, sheet)
+    let charts = eval_charts(wb, sheet)
+    let shortened: Vec<u32> = Vec.new()
+    for i in 0..charts.len() {
+        let long = charts[i].categories.len() > MAX_LISTED_POINTS
+        charts[i].categories.truncate(MAX_LISTED_POINTS)
+        for k in 0..charts[i].series.len() {
+            if charts[i].series[k].values.len() > MAX_LISTED_POINTS { long = true }
+            charts[i].series[k].values.truncate(MAX_LISTED_POINTS)
+        }
+        if long { shortened.push(charts[i].id) }
+    }
+    ObjectsResp {
+        sheet_id: sheet.raw, sheet: sheet_name(wb, sheet), tables: objects.tables.clone(), charts: move charts,
+        chart_sources: objects.charts.clone(), shortened_charts: move shortened, pivots: objects.pivots.clone(),
+    }
+}
+
+// ── Edits ───────────────────────────────────────────────────────────────────
+
+/// The name of a table, given under either key.
+priv fn table_name_of(table_name: Option<str>, name: Option<str>) -> str fails { ApiError } {
+    let given: str = table_name.clone() ?? name.clone() ?? ""
+    if given.trim().is_empty() { fail bad_request("give the table_name of the table, such as Sales") }
+    given.trim().clone()
+}
+
+priv fn check_table(d: DocSession, sheet: engine.SheetId, name: str) fails { ApiError } {
+    if engine.workbook_find_table(d.wb, name) is .Some((owner, _)) {
+        if owner == sheet { return }
+        fail bad_request("the table \"$name\" is on the sheet \"${sheet_name(d.wb, owner)}\", not on \"${sheet_name(d.wb, sheet)}\"")
+    }
+    fail bad_request("there is no table \"$name\"")
+}
+
+/// The ids to choose from, in a refusal.
+priv fn id_list(ids: Vec<u32>) -> str {
+    if ids.is_empty() { "has none" } else { "has ${std.text.join(["${ids[i]}" for i in 0..ids.len()], ", ")}" }
+}
+
+priv fn known_chart(d: DocSession, sheet: engine.SheetId, id: Option<u32>) -> protocol.SheetChartDto fails { ApiError } {
+    let charts = engine.workbook_get_charts(d.wb, sheet)
+    let there = id_list([charts[i].id for i in 0..charts.len()])
+    let .Some(wanted) = id else { fail bad_request("give the chart_id; the sheet $there") }
+    for i in 0..charts.len() { if charts[i].id == wanted { return protocol.chart_to_dto(charts[i]) } }
+    fail bad_request("there is no chart $wanted on the sheet, which $there")
+}
+
+priv fn known_pivot(d: DocSession, sheet: engine.SheetId, id: Option<u32>) -> u32 fails { ApiError } {
+    let pivots = engine.workbook_get_pivots(d.wb, sheet)
+    let there = id_list([pivots[i].id for i in 0..pivots.len()])
+    let .Some(wanted) = id else { fail bad_request("give the pivot_id; the sheet $there") }
+    for i in 0..pivots.len() { if pivots[i].id == wanted { return wanted } }
+    fail bad_request("there is no pivot table $wanted on the sheet, which $there")
+}
+
+/// The chart fields of an `add_chart` or `update_chart`, as sent.
+priv struct ChartFields {
+    chart_kind: Option<str>
+    title: Option<str>
+    categories_ref: Option<str>
+    series: Vec<protocol.ChartSeriesDto>
+    anchor_col: Option<u32>
+    anchor_row: Option<u32>
+    width_px: Option<f64>
+    height_px: Option<f64>
+    show_legend: Option<bool>
+}
+
+/// `old` with the fields given.
+priv fn changed_chart(f: ChartFields, old: protocol.SheetChartDto) -> engine.SheetChart fails { ApiError } {
+    let next = protocol.SheetChartDto {
+        id: old.id,
+        kind: f.chart_kind.clone() ?? old.kind.clone(),
+        title: f.title.clone() ?? old.title.clone(),
+        categories_ref: f.categories_ref.clone() ?? old.categories_ref.clone(),
+        series: if f.series.is_empty() { old.series.clone() } else { f.series.clone() },
+        anchor_col: f.anchor_col ?? old.anchor_col,
+        anchor_row: f.anchor_row ?? old.anchor_row,
+        width_px: f.width_px ?? old.width_px,
+        height_px: f.height_px ?? old.height_px,
+        show_legend: f.show_legend ?? old.show_legend,
+    }
+    check_cell(next.anchor_row, next.anchor_col)?
+    checked(protocol.chart_from_dto(next))?
+}
+
+/// The cells a pivot table is made from. A sheet named in `range` goes before the others.
+priv fn resolve_source(
+    d: DocSession, dest: engine.SheetId, sheet: Option<str>, sheet_id: Option<u32>, range: Option<str>,
+) -> Area fails { ApiError } {
+    let .Some(text) = range else { fail bad_request("give the source_range with its headers, such as Data!A1:F20") }
+    let sid: engine.SheetId = if sheet is .Some(name) {
+        resolve_scope(d, .Some(protocol.CellText.new(name)))? ?? dest
+    } else if sheet_id.is_some() {
+        resolve_sheet(d, .None, sheet_id)?
+    } else {
+        dest
+    }
+    resolve_area(d, .None, .Some(sid.raw), text)?
+}
+
+/// A pivot table grows with its source, which the engine allows further than this server does.
+priv fn check_pivot(d: DocSession, sheet: engine.SheetId, id: u32) fails { ApiError } {
+    let pivots = engine.workbook_get_pivots(d.wb, sheet)
+    for i in 0..pivots.len() {
+        let p = pivots[i]
+        if p.id == id && p.last_rows > 0 && p.last_cols > 0 { check_cell(p.dest_r0 + p.last_rows - 1, p.dest_c0 + p.last_cols - 1)? }
+    }
+}

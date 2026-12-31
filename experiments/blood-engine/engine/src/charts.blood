@@ -1,0 +1,306 @@
+namespace engine
+
+// Charts placed on a sheet. A chart keeps references as text and holds no values;
+// `workbook_eval_chart` reads them from the cells as they are now.
+
+@derive(Copy, Eq, Hash)
+pub enum ChartKind { Column, Bar, Line, Area, Pie, Scatter }
+
+@derive(Eq)
+pub struct ChartSeries {
+    /// A label, or a reference to the cell that has it, e.g. `"Data!E1"`
+    pub name: str
+    /// Cell or range reference, e.g. `"Data!E2:E10"` or `"E2:E10"`
+    pub values_ref: str
+    pub color_rgb: Option<u32> = .None
+}
+
+@derive(Eq)
+pub struct SheetChart {
+    pub id: u32
+    pub kind: ChartKind = ChartKind.Column
+    pub title: str = ""
+    /// Optional category / X-axis range reference, e.g. `"Data!A2:A10"`
+    pub categories_ref: str = ""
+    pub series: Vec<ChartSeries>
+    pub anchor_col: u32 = 1
+    pub anchor_row: u32 = 1
+    pub width_px: f64 = 480.0
+    pub height_px: f64 = 280.0
+    pub show_legend: bool = true
+}
+
+@derive(Eq)
+pub struct EvaluatedSeries {
+    pub name: str
+    pub color_rgb: u32
+    /// `.None` for cells without a number
+    pub values: Vec<Option<f64>>
+}
+
+@derive(Eq)
+pub struct EvaluatedChart {
+    pub id: u32
+    pub kind: ChartKind
+    pub title: str
+    /// Texts as the cells show them; of a scatter chart the plain numbers
+    pub categories: Vec<str>
+    pub series: Vec<EvaluatedSeries>
+    pub anchor_col: u32
+    pub anchor_row: u32
+    pub width_px: f64
+    pub height_px: f64
+    pub show_legend: bool
+}
+
+/// Colors of series that have none, in turn.
+const CHART_PALETTE: [u32; 6] = [0x2563EB, 0x10B981, 0xF59E0B, 0xEF4444, 0x8B5CF6, 0x06B6D4]
+
+const MAX_CHART_SIZE: f64 = 100000.0
+
+// ── Public API ──────────────────────────────────────────────────────────────
+
+/// Place a chart on a sheet, as one undo step. Its `id` is assigned and returned.
+pub fn workbook_add_chart(mut wb: Workbook, sheet: SheetId, chart: SheetChart) -> Result<(u32, ChangeSet), str> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err("unknown sheet") }
+    let next = checked_chart(wb, sheet, chart)?
+    let id = wb.next_chart_id
+    if id == std.u32.MAX { return .Err("too many charts") }
+    next.id = id
+    wb.next_chart_id = id + 1
+    let objects = sheet_objects(wb.sheets[sidx])
+    objects.charts.push(move next)
+    .Ok((id, change_objects(mut wb, sheet, move objects)))
+}
+
+/// Replace the chart with the same `id`, as one undo step.
+pub fn workbook_update_chart(mut wb: Workbook, sheet: SheetId, chart: SheetChart) -> Result<ChangeSet, str> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err("unknown sheet") }
+    let next = checked_chart(wb, sheet, chart)?
+    let objects = sheet_objects(wb.sheets[sidx])
+    let .Some(at) = chart_index(objects.charts, chart.id) else { return .Err("the sheet has no chart ${chart.id}") }
+    objects.charts[at] = move next
+    .Ok(change_objects(mut wb, sheet, move objects))
+}
+
+/// Remove a chart, as one undo step. Does nothing if the sheet has no such chart.
+pub fn workbook_remove_chart(mut wb: Workbook, sheet: SheetId, chart_id: u32) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let objects = sheet_objects(wb.sheets[sidx])
+    objects.charts = [c.clone() for c in objects.charts if c.id != chart_id]
+    change_objects(mut wb, sheet, move objects)
+}
+
+/// The charts of a sheet, the lowest first.
+pub fn workbook_get_charts(wb: Workbook, sheet: SheetId) -> Vec<SheetChart> {
+    match wb.sheet_index_by_id.lookup(sheet) {
+        .Some(sidx) => wb.sheets[sidx].charts.clone(),
+        .None => Vec.new(),
+    }
+}
+
+/// A chart with the names, categories and values its references have now. A reference that no longer
+/// leads anywhere gives nothing.
+pub fn workbook_eval_chart(wb: Workbook, sheet: SheetId, chart_id: u32) -> Option<EvaluatedChart> {
+    let sidx = wb.sheet_index_by_id.lookup(sheet)?
+    let at = chart_index(wb.sheets[sidx].charts, chart_id)?
+    let chart = wb.sheets[sidx].charts[at]
+    let categories: Vec<str> = Vec.new()
+    for c in chart_cells(wb, sheet, chart.categories_ref) {
+        let v = workbook_get_value(wb, c.sheet, c.row, c.col)
+        categories.push(if chart.kind == ChartKind.Scatter && cell_value_is_numeric(v) {
+            cell_value_to_display(v)
+        } else {
+            workbook_format_cell_value(wb, v, workbook_get_cell_format(wb, c.sheet, c.row, c.col))
+        })
+    }
+    let series: Vec<EvaluatedSeries> = Vec.with_capacity(chart.series.len())
+    for i in 0..chart.series.len() {
+        let s = chart.series[i]
+        let values: Vec<Option<f64>> = [number_in(workbook_get_value(wb, c.sheet, c.row, c.col)) for c in chart_cells(wb, sheet, s.values_ref)]
+        series.push(EvaluatedSeries {
+            name: series_name(wb, sheet, s.name, i),
+            color_rgb: s.color_rgb ?? CHART_PALETTE[i % CHART_PALETTE.len()],
+            values: move values,
+        })
+    }
+    .Some(EvaluatedChart {
+        id: chart.id,
+        kind: chart.kind,
+        title: chart.title.clone(),
+        categories: move categories,
+        series: move series,
+        anchor_col: chart.anchor_col,
+        anchor_row: chart.anchor_row,
+        width_px: chart.width_px,
+        height_px: chart.height_px,
+        show_legend: chart.show_legend,
+    })
+}
+
+// ── Checks ──────────────────────────────────────────────────────────────────
+
+priv fn chart_index(charts: Vec<SheetChart>, id: u32) -> Option<u64> {
+    for i in 0..charts.len() { if charts[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Why the numbers of a chart cannot be right.
+priv fn chart_problem(c: SheetChart) -> Option<str> {
+    if c.series.is_empty() { return .Some("a chart needs at least one series") }
+    if !in_grid(c.anchor_row.to_i64(), c.anchor_col.to_i64()) { return .Some("the chart lies outside the grid") }
+    for size in [c.width_px, c.height_px] {
+        if !(size >= 1.0 && size <= MAX_CHART_SIZE) { return .Some("a chart must be 1 to 100000 pixels wide and high") }
+    }
+    .None
+}
+
+/// The chart with its references tidied up, or why it is refused.
+priv fn checked_chart(wb: Workbook, sheet: SheetId, chart: SheetChart) -> Result<SheetChart, str> {
+    if chart_problem(chart) is .Some(reason) { return .Err(move reason) }
+    let next = chart.clone()
+    next.categories_ref = checked_chart_ref(wb, sheet, chart.categories_ref)?
+    for i in 0..next.series.len() {
+        next.series[i].values_ref = checked_chart_ref(wb, sheet, chart.series[i].values_ref)?
+        if next.series[i].values_ref.is_empty() { return .Err("series ${i + 1} has no values") }
+        if next.series[i].name.starts_with("=") { next.series[i].name = checked_chart_ref(wb, sheet, next.series[i].name)? }
+    }
+    .Ok(move next)
+}
+
+/// A reference without its `=`. A reference to a table becomes the range it means now, as in Excel;
+/// `#REF!` is let through, since deleting cells leaves it.
+priv fn checked_chart_ref(wb: Workbook, sheet: SheetId, text: str) -> Result<str, str> {
+    let body = text.trim()
+    if body.starts_with("=") { body = body[1..body.len()].trim() }
+    if body.is_empty() { return .Ok("") }
+    let .Some(ast) = rule_ast(wb, "=${body}") else { return .Err("\"${body}\" is not a cell or range") }
+    match ast.nodes[ast.root.to_u64()] {
+        ExprNode.CellRef { .. } | ExprNode.RangeRef { .. } | ExprNode.SpillRef { .. } | ExprNode.Err { .. } => .Ok(body.clone()),
+        ExprNode.NameRef { name } => {
+            if chart_target(wb, sheet, body).is_none() { return .Err("\"${name}\" is not a cell or range") }
+            .Ok(body.clone())
+        },
+        ExprNode.TableRef { r } => match move try table_ref_target(wb, .None, r) {
+            .Ok(node) => {
+                let out = expr_arena_new()
+                out.root = expr_arena_push(mut out, expr_node_clone(node))
+                let shown = format_formula(out, wb.sheet_names_by_id)
+                .Ok(shown[1..shown.len()].clone())
+            },
+            .Err(_) => .Err("\"${body}\" is not a cell or range"),
+        },
+        _ => .Err("\"${body}\" is not a cell or range"),
+    }
+}
+
+// ── Reading Cells ───────────────────────────────────────────────────────────
+
+/// Where the text of a reference leads. Whole columns and rows end with the sheet.
+priv fn chart_target(wb: Workbook, sheet: SheetId, text: str) -> Option<RangeTarget> {
+    if text.is_empty() { return .None }
+    let ast = rule_ast(wb, "=${text}")?
+    if ast_has_names(ast) { ast = expand_names(wb, sheet, ast).ast }
+    if ast_is_live(ast) { ast = resolve_live(wb, sheet, .None, ast, ast.root).ast }
+    if ast.nodes[ast.root.to_u64()] is ExprNode.CellRef { r } {
+        let sid = resolve_ref_sheet(r.sheet_name, r.target_sheet, sheet, wb)?
+        return .Some(RangeTarget { sheet: sid, start_row: r.row, end_row: r.row, start_col: r.col, end_col: r.col })
+    }
+    let rect = workbook_resolve_range_arg(wb, sheet, ast, ast.root)?
+    if rect.empty { return .None }
+    .Some(RangeTarget {
+        sheet: rect.sheet,
+        start_row: rect.start_row,
+        end_row: rect.end_row,
+        start_col: rect.start_col,
+        end_col: rect.end_col,
+    })
+}
+
+/// The cells of a reference, row by row.
+priv fn chart_cells(wb: Workbook, sheet: SheetId, text: str) -> Vec<CellAddr> {
+    let out: Vec<CellAddr> = Vec.new()
+    let .Some(t) = chart_target(wb, sheet, text) else { return out }
+    let rows = (t.end_row - t.start_row).to_u64() + 1
+    let cols = (t.end_col - t.start_col).to_u64() + 1
+    if rows * cols > MAX_ARRAY_CELLS {
+        // Only what lies in the sheet
+        let sheet_rows = workbook_sheet_row_count(wb, t.sheet).to_u64()
+        let sheet_cols = workbook_sheet_col_count(wb, t.sheet).to_u64()
+        let row0 = t.start_row.to_u64()
+        let col0 = t.start_col.to_u64()
+        rows = if sheet_rows > row0 { std.num.min(rows, sheet_rows - row0) } else { 0 }
+        cols = if sheet_cols > col0 { std.num.min(cols, sheet_cols - col0) } else { 0 }
+    }
+    for r in 0..rows {
+        for c in 0..cols {
+            if out.len() >= MAX_ARRAY_CELLS { return out }
+            out.push(CellAddr { sheet: t.sheet, row: t.start_row + r.to_u32(), col: t.start_col + c.to_u32() })
+        }
+    }
+    out
+}
+
+/// The cell a series takes its name from, or `.None` when the name is a label. `Q1` and the like
+/// are labels unless that cell has something in it.
+priv fn series_name_cell(wb: Workbook, sheet: SheetId, name: str) -> Option<CellAddr> {
+    let qualified = name.contains("!")
+    if !qualified && parse_a1_ref(name).is_none() { return .None }
+    let ast = rule_ast(wb, "=${name}")?
+    let ExprNode.CellRef { r } = ast.nodes[ast.root.to_u64()] else { return .None }
+    let sid = resolve_ref_sheet(r.sheet_name, r.target_sheet, sheet, wb)?
+    if !qualified && workbook_get_value(wb, sid, r.row, r.col) is CellValue.Empty { return .None }
+    .Some(CellAddr { sheet: sid, row: r.row, col: r.col })
+}
+
+priv fn series_name(wb: Workbook, sheet: SheetId, name: str, index: u64) -> str {
+    let shown = match series_name_cell(wb, sheet, name) {
+        .Some(c) => workbook_format_value(wb, c.sheet, c.row, c.col),
+        .None => name.clone(),
+    }
+    if shown.is_empty() { "Series ${index + 1}" } else { move shown }
+}
+
+// ── Following Edits ─────────────────────────────────────────────────────────
+
+/// A chart after an edit; `own` is the edit when it is of the sheet the chart lies on.
+priv fn edit_chart(wb: Workbook, c: SheetChart, own: Option<RefEdit>, e: FormulaEdit) -> SheetChart {
+    let next = c.clone()
+    if own is .Some(edit) {
+        match edit {
+            RefEdit.InsertRows { at, count } => {
+                if c.anchor_row >= at { next.anchor_row = std.num.min(c.anchor_row.to_u64() + count.to_u64(), MAX_REF_ROWS - 1).to_u32() }
+            },
+            RefEdit.DeleteRows { at, count } => {
+                if c.anchor_row >= at { next.anchor_row = if c.anchor_row < at + count { at } else { c.anchor_row - count } }
+            },
+            RefEdit.InsertCols { at, count } => {
+                if c.anchor_col >= at { next.anchor_col = std.num.min(c.anchor_col.to_u64() + count.to_u64(), MAX_REF_COLS - 1).to_u32() }
+            },
+            RefEdit.DeleteCols { at, count } => {
+                if c.anchor_col >= at { next.anchor_col = if c.anchor_col < at + count { at } else { c.anchor_col - count } }
+            },
+            _ => {},
+        }
+    }
+    next.categories_ref = edit_chart_ref(wb, e, c.categories_ref)
+    for i in 0..next.series.len() {
+        next.series[i].values_ref = edit_chart_ref(wb, e, c.series[i].values_ref)
+        let name = c.series[i].name
+        if name.contains("!") {
+            next.series[i].name = edit_chart_ref(wb, e, name)
+        } else if parse_a1_ref(name).is_some() {
+            // The cells have moved already, so a label shows in the new place having nothing
+            let moved = edit_chart_ref(wb, e, name)
+            if series_name_cell(wb, e.owner, moved).is_some() { next.series[i].name = move moved }
+        }
+    }
+    next
+}
+
+priv fn edit_chart_ref(wb: Workbook, e: FormulaEdit, text: str) -> str {
+    if text.is_empty() { return "" }
+    let source = "=${text}"
+    let edited = edit_formula_text(wb, e, source)
+    edited[1..edited.len()].clone()
+}

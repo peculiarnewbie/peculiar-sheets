@@ -1,0 +1,877 @@
+namespace engine
+
+// Tables, sparklines, charts and pivot tables.
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+/// Sheets "Data", with six sales in A1:E7, and "Summary", which is empty.
+priv fn bi_book() -> Workbook {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "Data", 14, 9)
+    let _ = workbook_create_sheet(mut wb, "Summary", 14, 9)
+    let rows = [
+        "Region|Product|Units|Price|Revenue",
+        "North|Pen|10|2|",
+        "South|Pen|5|2|",
+        "North|Cap|4|5|",
+        "East|Cap|6|5|",
+        "South|Pen|8|2.5|",
+        "North|Pen|3|2|",
+    ]
+    for r in 0..rows.len() {
+        let c: u32 = 0
+        for part in std.text.split(rows[r], "|") {
+            if !part.is_empty() { st_type(mut wb, ST_A, r.to_u32(), c, part) }
+            c = c + 1
+        }
+    }
+    wb
+}
+
+priv fn bi_table(name: str, r0: u32, c0: u32, r1: u32, c1: u32) -> SheetTable {
+    SheetTable { name: name.clone(), r0, c0, r1, c1, columns: Vec.new() }
+}
+
+/// The book with the table "Sales" and its revenues.
+priv fn bi_sales() -> Workbook {
+    let wb = bi_book()
+    let _ = workbook_add_table(mut wb, ST_A, bi_table("Sales", 0, 0, 6, 4))
+    for r in 1u32..7 { st_type(mut wb, ST_A, r, 4, "=[@Units]*[@Price]") }
+    wb
+}
+
+priv fn bi_state(wb: Workbook) -> Vec<str> {
+    let out = md_state(wb)
+    for i in 0..wb.sheets.len() {
+        let s = wb.sheets[i].id
+        let bytes = std.bytes.Bytes.new()
+        save_objects(mut bytes, wb.sheets[i])
+        let line = std.bytes.Bytes.new()
+        for b in bytes.view_of() { line.push_hex(b.to_u64(), 2, .Lower) }
+        out.push("sheet ${i} objects ${line.to_str() ?? ""}")
+        for r in 0..workbook_sheet_row_count(wb, s) {
+            // Writing beyond the last column widens a sheet for good, so its width is not compared
+            for c in 0u32..14 {
+                let f = workbook_get_cell_format(wb, s, r, c)
+                let fill = f.fill_rgb ?? 0
+                out.push("sheet ${i} ${fz_a1(c, r, 0)} = ${xt_shown(wb, s, r, c)} bold ${f.bold} fill ${fill} line ${f.borders.top.style == BorderStyle.Thin}")
+                if workbook_get_sparkline(wb, s, r, c) is .Some(d) { out.push("sheet ${i} ${fz_a1(c, r, 0)} draws ${bi_numbers(d.values)}") }
+            }
+        }
+    }
+    out
+}
+
+priv fn bi_undo_redo(mut wb: Workbook, before: Vec<str>) -> str {
+    let after = bi_state(wb)
+    if workbook_undo(mut wb).is_none() { return "nothing to undo" }
+    let undone = fz_diff(before, bi_state(wb))
+    if undone != "" { return "undo: ${undone}" }
+    if workbook_redo(mut wb).is_none() { return "nothing to redo" }
+    let redone = fz_diff(after, bi_state(wb))
+    if redone != "" { return "redo: ${redone}" }
+    ""
+}
+
+priv fn bi_numbers(xs: Vec<Option<f64>>) -> str {
+    let out: Vec<str> = Vec.new()
+    for x in xs { out.push(match x { .Some(v) => cell_value_to_display(CellValue.Float { val: v }), .None => "-" }) }
+    std.text.join(out, " ")
+}
+
+/// What a formula in a free cell of "Summary" shows.
+priv fn bi_eval(mut wb: Workbook, formula: str) -> str {
+    st_type(mut wb, ST_B, 13, 8, formula)
+    xt_shown(wb, ST_B, 13, 8)
+}
+
+/// The cells of an area as text, rows separated by "/".
+priv fn bi_cells(wb: Workbook, sheet: SheetId, r0: u32, c0: u32, r1: u32, c1: u32) -> str {
+    let rows: Vec<str> = Vec.new()
+    for r in r0..=r1 { rows.push(std.text.join([xt_shown(wb, sheet, r, c) for c in c0..=c1], " ")) }
+    std.text.join(rows, " / ")
+}
+
+priv fn bi_columns(wb: Workbook, name: str) -> str {
+    match workbook_find_table(wb, name) {
+        .Some((_, t)) => std.text.join(t.columns, " "),
+        .None => "none",
+    }
+}
+
+priv fn bi_area(wb: Workbook, name: str) -> str {
+    let .Some((_, t)) = workbook_find_table(wb, name) else { return "none" }
+    "${fz_a1(t.c0, t.r0, 0)}:${fz_a1(t.c1, t.r1, 0)}"
+}
+
+/// How a formula reads after parsing it.
+priv fn bi_reads(wb: Workbook, source: str) -> str {
+    let (ast, parsed) = parse_formula_checked(source, wb.sheet_id_by_lower_name)
+    if parsed { format_formula(ast, wb.sheet_names_by_id) } else { "refused" }
+}
+
+// ── Tables ──────────────────────────────────────────────────────────────────
+
+test "table_formulas_follow_their_cells" {
+    let wb = bi_sales()
+    assert bi_columns(wb, "sales") == "Region Product Units Price Revenue"
+    assert bi_cells(wb, ST_A, 1, 4, 6, 4) == "20 / 10 / 20 / 30 / 20 / 6"
+    st_type(mut wb, ST_B, 0, 0, "=SUM(Sales[Revenue])")
+    st_type(mut wb, ST_B, 1, 0, "=SUMIF(Sales[Region], \"North\", Sales[Revenue])")
+    st_type(mut wb, ST_B, 2, 0, "=COUNTA(Sales[[#All],[Revenue]])")
+    st_type(mut wb, ST_B, 3, 0, "=Sales[[#Headers],[Units]]")
+    st_type(mut wb, ST_B, 4, 0, "=ROWS(Sales[#All])*COLUMNS(Sales[#Data])")
+    st_type(mut wb, ST_B, 5, 0, "=SUM(Sales[[Units]:[Price]])")
+    st_type(mut wb, ST_B, 6, 0, "=ROWS(Sales)")
+    assert bi_cells(wb, ST_B, 0, 0, 6, 0) == "106 / 46 / 7 / Units / 35 / 54.5 / 6"
+    // Two steps away from the typed number
+    let before = bi_state(wb)
+    st_type(mut wb, ST_A, 1, 2, "100")
+    assert bi_cells(wb, ST_B, 0, 0, 1, 0) == "286 / 226"
+    assert bi_undo_redo(mut wb, before) == ""
+    st_type(mut wb, ST_A, 2, 0, "north")
+    assert xt_shown(wb, ST_B, 1, 0) == "236"
+    assert fz_check_caches(wb) == ""
+}
+
+test "table_references_read_back_as_written" {
+    let wb = bi_sales()
+    for source in [
+        "=SUM(Sales[Revenue])", "=Sales[@Units]", "=[@Units]*[@Price]", "=Sales[#All]", "=Sales[#Data]", "=Sales[#Headers]",
+        "=Sales[#Totals]", "=Sales[[#All],[Revenue]]", "=Sales[[#Headers],[Revenue]]", "=Sales[[#Totals],[Revenue]]",
+        "=Sales[[#This Row],[Units]]", "=Sales[[Units]:[Price]]", "=Sales[@[Unit price]]", "=Sales[Unit price]",
+        "=Sales[[#All],[Units]:[Price]]", "=Sales[[#Headers],[#Data],[Units]]", "=Sales[a'[b''']c]", "=Sales[@]",
+    ] {
+        let once = bi_reads(wb, source)
+        assert once != "refused"
+        assert bi_reads(wb, once) == once
+    }
+    for source in ["=SUM(Sales[Revenue])", "=[@Units]*[@Price]", "=Sales[[#All],[Revenue]]", "=Sales[[#This Row],[Units]]", "=Sales[#Totals]"] {
+        assert bi_reads(wb, source) == source
+    }
+    assert bi_reads(wb, "=Sales[[#Data],[Revenue]]") == "=Sales[Revenue]"
+    for source in ["=Sales[", "=Sales[[Units]", "=Sales[#Nothing]", "=Sales[]]", "=[", "=Sales[[#All],[#Totals],[Units]]"] {
+        assert bi_reads(wb, source) == "refused"
+    }
+}
+
+test "table_totals_and_impossible_references" {
+    let wb = bi_sales()
+    assert bi_eval(mut wb, "=Sales[[#Totals],[Units]]") == "#REF!"
+    assert bi_eval(mut wb, "=SUM(Sales[Nothing])") == "#REF!"
+    assert bi_eval(mut wb, "=SUM(Other[Units])") == "#NAME?"
+    assert bi_eval(mut wb, "=[@Units]") == "#REF!"
+    assert bi_eval(mut wb, "=Sales[@Units]") == "#VALUE!"
+    st_type(mut wb, ST_A, 0, 7, "=Sales[@Units]")
+    st_type(mut wb, ST_A, 3, 7, "=Sales[@Units]")
+    assert xt_shown(wb, ST_A, 0, 7) == "#VALUE!" && xt_shown(wb, ST_A, 3, 7) == "4"
+    let _ = workbook_remove_table(mut wb, ST_A, "Sales")
+    let t = bi_table("Sales", 0, 0, 7, 4)
+    t.total_row = true
+    assert workbook_add_table(mut wb, ST_A, t).is_ok()
+    st_type(mut wb, ST_A, 7, 2, "=SUBTOTAL(109,[Units])")
+    assert xt_shown(wb, ST_A, 7, 2) == "36"
+    assert bi_eval(mut wb, "=Sales[[#Totals],[Units]]") == "36"
+    assert bi_eval(mut wb, "=SUM(Sales[Units])") == "36"
+}
+
+test "tables_are_checked" {
+    let wb = bi_sales()
+    let before = bi_state(wb)
+    for name in ["", "1st", "My Table", "A1", "XFD12", "R1C1", "sales", "a-b"] {
+        assert workbook_add_table(mut wb, ST_B, bi_table(name, 0, 0, 3, 2)).is_err()
+    }
+    assert st_error(workbook_add_table(mut wb, ST_A, bi_table("Other", 6, 4, 9, 6))) == "the table overlaps the table \"Sales\""
+    assert st_error(workbook_add_table(mut wb, ST_A, bi_table("Other", 8, 0, 14, 2))) == "the table reaches beyond the sheet"
+    assert st_error(workbook_add_table(mut wb, ST_A, bi_table("Other", 8, 0, 8, 2))) == "a table needs at least one row of data"
+    assert st_error(workbook_add_table(mut wb, SheetId { raw: 9 }, bi_table("Other", 0, 0, 3, 2))) == "unknown sheet"
+    assert fz_diff(before, bi_state(wb)) == ""
+    assert workbook_get_tables(wb, ST_A).len() == 1 && workbook_get_tables(wb, ST_B).is_empty()
+}
+
+test "table_columns_get_names" {
+    let wb = bi_book()
+    for (c, text) in [(0u32, "Total"), (1, "total"), (3, "Column1"), (4, "Total")] { st_type(mut wb, ST_B, 0, c, text) }
+    assert workbook_add_table(mut wb, ST_B, bi_table("T", 0, 0, 3, 5)).is_ok()
+    assert bi_columns(wb, "T") == "Total total2 Column2 Column1 Total3 Column3"
+    let given = bi_table("U", 6, 0, 8, 2)
+    given.header_row = false
+    given.columns = ["Own"]
+    assert workbook_add_table(mut wb, ST_B, given).is_ok()
+    assert bi_columns(wb, "U") == "Own Column1 Column2"
+    st_type(mut wb, ST_B, 6, 0, "5")
+    st_type(mut wb, ST_B, 8, 0, "6")
+    assert bi_eval(mut wb, "=SUM(U[Own])") == "11"
+}
+
+test "tables_follow_rows_and_columns" {
+    let wb = bi_sales()
+    st_type(mut wb, ST_B, 0, 0, "=SUM(Sales[Revenue])")
+    st_type(mut wb, ST_B, 1, 0, "=SUM(Sales[Units])")
+
+    let before = bi_state(wb)
+    let _ = workbook_insert_rows(mut wb, ST_A, 0, 2)
+    assert bi_area(wb, "Sales") == "A3:E9" && bi_cells(wb, ST_B, 0, 0, 1, 0) == "106 / 36"
+    assert bi_undo_redo(mut wb, before) == ""
+
+    before = bi_state(wb)
+    let _ = workbook_insert_rows(mut wb, ST_A, 4, 1)
+    assert bi_area(wb, "Sales") == "A3:E10"
+    assert bi_undo_redo(mut wb, before) == ""
+    st_type(mut wb, ST_A, 4, 2, "4")
+    assert xt_shown(wb, ST_B, 1, 0) == "40"
+
+    before = bi_state(wb)
+    let _ = workbook_delete_rows(mut wb, ST_A, 3, 2)
+    assert bi_area(wb, "Sales") == "A3:E8" && bi_cells(wb, ST_B, 0, 0, 1, 0) == "86 / 26"
+    assert bi_undo_redo(mut wb, before) == ""
+
+    before = bi_state(wb)
+    let _ = workbook_insert_cols(mut wb, ST_A, 2, 1)
+    assert bi_columns(wb, "Sales") == "Region Product Column1 Units Price Revenue"
+    assert xt_shown(wb, ST_B, 1, 0) == "26"
+    assert bi_undo_redo(mut wb, before) == ""
+
+    before = bi_state(wb)
+    let _ = workbook_delete_cols(mut wb, ST_A, 3, 1)
+    assert bi_columns(wb, "Sales") == "Region Product Column1 Price Revenue"
+    assert bi_cells(wb, ST_B, 0, 0, 1, 0) == "#REF! / #REF!"
+    assert bi_undo_redo(mut wb, before) == ""
+
+    // Without its header a table is gone
+    before = bi_state(wb)
+    let _ = workbook_delete_rows(mut wb, ST_A, 2, 1)
+    assert bi_area(wb, "Sales") == "none" && xt_shown(wb, ST_B, 1, 0) == "#NAME?"
+    assert bi_undo_redo(mut wb, before) == ""
+    assert fz_check_caches(wb) == ""
+}
+
+test "adding_and_removing_a_table_recalculates" {
+    let wb = bi_book()
+    st_type(mut wb, ST_B, 0, 0, "=SUM(Sales[Units])")
+    st_type(mut wb, ST_B, 1, 0, "=A1+1")
+    st_type(mut wb, ST_A, 1, 4, "=[@Units]*2")
+    assert bi_cells(wb, ST_B, 0, 0, 1, 0) == "#NAME? / #NAME?" && xt_shown(wb, ST_A, 1, 4) == "#REF!"
+    let before = bi_state(wb)
+    assert workbook_add_table(mut wb, ST_A, bi_table("Sales", 6, 4, 0, 0)).is_ok()
+    assert bi_cells(wb, ST_B, 0, 0, 1, 0) == "36 / 37" && xt_shown(wb, ST_A, 1, 4) == "20"
+    assert bi_undo_redo(mut wb, before) == ""
+    before = bi_state(wb)
+    let _ = workbook_remove_table(mut wb, ST_A, "SALES")
+    assert xt_shown(wb, ST_B, 0, 0) == "#NAME?" && xt_shown(wb, ST_A, 1, 4) == "#REF!"
+    assert bi_undo_redo(mut wb, before) == ""
+    let revision = wb.revision
+    let _ = workbook_remove_table(mut wb, ST_A, "Sales")
+    assert wb.revision == revision
+}
+
+test "typing_over_a_header_renames_the_column" {
+    let wb = bi_sales()
+    st_type(mut wb, ST_B, 0, 0, "=SUM(Sales[Units])")
+    let before = bi_state(wb)
+    st_type(mut wb, ST_A, 0, 2, "Pieces sold")
+    assert bi_columns(wb, "Sales") == "Region Product Pieces sold Price Revenue"
+    assert xt_formula(wb, ST_B, 0, 0) == "=SUM(Sales[Pieces sold])" && xt_shown(wb, ST_B, 0, 0) == "36"
+    assert xt_formula(wb, ST_A, 1, 4) == "=[@[Pieces sold]]*[@Price]" && xt_shown(wb, ST_A, 1, 4) == "20"
+    assert bi_undo_redo(mut wb, before) == ""
+}
+
+test "deleting_the_sheet_of_a_table" {
+    let wb = bi_sales()
+    st_type(mut wb, ST_B, 0, 0, "=SUM(Sales[Units])")
+    let before = bi_state(wb)
+    let _ = workbook_delete_sheet(mut wb, ST_A)
+    assert workbook_find_table(wb, "Sales").is_none() && xt_shown(wb, ST_B, 0, 0) == "#NAME?"
+    if workbook_undo(mut wb).is_some() { assert fz_diff(before, bi_state(wb)) == "" }
+}
+
+// ── Sparklines ──────────────────────────────────────────────────────────────
+
+test "sparklines_follow_their_data" {
+    let wb = bi_book()
+    for (c, text) in [(1u32, "3"), (2, "-1"), (4, "7.5")] { st_type(mut wb, ST_B, 1, c, text) }
+    st_type(mut wb, ST_B, 1, 5, "=SPARKLINE(B2:E2)")
+    st_type(mut wb, ST_B, 2, 5, "=SPARKLINE(B2:E2, {\"charttype\",\"column\";\"color\",\"#2563EB\";\"negcolor\",\"#EF4444\";\"ymin\",0;\"ymax\",100})")
+    assert workbook_get_sparkline(wb, ST_B, 1, 5) == .Some(SparklineData { values: [.Some(3.0), .Some(-1.0), .None, .Some(7.5)] })
+    assert workbook_get_sparkline(wb, ST_B, 2, 5) == .Some(SparklineData {
+        kind: SparklineKind.Column,
+        values: [.Some(3.0), .Some(-1.0), .None, .Some(7.5)],
+        color_rgb: .Some(0x2563EB),
+        neg_rgb: .Some(0xEF4444),
+        min_val: .Some(0.0),
+        max_val: .Some(100.0),
+    })
+    assert workbook_get_value(wb, ST_B, 1, 5) is CellValue.Empty
+    let shown = md_cell(mut wb, ST_B, 1, 5)
+    assert shown.has_sparkline && !md_cell(mut wb, ST_B, 1, 4).has_sparkline
+
+    let before = bi_state(wb)
+    st_type(mut wb, ST_B, 1, 3, "4")
+    assert workbook_get_sparkline(wb, ST_B, 1, 5) is .Some(d) && bi_numbers(d.values) == "3 -1 4 7.5"
+    assert bi_undo_redo(mut wb, before) == ""
+    // An error in the data, then a mended one
+    st_type(mut wb, ST_B, 1, 3, "=1/0")
+    assert xt_shown(wb, ST_B, 1, 5) == "#DIV/0!" && workbook_get_sparkline(wb, ST_B, 1, 5).is_none()
+    st_type(mut wb, ST_B, 1, 3, "=A1+1")
+    assert workbook_get_sparkline(wb, ST_B, 1, 5) is .Some(d) && bi_numbers(d.values) == "3 -1 1 7.5"
+
+    before = bi_state(wb)
+    let _ = workbook_set_cell(mut wb, ST_B, 1, 5, CellInput.Empty)
+    assert workbook_get_sparkline(wb, ST_B, 1, 5).is_none() && !md_cell(mut wb, ST_B, 1, 5).has_sparkline
+    assert bi_undo_redo(mut wb, before) == ""
+    st_type(mut wb, ST_B, 2, 5, "=1+1")
+    assert workbook_get_sparkline(wb, ST_B, 2, 5).is_none() && xt_shown(wb, ST_B, 2, 5) == "2"
+}
+
+test "sparklines_move_with_their_cells" {
+    let wb = bi_book()
+    st_type(mut wb, ST_B, 2, 3, "=SPARKLINE(Data!C2:C4)")
+    st_type(mut wb, ST_A, 8, 6, "=SPARKLINE(C2:C4)")
+    let before = bi_state(wb)
+    let _ = workbook_insert_cols(mut wb, ST_B, 1, 2)
+    assert workbook_get_sparkline(wb, ST_B, 2, 5) is .Some(d) && bi_numbers(d.values) == "10 5 4"
+    assert workbook_get_sparkline(wb, ST_B, 2, 3).is_none()
+    assert bi_undo_redo(mut wb, before) == ""
+    before = bi_state(wb)
+    let _ = workbook_delete_cols(mut wb, ST_B, 0, 1)
+    assert workbook_get_sparkline(wb, ST_B, 2, 4).is_some()
+    assert bi_undo_redo(mut wb, before) == ""
+    before = bi_state(wb)
+    let _ = workbook_insert_rows(mut wb, ST_A, 0, 1)
+    assert workbook_get_sparkline(wb, ST_A, 9, 6).is_some() && workbook_get_sparkline(wb, ST_B, 2, 4).is_some()
+    assert workbook_rename_sheet(mut wb, ST_A, "Input")
+    assert workbook_get_sparkline(wb, ST_B, 2, 4).is_some()
+}
+
+test "sparkline_options" {
+    let wb = bi_sales()
+    let cases = [
+        ("line", SparklineKind.Line), ("COLUMN", SparklineKind.Column), ("bar", SparklineKind.Bar), ("winloss", SparklineKind.WinLoss),
+    ]
+    for (text, kind) in cases {
+        st_type(mut wb, ST_B, 0, 0, "=SPARKLINE(Sales[Units], \"${text}\")")
+        assert workbook_get_sparkline(wb, ST_B, 0, 0) is .Some(d) && d.kind == kind && bi_numbers(d.values) == "10 5 4 6 8 3"
+    }
+    // Options from cells are live, too
+    for (r, a, b) in [(4u32, "charttype", "bar"), (5, "color", "teal"), (6, "max", "20")] {
+        st_type(mut wb, ST_B, r, 2, a)
+        st_type(mut wb, ST_B, r, 3, b)
+    }
+    st_type(mut wb, ST_B, 0, 0, "=IF(TRUE, SPARKLINE(Data!C2:C7, C5:D7), 0)")
+    assert workbook_get_sparkline(wb, ST_B, 0, 0) is .Some(d) && d.kind == SparklineKind.Bar && d.color_rgb == .Some(0x008080) && d.max_val == .Some(20.0)
+    st_type(mut wb, ST_B, 4, 3, "column")
+    assert workbook_get_sparkline(wb, ST_B, 0, 0) is .Some(d) && d.kind == SparklineKind.Column
+    for bad in ["=SPARKLINE(Data!A1:C3)", "=SPARKLINE(Data!C2:C7, \"donut\")", "=SPARKLINE(Data!C2:C7, {\"color\",\"#12\"})", "=SPARKLINE()"] {
+        st_type(mut wb, ST_B, 0, 0, bad)
+        assert workbook_get_sparkline(wb, ST_B, 0, 0).is_none()
+        assert workbook_get_value(wb, ST_B, 0, 0) is CellValue.Err { .. }
+    }
+}
+
+// ── Charts ──────────────────────────────────────────────────────────────────
+
+priv fn bi_chart(kind: ChartKind) -> SheetChart {
+    SheetChart {
+        id: 0,
+        kind,
+        title: "Sales & more",
+        categories_ref: "Data!B2:B7",
+        series: [
+            ChartSeries { name: "Data!C1", values_ref: "Data!C2:C7" },
+            ChartSeries { name: "Money", values_ref: "Data!E2:E7", color_rgb: .Some(0x123456) },
+        ],
+        anchor_col: 2,
+        anchor_row: 3,
+        width_px: 500.0,
+        height_px: 300.0,
+    }
+}
+
+test "charts_show_the_cells_of_now" {
+    let wb = bi_sales()
+    for kind in CHART_KINDS {
+        let before = bi_state(wb)
+        let .Ok((id, _)) = workbook_add_chart(mut wb, ST_B, bi_chart(kind)) else {
+            assert false
+            return
+        }
+        assert bi_undo_redo(mut wb, before) == ""
+        let .Some(c) = workbook_eval_chart(wb, ST_B, id) else {
+            assert false
+            return
+        }
+        assert c.kind == kind && c.id == id && c.title == "Sales & more" && c.show_legend
+        assert std.text.join(c.categories, " ") == "Pen Pen Cap Cap Pen Pen"
+        assert c.series[0].name == "Units" && c.series[0].color_rgb == 0x2563EB && bi_numbers(c.series[0].values) == "10 5 4 6 8 3"
+        assert c.series[1].name == "Money" && c.series[1].color_rgb == 0x123456 && bi_numbers(c.series[1].values) == "20 10 20 30 20 6"
+    }
+    assert workbook_get_charts(wb, ST_B).len() == 6
+    st_type(mut wb, ST_A, 1, 2, "11")
+    st_type(mut wb, ST_A, 2, 2, "n/a")
+    st_type(mut wb, ST_A, 0, 2, "Pieces")
+    st_type(mut wb, ST_A, 1, 1, "Ink")
+    assert workbook_eval_chart(wb, ST_B, 3) is .Some(c) && c.categories[0] == "Ink" && c.series[0].name == "Pieces"
+        && bi_numbers(c.series[0].values) == "11 - 4 6 8 3" && bi_numbers(c.series[1].values) == "22 - 20 30 20 6"
+}
+
+test "charts_can_be_changed_and_removed" {
+    let wb = bi_sales()
+    let _ = workbook_add_chart(mut wb, ST_B, bi_chart(ChartKind.Column))
+    let before = bi_state(wb)
+    let next = bi_chart(ChartKind.Line)
+    next.id = 1
+    next.title = "New"
+    next.width_px = 640.0
+    next.series = [ChartSeries { name: "", values_ref: "=Sales[Revenue]" }]
+    assert workbook_update_chart(mut wb, ST_B, next).is_ok()
+    assert bi_undo_redo(mut wb, before) == ""
+    assert workbook_eval_chart(wb, ST_B, 1) is .Some(c) && c.title == "New" && c.width_px == 640.0 && c.series[0].name == "Series 1"
+        && bi_numbers(c.series[0].values) == "20 10 20 30 20 6"
+    before = bi_state(wb)
+    let _ = workbook_remove_chart(mut wb, ST_B, 1)
+    assert workbook_get_charts(wb, ST_B).is_empty() && workbook_eval_chart(wb, ST_B, 1).is_none()
+    assert bi_undo_redo(mut wb, before) == ""
+    // Ids are not used again
+    assert workbook_add_chart(mut wb, ST_B, bi_chart(ChartKind.Pie)) is .Ok((id, _)) && id == 2
+
+    before = bi_state(wb)
+    let none = bi_chart(ChartKind.Pie)
+    none.series = Vec.new()
+    assert workbook_add_chart(mut wb, ST_B, none).is_err()
+    for source in ["", "  ", "1+1", "Nowhere", "SUM(A1:A2)", "A1:"] {
+        let bad = bi_chart(ChartKind.Pie)
+        bad.series[0].values_ref = source.clone()
+        assert workbook_add_chart(mut wb, ST_B, bad).is_err()
+    }
+    let small = bi_chart(ChartKind.Pie)
+    small.width_px = 0.0
+    assert workbook_add_chart(mut wb, ST_B, small).is_err()
+    next.id = 99
+    assert workbook_update_chart(mut wb, ST_B, next).is_err()
+    assert fz_diff(before, bi_state(wb)) == ""
+}
+
+test "charts_follow_rows_and_columns" {
+    let wb = bi_sales()
+    let own = bi_chart(ChartKind.Bar)
+    own.categories_ref = "A2:A7"
+    let _ = workbook_add_chart(mut wb, ST_A, own)
+    let before = bi_state(wb)
+    let _ = workbook_insert_rows(mut wb, ST_A, 0, 1)
+    let _ = workbook_insert_cols(mut wb, ST_A, 0, 1)
+    let c = workbook_get_charts(wb, ST_A)[0].clone()
+    assert (c.anchor_row, c.anchor_col) == (4, 3)
+    assert c.categories_ref == "B3:B8" && c.series[0].name == "Data!D2" && c.series[0].values_ref == "Data!D3:D8"
+    assert workbook_eval_chart(wb, ST_A, 1) is .Some(e) && e.categories[3] == "East" && bi_numbers(e.series[0].values) == "10 5 4 6 8 3"
+    let _ = workbook_undo(mut wb)
+    let _ = workbook_undo(mut wb)
+    assert fz_diff(before, bi_state(wb)) == ""
+    let _ = workbook_delete_cols(mut wb, ST_A, 2, 1)
+    assert workbook_get_charts(wb, ST_A)[0].series[0].values_ref.contains("#REF!")
+    assert workbook_eval_chart(wb, ST_A, 1) is .Some(e) && e.series[0].values.is_empty()
+}
+
+// ── Pivot Tables ────────────────────────────────────────────────────────────
+
+priv fn bi_pivot(rows: Vec<str>, cols: Vec<str>, values: Vec<PivotValueField>) -> PivotTableSpec {
+    PivotTableSpec {
+        id: 0,
+        name: "",
+        source_sheet: ST_A,
+        source_r0: 0,
+        source_c0: 0,
+        source_r1: 6,
+        source_c1: 4,
+        dest_r0: 1,
+        dest_c0: 1,
+        row_fields: rows.clone(),
+        col_fields: cols.clone(),
+        value_fields: values.clone(),
+    }
+}
+
+test "pivot_by_rows_with_every_aggregation" {
+    let wb = bi_sales()
+    let values = [PivotValueField { col_name: "units", agg } for agg in PIVOT_AGGS]
+    values[1].label = "Sales"
+    let before = bi_state(wb)
+    let .Ok((id, _)) = workbook_create_pivot(mut wb, ST_B, bi_pivot(["Region"], [], values)) else {
+        assert false
+        return
+    }
+    assert id == 1
+    assert bi_cells(wb, ST_B, 1, 1, 5, 6) == "Region Sum of units Sales Average of units Min of units Max of units / East 6 1 6 6 6 / North 17 3 5.666666666666667 3 10 / South 13 2 6.5 5 8 / Grand Total 36 6 6 3 10"
+    assert workbook_get_cell_format(wb, ST_B, 1, 1).bold && workbook_get_cell_format(wb, ST_B, 1, 3).fill_rgb.is_some()
+    assert workbook_get_cell_format(wb, ST_B, 5, 2).bold && workbook_get_cell_format(wb, ST_B, 5, 2).borders.top.style == BorderStyle.Thin
+    assert !workbook_get_cell_format(wb, ST_B, 3, 2).bold
+    assert bi_undo_redo(mut wb, before) == ""
+    let p = workbook_get_pivots(wb, ST_B)[0].clone()
+    assert p.name == "PivotTable1" && (p.last_rows, p.last_cols) == (5, 6)
+}
+
+test "pivot_across_rows_and_columns" {
+    let wb = bi_sales()
+    let _ = workbook_create_pivot(mut wb, ST_B, bi_pivot(["Region"], ["Product"], [PivotValueField { col_name: "Revenue" }]))
+    assert bi_cells(wb, ST_B, 1, 1, 5, 4)
+        == "Region Cap Pen Grand Total / East 30  30 / North 20 26 46 / South  30 30 / Grand Total 50 56 106"
+    // More rows, then fewer: nothing old is left behind
+    let before = bi_state(wb)
+    st_type(mut wb, ST_A, 1, 0, "West")
+    st_type(mut wb, ST_A, 1, 2, "100")
+    assert xt_shown(wb, ST_B, 3, 4) == "46"
+    let edited = bi_state(wb)
+    assert workbook_refresh_pivot(mut wb, ST_B, 1).is_ok()
+    assert bi_cells(wb, ST_B, 1, 1, 6, 4)
+        == "Region Cap Pen Grand Total / East 30  30 / North 20 6 26 / South  30 30 / West  200 200 / Grand Total 50 236 286"
+    assert bi_undo_redo(mut wb, edited) == ""
+    for _ in 0..3 { let _ = workbook_undo(mut wb) }
+    assert fz_diff(before, bi_state(wb)) == ""
+    for r in 1u32..7 { st_type(mut wb, ST_A, r, 0, "North") }
+    assert workbook_refresh_pivot(mut wb, ST_B, 1).is_ok()
+    assert bi_cells(wb, ST_B, 1, 1, 5, 4) == "Region Cap Pen Grand Total / North 50 56 106 / Grand Total 50 56 106 /     /    "
+    assert !workbook_get_cell_format(wb, ST_B, 5, 1).bold
+
+    before = bi_state(wb)
+    let _ = workbook_remove_pivot(mut wb, ST_B, 1)
+    assert workbook_get_pivots(wb, ST_B).is_empty() && xt_shown(wb, ST_B, 3, 4) == "106"
+    assert bi_undo_redo(mut wb, before) == ""
+}
+
+test "pivot_without_totals_and_with_a_filter" {
+    let wb = bi_sales()
+    let spec = bi_pivot(["Region"], ["Product"], [PivotValueField { col_name: "Units" }])
+    spec.show_row_totals = false
+    spec.show_col_totals = false
+    let _ = workbook_create_pivot(mut wb, ST_B, spec)
+    assert bi_cells(wb, ST_B, 1, 1, 5, 4) == "Region Cap Pen  / East 6   / North 4 13  / South  13  /    "
+    let only = AutoFilter { r0: 0, c0: 0, r1: 6, c1: 4, col_filters: [ColFilter { col_offset: 1, criteria: md_compare(FilterOp.Eq, "Pen") }] }
+    assert workbook_set_auto_filter(mut wb, ST_A, .Some(only)).is_ok()
+    assert workbook_refresh_pivot(mut wb, ST_B, 1).is_ok()
+    assert bi_cells(wb, ST_B, 1, 1, 4, 3) == "Region Pen  / North 13  / South 13  /   "
+}
+
+test "pivots_are_checked" {
+    let wb = bi_sales()
+    let before = bi_state(wb)
+    let sum: Vec<PivotValueField> = [PivotValueField { col_name: "Units" }]
+    assert workbook_create_pivot(mut wb, ST_B, bi_pivot(["Region"], [], [])).is_err()
+    assert workbook_create_pivot(mut wb, ST_B, bi_pivot(["Nothing"], [], sum)).is_err()
+    assert workbook_create_pivot(mut wb, ST_B, bi_pivot(["Region"], ["No"], sum)).is_err()
+    assert workbook_create_pivot(mut wb, ST_B, bi_pivot(["Region"], [], [PivotValueField { col_name: "x" }])).is_err()
+    let nowhere = bi_pivot(["Region"], [], sum)
+    nowhere.source_sheet = SheetId { raw: 9 }
+    assert workbook_create_pivot(mut wb, ST_B, nowhere).is_err()
+    // Onto its own source
+    assert workbook_create_pivot(mut wb, ST_A, bi_pivot(["Region"], [], sum)).is_err()
+    assert workbook_refresh_pivot(mut wb, ST_B, 1).is_err()
+    assert fz_diff(before, bi_state(wb)) == ""
+}
+
+// ── Snapshots ───────────────────────────────────────────────────────────────
+
+/// Everything of this file in one book.
+priv fn bi_full_book() -> Workbook {
+    let wb = bi_sales()
+    let second = bi_table("Rates", 10, 6, 13, 8)
+    second.header_row = false
+    second.total_row = true
+    second.banded_rows = false
+    second.banded_cols = true
+    second.style_name = "TableStyleLight9"
+    let _ = workbook_add_table(mut wb, ST_A, second)
+    st_type(mut wb, ST_A, 13, 7, "=SUM(Rates[Column2])")
+    st_type(mut wb, ST_B, 0, 0, "=SUM(Sales[Revenue])")
+    st_type(mut wb, ST_B, 0, 1, "=SPARKLINE(Sales[Units], {\"charttype\",\"column\";\"color\",\"#2563EB\"})")
+    st_type(mut wb, ST_B, 0, 2, "=Sales[[#Headers],[Units]]")
+    for kind in CHART_KINDS { let _ = workbook_add_chart(mut wb, ST_B, bi_chart(kind)) }
+    let _ = workbook_remove_chart(mut wb, ST_B, 2)
+    let plain = bi_chart(ChartKind.Column)
+    plain.title = ""
+    plain.categories_ref = ""
+    plain.show_legend = false
+    plain.anchor_row = 0
+    let _ = workbook_add_chart(mut wb, ST_A, plain)
+    let spec = bi_pivot(["Region"], ["Product"], [PivotValueField { col_name: "Revenue" }, PivotValueField { col_name: "Units", agg: PivotAgg.Max, label: "Most" }])
+    spec.dest_r0 = 3
+    spec.dest_c0 = 0
+    let _ = workbook_create_pivot(mut wb, ST_B, spec)
+    wb
+}
+
+test "snapshot_v7_round_trip" {
+    let wb = bi_full_book()
+    assert workbook_get_tables(wb, ST_A).len() == 2 && workbook_get_charts(wb, ST_B).len() == 5 && workbook_get_pivots(wb, ST_B).len() == 1
+    let saved = workbook_save_snapshot(wb)
+    assert saved[4] == 7
+    let .Ok(loaded) = workbook_load_snapshot(saved.view_of()) else {
+        assert false
+        return
+    }
+    assert fz_diff(bi_state(wb), bi_state(loaded)) == ""
+    assert workbook_save_snapshot(loaded) == saved
+    assert loaded.next_chart_id == wb.next_chart_id && loaded.next_pivot_id == 2 && !workbook_can_undo(loaded)
+    // All of it is alive
+    st_type(mut loaded, ST_A, 1, 2, "100")
+    assert xt_shown(loaded, ST_B, 0, 0) == "286"
+    assert workbook_get_sparkline(loaded, ST_B, 0, 1) is .Some(d) && bi_numbers(d.values) == "100 5 4 6 8 3"
+    assert workbook_refresh_pivot(mut loaded, ST_B, 1).is_ok()
+}
+
+test "snapshot_v7_rejects_cut_files" {
+    let saved = workbook_save_snapshot(bi_full_book())
+    for cut in 0..saved.len() {
+        if cut % 3 == 0 { assert sn_error(saved.view_of()[0..cut]) == "invalid snapshot: truncated" }
+    }
+}
+
+test "snapshot_v7_survives_damage" {
+    let saved = workbook_save_snapshot(bi_full_book())
+    for i in 0..saved.len() {
+        if i % 3 != 0 { continue }
+        for b in [0u8, 255] {
+            let broken = saved.clone()
+            broken[i] = b
+            if workbook_load_snapshot(broken.view_of()) is .Ok(wb) { let _ = workbook_eval_chart(wb, ST_B, 1) }
+        }
+    }
+}
+
+test "snapshot_refuses_impossible_objects" {
+    let twice = bi_sales()
+    let copy = twice.sheets[0].tables[0].clone()
+    twice.sheets[1].tables.push(move copy)
+    assert st_saved_error(twice) == "invalid snapshot: bad table name"
+    let large = bi_sales()
+    large.sheets[0].tables[0].r1 = 99
+    assert st_saved_error(large) == "invalid snapshot: bad table area"
+    let short = bi_sales()
+    let _ = try short.sheets[0].tables[0].columns.pop()
+    assert st_saved_error(short) == "invalid snapshot: bad table columns"
+    let ids = bi_full_book()
+    ids.next_chart_id = 1
+    assert st_saved_error(ids) == "invalid snapshot: bad chart id"
+    let pivots = bi_full_book()
+    pivots.next_pivot_id = 1
+    assert st_saved_error(pivots) == "invalid snapshot: bad pivot table id"
+}
+
+/// Written by the version 6 code: sheet "Old" with a filter that hides its third row, a subtotal and
+/// a comment.
+const BI_V6: [u8; 331] = [
+    80, 83, 87, 66, 6, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0,
+    79, 108, 100, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0,
+    0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0,
+    4, 4, 0, 0, 0, 73, 116, 101, 109, 4, 5, 0, 0, 0, 85, 110, 105, 116, 115, 2, 3, 0, 0, 0, 4, 3, 0, 0,
+    0, 80, 101, 110, 1, 7, 0, 0, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 61, 83, 85, 66, 84, 79, 84, 65, 76, 40,
+    49, 48, 57, 44, 32, 66, 50, 58, 66, 52, 41, 2, 2, 0, 0, 0, 4, 3, 0, 0, 0, 67, 97, 112, 1, 2, 0, 0,
+    0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 4, 3, 0, 0, 0, 80, 97, 100, 1, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 1,
+    0, 0, 0, 1, 0, 0, 0, 1, 2, 1, 0, 0, 0, 53, 1, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 65, 110, 110, 4, 0, 0, 0,
+    66, 108, 117, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+test "snapshot_v6_still_loads" {
+    let .Ok(wb) = workbook_load_snapshot(BI_V6) else {
+        assert false
+        return
+    }
+    assert workbook_find_sheet_name(wb, ST_A) is .Some(name) && name == "Old"
+    assert bi_cells(wb, ST_A, 0, 0, 3, 1) == "Item Units / Pen 7 / Cap 2 / Pad 9" && xt_shown(wb, ST_A, 1, 2) == "16"
+    assert workbook_is_row_hidden(wb, ST_A, 2) && workbook_list_comments(wb, ST_A).len() == 1
+    assert !sheet_has_objects(wb.sheets[0]) && wb.next_chart_id == 1 && wb.next_pivot_id == 1
+    // Saved again it is version 7 and can hold the rest
+    assert workbook_add_table(mut wb, ST_A, bi_table("T", 0, 0, 3, 1)).is_ok()
+    let saved = workbook_save_snapshot(wb)
+    assert saved[4] == 7
+    assert workbook_load_snapshot(saved.view_of()) is .Ok(again) && fz_diff(bi_state(wb), bi_state(again)) == ""
+    for cut in 0..BI_V6.len() { assert sn_error(BI_V6[0..cut]) == "invalid snapshot: truncated" }
+}
+
+// ── Files ───────────────────────────────────────────────────────────────────
+
+test "xlsx_keeps_tables" {
+    let wb = bi_full_book()
+    let data = xt_save(wb, [])
+    let table = xt_part(data.view_of(), "xl/tables/table1.xml")
+    assert table.contains("name=\"Sales\" displayName=\"Sales\" ref=\"A1:E7\"") && table.contains("<autoFilter ref=\"A1:E7\"/>")
+    assert table.contains("<tableColumns count=\"5\">")
+    assert xt_part(data.view_of(), "xl/tables/table2.xml").contains("headerRowCount=\"0\" totalsRowCount=\"1\"")
+    let sheet = xt_part(data.view_of(), "xl/worksheets/sheet1.xml")
+    assert sheet.contains("<f>Sales[[#This Row],[Units]]*Sales[[#This Row],[Price]]</f>") && sheet.contains("<tableParts count=\"2\">")
+    assert xt_part(data.view_of(), "[Content_Types].xml").contains("/xl/tables/table2.xml")
+
+    let again = xt_load(data.view_of()).wb
+    assert workbook_get_tables(again, ST_A) == workbook_get_tables(wb, ST_A)
+    assert xt_formula(again, ST_A, 1, 4) == "=[@Units]*[@Price]" && xt_formula(again, ST_B, 0, 0) == "=SUM(Sales[Revenue])"
+    assert bi_cells(again, ST_B, 0, 0, 9, 6) == bi_cells(wb, ST_B, 0, 0, 9, 6)
+    assert workbook_get_sparkline(again, ST_B, 0, 1) == workbook_get_sparkline(wb, ST_B, 0, 1)
+    assert xt_formula(again, ST_B, 0, 1).starts_with("=SPARKLINE(") && !xt_part(data.view_of(), "xl/worksheets/sheet2.xml").contains("_xlfn.SPARK")
+    st_type(mut again, ST_A, 1, 2, "100")
+    assert xt_shown(again, ST_B, 0, 0) == "286"
+}
+
+test "xlsx_table_with_odd_columns_and_a_filter" {
+    let wb = bi_book()
+    for (c, text) in [(0u32, "a]b"), (1, "say \"FILTER(1)\""), (2, "it's [#1]")] { st_type(mut wb, ST_B, 0, c, text) }
+    for r in 1u32..5 { for c in 0u32..4 { st_type(mut wb, ST_B, r, c, "${r * 10 + c}") } }
+    assert workbook_add_table(mut wb, ST_B, bi_table("T", 0, 0, 4, 3)).is_ok()
+    st_type(mut wb, ST_A, 0, 6, "=SUM(T[a']b])+SUM(T['[x']])")
+    st_type(mut wb, ST_A, 1, 6, "=SUM(T[say \"FILTER(1)\"])")
+    st_type(mut wb, ST_A, 2, 6, "=SUM(T[it''s '['#1']])+SUM(TAKE(T[Column1],1))")
+    assert bi_cells(wb, ST_A, 1, 6, 2, 6) == "104 / 121"
+    let only = AutoFilter { r0: 0, c0: 0, r1: 4, c1: 3, col_filters: [ColFilter { col_offset: 0, criteria: md_compare(FilterOp.Gt, "20") }] }
+    assert workbook_set_auto_filter(mut wb, ST_B, .Some(only)).is_ok()
+    let data = xt_save(wb, [])
+    assert !xt_part(data.view_of(), "xl/worksheets/sheet2.xml").contains("autoFilter")
+    assert xt_part(data.view_of(), "xl/tables/table1.xml").contains("filterColumn colId=\"0\"")
+    // The blank header has its name in the file
+    assert xt_part(data.view_of(), "xl/sharedStrings.xml").contains(">Column1<")
+    let again = xt_load(data.view_of()).wb
+    assert bi_columns(again, "T") == bi_columns(wb, "T") && again.sheets[1].auto_filter == wb.sheets[1].auto_filter
+    assert workbook_is_row_hidden(again, ST_B, 1)
+    for r in 0u32..3 { assert xt_formula(again, ST_A, r, 6) == xt_formula(wb, ST_A, r, 6) && xt_shown(again, ST_A, r, 6) == xt_shown(wb, ST_A, r, 6) }
+}
+
+test "xlsx_keeps_charts" {
+    let wb = bi_full_book()
+    let data = xt_save(wb, [])
+    assert xt_part(data.view_of(), "xl/worksheets/sheet2.xml").contains("<drawing r:id=\"rId1\"/>")
+    assert xt_part(data.view_of(), "xl/drawings/drawing2.xml").contains("<xdr:from><xdr:col>2</xdr:col>")
+    let chart = xt_part(data.view_of(), "xl/charts/chart2.xml")
+    assert chart.contains("<c:barDir val=\"col\"/>") && chart.contains("<c:f>Data!$$C$$2:$$C$$7</c:f>") && chart.contains("Sales &amp; more")
+    let again = xt_load(data.view_of()).wb
+    for sheet in [ST_A, ST_B] {
+        let want = workbook_get_charts(wb, sheet)
+        let got = workbook_get_charts(again, sheet)
+        assert want.len() == got.len()
+        for i in 0..want.len() {
+            let same = got[i].clone()
+            same.id = want[i].id
+            assert same == want[i]
+            assert workbook_eval_chart(again, sheet, got[i].id) is .Some(a) && workbook_eval_chart(wb, sheet, want[i].id) is .Some(b)
+                && a.series == b.series && a.categories == b.categories
+        }
+    }
+}
+
+test "xlsx_with_damaged_objects_still_loads" {
+    let data = xt_save(bi_full_book(), [])
+    let archive = zip.Archive.from_bytes(data.view_of()) ?? zip.Archive.new()
+    let paths = [e.path.clone() for e in archive.entries()]
+    for bad in ["xl/tables/table1.xml", "xl/charts/chart2.xml", "xl/drawings/drawing2.xml", "xl/drawings/_rels/drawing2.xml.rels"] {
+        let parts: Vec<(str, str)> = Vec.new()
+        for path in paths {
+            let text = xt_part(data.view_of(), path)
+            parts.push((path.clone(), if path == bad { text[0..text.len() / 2].clone() } else { move text }))
+        }
+        let loaded = xt_load(xt_zip(parts.view_of()).view_of()).wb
+        assert loaded.sheets.len() == 2 && xt_shown(loaded, ST_A, 1, 2) == "10"
+    }
+}
+
+// ── Random Changes ──────────────────────────────────────────────────────────
+
+priv fn bi_check_book(wb: Workbook) -> str {
+    let names: Set<str> = Set.new()
+    for i in 0..wb.sheets.len() {
+        let s = wb.sheets[i]
+        for k in 0..s.tables.len() {
+            let t = s.tables[k]
+            if !names.insert(std.text.ascii_lower_str(t.name)) { return "sheet ${i}: table ${t.name} twice" }
+            if !area_in_grid(table_area(t)) || t.columns.len() != (t.c1 - t.c0).to_u64() + 1 || unique_columns(t.columns) != t.columns {
+                return "sheet ${i}: bad table ${t.name}"
+            }
+            for j in 0..k { if rule_areas_overlap(table_area(t), table_area(s.tables[j])) { return "sheet ${i}: tables overlap" } }
+        }
+        for k in 0..s.charts.len() { if chart_problem(s.charts[k]).is_some() || s.charts[k].id >= wb.next_chart_id { return "sheet ${i}: bad chart" } }
+    }
+    md_check_book(wb)
+}
+
+priv fn bi_random_op(mut t: std.Tape, mut wb: Workbook) {
+    let what = t.pick(20)
+    let sheet = if t.pick(4) == 3 { ST_B } else { ST_A }
+    let r0 = fz_u32(mut t, 7)
+    let c0 = fz_u32(mut t, 5)
+    let name = ["Sales", "T_1", "Other"][t.pick(3)].clone()
+    match what {
+        0 | 1 => {
+            let table = bi_table(name, r0, c0, r0 + fz_u32(mut t, 6), c0 + fz_u32(mut t, 3))
+            table.header_row = t.pick(4) != 3
+            table.total_row = t.pick(4) == 3
+            let _ = workbook_add_table(mut wb, sheet, table)
+        },
+        2 => { let _ = workbook_remove_table(mut wb, sheet, name) },
+        3 | 4 | 5 => {
+            let col = ["Column1", "1", "12", "a", "Column2"][t.pick(5)].clone()
+            let source = match t.pick(6) {
+                0 => "=SUM(${name}[${col}])",
+                1 => "=[@${col}]+1",
+                2 => "=ROWS(${name}[#All])",
+                3 => "=SPARKLINE(${name}[${col}], \"bar\")",
+                4 => "=${name}[[#Headers],[${col}]]",
+                _ => "=SPARKLINE(Data!A1:D1)",
+            }
+            st_type(mut wb, sheet, r0, c0, source)
+        },
+        6 => st_type(mut wb, sheet, r0, c0, ["a", "b", "12", ""][t.pick(4)]),
+        7 => {
+            let chart = bi_chart(CHART_KINDS[t.pick(6)])
+            chart.anchor_row = r0
+            let _ = workbook_add_chart(mut wb, sheet, chart)
+        },
+        8 => { let _ = workbook_remove_chart(mut wb, sheet, 1 + fz_u32(mut t, 4)) },
+        9 => {
+            let spec = bi_pivot(["1"], [], [PivotValueField { col_name: "2", agg: PIVOT_AGGS[t.pick(5)] }])
+            spec.source_r1 = r0 + 1
+            spec.dest_c0 = c0
+            let _ = workbook_create_pivot(mut wb, ST_B, spec)
+        },
+        10 => { let _ = workbook_refresh_pivot(mut wb, sheet, 1 + fz_u32(mut t, 3)) },
+        11 => { let _ = workbook_remove_pivot(mut wb, sheet, 1 + fz_u32(mut t, 3)) },
+        _ => md_random_op(mut t, mut wb),
+    }
+}
+
+/// Formulas and their results, as they are when worked out from nothing.
+test "fuzz_objects_survive_undo_redo_and_files" (seed: u64, mut random: std.Tape) {
+    let wb = st_book(7)
+    let states: Vec<Vec<str>> = [bi_state(wb)]
+    let base = wb.history.undo_stack.len()
+    let ops = 8 + random.pick(15)
+    for _ in 0..ops {
+        let depth = wb.history.undo_stack.len()
+        bi_random_op(mut random, mut wb)
+        assert bi_check_book(wb) == ""
+        assert fz_check_rows(mut wb) == ""
+        assert fz_check_caches(wb) == ""
+        if wb.history.undo_stack.len() == depth {
+            assert fz_diff(states[states.len() - 1], bi_state(wb)) == ""
+            continue
+        }
+        assert wb.history.undo_stack.len() == depth + 1
+        states.push(bi_state(wb))
+    }
+    let saved = workbook_save_snapshot(wb)
+    let .Ok(loaded) = workbook_load_snapshot(saved.view_of()) else {
+        assert sn_error(saved.view_of()) == ""
+        return
+    }
+    assert fz_diff(bi_state(wb), bi_state(loaded)) == ""
+    assert workbook_save_snapshot(loaded) == saved
+    let file = xt_save(wb, [])
+    assert !file.is_empty() && xt_error(file.view_of()) == "loaded"
+
+    let at = states.len() - 1
+    while wb.history.undo_stack.len() > base {
+        let _ = workbook_undo(mut wb)
+        at = at - 1
+        assert fz_diff(states[at], bi_state(wb)) == ""
+    }
+    while at + 1 < states.len() {
+        let _ = workbook_redo(mut wb)
+        at = at + 1
+        assert fz_diff(states[at], bi_state(wb)) == ""
+    }
+}

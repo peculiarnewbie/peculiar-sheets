@@ -28,6 +28,8 @@ priv enum TokenKind {
     Semicolon
     LBrace
     RBrace
+    /// `[...]` with everything in it, the outer brackets left out
+    Bracket { text: str }
     /// `#` right behind a cell reference
     Hash
     Colon
@@ -193,6 +195,15 @@ priv fn tokenize_from(source: str, mut pos: u64, mut tokens: Vec<Token>) -> Opti
             continue
         }
 
+        // Structured reference: the part in brackets
+        if b == 91 {
+            if bracket_end(source, pos) is .Some(end) {
+                tokens.push(Token { kind: TokenKind.Bracket { text: source[pos + 1..end - 1].clone() } })
+                pos = end
+                continue
+            }
+        }
+
         // Spill reference: A1#
         if b == 35 && pos > 0 && !tokens.is_empty() && is_ident_cont(source.byte(pos - 1)) {
             let after_ref = match tokens[tokens.len() - 1].kind {
@@ -288,6 +299,138 @@ priv fn tokenize_from(source: str, mut pos: u64, mut tokens: Vec<Token>) -> Opti
         return .Some(CellError.Parse)
     }
     .None
+}
+
+/// Position behind the bracket that closes the one at `at`. A `'` takes the next character as it is.
+priv fn bracket_end(source: str, at: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let pos = at
+    while pos < source.len() {
+        let b = source.byte(pos)
+        if b == 39 { pos = pos + 1 } // '
+        if b == 91 { depth = depth + 1 }
+        if b == 93 {
+            depth = depth - 1
+            if depth == 0 { return .Some(pos + 1) }
+        }
+        pos = pos + 1
+    }
+    .None
+}
+
+// ── Structured References ───────────────────────────────────────────────────
+
+/// One item of a list such as `[#All],[Units]:[Price]`.
+priv struct BracketItem {
+    text: str
+    /// Byte before it, or 0 for the first one
+    separator: u8
+}
+
+/// A structured reference to `table` from what stands in its brackets.
+priv fn parse_table_ref(move table: str, inner: str) -> Option<TableRefNode> {
+    let r = TableRefNode { table: move table }
+    let body = inner.trim()
+    if body.is_empty() { return if r.table.is_empty() { Option.None } else { Option.Some(move r) } }
+    if body.starts_with("@") {
+        r.area = TableArea.ThisRow
+        let rest = body[1..body.len()]
+        if rest.trim().is_empty() { return .Some(move r) }
+        if rest.trim().starts_with("[") {
+            if !take_columns(mut r, bracket_items(rest.trim())?, 0) { return .None }
+            return .Some(move r)
+        }
+        r.first_col = .Some(column_text(rest)?)
+        return .Some(move r)
+    }
+    if body.starts_with("#") {
+        r.area = table_area_of(body)?
+        return .Some(move r)
+    }
+    if !body.starts_with("[") {
+        r.first_col = .Some(column_text(inner)?)
+        return .Some(move r)
+    }
+    let items = bracket_items(body)?
+    let at: u64 = 0
+    while at < items.len() && items[at].text.trim().starts_with("#") {
+        if at > 0 && items[at].separator != 44 { return .None }
+        let next = table_area_of(items[at].text.trim())?
+        r.area = if at == 0 { next } else { join_areas(r.area, next)? }
+        at = at + 1
+    }
+    r.spelled_out = r.area == TableArea.ThisRow
+    if at < items.len() {
+        if at > 0 && items[at].separator != 44 { return .None }
+        if !take_columns(mut r, items, at) { return .None }
+    }
+    .Some(move r)
+}
+
+/// One column, or two with a colon between them, from `at` to the end of the list.
+priv fn take_columns(mut r: TableRefNode, items: Vec<BracketItem>, at: u64) -> bool {
+    if items.len() < at + 1 || items.len() > at + 2 { return false }
+    let .Some(first) = column_text(items[at].text) else { return false }
+    r.first_col = .Some(move first)
+    if items.len() == at + 2 {
+        if items[at + 1].separator != 58 { return false }
+        let .Some(last) = column_text(items[at + 1].text) else { return false }
+        r.last_col = .Some(move last)
+    }
+    true
+}
+
+/// Split `[a],[b]:[c]`.
+priv fn bracket_items(text: str) -> Option<Vec<BracketItem>> {
+    let out: Vec<BracketItem> = Vec.new()
+    let pos: u64 = 0
+    let separator: u8 = 0
+    loop {
+        while pos < text.len() && text.byte(pos) == 32 { pos = pos + 1 }
+        if pos >= text.len() || text.byte(pos) != 91 { return .None }
+        let end = bracket_end(text, pos)?
+        out.push(BracketItem { text: text[pos + 1..end - 1].clone(), separator })
+        pos = end
+        while pos < text.len() && text.byte(pos) == 32 { pos = pos + 1 }
+        if pos >= text.len() { return .Some(move out) }
+        separator = text.byte(pos)
+        if separator != 44 && separator != 58 { return .None }
+        pos = pos + 1
+    }
+}
+
+/// Column name without its escapes; `.None` when it has a bare special character.
+priv fn column_text(text: str) -> Option<str> {
+    if text.is_empty() { return .None }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let pos: u64 = 0
+    while pos < text.len() {
+        let b = text.byte(pos)
+        if b == 91 || b == 93 { return .None }
+        if b == 39 {
+            pos = pos + 1
+            if pos >= text.len() { return .None }
+        }
+        out.push_byte(text.byte(pos))
+        pos = pos + 1
+    }
+    try out.to_str()
+}
+
+priv fn table_area_of(text: str) -> Option<TableArea> {
+    for area in [TableArea.Data, TableArea.All, TableArea.Headers, TableArea.Totals, TableArea.ThisRow] {
+        if std.text.eq_ignore_ascii_case(text, table_area_text(area)) { return .Some(area) }
+    }
+    .None
+}
+
+priv fn join_areas(a: TableArea, b: TableArea) -> Option<TableArea> {
+    let other = if a == TableArea.Data { b } else if b == TableArea.Data { a } else { return .None }
+    match other {
+        TableArea.Headers => .Some(TableArea.HeadersData),
+        TableArea.Totals => .Some(TableArea.DataTotals),
+        _ => .None,
+    }
 }
 
 // ── A1 Reference Parsing ────────────────────────────────────────────────────
@@ -431,6 +574,7 @@ priv fn peek_at(p: ParserState, offset: u64) -> TokenKind {
         TokenKind.Semicolon => TokenKind.Semicolon,
         TokenKind.LBrace => TokenKind.LBrace,
         TokenKind.RBrace => TokenKind.RBrace,
+        TokenKind.Bracket { text } => TokenKind.Bracket { text: text.clone() },
         TokenKind.Hash => TokenKind.Hash,
         TokenKind.Colon => TokenKind.Colon,
         TokenKind.Bang => TokenKind.Bang,
@@ -776,6 +920,13 @@ priv fn parse_primary(mut p: ParserState) -> Result<u32, CellError> {
             .Ok(expr_arena_push(mut p.arena, ExprNode.Err { err }))
         },
         TokenKind.LBrace => parse_array_literal(mut p),
+        TokenKind.Bracket { text } => {
+            p.pos = p.pos + 1
+            match move parse_table_ref("", text) {
+                .Some(r) => .Ok(expr_arena_push(mut p.arena, ExprNode.TableRef { r: move r })),
+                .None => .Err(CellError.Parse),
+            }
+        },
         TokenKind.LParen => {
             p.pos = p.pos + 1
             let inner = match parse_expr(mut p) {
@@ -885,6 +1036,16 @@ priv fn parse_primary(mut p: ParserState) -> Result<u32, CellError> {
                 }))
             }
 
+            // Structured reference: Table[Column]
+            if peek_at(p, 0) is TokenKind.Bracket { text: inner } {
+                p.pos = p.pos + 1
+                if name_problem(text).is_some() { return .Err(CellError.Parse) }
+                return match move parse_table_ref(move text, inner) {
+                    .Some(r) => .Ok(expr_arena_push(mut p.arena, ExprNode.TableRef { r: move r })),
+                    .None => .Err(CellError.Parse),
+                }
+            }
+
             // Boolean literal
             if std.text.eq_ignore_ascii_case(text, "TRUE") {
                 return .Ok(expr_arena_push(mut p.arena, ExprNode.Bool { val: true }))
@@ -981,7 +1142,21 @@ priv fn scan_formula_refs(source: str, sheet_ids_by_lower: Map<str, SheetId>) ->
         if parse_whole_range(mut p, sheet_name, target_sheet).is_some() { continue }
         let kind = peek_at(p, 0)
         p.pos = p.pos + 1
+        if kind is TokenKind.Bracket { text: inner } {
+            if parse_table_ref("", inner) is .Some(r) {
+                let _ = expr_arena_push(mut p.arena, ExprNode.TableRef { r: table_ref_clone(r) })
+            }
+            continue
+        }
         let TokenKind.Ident { text } = kind else { continue }
+        if peek_at(p, 0) is TokenKind.Bracket { text: inner } {
+            p.pos = p.pos + 1
+            if name_problem(text).is_some() { continue }
+            if parse_table_ref(text.clone(), inner) is .Some(r) {
+                let _ = expr_arena_push(mut p.arena, ExprNode.TableRef { r: table_ref_clone(r) })
+            }
+            continue
+        }
         // A name before a parenthesis is a function, even one like LOG10
         if peek_at(p, 0) is TokenKind.LParen { continue }
         let after_first = p.pos

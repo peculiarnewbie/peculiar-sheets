@@ -1,0 +1,469 @@
+/// The `table`, `chart` and `pivot` commands: what they ask for, checked before a daemon is needed,
+/// and what their `list` prints.
+namespace cli
+
+/// The options of these commands, besides `--source`, which `fill` has too.
+pub struct BiArgs {
+    /// Options given, to refuse those that the verb would ignore
+    pub given: Vec<str> = []
+    pub no_header: bool = false
+    pub totals: bool = false
+    pub no_banded: bool = false
+    pub banded_cols: bool = false
+    pub style: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub title: Option<str> = .None
+    pub categories: Option<str> = .None
+    pub series: Vec<protocol.ChartSeriesDto> = []
+    pub at: Option<str> = .None
+    pub width: Option<f64> = .None
+    pub height: Option<f64> = .None
+    pub legend: Option<bool> = .None
+    pub dest: Option<str> = .None
+    pub rows: Vec<str> = []
+    pub cols: Vec<str> = []
+    pub values: Vec<protocol.PivotValueFieldDto> = []
+    pub no_row_totals: bool = false
+    pub no_col_totals: bool = false
+}
+
+const CHART_KINDS: str = "column, bar, line, area, pie or scatter"
+const PIVOT_AGGS: str = "sum, count, average, min or max"
+const MAX_CHART_PX: u32 = 100000
+/// Points of a chart that `chart list` prints; `--json` has all
+const MAX_LISTED_POINTS: u64 = 50
+
+// ── Options ─────────────────────────────────────────────────────────────────
+
+/// Options that a verb of these commands takes besides the target, the sheet and those of every edit.
+priv fn verb_flags(command: str, verb: str) -> Vec<str> {
+    match "$command $verb" {
+        "table add" => ["--no-header", "--totals", "--no-banded", "--banded-cols", "--style"]
+        "chart add" => ["--series", "--categories", "--title", "--at", "--width", "--height", "--legend", "--no-legend"]
+        "chart update" => ["--kind", "--series", "--categories", "--title", "--at", "--width", "--height", "--legend", "--no-legend"]
+        "pivot create" => ["--source", "--dest", "--rows", "--cols", "--values", "--no-row-totals", "--no-col-totals"]
+        _ => []
+    }
+}
+
+pub fn bi_flags(command: str) -> Vec<str> {
+    match command {
+        "table" => verb_flags(command, "add")
+        "chart" => verb_flags(command, "update")
+        "pivot" => verb_flags(command, "create")
+        _ => []
+    }
+}
+
+pub fn is_bi_value(flag: str) -> bool {
+    match flag {
+        "--style" | "--kind" | "--series" | "--categories" | "--title" | "--at" | "--width" | "--height" | "--dest" | "--rows" | "--cols"
+            | "--values" => true
+        _ => false
+    }
+}
+
+/// False when there is no such switch.
+pub fn set_bi_switch(mut b: BiArgs, flag: str) -> bool {
+    match flag {
+        "--no-header" => b.no_header = true
+        "--totals" => b.totals = true
+        "--no-banded" => b.no_banded = true
+        "--banded-cols" => b.banded_cols = true
+        "--legend" => b.legend = .Some(true)
+        "--no-legend" => b.legend = .Some(false)
+        "--no-row-totals" => b.no_row_totals = true
+        "--no-col-totals" => b.no_col_totals = true
+        _ => return false
+    }
+    b.given.push(flag.clone())
+    true
+}
+
+priv fn pixels(flag: str, value: str) -> Result<Option<f64>, str> {
+    let n: u32 = std.num.parse_u32(value) ?? 0
+    if n == 0 || n > MAX_CHART_PX { return .Err("$flag takes 1 to $MAX_CHART_PX pixels, not \"$value\"") }
+    .Ok(.Some(n.to_f64()))
+}
+
+pub fn set_bi_value(mut b: BiArgs, flag: str, value: str) -> Result<(), str> {
+    match flag {
+        "--style" => b.style = .Some(value.clone())
+        "--kind" => b.kind = .Some(chart_kind(value)?)
+        "--series" => b.series.push(parse_series(value)?)
+        "--categories" => b.categories = .Some(value.clone())
+        "--title" => b.title = .Some(value.clone())
+        "--at" | "--dest" => {
+            if !is_cell_word(value) { return .Err("$flag takes a cell such as G2 or Report!G2, not \"$value\"") }
+            if flag == "--at" { b.at = .Some(value.clone()) } else { b.dest = .Some(value.clone()) }
+        }
+        "--width" => b.width = pixels(flag, value)?
+        "--height" => b.height = pixels(flag, value)?
+        "--values" => b.values = parse_pivot_values(value)?
+        _ => {
+            let names = split_items(value)
+            if names.is_empty() { return .Err("$flag needs headers of the source, such as Region,Item") }
+            if flag == "--rows" { b.rows = names } else { b.cols = names }
+        }
+    }
+    b.given.push(flag.clone())
+    .Ok(())
+}
+
+priv fn chart_kind(word: str) -> Result<str, str> {
+    match protocol.chart_kind_from_name(word) {
+        .Some(kind) => .Ok(protocol.chart_kind_name(kind))
+        .None => .Err("unknown chart kind \"$word\": use $CHART_KINDS")
+    }
+}
+
+/// `Data!E2:E10`, `Revenue=Data!E2:E10` or `Revenue=Data!E2:E10@#2563EB`. The name can be a cell.
+pub fn parse_series(text: str) -> Result<protocol.ChartSeriesDto, str> {
+    let usage = "--series takes <range>, <name>=<range> or <name>=<range>@#RRGGBB, not \"$text\""
+    let body = text.trim().clone()
+    let color: Option<str> = .None
+    let mark: Option<u64> = .None
+    for i in 0..body.len() { if body.byte(i) == 64 { mark = .Some(i) } }
+    if mark is .Some(at) {
+        let tail = body[at + 1..body.len()].clone()
+        // An @ can also be in the name of a sheet, or in Sales[@Qty]
+        if !tail.contains("!") && !tail.contains("]") {
+            let rgb: u32 = if tail.starts_with("#") { protocol.parse_hex_rgb(tail) ?? return .Err(usage) } else { return .Err(usage) }
+            color = .Some(protocol.format_hex_rgb(rgb))
+            body = body[0..at].trim().clone()
+        }
+    }
+    // An = in a quoted sheet name does not end the name of the series
+    let i: u64 = 0
+    if body.starts_with("'") {
+        i = 1
+        while i < body.len() && body.byte(i) != 39 { i = i + 1 }
+    }
+    while i < body.len() && body.byte(i) != 61 { i = i + 1 }
+    let name: str = ""
+    if i < body.len() {
+        name = body[0..i].trim().clone()
+        body = body[i + 1..body.len()].trim().clone()
+    }
+    if body.is_empty() { return .Err(usage) }
+    .Ok(protocol.ChartSeriesDto { name, values_ref: body, color_rgb: color })
+}
+
+/// `Revenue:sum,Units:max,Cost`; without an agg it is the sum.
+pub fn parse_pivot_values(text: str) -> Result<Vec<protocol.PivotValueFieldDto>, str> {
+    let out: Vec<protocol.PivotValueFieldDto> = []
+    for item in split_items(text) {
+        let colon: Option<u64> = .None
+        for i in 0..item.len() { if item.byte(i) == 58 { colon = .Some(i) } }
+        let name = item.clone()
+        let agg: str = "sum"
+        if colon is .Some(at) {
+            name = item[0..at].trim().clone()
+            agg = std.text.ascii_lower_str(item[at + 1..item.len()].trim())
+            if protocol.pivot_agg_from_name(agg).is_none() {
+                return .Err("unknown agg \"$agg\" in --values: use $PIVOT_AGGS; a header with a colon needs one behind it, as in \"$item:sum\"")
+            }
+        }
+        if name.is_empty() { return .Err("--values takes <column>:<agg>, not \"$item\"") }
+        out.push(protocol.PivotValueFieldDto { col_name: name, agg })
+    }
+    if out.is_empty() { return .Err("--values needs columns of the source, such as Revenue:sum,Units:average") }
+    .Ok(move out)
+}
+
+// ── Words ───────────────────────────────────────────────────────────────────
+
+/// A first word of these commands that is not a workbook.
+pub fn is_bi_word(command: str, word: str) -> bool {
+    match command {
+        "table" => word == "add" || word == "remove" || word == "list"
+        "chart" => word == "add" || word == "update" || word == "remove" || word == "list"
+        _ => word == "create" || word == "refresh" || word == "remove" || word == "list"
+    }
+}
+
+/// The sheet named in `Data!B2` or `'My Data'!B2`.
+priv fn sheet_in(text: str) -> Option<str> {
+    let rest = after_sheet(text)
+    if rest.len() == text.len() { return .None }
+    let name = text[0..text.len() - rest.len() - 1].clone()
+    if name.len() < 2 || !name.starts_with("'") || !name.ends_with("'") { return .Some(name) }
+    let bare = name[1..name.len() - 1].clone()
+    .Some(bare.replace("''", "'"))
+}
+
+priv fn id_word(o: CliArgs, word: str) -> Result<u32, str> {
+    let n: u32 = std.num.parse_u32(word) ?? 0
+    if n == 0 { return .Err("\"$word\" is not the id of a ${o.command}; ps_cli ${o.command} list shows them") }
+    .Ok(n)
+}
+
+/// The edit that `table`, `chart` or `pivot` asks for; `.None` for `list`. `owner` is the id of the
+/// sheet that has the thing named, when `--sheet` does not say it.
+pub fn bi_op(o: CliArgs, words: Vec<str>, owner: Option<u32>) -> Result<Option<protocol.PatchOp>, str> {
+    let usage = match o.command {
+        "table" => "use table add <name> <range>, table remove <name> or table list"
+        "chart" => "use chart add <kind> --series <range>, chart update <id>, chart remove <id> or chart list"
+        _ => "use pivot create <name> <options>, pivot refresh <id>, pivot remove <id> or pivot list"
+    }
+    if words.is_empty() || !is_bi_word(o.command, words[0]) { return .Err(usage) }
+    let verb = words[0].clone()
+    let wanted: u64 = if verb == "list" { 1 } else if o.command == "table" && verb == "add" { 3 } else { 2 }
+    if words.len() != wanted { return .Err(usage) }
+    let b = o.bi
+    let own = verb_flags(o.command, verb)
+    for flag in b.given { if !own.contains(flag) { return .Err("${o.command} $verb has no option $flag") } }
+    if o.source.is_some() && verb != "create" { return .Err("${o.command} $verb has no option --source") }
+
+    let sheet = o.sheet.clone()
+    match "${o.command} $verb" {
+        "table add" => {
+            let range = checked_range(words[2])?
+            .Ok(.Some(protocol.PatchOp.AddTable {
+                sheet, sheet_id: .None, table_name: .Some(words[1].clone()), name: .None, range, r0: .None, c0: .None, r1: .None, c1: .None,
+                header_row: .Some(!b.no_header), total_row: .Some(b.totals), banded_rows: .Some(!b.no_banded), banded_cols: .Some(b.banded_cols),
+                style_name: b.style.clone(), columns: [],
+            }))
+        }
+        "table remove" => .Ok(.Some(protocol.PatchOp.RemoveTable { sheet, sheet_id: owner, table_name: .Some(words[1].clone()), name: .None }))
+        "chart add" => {
+            let kind = chart_kind(words[1])?
+            if b.series.is_empty() { return .Err("a chart needs values: --series Data!E2:E10 or --series Revenue=Data!E2:E10") }
+            let (col, row) = anchor_of(b.at)
+            if b.at is .Some(cell) { if sheet_in(cell) is .Some(name) { sheet = .Some(name) } }
+            .Ok(.Some(protocol.PatchOp.AddChart {
+                sheet, sheet_id: .None, chart_kind: .Some(kind), title: b.title.clone(), categories_ref: b.categories.clone(),
+                series: b.series.clone(), anchor_col: col, anchor_row: row, width_px: b.width, height_px: b.height, show_legend: b.legend,
+            }))
+        }
+        "chart update" => {
+            let id = id_word(o, words[1])?
+            if b.given.is_empty() { return .Err("say what to change: ${std.text.join(own, ", ")}") }
+            if b.at is .Some(cell) { if sheet_in(cell).is_some() { return .Err("a chart stays on its sheet, so give --at a cell without one") } }
+            let (col, row) = anchor_of(b.at)
+            .Ok(.Some(protocol.PatchOp.UpdateChart {
+                sheet, sheet_id: owner, chart_id: .Some(id), chart_kind: b.kind.clone(), title: b.title.clone(), categories_ref: b.categories.clone(),
+                series: b.series.clone(), anchor_col: col, anchor_row: row, width_px: b.width, height_px: b.height, show_legend: b.legend,
+            }))
+        }
+        "chart remove" => .Ok(.Some(protocol.PatchOp.RemoveChart { sheet, sheet_id: owner, chart_id: .Some(id_word(o, words[1])?) }))
+        "pivot create" => {
+            let .Some(from) = o.source else { return .Err("pivot create needs --source, a range with its headers such as Data!A1:F20") }
+            if b.dest.is_none() { return .Err("pivot create needs --dest, its first cell, such as Report!A1") }
+            if b.rows.is_empty() && b.cols.is_empty() { return .Err("pivot create needs --rows or --cols, headers of the source to group by") }
+            if b.values.is_empty() { return .Err("pivot create needs --values, such as Revenue:sum") }
+            .Ok(.Some(protocol.PatchOp.CreatePivot {
+                sheet, sheet_id: .None, pivot_name: .Some(words[1].clone()), source_sheet: .None, source_sheet_id: .None,
+                source_range: checked_range(from)?, dest: b.dest.clone(), dest_r0: .None, dest_c0: .None,
+                row_fields: b.rows.clone(), col_fields: b.cols.clone(), value_fields: b.values.clone(),
+                show_row_totals: .Some(!b.no_row_totals), show_col_totals: .Some(!b.no_col_totals),
+            }))
+        }
+        "pivot refresh" => .Ok(.Some(protocol.PatchOp.RefreshPivot { sheet, sheet_id: owner, pivot_id: .Some(id_word(o, words[1])?) }))
+        "pivot remove" => .Ok(.Some(protocol.PatchOp.RemovePivot { sheet, sheet_id: owner, pivot_id: .Some(id_word(o, words[1])?) }))
+        _ => {
+            if o.dry_run || o.save || o.summary.is_some() { return .Err("list changes nothing, so --dry-run, --save and --summary have no use") }
+            .Ok(.None)
+        }
+    }
+}
+
+priv fn anchor_of(at: Option<str>) -> (Option<protocol.ColRef>, Option<u32>) {
+    let .Some(cell) = at else { return (.None, .None) }
+    let .Some((row, col)) = protocol.parse_goto_address(after_sheet(cell)) else { return (.None, .None) }
+    (.Some(protocol.ColRef { index: col }), .Some(row))
+}
+
+// ── Running ─────────────────────────────────────────────────────────────────
+
+/// The sheet of a table by its name, or of a chart or pivot table by its id: they are unique in the
+/// workbook, so nobody should have to name the sheet.
+priv fn owner_of(command: str, state: protocol.DocStateResp, word: str) -> Result<u32, str> {
+    let id: u32 = std.num.parse_u32(word) ?? 0
+    let known: Vec<str> = []
+    for i in 0..state.sheets.len() {
+        let s = state.sheets[i]
+        match command {
+            "table" => for k in 0..s.tables.len() {
+                if std.text.eq_ignore_ascii_case(s.tables[k].name, word) { return .Ok(s.id) }
+                known.push(s.tables[k].name.clone())
+            }
+            "chart" => for k in 0..s.charts.len() {
+                if s.charts[k].id == id { return .Ok(s.id) }
+                known.push("${s.charts[k].id}")
+            }
+            _ => for k in 0..s.pivots.len() {
+                if s.pivots[k].id == id { return .Ok(s.id) }
+                known.push("${s.pivots[k].id}")
+            }
+        }
+    }
+    let there = if known.is_empty() { "the workbook has none" } else { "the workbook has ${std.text.join(known, ", ")}" }
+    .Err("there is no $command $word; $there")
+}
+
+priv fn cmd_bi(o: CliArgs, client: protocol.Client, doc: protocol.DocSummary, words: Vec<str>) -> Result<Outcome, str>
+    needs { protocol.Transport } {
+    let verb = words[0].clone()
+    let owner: Option<u32> = .None
+    if o.sheet.is_none() && (verb == "remove" || verb == "update" || verb == "refresh") {
+        owner = .Some(owner_of(o.command, client.doc_state(doc.doc_id)?, words[1])?)
+    }
+    match move bi_op(o, words, owner)? {
+        .Some(op) => edit(o, client, doc, protocol.PatchReq { actor: o.actor_name(), summary: o.summary.clone(), dry_run: o.dry_run, ops: [op] })
+        .None => cmd_bi_list(o, client, doc.doc_id)
+    }
+}
+
+// ── Lists ───────────────────────────────────────────────────────────────────
+
+@derive(std.Json)
+pub struct TableItem { pub sheet_id: u32, pub sheet: str, pub range: str, pub table: protocol.SheetTableDto }
+
+@derive(std.Json)
+pub struct TableListResp { pub tables: Vec<TableItem> }
+
+/// `chart` is how it is made, `shown` what its cells hold now.
+@derive(std.Json)
+pub struct ChartItem {
+    pub sheet_id: u32
+    pub sheet: str
+    pub anchor: str
+    pub chart: protocol.SheetChartDto
+    pub shown: protocol.EvaluatedChartDto
+}
+
+@derive(std.Json)
+pub struct ChartListResp { pub charts: Vec<ChartItem> }
+
+/// `source` is `#REF!` when its sheet is gone.
+@derive(std.Json)
+pub struct PivotItem { pub sheet_id: u32, pub sheet: str, pub source: str, pub range: str, pub pivot: protocol.PivotTableSpecDto }
+
+@derive(std.Json)
+pub struct PivotListResp { pub pivots: Vec<PivotItem> }
+
+/// On the sheet of `--sheet`, else on all of them.
+priv fn cmd_bi_list(o: CliArgs, client: protocol.Client, id: str) -> Result<Outcome, str> needs { protocol.Transport } {
+    let state = client.doc_state(id)?
+    let picked: Vec<u64> = []
+    for i in 0..state.sheets.len() {
+        let wanted = if o.sheet is .Some(name) { std.text.eq_ignore_ascii_case(state.sheets[i].name, name) } else { true }
+        if wanted { picked.push(i) }
+    }
+    if picked.is_empty() { return .Err("there is no sheet \"${o.sheet ?? ""}\"") }
+
+    if o.command == "table" {
+        let items: Vec<TableItem> = []
+        for i in picked {
+            let s = state.sheets[i]
+            for k in 0..s.tables.len() {
+                let t = s.tables[k]
+                let range = sheet_ref(s.name, protocol.range_ref_label(t.r0, t.c0, t.r1, t.c1))
+                items.push(TableItem { sheet_id: s.id, sheet: s.name.clone(), range, table: t.clone() })
+            }
+        }
+        return .Ok(if o.json { printed_json(TableListResp { tables: items }) } else { printed(tables_text(items)) })
+    }
+    if o.command == "chart" {
+        let items: Vec<ChartItem> = []
+        for i in picked {
+            let s = state.sheets[i]
+            if s.charts.is_empty() { continue }
+            let shown = client.eval_charts(id, s.id)?.charts.clone()
+            for k in 0..s.charts.len() {
+                let c = s.charts[k]
+                // One that was removed in between is in only one of the two
+                for n in 0..shown.len() {
+                    if shown[n].id != c.id { continue }
+                    let anchor = sheet_ref(s.name, protocol.cell_ref_label(c.anchor_row, c.anchor_col))
+                    items.push(ChartItem { sheet_id: s.id, sheet: s.name.clone(), anchor, chart: c.clone(), shown: shown[n].clone() })
+                }
+            }
+        }
+        return .Ok(if o.json { printed_json(ChartListResp { charts: items }) } else { printed(charts_text(items)) })
+    }
+    let items: Vec<PivotItem> = []
+    for i in picked {
+        let s = state.sheets[i]
+        for k in 0..s.pivots.len() {
+            let p = s.pivots[k]
+            let source: str = "#REF!"
+            for n in 0..state.sheets.len() {
+                if state.sheets[n].id == p.source_sheet {
+                    source = sheet_ref(state.sheets[n].name, protocol.range_ref_label(p.source_r0, p.source_c0, p.source_r1, p.source_c1))
+                }
+            }
+            let (r1, c1) = (p.dest_r0 + std.u32.saturating_sub(p.last_rows, 1), p.dest_c0 + std.u32.saturating_sub(p.last_cols, 1))
+            let range = sheet_ref(s.name, protocol.range_ref_label(p.dest_r0, p.dest_c0, r1, c1))
+            items.push(PivotItem { sheet_id: s.id, sheet: s.name.clone(), source, range, pivot: p.clone() })
+        }
+    }
+    .Ok(if o.json { printed_json(PivotListResp { pivots: items }) } else { printed(pivots_text(items)) })
+}
+
+pub fn tables_text(items: Vec<TableItem>) -> str {
+    if items.is_empty() { return "No tables.\n" }
+    let rows: Vec<Vec<str>> = []
+    for i in 0..items.len() {
+        let t = items[i].table
+        let looks: Vec<str> = []
+        if !t.header_row { looks.push("no header") }
+        if t.total_row { looks.push("total row") }
+        rows.push([t.name.clone(), items[i].range.clone(), std.text.join(t.columns, ", "), std.text.join(looks, ", "), t.style_name.clone()])
+    }
+    md_table(["table", "range", "columns", "rows", "style"], rows)
+}
+
+/// `5`, not `5.0`, and nothing for a cell without a number.
+priv fn number_text(value: Option<f64>) -> str {
+    match value {
+        .Some(val) => engine.cell_value_to_display(engine.CellValue.Float { val })
+        .None => ""
+    }
+}
+
+pub fn charts_text(items: Vec<ChartItem>) -> str {
+    if items.is_empty() { return "No charts.\n" }
+    let out: str = ""
+    for i in 0..items.len() {
+        let c = items[i].chart
+        let e = items[i].shown
+        if i > 0 { out.push("\n") }
+        out.push("## Chart ${c.id}: ${if c.title.is_empty() { "(no title)" } else { md_cell(c.title) }}\n\n")
+        out.push("${c.kind} at ${md_cell(items[i].anchor)}, ${number_text(.Some(c.width_px))} x ${number_text(.Some(c.height_px))} px${if c.show_legend { "" } else { ", no legend" }}\n")
+        if !c.categories_ref.is_empty() { out.push("Categories: ${md_cell(c.categories_ref)}\n") }
+        let header: Vec<str> = [""]
+        let points = e.categories.len()
+        for k in 0..e.series.len() {
+            let from = if k < c.series.len() { c.series[k].values_ref.clone() } else { "" }
+            out.push("Series: ${md_cell(e.series[k].name)} = ${md_cell(from)} (${e.series[k].color_rgb})\n")
+            header.push(e.series[k].name.clone())
+            points = std.num.max<u64>(points, e.series[k].values.len())
+        }
+        if points == 0 { continue }
+        let rows: Vec<Vec<str>> = []
+        for p in 0..std.num.min<u64>(points, MAX_LISTED_POINTS) {
+            let line: Vec<str> = [if p < e.categories.len() { e.categories[p].clone() } else { "${p + 1}" }]
+            for k in 0..e.series.len() { line.push(if p < e.series[k].values.len() { number_text(e.series[k].values[p]) } else { "" }) }
+            rows.push(move line)
+        }
+        out.push("\n${md_table(header, rows)}")
+        if points > MAX_LISTED_POINTS { out.push("(${points - MAX_LISTED_POINTS} more points; --json has all)\n") }
+    }
+    out
+}
+
+pub fn pivots_text(items: Vec<PivotItem>) -> str {
+    if items.is_empty() { return "No pivot tables.\n" }
+    let rows: Vec<Vec<str>> = []
+    for i in 0..items.len() {
+        let p = items[i].pivot
+        let values: Vec<str> = [("${p.value_fields[k].col_name}:${p.value_fields[k].agg}") for k in 0..p.value_fields.len()]
+        rows.push([
+            "${p.id}", p.name.clone(), items[i].range.clone(), items[i].source.clone(), std.text.join(p.row_fields, ", "),
+            std.text.join(p.col_fields, ", "), std.text.join(values, ", "),
+        ])
+    }
+    md_table(["id", "pivot", "range", "source", "rows", "cols", "values"], rows)
+}
