@@ -17,6 +17,8 @@ pub struct PatchRun {
     pub errors_before: Map<engine.StableCellKey, engine.CellError>
     /// Cell writes not made yet: consecutive ones recalculate together
     pub pending: Vec<engine.CellWriteOp>
+    /// Hold `set_cell` to the validations
+    pub enforce: bool = false
 }
 
 pub fn PatchRun.new() -> PatchRun {
@@ -75,6 +77,7 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
     if req.dry_run {
         let copy = doc_copy(d)?
         let run = PatchRun.new()
+        run.enforce = req.enforce_validation
         run.errors_before = collect_errors(copy.wb)
         apply_ops(mut copy, req.ops, mut run)?
         let resp = patch_response(copy, run, new_errors(copy.wb, run.errors_before), summary, true)
@@ -88,6 +91,7 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
     for i in 0..req.ops.len() { if req.ops[i] is .AddSheet { .. } | .DeleteSheet { .. } { whole = true } }
     let snapshot: Vec<u8> = if whole { engine.workbook_save_snapshot(d.wb) } else { Vec.new() }
     let run = PatchRun.new()
+    run.enforce = req.enforce_validation
     run.errors_before = collect_errors(d.wb)
 
     // The patch records into an empty history, which then becomes one step of the real one
@@ -226,6 +230,16 @@ priv fn op_name(op: protocol.PatchOp) -> str {
         .SetName { .. } => "set_name"
         .DeleteName { .. } => "delete_name"
         .PasteTsv { .. } => "paste_tsv"
+        .SetAutoFilter { .. } => "set_auto_filter"
+        .SetColFilter { .. } => "set_col_filter"
+        .ReapplyAutoFilter { .. } => "reapply_auto_filter"
+        .AddCondFormat { .. } => "add_cond_format"
+        .RemoveCondFormat { .. } => "remove_cond_format"
+        .ClearCondFormats { .. } => "clear_cond_formats"
+        .SetValidation { .. } => "set_validation"
+        .ClearValidations { .. } => "clear_validations"
+        .SetHyperlink { .. } => "set_hyperlink"
+        .SetComment { .. } => "set_comment"
     }
 }
 
@@ -288,7 +302,9 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
     match op {
         .SetCell { sheet, sheet_id, cell, row, col, value } => {
             let (sid, r, c) = resolve_cell(d, sheet, sheet_id, cell, row, col_of(col))?
-            run.pending.push(engine.CellWriteOp { sheet: sid, row: r, col: c, input: protocol.parse_user_input(value.text) })
+            let input = protocol.parse_user_input(value.text)
+            if run.enforce { check_input(mut d, sid, r, c, input, mut run)? }
+            run.pending.push(engine.CellWriteOp { sheet: sid, row: r, col: c, input: move input })
         }
         .SetTable { sheet, sheet_id, start, row, col, rows } => {
             let (sid, r0, c0) = resolve_start(d, sheet, sheet_id, start, row, col_of(col))?
@@ -521,6 +537,99 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         .PasteTsv { sheet, sheet_id, start, row, col, tsv, origin_row, origin_col, cut_bounds } => {
             let (sid, r0, c0) = resolve_start(d, sheet, sheet_id, start, row, col_of(col))?
             apply_paste(mut d, sid, r0, c0, tsv, origin_row, origin_col, cut_bounds, mut run)?
+        }
+        .SetAutoFilter { sheet, sheet_id, range, r0, c0, r1, c1, clear } => {
+            let (sid, filter): (engine.SheetId, Option<engine.AutoFilter>) = if clear {
+                (resolve_sheet(d, sheet, sheet_id)?, .None)
+            } else {
+                let a = resolve_block(d, sheet, sheet_id, range, r0, col_of(c0), r1, col_of(c1))?
+                (a.sheet, .Some(engine.AutoFilter { r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, col_filters: [] }))
+            }
+            let cs = checked(engine.workbook_set_auto_filter(mut d.wb, sid, filter))?
+            run.note(cs)
+        }
+        .SetColFilter { sheet, sheet_id, col_offset, col, clear, filter_kind, values, include_blanks, filter_op, filter_value, top_n, top } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            let offset = resolve_filter_col(d, sid, col_offset, col_of(col))?
+            let criteria: Option<engine.FilterCriteria> = .None
+            if !clear {
+                let .Some(kind) = filter_kind else { fail bad_request("give filter_kind: values, compare or top_n; or clear") }
+                if kind == "values" && values.is_empty() && !include_blanks {
+                    fail bad_request("a values filter needs values or include_blanks, else it would hide every row")
+                }
+                let made = checked(protocol.col_filter_from_dto(protocol.ColFilterDto {
+                    col_offset: offset, kind: kind.clone(), values: texts_of(values), include_blanks,
+                    op: filter_op.clone(), value: text_of(filter_value), count: top_n, top,
+                }))?
+                criteria = .Some(made.criteria.clone())
+            }
+            let cs = checked(engine.workbook_set_col_filter(mut d.wb, sid, offset, criteria))?
+            run.note(cs)
+        }
+        .ReapplyAutoFilter { sheet, sheet_id } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            if engine.workbook_get_auto_filter(d.wb, sid).is_none() { fail bad_request(NO_FILTER) }
+            let cs = engine.workbook_reapply_auto_filter(mut d.wb, sid)
+            run.note(cs)
+        }
+        .AddCondFormat {
+            sheet, sheet_id, range, r0, c0, r1, c1, rule_kind, rule_op, val1, val2, text, negated, formula,
+            min_rgb, mid_rgb, max_rgb, bar_rgb, fill_rgb, text_rgb, bold, italic, priority, stop_if_true,
+        } => {
+            let a = resolve_block(d, sheet, sheet_id, range, r0, col_of(c0), r1, col_of(c1))?
+            let rule = checked(protocol.cond_format_from_dto(protocol.CondFormatRuleDto {
+                r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, priority, stop_if_true, kind: rule_kind.clone(), op: rule_op.clone(),
+                val1: text_of(val1), val2: text_of(val2), text: text.clone(), negated, formula: formula.clone(),
+                min_rgb: min_rgb.clone(), mid_rgb: mid_rgb.clone(), max_rgb: max_rgb.clone(), bar_rgb: bar_rgb.clone(),
+                fill_rgb: fill_rgb.clone(), text_rgb: text_rgb.clone(), bold, italic,
+            }))?
+            let cs = checked(engine.workbook_add_cond_format(mut d.wb, a.sheet, rule))?
+            run.note(cs)
+        }
+        .RemoveCondFormat { sheet, sheet_id, index } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            let .Some(at) = index else { fail bad_request("give the index of the rule, counted from 0; clear_cond_formats removes all") }
+            let count = engine.workbook_get_cond_formats(d.wb, sid).len()
+            if at >= count { fail bad_request("there is no conditional format $at; the sheet has $count, counted from 0") }
+            let cs = engine.workbook_remove_cond_format(mut d.wb, sid, at)
+            run.note(cs)
+        }
+        .ClearCondFormats { sheet, sheet_id } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            let cs = engine.workbook_clear_cond_formats(mut d.wb, sid)
+            run.note(cs)
+        }
+        .SetValidation {
+            sheet, sheet_id, range, r0, c0, r1, c1, validation_kind, validation_op, val1, val2, items, formula_range, formula,
+            allow_blank, show_dropdown, error_style, error_title, error_msg, prompt_title, prompt_msg,
+        } => {
+            let a = resolve_block(d, sheet, sheet_id, range, r0, col_of(c0), r1, col_of(c1))?
+            let rule = checked(protocol.validation_from_dto(protocol.DataValidationDto {
+                r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, kind: validation_kind.clone(), op: validation_op.clone(),
+                val1: text_of(val1), val2: text_of(val2), items: texts_of(items), formula_range: formula_range.clone(),
+                formula: formula.clone(), allow_blank, show_dropdown, error_style: error_style.clone(), error_title: error_title.clone(),
+                error_msg: error_msg.clone(), prompt_title: prompt_title.clone(), prompt_msg: prompt_msg.clone(),
+            }))?
+            let cs = checked(engine.workbook_set_validation(mut d.wb, a.sheet, rule))?
+            run.note(cs)
+        }
+        .ClearValidations { sheet, sheet_id, range, r0, c0, r1, c1 } => {
+            let a = resolve_block(d, sheet, sheet_id, range, r0, col_of(c0), r1, col_of(c1))?
+            let cs = engine.workbook_clear_validations(mut d.wb, a.sheet, a.r0, a.c0, a.r1, a.c1)
+            run.note(cs)
+        }
+        .SetHyperlink { sheet, sheet_id, cell, row, col, url, tooltip } => {
+            let (sid, r, c) = resolve_stored_cell(d, sheet, sheet_id, cell, row, col_of(col))?
+            // An empty address takes the link away
+            let link = engine.CellHyperlink { url: (url.clone() ?? "").trim().clone(), tooltip: tooltip.clone() ?? "" }
+            let cs = engine.workbook_set_hyperlink(mut d.wb, sid, r, c, .Some(link))
+            run.note(cs)
+        }
+        .SetComment { sheet, sheet_id, cell, row, col, text, author } => {
+            let (sid, r, c) = resolve_stored_cell(d, sheet, sheet_id, cell, row, col_of(col))?
+            let note = engine.CellComment { author: author.clone() ?? "", text: text.clone() ?? "" }
+            let cs = engine.workbook_set_comment(mut d.wb, sid, r, c, .Some(note))
+            run.note(cs)
         }
     }
 }

@@ -1,0 +1,538 @@
+namespace engine
+
+// Writing what comes after the cells of a worksheet: filter, conditional formats, validations,
+// links and notes, with the parts that links and notes need.
+
+const XLSX_VML_TYPE: str = "application/vnd.openxmlformats-officedocument.vmlDrawing"
+
+/// Limits of Excel for the texts of a rule or a link, in UTF-16 units.
+const XLSX_MAX_RULE_TITLE: u64 = 32
+const XLSX_MAX_RULE_TEXT: u64 = 255
+
+/// Pieces a validation may be cut into so that none overlap.
+const XLSX_MAX_PIECES: u64 = 1000
+
+/// Shape ids come in blocks of this many, each used by one sheet.
+const XLSX_SHAPE_BLOCK: u64 = 1024
+
+/// Format of a conditional format, an entry of `<dxfs>`.
+@derive(Copy, Eq, Hash)
+priv struct XlsxDxf {
+    fill: Option<u32> = .None
+    text: Option<u32> = .None
+    bold: Option<bool> = .None
+    italic: Option<bool> = .None
+}
+
+priv fn xlsx_dxf_id(mut w: XlsxWriter, dxf: XlsxDxf) -> u64 {
+    if w.dxf_index.lookup(dxf) is .Some(id) { return id }
+    let id = w.dxfs.len()
+    w.dxf_index.insert(dxf, id)
+    w.dxfs.push(dxf)
+    id
+}
+
+priv fn xlsx_push_dxfs(mut out: std.bytes.Bytes, dxfs: [XlsxDxf]) {
+    if dxfs.is_empty() { return }
+    out.push_str("<dxfs count=\"${dxfs.len()}\">")
+    for d in dxfs {
+        out.push_str("<dxf>")
+        if d.text.is_some() || d.bold.is_some() || d.italic.is_some() {
+            out.push_str("<font>")
+            if d.bold is .Some(on) { out.push_str(if on { "<b/>" } else { "<b val=\"0\"/>" }) }
+            if d.italic is .Some(on) { out.push_str(if on { "<i/>" } else { "<i val=\"0\"/>" }) }
+            if d.text is .Some(rgb) {
+                out.push_str("<color")
+                xlsx_push_rgb(mut out, rgb)
+            }
+            out.push_str("</font>")
+        }
+        if d.fill is .Some(rgb) {
+            // Here the color of a solid fill is the background
+            out.push_str("<fill><patternFill patternType=\"solid\"><fgColor")
+            xlsx_push_rgb(mut out, rgb)
+            out.push_str("<bgColor")
+            xlsx_push_rgb(mut out, rgb)
+            out.push_str("</patternFill></fill>")
+        }
+        out.push_str("</dxf>")
+    }
+    out.push_str("</dxfs>")
+}
+
+/// Append an attribute value. Line breaks are kept, other control characters escaped as in cells.
+priv fn xlsx_push_attr(mut out: std.bytes.Bytes, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b >= 32 && !(b == 95 && xlsx_escape_at(bytes, i).is_some()) { continue }
+        xml.escape_attr(mut out, text[start..i])
+        start = i + 1
+        if b == 9 || b == 10 || b == 13 {
+            out.push_str("&#${b};")
+        } else {
+            out.push_str("_x00")
+            out.push_hex(b.to_u64(), 2, .Upper)
+            out.push_byte(95)
+        }
+    }
+    xml.escape_attr(mut out, text[start..text.len()])
+}
+
+/// An area as `A1:B5` or `A1`, cut to the grid of the format. `.None` outside of it.
+priv fn xlsx_area_text(a: RuleArea) -> Option<str> {
+    if a.r0.to_u64() >= XLSX_MAX_ROWS || a.c0.to_u64() >= XLSX_MAX_COLS { return .None }
+    let last_row = std.num.min(a.r1.to_u64() + 1, XLSX_MAX_ROWS)
+    let last_col = std.num.min(a.c1, XLSX_MAX_COLS.to_u32() - 1)
+    let first = "${col_index_to_letters(a.c0)}${a.r0 + 1}"
+    let last = "${col_index_to_letters(last_col)}${last_row}"
+    .Some(if first == last { move first } else { "${first}:${last}" })
+}
+
+/// Formula of a rule as it reads `down` and `right` of its first cell, for a file: without its `=`.
+priv fn xlsx_rule_formula(w: XlsxWriter, wb: Workbook, source: str, down: u32, right: u32) -> str {
+    let text = source.clone()
+    if rule_ast(wb, source) is .Some(ast) {
+        let moved = expr_arena_clone(ast)
+        let _ = ast_shift_by_delta(mut moved, down.to_i64(), right.to_i64())
+        text = xlsx_formula_text(moved, w.names)
+    }
+    if text.starts_with("=") { text = text[1..text.len()].clone() }
+    xlsx_prefix_functions(text, true)
+}
+
+/// A value to compare with, as a formula for a file.
+priv fn xlsx_operand(w: XlsxWriter, wb: Workbook, text: str, down: u32, right: u32) -> str {
+    if text.starts_with("=") { return xlsx_rule_formula(w, wb, text, down, right) }
+    let v = literal_operand(text)
+    if v is CellValue.Text { val } { return xlsx_quoted(val) }
+    cell_value_to_display(v)
+}
+
+priv fn xlsx_quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_quoted(mut out, text)
+    out.to_str() ?? ""
+}
+
+priv fn xlsx_push_element(mut out: std.bytes.Bytes, name: str, text: str) {
+    out.push_str("<${name}>")
+    xlsx_push_text(mut out, text)
+    out.push_str("</${name}>")
+}
+
+// ── Filter ──────────────────────────────────────────────────────────────────
+
+priv fn xlsx_push_filter(mut out: std.bytes.Bytes, s: Sheet) {
+    let .Some(f) = s.auto_filter.clone() else { return }
+    let .Some(area) = xlsx_area_text(filter_area(f)) else { return }
+    out.push_str("<autoFilter ref=\"${area}\"")
+    let cols: Vec<u32> = Vec.new()
+    for i in 0..f.col_filters.len() {
+        let at = f.col_filters[i].col_offset
+        if !cols.contains(at) && (f.c0 + at).to_u64() < XLSX_MAX_COLS { cols.push(at) }
+    }
+    if cols.is_empty() {
+        out.push_str("/>")
+        return
+    }
+    sort_indices(mut cols)
+    out.push_str(">")
+    for col in cols {
+        let compares: Vec<(FilterOp, str)> = Vec.new()
+        out.push_str("<filterColumn colId=\"${col}\">")
+        for i in 0..f.col_filters.len() {
+            if f.col_filters[i].col_offset != col { continue }
+            match f.col_filters[i].criteria {
+                FilterCriteria.Values { values, include_blanks } => {
+                    let blanks = include_blanks
+                    for k in 0..values.len() { if values[k].is_empty() { blanks = true } }
+                    out.push_str(if blanks { "<filters blank=\"1\">" } else { "<filters>" })
+                    for k in 0..values.len() {
+                        if values[k].is_empty() { continue }
+                        out.push_str("<filter val=\"")
+                        xlsx_push_attr(mut out, values[k])
+                        out.push_str("\"/>")
+                    }
+                    out.push_str("</filters>")
+                },
+                FilterCriteria.Compare { op, value } => compares.push((op, value.clone())),
+                FilterCriteria.TopN { count, top } => {
+                    out.push_str("<top10 top=\"${if top { "1" } else { "0" }}\" val=\"${count}\"/>")
+                },
+            }
+        }
+        if compares.len() == 1 && compares[0].0 == FilterOp.Eq && compares[0].1.is_empty() {
+            out.push_str("<filters blank=\"1\"/>")
+        } else if !compares.is_empty() {
+            out.push_str(if compares.len() > 1 { "<customFilters and=\"1\">" } else { "<customFilters>" })
+            for i in 0..compares.len() {
+                let (op, val) = xlsx_custom_filter(compares[i].0, compares[i].1)
+                out.push_str("<customFilter operator=\"${op}\" val=\"")
+                xlsx_push_attr(mut out, val)
+                out.push_str("\"/>")
+            }
+            out.push_str("</customFilters>")
+        }
+        out.push_str("</filterColumn>")
+    }
+    out.push_str("</autoFilter>")
+}
+
+/// Operator and value of a `<customFilter>`, which has text conditions as wildcards.
+priv fn xlsx_custom_filter(op: FilterOp, value: str) -> (str, str) {
+    // Dates are compared by their serial
+    let bound = match literal_operand(value) {
+        CellValue.Text { val } => val.clone(),
+        v => cell_value_to_display(v),
+    }
+    match op {
+        FilterOp.Eq => ("equal", if value.is_empty() { " " } else { value.clone() }),
+        FilterOp.Ne => ("notEqual", if value.is_empty() { " " } else { value.clone() }),
+        FilterOp.Gt => ("greaterThan", move bound),
+        FilterOp.Ge => ("greaterThanOrEqual", move bound),
+        FilterOp.Lt => ("lessThan", move bound),
+        FilterOp.Le => ("lessThanOrEqual", move bound),
+        FilterOp.Contains => ("equal", "*${value}*"),
+        FilterOp.NotContains => ("notEqual", "*${value}*"),
+        FilterOp.StartsWith => ("equal", "${value}*"),
+        FilterOp.EndsWith => ("equal", "*${value}"),
+    }
+}
+
+/// The hidden names by which Excel finds the filters.
+priv fn xlsx_push_filter_names(mut out: std.bytes.Bytes, wb: Workbook, names: Map<SheetId, str>) {
+    for i in 0..wb.sheets.len() {
+        let .Some(f) = wb.sheets[i].auto_filter.clone() else { continue }
+        let a = filter_area(f)
+        if xlsx_area_text(a).is_none() { continue }
+        let prefix = std.bytes.Bytes.new()
+        push_sheet_prefix(mut prefix, names.lookup(wb.sheets[i].id) ?? "")
+        let last_row = std.num.min(a.r1.to_u64() + 1, XLSX_MAX_ROWS)
+        let last_col = col_index_to_letters(std.num.min(a.c1, XLSX_MAX_COLS.to_u32() - 1))
+        out.push_str("<definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"${i}\" hidden=\"1\">")
+        xml.escape_text(mut out, prefix.to_str() ?? "")
+        out.push_str("$$${col_index_to_letters(a.c0)}$$${a.r0 + 1}:$$${last_col}$$${last_row}</definedName>")
+    }
+}
+
+// ── Conditional Formats ─────────────────────────────────────────────────────
+
+priv fn xlsx_push_cond_formats(mut out: std.bytes.Bytes, mut w: XlsxWriter, wb: Workbook, s: Sheet) {
+    let priorities = xlsx_priorities(s.cond_formats)
+    for i in 0..s.cond_formats.len() {
+        let r = s.cond_formats[i]
+        let .Some(area) = xlsx_area_text(cond_area(r)) else { continue }
+        out.push_str("<conditionalFormatting sqref=\"${area}\"><cfRule type=\"")
+        out.push_str(match r.kind {
+            CondRuleKind.CellIs { .. } => "cellIs",
+            CondRuleKind.ContainsText { negated, .. } => if negated { "notContainsText" } else { "containsText" },
+            CondRuleKind.IsBlank { negated } => if negated { "notContainsBlanks" } else { "containsBlanks" },
+            CondRuleKind.Formula { .. } => "expression",
+            CondRuleKind.ColorScale2 { .. } | CondRuleKind.ColorScale3 { .. } => "colorScale",
+            CondRuleKind.DataBar { .. } => "dataBar",
+        })
+        let dxf = XlsxDxf { fill: r.fill_rgb, text: r.text_rgb, bold: r.bold, italic: r.italic }
+        let scale = r.kind is CondRuleKind.ColorScale2 { .. } | CondRuleKind.ColorScale3 { .. } | CondRuleKind.DataBar { .. }
+        let plain = XlsxDxf {}
+        if dxf != plain && !scale {
+            let id = xlsx_dxf_id(mut w, dxf)
+            out.push_str("\" dxfId=\"${id}")
+        }
+        out.push_str("\" priority=\"${priorities[i]}\"")
+        if r.stop_if_true && !scale { out.push_str(" stopIfTrue=\"1\"") }
+        let cell = "${col_index_to_letters(r.c0)}${r.r0 + 1}"
+        match r.kind {
+            CondRuleKind.CellIs { op, val1, val2 } => {
+                out.push_str(" operator=\"${xlsx_cond_op(op)}\">")
+                xlsx_push_element(mut out, "formula", xlsx_operand(w, wb, val1, 0, 0))
+                if val2 is .Some(text) { xlsx_push_element(mut out, "formula", xlsx_operand(w, wb, text, 0, 0)) }
+            },
+            CondRuleKind.ContainsText { text, negated } => {
+                out.push_str(if negated { " operator=\"notContains\" text=\"" } else { " operator=\"containsText\" text=\"" })
+                xlsx_push_attr(mut out, text)
+                out.push_str("\">")
+                let found = "SEARCH(${xlsx_quoted(text)},${cell})"
+                xlsx_push_element(mut out, "formula", if negated { "ISERROR(${found})" } else { "NOT(ISERROR(${found}))" })
+            },
+            CondRuleKind.IsBlank { negated } => {
+                out.push_str(">")
+                xlsx_push_element(mut out, "formula", "LEN(TRIM(${cell}))${if negated { ">" } else { "=" }}0")
+            },
+            CondRuleKind.Formula { formula } => {
+                out.push_str(">")
+                xlsx_push_element(mut out, "formula", xlsx_rule_formula(w, wb, formula, 0, 0))
+            },
+            CondRuleKind.ColorScale2 { min_rgb, max_rgb } => {
+                out.push_str("><colorScale><cfvo type=\"min\"/><cfvo type=\"max\"/>")
+                for rgb in [min_rgb, max_rgb] {
+                    out.push_str("<color")
+                    xlsx_push_rgb(mut out, rgb)
+                }
+                out.push_str("</colorScale>")
+            },
+            CondRuleKind.ColorScale3 { min_rgb, mid_rgb, max_rgb } => {
+                out.push_str("><colorScale><cfvo type=\"min\"/><cfvo type=\"percent\" val=\"50\"/><cfvo type=\"max\"/>")
+                for rgb in [min_rgb, mid_rgb, max_rgb] {
+                    out.push_str("<color")
+                    xlsx_push_rgb(mut out, rgb)
+                }
+                out.push_str("</colorScale>")
+            },
+            CondRuleKind.DataBar { rgb } => {
+                out.push_str("><dataBar><cfvo type=\"min\"/><cfvo type=\"max\"/><color")
+                xlsx_push_rgb(mut out, rgb)
+                out.push_str("</dataBar>")
+            },
+        }
+        out.push_str("</cfRule></conditionalFormatting>")
+    }
+}
+
+/// Priorities for a file, which must be different and start at 1. Those that are stay.
+priv fn xlsx_priorities(rules: Vec<CondFormatRule>) -> Vec<u64> {
+    let own: Vec<u64> = Vec.with_capacity(rules.len())
+    let seen: Set<u64> = Set.new()
+    let sound = true
+    let order: Vec<(u32, u64)> = Vec.with_capacity(rules.len())
+    for i in 0..rules.len() {
+        let p = rules[i].priority
+        if p == 0 || p > 2147483647 || !seen.insert(p.to_u64()) { sound = false }
+        own.push(p.to_u64())
+        order.push((p, i))
+    }
+    if sound { return own }
+    order.sort_by { a, b =>
+        if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { Ordering.Less } else if a == b { Ordering.Equal } else { Ordering.Greater }
+    }
+    for i in 0..order.len() { own[order[i].1] = i + 1 }
+    own
+}
+
+priv fn xlsx_cond_op(op: CondOp) -> str {
+    match op {
+        CondOp.Gt => "greaterThan",
+        CondOp.Ge => "greaterThanOrEqual",
+        CondOp.Lt => "lessThan",
+        CondOp.Le => "lessThanOrEqual",
+        CondOp.Eq => "equal",
+        CondOp.Ne => "notEqual",
+        CondOp.Between => "between",
+        CondOp.NotBetween => "notBetween",
+    }
+}
+
+// ── Validations ─────────────────────────────────────────────────────────────
+
+/// The part of `a` outside of `cut`, in up to four pieces.
+priv fn area_without(a: RuleArea, cut: RuleArea, mut out: Vec<RuleArea>) {
+    if !rule_areas_overlap(a, cut) {
+        out.push(a)
+        return
+    }
+    let top = std.num.max(a.r0, cut.r0)
+    let bottom = std.num.min(a.r1, cut.r1)
+    if a.r0 < top { out.push(RuleArea { r0: a.r0, c0: a.c0, r1: top - 1, c1: a.c1 }) }
+    if a.c0 < cut.c0 { out.push(RuleArea { r0: top, c0: a.c0, r1: bottom, c1: cut.c0 - 1 }) }
+    if a.c1 > cut.c1 { out.push(RuleArea { r0: top, c0: cut.c1 + 1, r1: bottom, c1: a.c1 }) }
+    if a.r1 > bottom { out.push(RuleArea { r0: bottom + 1, c0: a.c0, r1: a.r1, c1: a.c1 }) }
+}
+
+/// Areas in which each validation counts. A file may have only one for a cell.
+priv fn xlsx_validation_pieces(rules: Vec<DataValidation>) -> Vec<(u64, RuleArea)> {
+    let out: Vec<(u64, RuleArea)> = Vec.new()
+    for i in 0..rules.len() {
+        let pieces: Vec<RuleArea> = [validation_area(rules[i])]
+        for k in i + 1..rules.len() {
+            let cut = validation_area(rules[k])
+            if !rule_areas_overlap(validation_area(rules[i]), cut) { continue }
+            let next: Vec<RuleArea> = Vec.new()
+            for p in pieces { area_without(p, cut, mut next) }
+            if next.len() > XLSX_MAX_PIECES { break }
+            pieces = move next
+        }
+        for p in pieces { if xlsx_area_text(p).is_some() { out.push((i, p)) } }
+    }
+    out
+}
+
+priv fn xlsx_push_validations(mut out: std.bytes.Bytes, w: XlsxWriter, wb: Workbook, s: Sheet) {
+    let pieces = xlsx_validation_pieces(s.validations)
+    if pieces.is_empty() { return }
+    out.push_str("<dataValidations count=\"${pieces.len()}\">")
+    for (at, area) in pieces {
+        let v = s.validations[at]
+        let down = area.r0 - v.r0
+        let right = area.c0 - v.c0
+        out.push_str("<dataValidation type=\"")
+        out.push_str(match v.kind {
+            ValidationKind.Any => "none",
+            ValidationKind.List { .. } => "list",
+            ValidationKind.Whole { .. } => "whole",
+            ValidationKind.Decimal { .. } => "decimal",
+            ValidationKind.Date { .. } => "date",
+            ValidationKind.TextLength { .. } => "textLength",
+            ValidationKind.Custom { .. } => "custom",
+        })
+        out.push_byte(34)
+        if v.error_style != "stop" { out.push_str(" errorStyle=\"${v.error_style}\"") }
+        let formulas: Vec<str> = Vec.new()
+        match v.kind {
+            ValidationKind.Any => {},
+            ValidationKind.List { items, formula_range } => {
+                // A file has either; the range can change, so it is the one to keep
+                formulas.push(match formula_range {
+                    .Some(source) => xlsx_rule_formula(w, wb, source, down, right),
+                    .None => xlsx_quoted(std.text.join(items, ",")),
+                })
+            },
+            ValidationKind.Custom { formula } => formulas.push(xlsx_rule_formula(w, wb, formula, down, right)),
+            ValidationKind.Whole { op, val1, val2 } | ValidationKind.Decimal { op, val1, val2 }
+            | ValidationKind.Date { op, val1, val2 } | ValidationKind.TextLength { op, val1, val2 } => {
+                if op != CondOp.Between { out.push_str(" operator=\"${xlsx_cond_op(op)}\"") }
+                formulas.push(xlsx_operand(w, wb, val1, down, right))
+                if val2 is .Some(text) { formulas.push(xlsx_operand(w, wb, text, down, right)) }
+            },
+        }
+        if v.allow_blank { out.push_str(" allowBlank=\"1\"") }
+        // The attribute means the opposite of its name
+        if !v.show_dropdown { out.push_str(" showDropDown=\"1\"") }
+        out.push_str(" showInputMessage=\"1\" showErrorMessage=\"1\"")
+        xlsx_push_message(mut out, "errorTitle", v.error_title, XLSX_MAX_RULE_TITLE)
+        xlsx_push_message(mut out, "error", v.error_msg, XLSX_MAX_RULE_TEXT)
+        xlsx_push_message(mut out, "promptTitle", v.prompt_title, XLSX_MAX_RULE_TITLE)
+        xlsx_push_message(mut out, "prompt", v.prompt_msg, XLSX_MAX_RULE_TEXT)
+        out.push_str(" sqref=\"${xlsx_area_text(area) ?? ""}\"")
+        if formulas.is_empty() {
+            out.push_str("/>")
+            continue
+        }
+        out.push_str(">")
+        for i in 0..formulas.len() { xlsx_push_element(mut out, "formula${i + 1}", formulas[i]) }
+        out.push_str("</dataValidation>")
+    }
+    out.push_str("</dataValidations>")
+}
+
+priv fn xlsx_push_message(mut out: std.bytes.Bytes, name: str, text: str, max: u64) {
+    if text.is_empty() { return }
+    out.push_str(" ${name}=\"")
+    xlsx_push_attr(mut out, xlsx_truncate_name(text, max))
+    out.push_byte(34)
+}
+
+// ── Links and Notes ─────────────────────────────────────────────────────────
+
+priv fn xlsx_cell_fits(row: u32, col: u32) -> bool {
+    row.to_u64() < XLSX_MAX_ROWS && col.to_u64() < XLSX_MAX_COLS
+}
+
+/// Notes of a sheet that fit the format.
+priv fn xlsx_notes(wb: Workbook, sheet: SheetId) -> Vec<(u32, u32, CellComment)> {
+    let out: Vec<(u32, u32, CellComment)> = Vec.new()
+    for (row, col, comment) in move workbook_list_comments(wb, sheet) {
+        if xlsx_cell_fits(row, col) { out.push((row, col, move comment)) }
+    }
+    out
+}
+
+/// Links of a sheet. Those leading out of the workbook go into `rels`, the relationships of the sheet.
+priv fn xlsx_push_links(mut out: std.bytes.Bytes, mut rels: std.bytes.Bytes, mut rel_count: u64, wb: Workbook, sheet: SheetId) {
+    let open = false
+    for (row, col, link) in move workbook_list_hyperlinks(wb, sheet) {
+        if !xlsx_cell_fits(row, col) { continue }
+        if !open { out.push_str("<hyperlinks>") }
+        open = true
+        out.push_str("<hyperlink ref=\"${col_index_to_letters(col)}${row + 1}\"")
+        // The place within the target has an attribute of its own
+        let hash = link.url.find("#") ?? link.url.len()
+        let target = link.url[0..hash].clone()
+        let place = if hash < link.url.len() { link.url[hash + 1..link.url.len()].clone() } else { "" }
+        if place.is_empty() { target = link.url.clone() }
+        if !target.is_empty() {
+            rel_count = rel_count + 1
+            out.push_str(" r:id=\"rId${rel_count}\"")
+            rels.push_str("<Relationship Id=\"rId${rel_count}\" Type=\"${XLSX_REL_NS}/hyperlink\" Target=\"")
+            xml.escape_attr(mut rels, xlsx_uri(target))
+            rels.push_str("\" TargetMode=\"External\"/>")
+        }
+        if !place.is_empty() {
+            out.push_str(" location=\"")
+            xlsx_push_attr(mut out, place)
+            out.push_byte(34)
+        }
+        xlsx_push_message(mut out, "tooltip", link.tooltip, XLSX_MAX_RULE_TEXT)
+        out.push_str("/>")
+    }
+    if open { out.push_str("</hyperlinks>") }
+}
+
+/// An address with the characters escaped that no URI may have; Excel calls the file damaged else.
+priv fn xlsx_uri(url: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(url.len())
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        // space " < > [ ] ` ^ { }
+        let bad = b <= 32 || b == 34 || b == 60 || b == 62 || b == 91 || b == 93 || b == 96 || b == 94 || b == 123 || b == 125
+        if bad {
+            out.push_byte(37)
+            out.push_hex(b.to_u64(), 2, .Upper)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn xlsx_comments_xml(notes: Vec<(u32, u32, CellComment)>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<comments xmlns=\"${XLSX_MAIN_NS}\"><authors>")
+    let authors: Map<str, u64> = Map.new()
+    for i in 0..notes.len() {
+        if authors.lookup_str(notes[i].2.author).is_some() { continue }
+        authors.insert(notes[i].2.author.clone(), authors.len())
+        xlsx_push_element(mut out, "author", notes[i].2.author)
+    }
+    out.push_str("</authors><commentList>")
+    for i in 0..notes.len() {
+        let author = authors.lookup_str(notes[i].2.author) ?? 0
+        out.push_str("<comment ref=\"${col_index_to_letters(notes[i].1)}${notes[i].0 + 1}\" authorId=\"${author}\"><text>")
+        out.push_str(if xlsx_keeps_space(notes[i].2.text) { "<t xml:space=\"preserve\">" } else { "<t>" })
+        xlsx_push_text(mut out, notes[i].2.text)
+        out.push_str("</t></text></comment>")
+    }
+    out.push_str("</commentList></comments>")
+    out
+}
+
+/// The boxes of the notes. Excel shows no note without one. `block` is the first unused block of
+/// shape ids in the workbook.
+priv fn xlsx_notes_drawing(notes: Vec<(u32, u32, CellComment)>, mut block: u64) -> std.bytes.Bytes {
+    let first = block
+    block = first + notes.len() / XLSX_SHAPE_BLOCK + 1
+    let ids = "${first}"
+    for i in first + 1..block { ids.push(",${i}") }
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" "#)
+    out.push_str(r#"xmlns:x="urn:schemas-microsoft-com:office:excel"><o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data=""#)
+    out.push_str(ids)
+    out.push_str(r#""/></o:shapelayout><v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" "#)
+    out.push_str(r#"path="m,l,21600r21600,l21600,xe"><v:stroke joinstyle="miter"/>"#)
+    out.push_str(r#"<v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>"#)
+    for i in 0..notes.len() {
+        let (row, col, _) = notes[i]
+        let left = std.num.min(col + 1, XLSX_MAX_COLS.to_u32() - 3)
+        let top = std.num.min(if row > 0 { row - 1 } else { 0 }, XLSX_MAX_ROWS.to_u32() - 5)
+        out.push_str("<v:shape id=\"_x0000_s${first * XLSX_SHAPE_BLOCK + i + 1}\" type=\"#_x0000_t202\" ")
+        out.push_str("style=\"position:absolute;width:108pt;height:60pt;z-index:${i + 1};visibility:hidden\" ")
+        out.push_str(r##"fillcolor="#ffffe1" o:insetmode="auto"><v:fill color2="#ffffe1"/><v:shadow color="black" obscured="t"/>"##)
+        out.push_str(r#"<v:path o:connecttype="none"/><v:textbox style="mso-direction-alt:auto"><div style="text-align:left"/>"#)
+        out.push_str(r#"</v:textbox><x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/>"#)
+        out.push_str("<x:Anchor>${left}, 15, ${top}, 2, ${left + 2}, 15, ${top + 4}, 4</x:Anchor>")
+        out.push_str("<x:AutoFill>False</x:AutoFill><x:Row>${row}</x:Row><x:Column>${col}</x:Column></x:ClientData></v:shape>")
+    }
+    out.push_str("</xml>")
+    out
+}

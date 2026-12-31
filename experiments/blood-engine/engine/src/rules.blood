@@ -1,0 +1,387 @@
+namespace engine
+
+// What the auto filter, conditional formats and data validations of a sheet have in common: they
+// cover areas given by index, and hold formulas as text. Inserting and deleting rows and columns
+// moves the areas, and edits on any sheet adjust the references in the formulas. Sorting rows leaves
+// all of them in place. History keeps the rules of a sheet before and after a change
+// (`HistoryEntry.Rules`), since shrinking an area cannot be reversed.
+
+@derive(Eq)
+pub struct SheetRules {
+    pub auto_filter: Option<AutoFilter>
+    pub cond_formats: Vec<CondFormatRule>
+    pub validations: Vec<DataValidation>
+}
+
+/// Cells of a rule, first and last row and column, in order.
+@derive(Copy, Eq)
+priv struct RuleArea {
+    r0: u32
+    c0: u32
+    r1: u32
+    c1: u32
+}
+
+/// Area between any two opposite corners, or why it cannot be one.
+priv fn rule_area(r0: u32, c0: u32, r1: u32, c1: u32) -> Result<RuleArea, str> {
+    let a = RuleArea { r0: std.num.min(r0, r1), c0: std.num.min(c0, c1), r1: std.num.max(r0, r1), c1: std.num.max(c0, c1) }
+    if area_in_grid(a) { .Ok(a) } else { .Err("the range lies outside the grid") }
+}
+
+priv fn area_in_grid(a: RuleArea) -> bool {
+    a.r0 <= a.r1 && a.c0 <= a.c1 && a.r1.to_u64() < MAX_REF_ROWS && a.c1.to_u64() < MAX_REF_COLS
+}
+
+priv fn rule_areas_overlap(a: RuleArea, b: RuleArea) -> bool {
+    a.r0 <= b.r1 && b.r0 <= a.r1 && a.c0 <= b.c1 && b.c0 <= a.c1
+}
+
+priv fn rule_area_has(a: RuleArea, row: u32, col: u32) -> bool {
+    row >= a.r0 && row <= a.r1 && col >= a.c0 && col <= a.c1
+}
+
+// ── Formulas ────────────────────────────────────────────────────────────────
+
+/// Formula text with its `=`, or why it is refused.
+priv fn checked_formula(wb: Workbook, source: str) -> Result<str, str> {
+    let trimmed = source.trim()
+    let text = if trimmed.starts_with("=") { trimmed.clone() } else { "=${trimmed}" }
+    if rule_ast(wb, text).is_none() { return .Err("\"${text}\" is not a valid formula") }
+    .Ok(move text)
+}
+
+priv fn rule_ast(wb: Workbook, source: str) -> Option<ExprArena> {
+    if !xlsx_formula_fits(source) { return .None }
+    let (ast, parsed) = parse_formula_checked(source, wb.sheet_id_by_lower_name)
+    if parsed { .Some(move ast) } else { .None }
+}
+
+/// The formula of a rule as it reads in one of its cells, `down` and `right` of the first one, ready
+/// to be evaluated.
+priv fn rule_program(wb: Workbook, cell: CellAddr, ast: ExprArena, down: i64, right: i64) -> ExprArena {
+    let program = expr_arena_clone(ast)
+    let _ = ast_shift_by_delta(mut program, down, right)
+    if ast_has_names(program) { program = expand_names(wb, cell.sheet, program).ast }
+    if ast_is_live(program) { program = resolve_live(wb, cell.sheet, .Some(cell), program, program.root).ast }
+    program
+}
+
+priv fn eval_rule(wb: Workbook, cell: CellAddr, ast: ExprArena, down: i64, right: i64) -> CellValue {
+    let program = rule_program(wb, cell, ast, down, right)
+    first_value(eval_full(wb, cell.sheet, program, program.root))
+}
+
+/// A value to compare cells with, as rules spell it: `=` starts a formula, numbers, ISO dates and
+/// logical values mean themselves, and anything else is text.
+priv enum RuleOperand {
+    Value { v: CellValue }
+    Formula { ast: ExprArena }
+}
+
+priv fn rule_operand(wb: Workbook, text: str) -> RuleOperand {
+    if text.starts_with("=") {
+        return match move rule_ast(wb, text) {
+            .Some(ast) => RuleOperand.Formula { ast: move ast },
+            .None => RuleOperand.Value { v: CellValue.Err { err: CellError.Parse } },
+        }
+    }
+    RuleOperand.Value { v: literal_operand(text) }
+}
+
+priv fn literal_operand(text: str) -> CellValue {
+    if criteria_parse_number(text) is .Some(n) { return workbook_normalize_num(n) }
+    if date_parse_text(text) is .Some(serial) { return CellValue.Int { val: serial } }
+    if std.text.eq_ignore_ascii_case(text.trim(), "TRUE") { return CellValue.Bool { val: true } }
+    if std.text.eq_ignore_ascii_case(text.trim(), "FALSE") { return CellValue.Bool { val: false } }
+    CellValue.Text { val: text.clone() }
+}
+
+priv fn operand_value(wb: Workbook, cell: CellAddr, op: RuleOperand, down: i64, right: i64) -> CellValue {
+    match op {
+        RuleOperand.Value { v } => cell_value_clone(v),
+        RuleOperand.Formula { ast } => eval_rule(wb, cell, ast, down, right),
+    }
+}
+
+/// Order of two values of the same kind; `.None` for different kinds. An empty operand counts as 0
+/// next to a number and as "" next to text.
+priv fn operand_order(v: CellValue, want: CellValue) -> Option<i32> {
+    let same = match v {
+        CellValue.Int { .. } | CellValue.Float { .. } => cell_value_is_numeric(want) || want is CellValue.Empty,
+        CellValue.Text { .. } => want is CellValue.Text { .. },
+        CellValue.Bool { .. } => want is CellValue.Bool { .. },
+        _ => false,
+    }
+    if same { .Some(workbook_compare_values(v, want)) } else { .None }
+}
+
+/// Whether a comparison holds. An empty cell equals only an empty operand or text, and no order
+/// applies to it; errors match nothing.
+priv fn cond_op_holds(op: CondOp, v: CellValue, a: CellValue, b: Option<CellValue>) -> bool {
+    if v is CellValue.Err { .. } || a is CellValue.Err { .. } { return false }
+    let empty = value_is_blank(v)
+    let first: Option<i32> = if empty { .None } else { operand_order(v, a) }
+    match op {
+        CondOp.Eq => if empty { value_is_blank(a) } else { first == .Some(0) },
+        CondOp.Ne => if empty { !value_is_blank(a) } else { first != .Some(0) },
+        CondOp.Gt => first is .Some(o) && o > 0,
+        CondOp.Ge => first is .Some(o) && o >= 0,
+        CondOp.Lt => first is .Some(o) && o < 0,
+        CondOp.Le => first is .Some(o) && o <= 0,
+        CondOp.Between | CondOp.NotBetween => {
+            let .Some(other) = b else { return false }
+            if empty { return false }
+            let .Some(x) = first else { return false }
+            let .Some(y) = operand_order(v, other) else { return false }
+            // The bounds may be given in either order
+            let inside = (x >= 0 && y <= 0) || (x <= 0 && y >= 0)
+            inside == (op == CondOp.Between)
+        },
+    }
+}
+
+priv fn value_is_blank(v: CellValue) -> bool {
+    match v {
+        CellValue.Empty => true,
+        CellValue.Text { val } => val.is_empty(),
+        _ => false,
+    }
+}
+
+// ── Rules of a Sheet ────────────────────────────────────────────────────────
+
+priv fn sheet_rules(s: Sheet) -> SheetRules {
+    SheetRules { auto_filter: s.auto_filter.clone(), cond_formats: s.cond_formats.clone(), validations: s.validations.clone() }
+}
+
+priv fn sheet_has_rules(s: Sheet) -> bool {
+    s.auto_filter.is_some() || !s.cond_formats.is_empty() || !s.validations.is_empty()
+}
+
+priv fn apply_rules(mut wb: Workbook, sheet: SheetId, rules: SheetRules) {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    wb.sheets[sidx].auto_filter = rules.auto_filter.clone()
+    wb.sheets[sidx].cond_formats = rules.cond_formats.clone()
+    wb.sheets[sidx].validations = rules.validations.clone()
+}
+
+/// Enter a change already made to the rules of a sheet that had `old`.
+priv fn record_rules(mut wb: Workbook, sheet: SheetId, move old: SheetRules) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let new = sheet_rules(wb.sheets[sidx])
+    if old == new { return empty_change_set(wb.revision) }
+    record_structure(mut wb, HistoryEntry.Rules { sheet, old_rules: move old, new_rules: move new })
+}
+
+// ── Following Edits ─────────────────────────────────────────────────────────
+
+/// What an edit did to the rules, to be entered in the history after it.
+priv struct MovedRules {
+    entries: Vec<HistoryEntry>
+    /// The filter of the edited sheet lost a condition, so rows may have to come back
+    refilter: bool
+}
+
+/// An edit as the formulas of one rule see it.
+priv struct FormulaEdit {
+    owner: SheetId
+    sheet: SheetId
+    /// `.None` when the sheet got another name
+    edit: Option<RefEdit>
+    /// Sheets by name before the edit
+    known: view Map<str, SheetId>
+    /// How far the first cell of the rule moves within its area before the edit, because the cells
+    /// up to there are deleted
+    down: u32
+    right: u32
+}
+
+priv fn edit_formula_text(wb: Workbook, e: FormulaEdit, source: str) -> str {
+    if !source.starts_with("=") || !xlsx_formula_fits(source) { return source.clone() }
+    let (ast, parsed) = parse_formula_checked(source, e.known)
+    if !parsed { return source.clone() }
+    let changed = false
+    if e.down > 0 || e.right > 0 { changed = ast_shift_by_delta(mut ast, e.down.to_i64(), e.right.to_i64()) }
+    let edited = match e.edit {
+        .Some(edit) => match edit {
+            RefEdit.InsertRows { at, count } => ast_shift_rows_insert(mut ast, e.owner, e.sheet, at, count),
+            RefEdit.DeleteRows { at, count } => ast_shift_rows_delete(mut ast, e.owner, e.sheet, at, count),
+            RefEdit.InsertCols { at, count } => ast_shift_cols_insert(mut ast, e.owner, e.sheet, at, count),
+            RefEdit.DeleteCols { at, count } => ast_shift_cols_delete(mut ast, e.owner, e.sheet, at, count),
+            RefEdit.DeleteSheet => ast_invalidate_sheet(mut ast, e.sheet),
+            RefEdit.BindSheet => false,
+        },
+        .None => ast_names_sheet(ast, e.sheet),
+    }
+    if !changed && !edited { return source.clone() }
+    format_formula(ast, wb.sheet_names_by_id)
+}
+
+priv fn ast_names_sheet(a: ExprArena, sheet: SheetId) -> bool {
+    for i in 0..a.nodes.len() {
+        let target: Option<SheetId> = match a.nodes[i] {
+            ExprNode.CellRef { r } => r.target_sheet,
+            ExprNode.RangeRef { r } => r.target_sheet,
+            ExprNode.SpillRef { r } => r.target_sheet,
+            _ => .None,
+        }
+        if target == .Some(sheet) { return true }
+    }
+    false
+}
+
+/// A span of rows or columns after an edit, and by how much its start moved within it beforehand.
+priv fn edit_span(first: u32, last: u32, at: u32, count: u32, insert: bool, limit: u64) -> Option<(u32, u32, u32)> {
+    if insert {
+        let (from, to) = span_after_insert(first, last, at, count)
+        // Areas reaching down to the last row cannot grow
+        if from.to_u64() >= limit { return .None }
+        return .Some((from, std.num.min(to.to_u64(), limit - 1).to_u32(), 0))
+    }
+    let (from, to) = span_after_delete(first, last, at, count)?
+    .Some((from, to, if first >= at && first < at + count { at + count - first } else { 0 }))
+}
+
+/// The area after an edit of its own sheet, and how far down and right its first cell moved.
+priv fn edit_area(a: RuleArea, edit: Option<RefEdit>) -> Option<(RuleArea, u32, u32)> {
+    let same = Option.Some((a, 0u32, 0u32))
+    let .Some(e) = edit else { return same }
+    match e {
+        RefEdit.InsertRows { at, count } => {
+            let (r0, r1, down) = edit_span(a.r0, a.r1, at, count, true, MAX_REF_ROWS)?
+            .Some((RuleArea { r0, c0: a.c0, r1, c1: a.c1 }, down, 0))
+        },
+        RefEdit.DeleteRows { at, count } => {
+            let (r0, r1, down) = edit_span(a.r0, a.r1, at, count, false, MAX_REF_ROWS)?
+            .Some((RuleArea { r0, c0: a.c0, r1, c1: a.c1 }, down, 0))
+        },
+        RefEdit.InsertCols { at, count } => {
+            let (c0, c1, right) = edit_span(a.c0, a.c1, at, count, true, MAX_REF_COLS)?
+            .Some((RuleArea { r0: a.r0, c0, r1: a.r1, c1 }, 0, right))
+        },
+        RefEdit.DeleteCols { at, count } => {
+            let (c0, c1, right) = edit_span(a.c0, a.c1, at, count, false, MAX_REF_COLS)?
+            .Some((RuleArea { r0: a.r0, c0, r1: a.r1, c1 }, 0, right))
+        },
+        _ => same,
+    }
+}
+
+/// The rules of `owner` after an edit of `sheet`.
+priv fn edit_rules(
+    wb: Workbook,
+    owner: SheetId,
+    rules: SheetRules,
+    sheet: SheetId,
+    edit: Option<RefEdit>,
+    known: Map<str, SheetId>,
+) -> SheetRules {
+    let own: Option<RefEdit> = if owner == sheet { edit } else { .None }
+    let filter: Option<AutoFilter> = match rules.auto_filter {
+        .Some(f) => edit_filter(f, own),
+        .None => .None,
+    }
+    let conds: Vec<CondFormatRule> = Vec.with_capacity(rules.cond_formats.len())
+    for i in 0..rules.cond_formats.len() {
+        let .Some((a, down, right)) = edit_area(cond_area(rules.cond_formats[i]), own) else { continue }
+        let e = FormulaEdit { owner, sheet, edit, known, down, right }
+        let next = rules.cond_formats[i].clone()
+        next.r0 = a.r0
+        next.c0 = a.c0
+        next.r1 = a.r1
+        next.c1 = a.c1
+        next.kind = cond_kind_map(next.kind, { text => edit_formula_text(wb, e, text) })
+        conds.push(move next)
+    }
+    let checks: Vec<DataValidation> = Vec.with_capacity(rules.validations.len())
+    for i in 0..rules.validations.len() {
+        let .Some((a, down, right)) = edit_area(validation_area(rules.validations[i]), own) else { continue }
+        let e = FormulaEdit { owner, sheet, edit, known, down, right }
+        let next = rules.validations[i].clone()
+        next.r0 = a.r0
+        next.c0 = a.c0
+        next.r1 = a.r1
+        next.c1 = a.c1
+        next.kind = validation_kind_map(next.kind, { text => edit_formula_text(wb, e, text) })
+        checks.push(move next)
+    }
+    SheetRules { auto_filter: move filter, cond_formats: move conds, validations: move checks }
+}
+
+/// The filter after an edit of its sheet. Without its header row, or without any column, it is gone.
+priv fn edit_filter(f: AutoFilter, edit: Option<RefEdit>) -> Option<AutoFilter> {
+    let (a, down, _) = edit_area(filter_area(f), edit)?
+    if down > 0 { return .None }
+    let cols: Vec<ColFilter> = Vec.with_capacity(f.col_filters.len())
+    for i in 0..f.col_filters.len() {
+        let col = f.c0 + f.col_filters[i].col_offset
+        let .Some((moved, _, _)) = edit_area(RuleArea { r0: f.r0, c0: col, r1: f.r1, c1: col }, edit) else { continue }
+        cols.push(ColFilter { col_offset: moved.c0 - a.c0, criteria: f.col_filters[i].criteria.clone() })
+    }
+    .Some(AutoFilter { r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, col_filters: move cols })
+}
+
+/// Have the rules of all sheets follow an edit of `sheet` that was just made; without an `edit` it
+/// got another name. `known` has the sheets by name as they were before.
+priv fn move_rules(mut wb: Workbook, sheet: SheetId, edit: Option<RefEdit>, known: Map<str, SheetId>) -> MovedRules {
+    let moved = MovedRules { entries: Vec.new(), refilter: false }
+    for i in 0..wb.sheets.len() {
+        if !sheet_has_rules(wb.sheets[i]) { continue }
+        let owner = wb.sheets[i].id
+        let old = sheet_rules(wb.sheets[i])
+        let new = edit_rules(wb, owner, old, sheet, edit, known)
+        if new == old { continue }
+        apply_rules(mut wb, owner, new)
+        if filter_condition_count(new.auto_filter) < filter_condition_count(old.auto_filter) { moved.refilter = true }
+        if old.auto_filter.is_some() && new.auto_filter.is_none() {
+            // Before the recalculation, so that it already counts the rows
+            moved.refilter = false
+            let changes: Vec<(RowId, bool)> = [(id, false) for id in wb.sheets[i].filter_hidden_rows.items_view()]
+            apply_rows_filtered(mut wb, owner, changes.view_of(), false)
+            moved.entries.push(HistoryEntry.RowsFiltered { sheet: owner, changes: move changes })
+        }
+        moved.entries.push(HistoryEntry.Rules { sheet: owner, old_rules: move old, new_rules: move new })
+    }
+    moved
+}
+
+/// `move_rules` for inserted or deleted rows and columns.
+priv fn shift_rules(mut wb: Workbook, sheet: SheetId, edit: RefEdit) -> MovedRules {
+    let known = wb.sheet_id_by_lower_name.clone()
+    move_rules(mut wb, sheet, .Some(edit), known)
+}
+
+/// Record an operation that moved cells, together with what it did to the merges, `before` it, and
+/// to the rules.
+priv fn push_moved_history(
+    mut wb: Workbook,
+    sheet: SheetId,
+    move entry: HistoryEntry,
+    move before: Vec<CellMerge>,
+    move rules: MovedRules,
+    mut cs: ChangeSet,
+) {
+    let after = workbook_get_merges(wb, sheet)
+    if before == after && rules.entries.is_empty() {
+        push_history(mut wb, move entry)
+        return
+    }
+    let nested = wb.history.grouping
+    if !nested { history_begin_group(mut wb.history) }
+    push_history(mut wb, move entry)
+    if before != after {
+        history_push(mut wb.history, HistoryEntry.Merges { sheet, old_merges: move before, new_merges: move after })
+    }
+    let refilter = rules.refilter
+    for e in move rules.entries { history_push(mut wb.history, move e) }
+    if refilter {
+        let sub = workbook_reapply_auto_filter(mut wb, sheet)
+        let seen_cells: Set<DirtyCell> = Set.new()
+        let seen_rows: Set<DirtyRow> = Set.new()
+        for d in cs.dirty_cells { let _ = seen_cells.insert(d) }
+        for d in cs.dirty_rows { let _ = seen_rows.insert(d) }
+        merge_change_set(mut cs, sub, mut seen_cells, mut seen_rows)
+        cs.revision = wb.revision
+    }
+    if !nested { history_end_group(mut wb.history) }
+}

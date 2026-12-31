@@ -1,0 +1,481 @@
+/// Filters, conditional formats, validations, links and notes, in the window alone and on the server.
+/// The rigs are those of `desktop_tests.blood` and `remote_tests.blood`.
+namespace desktop
+
+const SALES: [(str, str); 6] = [("Region", "Revenue"), ("North", "100"), ("South", "250"), ("North", "400"), ("East", "50"), ("", "7")]
+
+/// Regions in A, revenue in B, and in D1 the sum of what the filter shows.
+priv fn sales_rig() -> Rig {
+    let r = blank()
+    for i in 0..SALES.len() {
+        let row = i.to_u32()
+        let _ = engine.workbook_set_cell(mut r.st.app.wb, r.st.app.active_sheet, row, 0, parse_user_input(SALES[i].0))
+        let _ = engine.workbook_set_cell(mut r.st.app.wb, r.st.app.active_sheet, row, 1, parse_user_input(SALES[i].1))
+    }
+    let _ = engine.workbook_set_cell(mut r.st.app.wb, r.st.app.active_sheet, 0, 3, parse_user_input("=SUBTOTAL(9,B2:B6)"))
+    send(mut r, .CloseOverlays)
+    r
+}
+
+priv fn sales_ops() -> Vec<protocol.PatchOp> {
+    let ops: Vec<protocol.PatchOp> = [agent_sets("D1", "=SUBTOTAL(9,B2:B6)")]
+    for i in 0..SALES.len() {
+        ops.push(agent_sets("A${i + 1}", SALES[i].0))
+        ops.push(agent_sets("B${i + 1}", SALES[i].1))
+    }
+    ops
+}
+
+/// A point on the button of a cell, or any point left of it without one.
+priv fn chip_point(r: Rig, row: u64, col: u64) -> (f32, f32) {
+    match r.scene.rect_of(cell_id(row, col)) {
+        .Some(b) => (b.x + b.w - 11.0, b.y + 11.0)
+        .None => (-1.0, -1.0)
+    }
+}
+
+priv fn paints_size(r: Rig, w: f32, h: f32) -> bool {
+    for m in r.scene.slab.v.decl.paints { if m.mark.at.w == w && m.mark.at.h == h { return true } }
+    false
+}
+
+priv fn stop_list(style: str) -> engine.DataValidation {
+    engine.DataValidation { r0: 0, c0: 0, r1: 4, c1: 0, kind: .List { items: ["Active", "Pending", "Closed"], formula_range: .None }, error_style: style.clone() }
+}
+
+priv fn put_validation(mut r: Rig, rule: engine.DataValidation) {
+    let ok = engine.workbook_set_validation(mut r.st.app.wb, r.st.app.active_sheet, rule).is_ok()
+    if !ok { r.st.app.status_msg = "the validation was refused" }
+    send(mut r, .CloseOverlays)
+}
+
+// ── Filter ──────────────────────────────────────────────────────────────────
+
+test "rules: a filter is put on the table, narrowed in its popup, and cleared" {
+    let r = sales_rig()
+    let accent = palette(.Dark).accent
+    pick_cell(mut r, 2, 1)
+    choose(mut r, "Data", "filter")
+    let .Some(f) = r.st.app.auto_filter.clone() else { assert false; return }
+    // The blank region belongs to it, D1 beyond the blank column does not
+    assert (f.r0, f.c0, f.r1, f.c1) == (0, 0, 5, 1)
+    assert drawn(r, 0, 3).contains("807")
+
+    click(mut r, chip_point(r, 0, 0))
+    assert r.st.app.filter_popup_col == .Some(0) && r.st.app.filter_popup_values.len() == 4 && r.st.app.filter_popup_checked.len() == 4
+    assert is_drawn(r, filter_panel_id()) && label(r) == "B3"
+    let .Some(panel) = r.scene.rect_of(filter_panel_id()) else { assert false; return }
+    assert panel.h == filter_popup_h(r.st.app, 0).0 && panel.x + panel.w <= APP_DEFAULT_W && panel.y + panel.h <= APP_DEFAULT_H
+
+    // Nothing checked would hide everything
+    input(mut r, .Activate { id: filter_panel_id().child("picks").child("none") })
+    input(mut r, .Activate { id: filter_panel_id().child("actions").child("apply") })
+    assert r.st.app.filter_popup_col == .Some(0) && r.st.app.filtered_rows.is_empty()
+    let .Some(north) = r.scene.rect_of(filter_panel_id().child("values").child("value").index(2)) else { assert false; return }
+    click(mut r, (north.x + 30.0, north.y + 8.0))
+    assert r.st.app.filter_popup_checked.len() == 1 && r.st.app.filter_popup_checked.contains("North")
+    press(mut r, .Enter)
+    assert r.st.app.filter_popup_col.is_none() && !is_drawn(r, filter_panel_id())
+    assert !is_drawn(r, row_id(2)) && !is_drawn(r, row_id(4)) && !is_drawn(r, row_id(5)) && is_drawn(r, row_id(3)) && is_drawn(r, row_id(6))
+    assert drawn(r, 0, 3).contains("500") && r.st.app.filtered_rows.len() == 3
+    assert r.st.app.status_msg.contains("2 of 5 rows") && r.st.app.unsaved
+    assert row_passes_filter(r.st.app, 1) && !row_passes_filter(r.st.app, 6)
+    // The button of the column turns blue, and filtered rows leave no line for hidden ones
+    assert frame_paints(r, accent, CHIP_SIZE, CHIP_SIZE) && !frame_paints(r, accent, APP_GUTTER_W, GAP_LINE)
+
+    // Rows hidden by hand are told apart
+    pick_cell(mut r, 8, 0)
+    send(mut r, .UnhideRows)
+    assert r.st.app.status_msg == "Only the filter hides rows here"
+    send(mut r, .HideSelectedRows)
+    send(mut r, .UnhideRows)
+    assert r.st.app.hidden_rows.len() == 3 && r.st.app.filtered_rows.len() == 3 && r.st.app.status_msg == "Showed 1 row"
+
+    // The popup opens with what is shown now, and an edit needs filtering again
+    send(mut r, .OpenFilterPopup { col: 0 })
+    assert r.st.app.filter_popup_checked.len() == 1
+    press(mut r, .Escape)
+    assert r.st.app.filter_popup_col.is_none()
+    pick_cell(mut r, 1, 0)
+    enter(mut r, "South")
+    assert is_drawn(r, row_id(1))
+    choose(mut r, "Data", "filter_again")
+    assert !is_drawn(r, row_id(1)) && drawn(r, 0, 3).contains("400")
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert is_drawn(r, row_id(1))
+
+    send(mut r, .OpenFilterPopup { col: 0 })
+    input(mut r, .Activate { id: filter_panel_id().child("actions").child("clear") })
+    assert r.st.app.filtered_rows.is_empty() && drawn(r, 0, 3).contains("807") && r.st.app.auto_filter.is_some()
+    send(mut r, .ToggleAutoFilter)
+    assert r.st.app.auto_filter.is_none() && r.st.app.filter_popup_col.is_none()
+    // Its buttons are gone with it
+    click(mut r, chip_point(r, 0, 0))
+    assert label(r) == "A1" && r.st.app.filter_popup_col.is_none()
+}
+
+test "rules: a condition that is no choice of values stays unless it is cleared" {
+    let r = sales_rig()
+    select(mut r, 0, 0, 5, 1)
+    send(mut r, .ToggleAutoFilter)
+    let _ = engine.workbook_set_col_filter(mut r.st.app.wb, r.st.app.active_sheet, 1, .Some(.Compare { op: .Ge, value: "100" }))
+    send(mut r, .CloseOverlays)
+    send(mut r, .OpenFilterPopup { col: 1 })
+    assert r.st.app.filtered_rows.len() == 2
+    assert r.scene.a11y.speak(filter_panel_id().child("condition").child("text")).contains("ge")
+    send(mut r, .ApplyFilterPopup)
+    assert drawn(r, 0, 3).contains("750") && r.st.app.status_msg.contains("keeps its condition")
+    send(mut r, .ClearColFilter { col: 1 })
+    assert drawn(r, 0, 3).contains("807")
+    send(mut r, .OpenFilterPopup { col: 7 })
+    assert r.st.app.filter_popup_col.is_none() && r.st.app.status_msg.contains("not in the filter")
+    // From a cell without content there is no telling what to filter
+    send(mut r, .ToggleAutoFilter)
+    pick_cell(mut r, 20, 8)
+    send(mut r, .ToggleAutoFilter)
+    assert r.st.app.auto_filter.is_none() && r.st.app.status_msg.contains("Select a cell of the table")
+}
+
+test "rules: the filter popup lists many values and stays in a small window" {
+    let r = blank()
+    let writes: Vec<engine.CellWriteOp> = Vec.new()
+    for i in 0..600u32 { writes.push(engine.CellWriteOp { sheet: r.st.app.active_sheet, row: i, col: 0, input: .Text { val: "v$i" } }) }
+    let _ = engine.workbook_set_cells(mut r.st.app.wb, move writes)
+    send(mut r, .ToggleAutoFilter)
+    resize(mut r, 760.0, 460.0)
+    send(mut r, .OpenFilterPopup { col: 0 })
+    assert r.st.app.filter_popup_values.len() == 599
+    let .Some(panel) = r.scene.rect_of(filter_panel_id()) else { assert false; return }
+    assert panel.y >= 0.0 && panel.y + panel.h <= 460.0 && is_drawn(r, filter_panel_id().child("more"))
+    let .Some(apply) = r.scene.rect_of(filter_panel_id().child("actions").child("apply")) else { assert false; return }
+    assert apply.y + apply.h <= panel.y + panel.h
+}
+
+// ── Conditional Formats ─────────────────────────────────────────────────────
+
+test "rules: data bars, a color scale and a highlight show in the cells, and leave the stored format" {
+    let r = sales_rig()
+    select(mut r, 1, 1, 5, 1)
+    choose(mut r, "Format", "cond_bar")
+    assert r.st.app.cond_format_count == 1
+    let bar = ui.Color.from_rgb(BAR_RGB, 1.0)
+    let most = r.st.app.rows[3].cells[1].clone()
+    assert most.data_bar_frac == 1.0 && most.data_bar_rgb == .Some(BAR_RGB)
+    // The largest number fills the cell, and each bar ends in a solid edge
+    assert paints_size(r, APP_DEFAULT_COL_W - 4.0, 22.0) && frame_paints(r, bar, 2.0, 22.0)
+
+    choose(mut r, "Format", "cond_scale")
+    assert r.st.app.rows[3].cells[1].fmt.fill_rgb == .Some(SCALE_HIGH_RGB) && r.st.app.cond_format_count == 2
+    send(mut r, .ClearCondFormats)
+    assert r.st.app.cond_format_count == 0 && r.st.app.rows[3].cells[1].data_bar_frac == 0.0 && r.st.app.status_msg == "Cleared 2 conditional formats"
+    choose(mut r, "Format", "cond_positive")
+    assert r.st.app.rows[3].cells[1].fmt.fill_rgb == .Some(POSITIVE_FILL_RGB)
+    assert active_format(r.st.app).fill_rgb.is_none() && format_at(r, 3, 1).fill_rgb.is_none()
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert r.st.app.cond_format_count == 0 && r.st.app.rows[3].cells[1].fmt.fill_rgb.is_none()
+}
+
+// ── Validation ──────────────────────────────────────────────────────────────
+
+test "rules: an option is picked from the list of a cell" {
+    let r = blank()
+    put_validation(mut r, stop_list("stop"))
+    assert r.st.app.active_list_options.len() == 3
+    click(mut r, chip_point(r, 0, 0))
+    assert r.st.app.validation_dropdown_open && !r.st.app.editing
+    let (.Some(cell), .Some(panel)) = (r.scene.rect_of(cell_id(0, 0)), r.scene.rect_of(option_panel_id())) else { assert false; return }
+    assert panel.x == cell.x && panel.y == cell.y + cell.h && panel.h == panel_h(3, 0)
+    click(mut r, (panel.x + 40.0, panel.y + PANEL_PAD + 1.5 * PANEL_ROW_H))
+    assert value(r, 0, 0) == "Pending" && !r.st.app.validation_dropdown_open && !r.st.app.editing && label(r) == "A1"
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert value(r, 0, 0) == ""
+
+    input(mut r, .Key { key: .Down, mods: ui.Mods { opt: true } })
+    assert r.st.app.validation_dropdown_open
+    press(mut r, .Escape)
+    assert !r.st.app.validation_dropdown_open && !is_drawn(r, option_panel_id())
+    // A drag that begins where the button then appears still selects
+    pick_cell(mut r, 8, 3)
+    drag(mut r, chip_point(r, 1, 0), cell_point(r, 3, 2))
+    assert label(r) == "A2:C4"
+    pick_cell(mut r, 8, 3)
+    input(mut r, .Key { key: .Down, mods: ui.Mods { opt: true } })
+    assert !r.st.app.validation_dropdown_open && r.st.app.status_msg.contains("no list")
+    pick_cell(mut r, 1, 0)
+    choose(mut r, "Data", "clear_validation")
+    assert r.st.app.active_validation.is_none() && r.st.app.active_list_options.is_empty()
+}
+
+test "rules: stop rejects an edit, warning lets it through with a note" {
+    let r = blank()
+    put_validation(mut r, stop_list("stop"))
+    enter(mut r, "Nope")
+    assert value(r, 0, 0) == "" && !r.st.app.unsaved && r.st.app.status_msg.starts_with("A1: ") && label(r) == "A1"
+    // What was typed is still there to be corrected
+    assert r.st.app.editing && r.st.app.formula_input == "Nope"
+    press(mut r, .Escape)
+    assert !r.st.app.editing && r.st.app.formula_input == ""
+    enter(mut r, "closed")
+    assert value(r, 0, 0) == "closed" && label(r) == "A2"
+
+    let rule = stop_list("warning")
+    rule.error_msg = "Pick a status"
+    put_validation(mut r, rule)
+    enter(mut r, "Nope")
+    assert value(r, 1, 0) == "Nope" && r.st.app.status_msg == "Note: Pick a status" && label(r) == "A3"
+}
+
+// ── Links & Notes ───────────────────────────────────────────────────────────
+
+test "rules: a link is typed, drawn, followed and removed" {
+    let r = blank()
+    let accent = palette(.Dark).accent
+    enter(mut r, "Site")
+    send(mut r, .AddSheet)
+    send(mut r, .SwitchSheet { sheet: r.st.app.tabs[0].id })
+    assert paint_count(r, accent) > 0
+    pick_cell(mut r, 0, 0)
+    press_ctrl(mut r, .Char { ch: 'k' })
+    assert r.scene.focused() == link_field_id() && r.st.app.window_h == APP_DEFAULT_H - FIND_H
+    write(mut r, "#Sheet2!B2")
+    // The bar keeps to its cell
+    pick_cell(mut r, 4, 4)
+    assert app_meta_bar_label(r.st.app) == "A1"
+    send(mut r, .CommitLink)
+    assert !r.st.app.link_editor_open && r.st.app.window_h == APP_DEFAULT_H && r.st.app.active_hyperlink.is_none()
+    assert r.st.app.rows[0].cells[0].has_hyperlink && same_color(cell_color(palette(.Dark), r.st.app.rows[0].cells[0]), accent)
+    assert r.scene.a11y.speak(cell_id(0, 0).child("line").child("value")).contains("Site")
+
+    pick_cell(mut r, 0, 0)
+    choose(mut r, "Insert", "link_go")
+    assert app_active_sheet_name(r.st.app) == "Sheet2" && label(r) == "B2" && r.st.app.status_msg == "Went to Sheet2!B2"
+    send(mut r, .SwitchSheet { sheet: r.st.app.tabs[0].id })
+
+    for (url, says) in [
+        ("https://example.com/a", "Link: https://example.com/a"), ("file:///C:/x.exe", "not supported"), ("#Gone!A1", "no sheet called Gone"), ("#nowhere", "not a place"),
+    ] {
+        send(mut r, .OpenLinkEditor)
+        send(mut r, .UpdateLinkInput { text: url.clone() })
+        send(mut r, .CommitLink)
+        send(mut r, .FollowActiveLink)
+        assert r.st.app.status_msg.contains(says) && label(r) == "A1" && r.st.last_effect is .None
+    }
+    choose(mut r, "Insert", "link_del")
+    assert r.st.app.active_hyperlink.is_none() && !r.st.app.rows[0].cells[0].has_hyperlink
+}
+
+test "rules: the numbers read well on every color of the scale" {
+    let dark = ink_over(0xFFFFFF)
+    for fill in [SCALE_HIGH_RGB, 0xF8696B, 0xFDA075, 0xFFEB84] { assert same_color(ink_over(fill), dark) }
+    for fill in [0x1E3A5Fu32, 0x2563EB, 0x000000] { assert !same_color(ink_over(fill), dark) }
+}
+
+test "rules: places in links" {
+    assert parse_place_link("#'Q1 ''26'!$$B$$2") == .Some((.Some("Q1 '26"), "B2"))
+    assert parse_place_link("#A1:B2") == .Some((.None, "A1:B2"))
+    assert parse_place_link("https://a.b/#x").is_none()
+}
+
+test "rules: a note is typed, marked, shown beside its cell and deleted" {
+    let r = blank()
+    let gold = palette(.Dark).note
+    input(mut r, .Key { key: .F { n: 2 }, mods: ui.Mods { shift: true } })
+    assert r.scene.focused() == note_field_id()
+    write(mut r, "Check this")
+    press(mut r, .Enter)
+    let .Some(cm) = r.st.app.active_comment.clone() else { assert false; return }
+    assert cm.text == "Check this" && !r.st.app.note_editor_open && r.scene.focused() == grid_id()
+    assert frame_paints(r, gold, NOTE_MARK, 2.0) && r.st.app.comment_popup_open
+    let (.Some(card), .Some(cell)) = (r.scene.rect_of(note_card_id()), r.scene.rect_of(cell_id(0, 0))) else { assert false; return }
+    assert card.x > cell.x + cell.w && card.y >= cell.y
+    // Escape closes it until the cursor comes back, and the grid beside it takes presses
+    press(mut r, .Escape)
+    assert !is_drawn(r, note_card_id())
+    send(mut r, .ToggleTheme)
+    send(mut r, .ToggleTheme)
+    assert !is_drawn(r, note_card_id())
+    pick_cell(mut r, 3, 0)
+    pick_cell(mut r, 0, 0)
+    assert is_drawn(r, note_card_id())
+    click(mut r, cell_point(r, 9, 0))
+    assert label(r) == "A10" && !is_drawn(r, note_card_id())
+
+    // At the right edge it goes to the other side
+    let col = r.st.app.view_cols[r.st.app.view_cols.len() - 2]
+    let note = engine.CellComment { author: "Ana", text: "several words that take more than a single line of the card, and so on" }
+    let _ = engine.workbook_set_comment(mut r.st.app.wb, r.st.app.active_sheet, 2, col, .Some(note))
+    pick_cell(mut r, 2, col)
+    assert r.scene.a11y.speak(note_card_id().child("author")).contains("Ana") && is_drawn(r, note_card_id().child("line_1"))
+    let .Some(far) = r.scene.rect_of(note_card_id()) else { assert false; return }
+    assert far.x >= 0.0 && far.x + far.w <= APP_DEFAULT_W
+    // A new text keeps the author
+    send(mut r, .OpenNoteEditor)
+    send(mut r, .UpdateNoteInput { text: "short" })
+    send(mut r, .CommitNote)
+    if r.st.app.active_comment is .Some(kept) { assert kept.author == "Ana" && kept.text == "short" } else { assert false }
+    send(mut r, .DeleteNote)
+    assert r.st.app.active_comment.is_none() && !is_drawn(r, note_card_id())
+    send(mut r, .DeleteNote)
+    assert r.st.app.status_msg.contains("has no note")
+}
+
+test "rules: the context menu grows with a note and a link" {
+    let r = blank()
+    send(mut r, .OpenNoteEditor)
+    send(mut r, .UpdateNoteInput { text: "n" })
+    send(mut r, .CommitNote)
+    send(mut r, .OpenLinkEditor)
+    send(mut r, .UpdateLinkInput { text: "#B5" })
+    send(mut r, .CommitLink)
+    grid_send(mut r, .Down { button: .Right, clicks: 1 }, APP_GUTTER_W + 20.0, COL_HEADER_H + 10.0, false)
+    let .Some(panel) = r.scene.rect_of(context_panel_id()) else { assert false; return }
+    assert panel.h == context_panel_h(r.st.app) && panel.h == context_menu_h() + 3.0 * PANEL_ROW_H
+    choose_context(mut r, "link_go")
+    assert label(r) == "B5"
+}
+
+// ── On the Server ───────────────────────────────────────────────────────────
+
+test "remote: a filter, from the window and from an agent" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("filter")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        let _ = agent_does(who, doc, "Sales", sales_ops())
+        live_send(mut r, .CloseOverlays)
+        live_pick(mut r, 3, 0)
+        live_send(mut r, .ToggleAutoFilter)
+        let .Some(f) = r.st.app.auto_filter.clone() else { assert false; return }
+        assert (f.r0, f.c0, f.r1, f.c1) == (0, 0, 5, 1) && drawn(r, 0, 3).contains("807")
+        live_send(mut r, .OpenFilterPopup { col: 0 })
+        assert r.st.app.filter_popup_values.len() == 4 && r.st.app.filter_popup_checked.contains("")
+        live_send(mut r, .FilterSelectNone)
+        live_send(mut r, .ToggleFilterValue { val: "North" })
+        live_send(mut r, .ToggleFilterValue { val: "" })
+        live_send(mut r, .ApplyFilterPopup)
+        assert drawn(r, 0, 3).contains("507") && r.st.app.filtered_rows.len() == 2 && !is_drawn(r, row_id(2)) && is_drawn(r, row_id(5))
+        live_send(mut r, .OpenFilterPopup { col: 0 })
+        assert r.st.app.filter_popup_checked.len() == 2
+
+        // The agent takes the filter away under the open popup
+        let _ = agent_does(who, doc, "No filter", [.SetAutoFilter { clear: true }])
+        live_send(mut r, .ServerNews { events: Vec.new(), lost: .None })
+        assert r.st.app.filter_popup_col.is_none() && r.st.app.auto_filter.is_none() && drawn(r, 0, 3).contains("807")
+        live_ctrl(mut r, 'z')
+        assert drawn(r, 0, 3).contains("507")
+        live_send(mut r, .ClearColFilter { col: 0 })
+        assert drawn(r, 0, 3).contains("807") && r.st.app.filtered_rows.is_empty()
+        live_send(mut r, .ReapplyAutoFilter)
+        assert r.st.app.status_msg == "The filter is up to date"
+        live_send(mut r, .ToggleAutoFilter)
+        assert r.st.app.auto_filter.is_none()
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: conditional formats come with the view" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("cond")?
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let _ = agent_does(srv.client, r.st.app.remote.doc_id, "Sales", sales_ops())
+        live_send(mut r, .CloseOverlays)
+        live_pick(mut r, 1, 1)
+        live_send(mut r, .SelectCell { row: 5, col: 1, extend: true })
+        live_send(mut r, .AddCondFormatDataBar)
+        assert r.st.app.rows[3].cells[1].data_bar_frac == 1.0 && r.st.app.rows[3].cells[1].data_bar_rgb == .Some(BAR_RGB)
+        assert frame_paints(r, ui.Color.from_rgb(BAR_RGB, 1.0), 2.0, 22.0)
+        live_send(mut r, .AddCondFormatColorScale)
+        assert r.st.app.rows[3].cells[1].fmt.fill_rgb == .Some(SCALE_HIGH_RGB) && r.st.app.cond_format_count == 2
+        live_send(mut r, .ClearCondFormats)
+        live_send(mut r, .AddCondFormatHighlightPositive)
+        assert r.st.app.rows[3].cells[1].fmt.fill_rgb == .Some(POSITIVE_FILL_RGB) && r.st.app.rows[3].cells[1].data_bar_frac == 0.0
+        // The toolbar reads the stored format
+        assert active_format(r.st.app).fill_rgb.is_none() && r.st.app.cond_format_count == 1
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: lists are picked from, and stop rules hold" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("valid")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        let _ = agent_does(who, doc, "Status", [
+            agent_sets("F1", "Red"), agent_sets("F2", "Blue"),
+            .SetValidation { range: .Some("A1:A3"), validation_kind: "list", items: [protocol.CellText.new("Active"), protocol.CellText.new("Closed")] },
+            .SetValidation { range: .Some("B1:B3"), validation_kind: "list", formula_range: .Some("=$$F$$1:$$F$$2"), error_style: "warning", error_msg: "Pick a color" },
+            .SetValidation {
+                range: .Some("C1:C3"), validation_kind: "whole", validation_op: .Some("ge"), val1: .Some(protocol.CellText.new("10")),
+                error_style: "information", error_msg: "Ten or more",
+            },
+        ])
+        live_send(mut r, .CloseOverlays)
+        assert r.st.app.active_list_options.len() == 2
+        live_send(mut r, .ToggleValidationDropdown)
+        assert r.st.app.validation_dropdown_open && is_drawn(r, option_panel_id().child("option_1"))
+        live_send(mut r, .PickValidationOption { value: "Closed" })
+        assert agent_sees(who, doc, 0, 0).text == "Closed" && !r.st.app.validation_dropdown_open
+
+        live_pick(mut r, 1, 0)
+        let revision = r.st.app.revision
+        live_enter(mut r, "Nope")
+        assert agent_sees(who, doc, 1, 0).text == "" && r.st.app.revision == revision && r.st.app.status_msg.starts_with("A2: ")
+        assert r.st.app.editing && r.st.app.formula_input == "Nope" && label(r) == "A2"
+        live_input(mut r, .Key { key: .Escape })
+        assert !r.st.app.editing && r.st.app.formula_input == "" && !drawn(r, 1, 0).contains("Nope")
+
+        // The other styles only say so
+        live_pick(mut r, 0, 1)
+        assert r.st.app.active_list_options.len() == 2 && r.st.app.active_list_options[0] == "Red"
+        live_enter(mut r, "blue")
+        assert r.st.app.status_msg.starts_with("Set B1")
+        live_enter(mut r, "Pink")
+        assert agent_sees(who, doc, 1, 1).text == "Pink" && r.st.app.status_msg == "Note: Pick a color"
+        live_pick(mut r, 0, 2)
+        live_enter(mut r, "12")
+        assert r.st.app.status_msg.starts_with("Set C1")
+        live_enter(mut r, "3")
+        assert agent_sees(who, doc, 1, 2).text == "3" && r.st.app.status_msg == "Note: Ten or more"
+        live_send(mut r, .ClearValidation)
+        assert r.st.app.active_validation.is_none()
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: links and notes" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("meta")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        let _ = agent_does(who, doc, "Prepared", [
+            .AddSheet { name: .Some("Sheet2") }, agent_sets("Sheet1!A1", "Go"),
+            .SetComment { sheet: .Some("Sheet1"), cell: .Some("C3"), text: .Some("Look here"), author: .Some("Agent") },
+        ])
+        live_send(mut r, .CloseOverlays)
+        assert r.st.app.rows[2].cells[2].has_comment && r.st.app.active_comment.is_none()
+        live_pick(mut r, 2, 2)
+        if r.st.app.active_comment is .Some(cm) { assert cm.author == "Agent" && cm.text == "Look here" } else { assert false }
+        assert is_drawn(r, note_card_id())
+        live_send(mut r, .OpenNoteEditor)
+        live_send(mut r, .UpdateNoteInput { text: "Seen" })
+        live_send(mut r, .CommitNote)
+        if who.doc_state(doc) is .Ok(state) { assert state.sheets[0].comments[0].text == "Seen" && state.sheets[0].comments[0].author == "Agent" } else { assert false }
+        live_send(mut r, .DeleteNote)
+        assert r.st.app.active_comment.is_none() && !is_drawn(r, note_card_id()) && !r.st.app.rows[2].cells[2].has_comment
+
+        live_pick(mut r, 0, 0)
+        live_send(mut r, .OpenLinkEditor)
+        live_send(mut r, .UpdateLinkInput { text: "#Sheet2!B2" })
+        live_send(mut r, .CommitLink)
+        assert r.st.app.active_hyperlink.is_some() && r.st.app.rows[0].cells[0].has_hyperlink
+        live_send(mut r, .FollowActiveLink)
+        assert app_active_sheet_name(r.st.app) == "Sheet2" && label(r) == "B2" && r.st.app.active_hyperlink.is_none()
+        live_send(mut r, .SwitchSheet { sheet: r.st.app.tabs[0].id })
+        live_send(mut r, .DeleteLink)
+        assert r.st.app.active_hyperlink.is_none() && !r.st.app.rows[0].cells[0].has_hyperlink
+        assert stop_server(move srv)
+    }
+}

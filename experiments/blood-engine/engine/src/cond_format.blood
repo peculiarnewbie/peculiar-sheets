@@ -1,0 +1,376 @@
+namespace engine
+
+// Conditional formats: rules that change how cells look depending on their values. They never touch
+// the stored formats; `workbook_read_viewport` lays them over what it returns.
+
+@derive(Copy, Eq, Hash)
+pub enum CondOp {
+    Gt
+    Ge
+    Lt
+    Le
+    Eq
+    Ne
+    Between
+    NotBetween
+}
+
+/// `val1` and `val2` are a number, an ISO date, TRUE, FALSE or text, or with a leading `=` a formula.
+/// References in formulas are meant for the first cell of the rule and move along with the cell
+/// looked at, unless they are fixed with `$`.
+@derive(Eq)
+pub enum CondRuleKind {
+    /// `val2` is needed for `Between` and `NotBetween`. Empty cells have no order: they only ever
+    /// match `Eq` and `Ne`.
+    CellIs { op: CondOp, val1: str, val2: Option<str> }
+    /// Ignores case; `*` and `?` are wildcards
+    ContainsText { text: str, negated: bool }
+    /// Nothing, or only spaces
+    IsBlank { negated: bool }
+    Formula { formula: str }
+    /// Fill between two colors by the place of a number between the smallest and largest
+    ColorScale2 { min_rgb: u32, max_rgb: u32 }
+    /// `mid_rgb` stands halfway between the smallest and largest number
+    ColorScale3 { min_rgb: u32, mid_rgb: u32, max_rgb: u32 }
+    DataBar { rgb: u32 }
+}
+
+@derive(Eq)
+pub struct CondFormatRule {
+    pub r0: u32
+    pub c0: u32
+    pub r1: u32
+    pub c1: u32
+    /// Rules apply from the lowest number up, and the first to set a property wins. Rules of the
+    /// same priority go by their place in the list.
+    pub priority: u32
+    /// Rules after this one are skipped where it matches. Has no effect on scales and data bars.
+    pub stop_if_true: bool = false
+    pub kind: CondRuleKind
+    pub fill_rgb: Option<u32> = .None
+    pub text_rgb: Option<u32> = .None
+    pub bold: Option<bool> = .None
+    pub italic: Option<bool> = .None
+}
+
+@derive(Copy, Eq)
+pub struct CondFormatResult {
+    pub fmt: CellFormat
+    /// Data bar fill fraction (0.0..=1.0) and bar RGB color, if a DataBar rule matched.
+    pub data_bar_frac: f32 = 0.0
+    pub data_bar_rgb: Option<u32> = .None
+}
+
+const MAX_RGB: u32 = 0xFFFFFF
+
+priv fn cond_area(r: CondFormatRule) -> RuleArea {
+    RuleArea { r0: r.r0, c0: r.c0, r1: r.r1, c1: r.c1 }
+}
+
+/// The rule kind with `f` applied to everything that can be a formula.
+priv fn cond_kind_map(kind: CondRuleKind, f: (str) -> str) -> CondRuleKind {
+    match kind {
+        CondRuleKind.CellIs { op, val1, val2 } => {
+            let second: Option<str> = match val2 {
+                .Some(text) => .Some(f(text)),
+                .None => .None,
+            }
+            CondRuleKind.CellIs { op, val1: f(val1), val2: move second }
+        },
+        CondRuleKind.Formula { formula } => CondRuleKind.Formula { formula: f(formula) },
+        _ => kind.clone(),
+    }
+}
+
+// ── Public API ──────────────────────────────────────────────────────────────
+
+/// Rules of a sheet in the order they were added, which `workbook_remove_cond_format` counts by.
+pub fn workbook_get_cond_formats(wb: Workbook, sheet: SheetId) -> Vec<CondFormatRule> {
+    match wb.sheet_index_by_id.lookup(sheet) {
+        .Some(sidx) => wb.sheets[sidx].cond_formats.clone(),
+        .None => Vec.new(),
+    }
+}
+
+/// Add a rule. Priority 0 puts it after all others. `.Err` says what is wrong with it.
+pub fn workbook_add_cond_format(mut wb: Workbook, sheet: SheetId, rule: CondFormatRule) -> Result<ChangeSet, str> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err("unknown sheet") }
+    let a = rule_area(rule.r0, rule.c0, rule.r1, rule.c1)?
+    let next = rule.clone()
+    next.r0 = a.r0
+    next.c0 = a.c0
+    next.r1 = a.r1
+    next.c1 = a.c1
+    next.kind = match rule.kind {
+        CondRuleKind.CellIs { op, val1, val2 } => {
+            let (first, second) = checked_operands(wb, op, val1, val2)?
+            CondRuleKind.CellIs { op, val1: move first, val2: move second }
+        },
+        CondRuleKind.Formula { formula } => CondRuleKind.Formula { formula: checked_formula(wb, formula)? },
+        _ => rule.kind.clone(),
+    }
+    if !cond_colors_ok(next) { return .Err("a color must be a 24-bit RGB value") }
+    if next.priority == 0 {
+        let last: u32 = 0
+        for i in 0..wb.sheets[sidx].cond_formats.len() { last = std.num.max(last, wb.sheets[sidx].cond_formats[i].priority) }
+        next.priority = std.u32.saturating_add(last, 1)
+    }
+    let old = sheet_rules(wb.sheets[sidx])
+    wb.sheets[sidx].cond_formats.push(move next)
+    .Ok(record_rules(mut wb, sheet, move old))
+}
+
+/// Remove a rule by its place in `workbook_get_cond_formats`. Does nothing if there is none.
+pub fn workbook_remove_cond_format(mut wb: Workbook, sheet: SheetId, index: u64) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    if index >= wb.sheets[sidx].cond_formats.len() { return empty_change_set(wb.revision) }
+    let old = sheet_rules(wb.sheets[sidx])
+    let _ = try wb.sheets[sidx].cond_formats.remove(index)
+    record_rules(mut wb, sheet, move old)
+}
+
+pub fn workbook_clear_cond_formats(mut wb: Workbook, sheet: SheetId) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let old = sheet_rules(wb.sheets[sidx])
+    wb.sheets[sidx].cond_formats.clear()
+    record_rules(mut wb, sheet, move old)
+}
+
+/// How a cell with the format `base_fmt` looks under the rules of its sheet. For many cells
+/// `workbook_read_viewport` is faster: this looks for the extremes of scales and data bars anew.
+pub fn workbook_eval_cell_cond_format(
+    wb: Workbook,
+    sheet: SheetId,
+    row: u32,
+    col: u32,
+    base_fmt: CellFormat,
+) -> CondFormatResult {
+    let plain = CondFormatResult { fmt: base_fmt }
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return plain }
+    if wb.sheets[sidx].cond_formats.is_empty() { return plain }
+    let programs = cond_programs(wb, sheet, RuleArea { r0: row, c0: col, r1: row, c1: col })
+    cond_apply(wb, programs, CellAddr { sheet, row, col }, workbook_get_value(wb, sheet, row, col), base_fmt)
+}
+
+/// Operands of a comparison as they are stored, or why they are refused.
+priv fn checked_operands(wb: Workbook, op: CondOp, val1: str, val2: Option<str>) -> Result<(str, Option<str>), str> {
+    let first = checked_operand(wb, val1)?
+    if op != CondOp.Between && op != CondOp.NotBetween { return .Ok((move first, .None)) }
+    let .Some(text) = val2 else { return .Err("a second value is needed for a range") }
+    let second = checked_operand(wb, text)?
+    .Ok((move first, .Some(move second)))
+}
+
+priv fn checked_operand(wb: Workbook, text: str) -> Result<str, str> {
+    if text.trim().starts_with("=") { checked_formula(wb, text) } else { .Ok(text.clone()) }
+}
+
+priv fn cond_colors_ok(r: CondFormatRule) -> bool {
+    let kind_ok = match r.kind {
+        CondRuleKind.ColorScale2 { min_rgb, max_rgb } => min_rgb <= MAX_RGB && max_rgb <= MAX_RGB,
+        CondRuleKind.ColorScale3 { min_rgb, mid_rgb, max_rgb } => min_rgb <= MAX_RGB && mid_rgb <= MAX_RGB && max_rgb <= MAX_RGB,
+        CondRuleKind.DataBar { rgb } => rgb <= MAX_RGB,
+        _ => true,
+    }
+    kind_ok && (r.fill_rgb ?? 0) <= MAX_RGB && (r.text_rgb ?? 0) <= MAX_RGB
+}
+
+// ── Evaluation ──────────────────────────────────────────────────────────────
+
+/// A rule prepared for many cells.
+priv struct CondProgram {
+    rule: CondFormatRule
+    first: RuleOperand
+    second: Option<RuleOperand>
+    pattern: Option<WildcardPattern>
+    /// Smallest and largest number of the area, for scales and data bars
+    extremes: Option<(f64, f64)>
+}
+
+/// The rules that touch a window, in the order they apply.
+priv fn cond_programs(wb: Workbook, sheet: SheetId, window: RuleArea) -> Vec<CondProgram> {
+    let out: Vec<CondProgram> = Vec.new()
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return out }
+    let order: Vec<(u32, u64)> = Vec.new()
+    for i in 0..wb.sheets[sidx].cond_formats.len() {
+        if rule_areas_overlap(cond_area(wb.sheets[sidx].cond_formats[i]), window) {
+            order.push((wb.sheets[sidx].cond_formats[i].priority, i))
+        }
+    }
+    order.sort_by { a, b =>
+        if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { Ordering.Less } else if a == b { Ordering.Equal } else { Ordering.Greater }
+    }
+    for i in 0..order.len() {
+        let rule = wb.sheets[sidx].cond_formats[order[i].1].clone()
+        let first = RuleOperand.Value { v: CellValue.Empty }
+        let second: Option<RuleOperand> = .None
+        let pattern: Option<WildcardPattern> = .None
+        let extremes: Option<(f64, f64)> = .None
+        match rule.kind {
+            CondRuleKind.CellIs { val1, val2, .. } => {
+                first = rule_operand(wb, val1)
+                if val2 is .Some(text) { second = .Some(rule_operand(wb, text)) }
+            },
+            CondRuleKind.Formula { formula } => { first = rule_operand(wb, formula) },
+            CondRuleKind.ContainsText { text, .. } => { pattern = .Some(wildcard_compile(text)) },
+            CondRuleKind.IsBlank { .. } => {},
+            _ => { extremes = area_extremes(wb, sheet, cond_area(rule)) },
+        }
+        out.push(CondProgram { rule: move rule, first: move first, second: move second, pattern: move pattern, extremes })
+    }
+    out
+}
+
+priv fn area_target(sheet: SheetId, a: RuleArea) -> RangeTarget {
+    RangeTarget { sheet, start_row: a.r0, end_row: a.r1, start_col: a.c0, end_col: a.c1 }
+}
+
+/// Cached extremes of an area. Those of an area with errors in it may be out of date.
+priv fn cached_extremes(wb: Workbook, t: RangeTarget) -> Option<CachedRangeAgg> {
+    let agg = range_cache_find(wb.range_agg_cache, t, AggNeed.Min)?
+    if agg.min_ok && agg.max_ok { .Some(agg) } else { .None }
+}
+
+/// Smallest and largest number of an area, if there is any number.
+priv fn area_extremes(wb: Workbook, sheet: SheetId, a: RuleArea) -> Option<(f64, f64)> {
+    let t = area_target(sheet, a)
+    let agg = cached_extremes(wb, t) ?? range_agg_scan(wb, t)
+    if agg.num_count == 0 { .None } else { .Some((agg.min_val, agg.max_val)) }
+}
+
+/// Have the extremes of large areas, and the ranges formulas aggregate, ready in the cache. It is
+/// kept in step with edits, so scrolling and editing do not scan them again.
+priv fn cond_prepare_cache(mut wb: Workbook, sheet: SheetId, window: RuleArea) {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    for i in 0..wb.sheets[sidx].cond_formats.len() {
+        let a = cond_area(wb.sheets[sidx].cond_formats[i])
+        if !rule_areas_overlap(a, window) { continue }
+        match wb.sheets[sidx].cond_formats[i].kind.clone() {
+            CondRuleKind.ColorScale2 { .. } | CondRuleKind.ColorScale3 { .. } | CondRuleKind.DataBar { .. } => {
+                let t = area_target(sheet, a)
+                if range_used_cells(wb, t) < wb.range_agg_cache.min_cells || cached_extremes(wb, t).is_some() { continue }
+                range_cache_store(mut wb, t, range_agg_scan(wb, t))
+            },
+            CondRuleKind.Formula { formula } => cond_prepare_formula(mut wb, sheet, a, formula),
+            CondRuleKind.CellIs { val1, val2, .. } => {
+                cond_prepare_formula(mut wb, sheet, a, val1)
+                if val2 is .Some(text) { cond_prepare_formula(mut wb, sheet, a, text) }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn cond_prepare_formula(mut wb: Workbook, sheet: SheetId, a: RuleArea, source: str) {
+    if !source.starts_with("=") { return }
+    let .Some(ast) = rule_ast(wb, source) else { return }
+    let program = rule_program(wb, CellAddr { sheet, row: a.r0, col: a.c0 }, ast, 0, 0)
+    range_cache_prepare(mut wb, sheet, program)
+}
+
+/// Lay the rules over the format of a cell.
+priv fn cond_apply(wb: Workbook, programs: Vec<CondProgram>, cell: CellAddr, v: CellValue, base_fmt: CellFormat) -> CondFormatResult {
+    let out = CondFormatResult { fmt: base_fmt }
+    let fill = false
+    let text = false
+    let bold = false
+    let italic = false
+    for i in 0..programs.len() {
+        let rule = programs[i].rule
+        if !rule_area_has(cond_area(rule), cell.row, cell.col) { continue }
+        match rule.kind {
+            CondRuleKind.ColorScale2 { .. } | CondRuleKind.ColorScale3 { .. } => {
+                if fill { continue }
+                let .Some(x) = number_in(v) else { continue }
+                let .Some((low, high)) = programs[i].extremes else { continue }
+                let at = if high > low { std.f64.clamp((x - low) / (high - low), 0.0, 1.0) } else { 0.0 }
+                out.fmt.fill_rgb = .Some(scale_color(rule.kind, at))
+                fill = true
+                continue
+            },
+            CondRuleKind.DataBar { rgb } => {
+                if out.data_bar_rgb.is_some() { continue }
+                let .Some(x) = number_in(v) else { continue }
+                let .Some((low, high)) = programs[i].extremes else { continue }
+                // Bars of numbers that are all positive start at 0
+                let from = if low >= 0.0 { 0.0 } else { low }
+                let frac = if high > from { std.f64.clamp((x - from) / (high - from), 0.0, 1.0) } else { 0.0 }
+                out.data_bar_frac = frac.to_f32()
+                out.data_bar_rgb = .Some(rgb)
+                continue
+            },
+            _ => {},
+        }
+        if !cond_matches(wb, programs[i], cell, v) { continue }
+        if !fill && rule.fill_rgb is .Some(rgb) {
+            out.fmt.fill_rgb = .Some(rgb)
+            fill = true
+        }
+        if !text && rule.text_rgb is .Some(rgb) {
+            out.fmt.text_rgb = .Some(rgb)
+            text = true
+        }
+        if !bold && rule.bold is .Some(on) {
+            out.fmt.bold = on
+            bold = true
+        }
+        if !italic && rule.italic is .Some(on) {
+            out.fmt.italic = on
+            italic = true
+        }
+        if rule.stop_if_true { break }
+    }
+    out
+}
+
+priv fn cond_matches(wb: Workbook, p: CondProgram, cell: CellAddr, v: CellValue) -> bool {
+    let down = (cell.row - p.rule.r0).to_i64()
+    let right = (cell.col - p.rule.c0).to_i64()
+    match p.rule.kind {
+        CondRuleKind.CellIs { op, .. } => {
+            let a = operand_value(wb, cell, p.first, down, right)
+            let b: Option<CellValue> = match p.second {
+                .Some(second) => .Some(operand_value(wb, cell, second, down, right)),
+                .None => .None,
+            }
+            cond_op_holds(op, v, a, b)
+        },
+        CondRuleKind.ContainsText { negated, .. } => {
+            let .Some(pattern) = p.pattern else { return false }
+            if v is CellValue.Err { .. } { return negated }
+            let found = wildcard_find(pattern, cell_value_to_display(v), 0).is_some()
+                || wildcard_find(pattern, workbook_format_value(wb, cell.sheet, cell.row, cell.col), 0).is_some()
+            found != negated
+        },
+        CondRuleKind.IsBlank { negated } => {
+            if v is CellValue.Err { .. } { return negated }
+            cell_value_to_display(v).trim().is_empty() != negated
+        },
+        CondRuleKind.Formula { .. } => {
+            let r = operand_value(wb, cell, p.first, down, right)
+            cell_value_as_bool(r) ?? false
+        },
+        _ => false,
+    }
+}
+
+/// Color of a scale at a place from 0 to 1.
+priv fn scale_color(kind: CondRuleKind, at: f64) -> u32 {
+    match kind {
+        CondRuleKind.ColorScale2 { min_rgb, max_rgb } => mix_rgb(min_rgb, max_rgb, at),
+        CondRuleKind.ColorScale3 { min_rgb, mid_rgb, max_rgb } => {
+            if at < 0.5 { mix_rgb(min_rgb, mid_rgb, at * 2.0) } else { mix_rgb(mid_rgb, max_rgb, at * 2.0 - 1.0) }
+        },
+        _ => 0,
+    }
+}
+
+priv fn mix_rgb(from: u32, to: u32, at: f64) -> u32 {
+    let out: u32 = 0
+    for unit in [65536u32, 256, 1] {
+        let a = (from / unit % 256).to_f64()
+        let b = (to / unit % 256).to_f64()
+        out = out * 256 + std.f64.round(a + (b - a) * at).to_u32()
+    }
+    out
+}

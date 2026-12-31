@@ -1,0 +1,410 @@
+namespace engine
+
+// The part of a snapshot that holds the filter, conditional formats, validations, links and notes of
+// a sheet; the layout is described in snapshot.blood.
+
+priv fn save_rules(mut out: std.bytes.Bytes, s: Sheet) {
+    match s.auto_filter {
+        .Some(f) => {
+            out.push_byte(1)
+            put_area(mut out, filter_area(f))
+            out.push_u32_le(f.col_filters.len().to_u32())
+            for i in 0..f.col_filters.len() {
+                out.push_u32_le(f.col_filters[i].col_offset)
+                put_criteria(mut out, f.col_filters[i].criteria)
+            }
+        },
+        .None => out.push_byte(0),
+    }
+    out.push_u32_le(s.filter_hidden_rows.len().to_u32())
+    for id in s.row_ids {
+        if s.filter_hidden_rows.contains(id) { out.push_u64_le(id.raw) }
+    }
+
+    out.push_u32_le(s.cond_formats.len().to_u32())
+    for i in 0..s.cond_formats.len() {
+        let r = s.cond_formats[i]
+        put_area(mut out, cond_area(r))
+        out.push_u32_le(r.priority)
+        put_bool(mut out, r.stop_if_true)
+        put_cond_kind(mut out, r.kind)
+        put_opt_rgb(mut out, r.fill_rgb)
+        put_opt_rgb(mut out, r.text_rgb)
+        put_opt_bool(mut out, r.bold)
+        put_opt_bool(mut out, r.italic)
+    }
+
+    out.push_u32_le(s.validations.len().to_u32())
+    for i in 0..s.validations.len() {
+        let v = s.validations[i]
+        put_area(mut out, validation_area(v))
+        put_validation_kind(mut out, v.kind)
+        put_bool(mut out, v.allow_blank)
+        put_bool(mut out, v.show_dropdown)
+        for text in [v.error_style.clone(), v.error_title.clone(), v.error_msg.clone(), v.prompt_title.clone(), v.prompt_msg.clone()] {
+            put_str(mut out, text)
+        }
+    }
+
+    let links = placed_keys(s, s.hyperlinks.keys_view())
+    out.push_u32_le(links.len().to_u32())
+    for (_, key) in links {
+        let link = s.hyperlinks.lookup(key) ?? CellHyperlink { url: "" }
+        out.push_u64_le(key.row_id.raw)
+        out.push_u32_le(key.col)
+        put_str(mut out, link.url)
+        put_str(mut out, link.tooltip)
+    }
+    let notes = placed_keys(s, s.comments.keys_view())
+    out.push_u32_le(notes.len().to_u32())
+    for (_, key) in notes {
+        let note = s.comments.lookup(key) ?? CellComment { text: "" }
+        out.push_u64_le(key.row_id.raw)
+        out.push_u32_le(key.col)
+        put_str(mut out, note.author)
+        put_str(mut out, note.text)
+    }
+}
+
+priv fn put_area(mut out: std.bytes.Bytes, a: RuleArea) {
+    out.push_u32_le(a.r0)
+    out.push_u32_le(a.c0)
+    out.push_u32_le(a.r1)
+    out.push_u32_le(a.c1)
+}
+
+priv fn put_bool(mut out: std.bytes.Bytes, on: bool) {
+    out.push_byte(if on { 1 } else { 0 })
+}
+
+priv fn put_opt_bool(mut out: std.bytes.Bytes, on: Option<bool>) {
+    out.push_byte(match on {
+        .None => 0,
+        .Some(yes) => if yes { 2 } else { 1 },
+    })
+}
+
+priv fn put_opt_rgb(mut out: std.bytes.Bytes, rgb: Option<u32>) {
+    put_bool(mut out, rgb.is_some())
+    if rgb is .Some(c) { put_rgb(mut out, c) }
+}
+
+priv fn put_opt_str(mut out: std.bytes.Bytes, text: Option<str>) {
+    put_bool(mut out, text.is_some())
+    if text is .Some(t) { put_str(mut out, t) }
+}
+
+priv fn put_criteria(mut out: std.bytes.Bytes, c: FilterCriteria) {
+    match c {
+        FilterCriteria.Values { values, include_blanks } => {
+            out.push_byte(0)
+            out.push_u32_le(values.len().to_u32())
+            for i in 0..values.len() { put_str(mut out, values[i]) }
+            put_bool(mut out, include_blanks)
+        },
+        FilterCriteria.Compare { op, value } => {
+            out.push_byte(1)
+            out.push_byte(filter_op_code(op))
+            put_str(mut out, value)
+        },
+        FilterCriteria.TopN { count, top } => {
+            out.push_byte(2)
+            out.push_u32_le(count)
+            put_bool(mut out, top)
+        },
+    }
+}
+
+priv fn put_comparison(mut out: std.bytes.Bytes, tag: u8, op: CondOp, val1: str, val2: Option<str>) {
+    out.push_byte(tag)
+    out.push_byte(cond_op_code(op))
+    put_str(mut out, val1)
+    put_opt_str(mut out, val2)
+}
+
+priv fn put_cond_kind(mut out: std.bytes.Bytes, kind: CondRuleKind) {
+    match kind {
+        CondRuleKind.CellIs { op, val1, val2 } => put_comparison(mut out, 0, op, val1, val2),
+        CondRuleKind.ContainsText { text, negated } => {
+            out.push_byte(1)
+            put_str(mut out, text)
+            put_bool(mut out, negated)
+        },
+        CondRuleKind.IsBlank { negated } => {
+            out.push_byte(2)
+            put_bool(mut out, negated)
+        },
+        CondRuleKind.Formula { formula } => {
+            out.push_byte(3)
+            put_str(mut out, formula)
+        },
+        CondRuleKind.ColorScale2 { min_rgb, max_rgb } => {
+            out.push_byte(4)
+            put_rgb(mut out, min_rgb)
+            put_rgb(mut out, max_rgb)
+        },
+        CondRuleKind.ColorScale3 { min_rgb, mid_rgb, max_rgb } => {
+            out.push_byte(5)
+            put_rgb(mut out, min_rgb)
+            put_rgb(mut out, mid_rgb)
+            put_rgb(mut out, max_rgb)
+        },
+        CondRuleKind.DataBar { rgb } => {
+            out.push_byte(6)
+            put_rgb(mut out, rgb)
+        },
+    }
+}
+
+priv fn put_validation_kind(mut out: std.bytes.Bytes, kind: ValidationKind) {
+    match kind {
+        ValidationKind.Any => out.push_byte(0),
+        ValidationKind.List { items, formula_range } => {
+            out.push_byte(1)
+            out.push_u32_le(items.len().to_u32())
+            for i in 0..items.len() { put_str(mut out, items[i]) }
+            put_opt_str(mut out, formula_range)
+        },
+        ValidationKind.Whole { op, val1, val2 } => put_comparison(mut out, 2, op, val1, val2),
+        ValidationKind.Decimal { op, val1, val2 } => put_comparison(mut out, 3, op, val1, val2),
+        ValidationKind.Date { op, val1, val2 } => put_comparison(mut out, 4, op, val1, val2),
+        ValidationKind.TextLength { op, val1, val2 } => put_comparison(mut out, 5, op, val1, val2),
+        ValidationKind.Custom { formula } => {
+            out.push_byte(6)
+            put_str(mut out, formula)
+        },
+    }
+}
+
+// ── Loading ─────────────────────────────────────────────────────────────────
+
+priv fn load_rules(mut r: std.bytes.Reader, mut s: Sheet) fails { SnapshotError } {
+    if take_bool(mut r)? {
+        let a = take_area(mut r)?
+        let cols: Vec<ColFilter> = Vec.new()
+        for _ in 0..take_count(mut r, 9)? {
+            let col_offset = take_u32(mut r)?
+            cols.push(ColFilter { col_offset, criteria: take_criteria(mut r)? })
+        }
+        let filter = AutoFilter { r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, col_filters: move cols }
+        if filter_problem(filter).is_some() { fail bad_snapshot("bad filter") }
+        s.auto_filter = .Some(move filter)
+    }
+    for _ in 0..take_count(mut r, 8)? {
+        let row_id = RowId { raw: take_u64(mut r)? }
+        if s.auto_filter.is_none() || !s.row_index_by_id.contains(row_id) { fail bad_snapshot("unknown filtered row") }
+        sheet_set_row_filtered(mut s, row_id, true)
+    }
+
+    for _ in 0..take_count(mut r, 27)? {
+        let a = take_area(mut r)?
+        let priority = take_u32(mut r)?
+        let stop_if_true = take_bool(mut r)?
+        let kind = take_cond_kind(mut r)?
+        s.cond_formats.push(CondFormatRule {
+            r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, priority, stop_if_true, kind: move kind,
+            fill_rgb: take_opt_rgb(mut r)?,
+            text_rgb: take_opt_rgb(mut r)?,
+            bold: take_opt_bool(mut r)?,
+            italic: take_opt_bool(mut r)?,
+        })
+    }
+
+    for _ in 0..take_count(mut r, 39)? {
+        let a = take_area(mut r)?
+        let v = DataValidation { r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, kind: take_validation_kind(mut r)? }
+        v.allow_blank = take_bool(mut r)?
+        v.show_dropdown = take_bool(mut r)?
+        v.error_style = take_str(mut r)?
+        if !validation_style_ok(v.error_style) { fail bad_snapshot("bad error style") }
+        v.error_title = take_str(mut r)?
+        v.error_msg = take_str(mut r)?
+        v.prompt_title = take_str(mut r)?
+        v.prompt_msg = take_str(mut r)?
+        s.validations.push(move v)
+    }
+
+    for _ in 0..take_count(mut r, 20)? {
+        let key = take_cell_key(mut r, s)?
+        let url = take_str(mut r)?
+        if url.is_empty() || s.hyperlinks.contains(key) { fail bad_snapshot("bad link") }
+        s.hyperlinks.insert(key, CellHyperlink { url: move url, tooltip: take_str(mut r)? })
+    }
+    for _ in 0..take_count(mut r, 20)? {
+        let key = take_cell_key(mut r, s)?
+        let author = take_str(mut r)?
+        let text = take_str(mut r)?
+        if text.is_empty() || s.comments.contains(key) { fail bad_snapshot("bad note") }
+        s.comments.insert(key, CellComment { author: move author, text: move text })
+    }
+}
+
+priv fn take_area(mut r: std.bytes.Reader) -> RuleArea fails { SnapshotError } {
+    let a = RuleArea { r0: take_u32(mut r)?, c0: take_u32(mut r)?, r1: take_u32(mut r)?, c1: take_u32(mut r)? }
+    if !area_in_grid(a) { fail bad_snapshot("bad area of a rule") }
+    a
+}
+
+priv fn take_cell_key(mut r: std.bytes.Reader, s: Sheet) -> CellFmtKey fails { SnapshotError } {
+    let row_id = RowId { raw: take_u64(mut r)? }
+    let col = take_u32(mut r)?
+    if !s.row_index_by_id.contains(row_id) || col.to_u64() >= MAX_REF_COLS { fail bad_snapshot("link or note of an unknown cell") }
+    CellFmtKey { row_id, col }
+}
+
+priv fn take_opt_bool(mut r: std.bytes.Reader) -> Option<bool> fails { SnapshotError } {
+    match take_u8(mut r)? {
+        0 => Option.None,
+        1 => Option.Some(false),
+        2 => Option.Some(true),
+        _ => fail bad_snapshot("bad boolean"),
+    }
+}
+
+priv fn take_opt_rgb(mut r: std.bytes.Reader) -> Option<u32> fails { SnapshotError } {
+    let rgb: Option<u32> = .None
+    if take_bool(mut r)? { rgb = .Some(take_rgb(mut r)?) }
+    rgb
+}
+
+priv fn take_opt_str(mut r: std.bytes.Reader) -> Option<str> fails { SnapshotError } {
+    let text: Option<str> = .None
+    if take_bool(mut r)? { text = .Some(take_str(mut r)?) }
+    text
+}
+
+priv fn take_strs(mut r: std.bytes.Reader) -> Vec<str> fails { SnapshotError } {
+    let out: Vec<str> = Vec.new()
+    for _ in 0..take_count(mut r, 4)? { out.push(take_str(mut r)?) }
+    out
+}
+
+priv fn take_criteria(mut r: std.bytes.Reader) -> FilterCriteria fails { SnapshotError } {
+    match take_u8(mut r)? {
+        0 => {
+            let values = take_strs(mut r)?
+            FilterCriteria.Values { values: move values, include_blanks: take_bool(mut r)? }
+        },
+        1 => {
+            let op = filter_op_from_code(take_u8(mut r)?) ?? fail bad_snapshot("bad filter")
+            FilterCriteria.Compare { op, value: take_str(mut r)? }
+        },
+        2 => {
+            let count = take_u32(mut r)?
+            FilterCriteria.TopN { count, top: take_bool(mut r)? }
+        },
+        _ => fail bad_snapshot("bad filter"),
+    }
+}
+
+priv struct TakenComparison {
+    op: CondOp
+    val1: str
+    val2: Option<str>
+}
+
+priv fn take_comparison(mut r: std.bytes.Reader) -> TakenComparison fails { SnapshotError } {
+    let op = cond_op_from_code(take_u8(mut r)?) ?? fail bad_snapshot("bad comparison")
+    let val1 = take_str(mut r)?
+    let val2 = take_opt_str(mut r)?
+    if (op == CondOp.Between || op == CondOp.NotBetween) && val2.is_none() { fail bad_snapshot("bad comparison") }
+    TakenComparison { op, val1: move val1, val2: move val2 }
+}
+
+priv fn take_cond_kind(mut r: std.bytes.Reader) -> CondRuleKind fails { SnapshotError } {
+    match take_u8(mut r)? {
+        0 => {
+            let c = take_comparison(mut r)?
+            CondRuleKind.CellIs { op: c.op, val1: c.val1.clone(), val2: c.val2.clone() }
+        },
+        1 => {
+            let text = take_str(mut r)?
+            CondRuleKind.ContainsText { text: move text, negated: take_bool(mut r)? }
+        },
+        2 => CondRuleKind.IsBlank { negated: take_bool(mut r)? },
+        3 => CondRuleKind.Formula { formula: take_str(mut r)? },
+        4 => {
+            let min_rgb = take_rgb(mut r)?
+            CondRuleKind.ColorScale2 { min_rgb, max_rgb: take_rgb(mut r)? }
+        },
+        5 => {
+            let min_rgb = take_rgb(mut r)?
+            let mid_rgb = take_rgb(mut r)?
+            CondRuleKind.ColorScale3 { min_rgb, mid_rgb, max_rgb: take_rgb(mut r)? }
+        },
+        6 => CondRuleKind.DataBar { rgb: take_rgb(mut r)? },
+        _ => fail bad_snapshot("bad conditional format"),
+    }
+}
+
+priv fn take_validation_kind(mut r: std.bytes.Reader) -> ValidationKind fails { SnapshotError } {
+    let tag = take_u8(mut r)?
+    if tag >= 2 && tag <= 5 {
+        let c = take_comparison(mut r)?
+        let val1 = c.val1.clone()
+        let val2 = c.val2.clone()
+        return match tag {
+            2 => ValidationKind.Whole { op: c.op, val1: move val1, val2: move val2 },
+            3 => ValidationKind.Decimal { op: c.op, val1: move val1, val2: move val2 },
+            4 => ValidationKind.Date { op: c.op, val1: move val1, val2: move val2 },
+            _ => ValidationKind.TextLength { op: c.op, val1: move val1, val2: move val2 },
+        }
+    }
+    match tag {
+        0 => ValidationKind.Any,
+        1 => {
+            let items = take_strs(mut r)?
+            ValidationKind.List { items: move items, formula_range: take_opt_str(mut r)? }
+        },
+        6 => ValidationKind.Custom { formula: take_str(mut r)? },
+        _ => fail bad_snapshot("bad validation"),
+    }
+}
+
+// ── Codes ───────────────────────────────────────────────────────────────────
+
+priv fn cond_op_code(op: CondOp) -> u8 {
+    match op {
+        CondOp.Gt => 0,
+        CondOp.Ge => 1,
+        CondOp.Lt => 2,
+        CondOp.Le => 3,
+        CondOp.Eq => 4,
+        CondOp.Ne => 5,
+        CondOp.Between => 6,
+        CondOp.NotBetween => 7,
+    }
+}
+
+priv fn cond_op_from_code(code: u8) -> Option<CondOp> {
+    for op in [CondOp.Gt, CondOp.Ge, CondOp.Lt, CondOp.Le, CondOp.Eq, CondOp.Ne, CondOp.Between, CondOp.NotBetween] {
+        if cond_op_code(op) == code { return .Some(op) }
+    }
+    .None
+}
+
+priv fn filter_op_code(op: FilterOp) -> u8 {
+    match op {
+        FilterOp.Eq => 0,
+        FilterOp.Ne => 1,
+        FilterOp.Gt => 2,
+        FilterOp.Ge => 3,
+        FilterOp.Lt => 4,
+        FilterOp.Le => 5,
+        FilterOp.Contains => 6,
+        FilterOp.NotContains => 7,
+        FilterOp.StartsWith => 8,
+        FilterOp.EndsWith => 9,
+    }
+}
+
+priv fn filter_op_from_code(code: u8) -> Option<FilterOp> {
+    let all = [
+        FilterOp.Eq, FilterOp.Ne, FilterOp.Gt, FilterOp.Ge, FilterOp.Lt,
+        FilterOp.Le, FilterOp.Contains, FilterOp.NotContains, FilterOp.StartsWith, FilterOp.EndsWith,
+    ]
+    for op in all {
+        if filter_op_code(op) == code { return .Some(op) }
+    }
+    .None
+}

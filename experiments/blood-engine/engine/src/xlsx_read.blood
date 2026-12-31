@@ -66,6 +66,11 @@ priv struct XlsxLoad {
     strings: Vec<str>
     /// `cellXfs` in order
     formats: Vec<CellFormat>
+    /// `dxfs` in order, the formats of conditional formats
+    dxfs: Vec<XlsxDxf> = []
+    theme: Vec<Option<u32>> = []
+    /// Links of the sheet read last, to be completed from its relationships
+    links: Vec<XlsxLink> = []
     date1904: bool
     extra_left: u64
 }
@@ -106,6 +111,8 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
         formulas: Vec.new(),
         strings: Vec.new(),
         formats: Vec.new(),
+        dxfs: Vec.new(),
+        theme: Vec.new(),
         date1904: false,
         extra_left: XLSX_EXTRA_BYTES,
     }
@@ -122,7 +129,8 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
             let slots: Option<Vec<Option<u32>>> = try xlsx_read_theme(mut pkg, theme_part)
             theme = slots ?? Vec.new()
         }
-        ld.formats = xlsx_read_styles(mut pkg, part, theme.view_of(), mut ld.wb)?
+        ld.formats = xlsx_read_styles(mut pkg, part, theme.view_of(), mut ld.wb, mut ld.dxfs)?
+        ld.theme = move theme
     }
 
     // Shared formulas are rewritten while reading, which takes the names of all sheets
@@ -139,6 +147,7 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
         let part = xlsx_find_part(pkg, sheets[i].path) ?? fail bad_xlsx("no ${sheets[i].path}")
         let content = xlsx_part_bytes(mut pkg, part)?
         xlsx_read_sheet(mut ld, i, sheets[i].path, content.view_of())?
+        xlsx_read_related(mut ld, mut pkg, i, sheets[i].path)
     }
 
     for i in 0..names.len() {
@@ -153,6 +162,8 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
 
     let XlsxLoad { wb, frozen_sheets, formulas, .. } = move ld
     install_saved_formulas(mut wb, move formulas)
+    let subtotals = apply_loaded_filters(mut wb)
+    if !subtotals.is_empty() { recalc_formulas(mut wb, subtotals.view_of()) }
     history_clear(mut wb.history)
     LoadedXlsx { wb: move wb, frozen_sheets: move frozen_sheets }
 }
@@ -560,6 +571,7 @@ priv fn xlsx_read_styles(
     part: u64,
     theme: [Option<u32>],
     mut wb: Workbook,
+    mut dxfs: Vec<XlsxDxf>,
 ) -> Vec<CellFormat> fails { XlsxError } {
     let x = xlsx_open_part(mut pkg, part)?
     let root = xlsx_root(mut x, "styleSheet")?
@@ -581,6 +593,8 @@ priv fn xlsx_read_styles(
             while xlsx_child(mut x, list)? is .Some(node) { fills.push(xlsx_read_fill(theme, mut x, node)?) }
         } else if xlsx_named(x, list, "borders") {
             while xlsx_child(mut x, list)? is .Some(node) { borders.push(xlsx_read_borders(theme, mut x, node)?) }
+        } else if xlsx_named(x, list, "dxfs") {
+            while xlsx_child(mut x, list)? is .Some(node) { dxfs.push(xlsx_read_dxf(theme, mut x, node)?) }
         } else if xlsx_named(x, list, "cellXfs") {
             while xlsx_child(mut x, list)? is .Some(node) {
                 let font = xlsx_attr_u64(x, node, "fontId") ?? 0
@@ -881,6 +895,7 @@ priv fn xlsx_cell_ref(text: str) -> Option<(u64, u64)> {
 }
 
 priv fn xlsx_read_sheet(mut ld: XlsxLoad, sidx: u64, path: str, data: [u8]) fails { XlsxError } {
+    ld.links.clear()
     let x = xlsx_xml(path, data)
     let root = xlsx_root(mut x, "worksheet")?
     let shared = XlsxFormulas { shared: Map.new(), arrays: Vec.new() }
@@ -918,6 +933,19 @@ priv fn xlsx_read_sheet(mut ld: XlsxLoad, sidx: u64, path: str, data: [u8]) fail
                 let .Some((top, bottom, left, right)) = xlsx_area_ref((xlsx_attr(x, entry, "ref") ?? "").trim()) else { continue }
                 let m = CellMerge { r0: top.to_u32(), c0: left.to_u32(), r1: bottom.to_u32(), c1: right.to_u32() }
                 if !merge_is_one_cell(m) { merges.push(m) }
+            }
+        } else if xlsx_named(x, node, "autoFilter") {
+            xlsx_read_filter(mut ld, sidx, mut x, node)?
+        } else if xlsx_named(x, node, "conditionalFormatting") {
+            let theme = ld.theme.clone()
+            xlsx_read_cond_formats(mut ld, sidx, mut x, node, theme.view_of())?
+        } else if xlsx_named(x, node, "dataValidations") {
+            while xlsx_child(mut x, node)? is .Some(entry) {
+                if xlsx_named(x, entry, "dataValidation") { xlsx_read_validation(mut ld, sidx, mut x, entry)? }
+            }
+        } else if xlsx_named(x, node, "hyperlinks") {
+            while xlsx_child(mut x, node)? is .Some(entry) {
+                if xlsx_named(x, entry, "hyperlink") { xlsx_read_link(x, entry, mut ld.links) }
             }
         }
     }

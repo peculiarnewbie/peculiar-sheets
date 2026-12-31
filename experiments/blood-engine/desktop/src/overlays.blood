@@ -1,0 +1,337 @@
+/// Drawing of filters, lists, data bars, links and notes: the buttons and marks in cells, and what
+/// opens over the grid. `rules.blood` has the state behind them.
+namespace desktop
+
+/// Button at the right of a cell, and the width it takes from the cell's text.
+const CHIP_SIZE: f32 = 16.0
+const CHIP_EDGE: f32 = 3.0
+const CHIP_ROOM: f32 = 18.0
+/// Side of the corner that marks a note
+const NOTE_MARK: f32 = 6.0
+
+const FILTER_W: f32 = 248.0
+const FILTER_HEAD_H: f32 = 22.0
+const FILTER_BUTTONS_H: f32 = 32.0
+/// Values seen at once; the rest scroll.
+const FILTER_ROWS: u32 = 10
+/// Values and options listed. More would not fit the nodes of the window.
+const MAX_LISTED: u64 = 400
+const OPTION_MIN_W: f32 = 140.0
+const OPTION_ROWS: u32 = 12
+
+const NOTE_W: f32 = 240.0
+const NOTE_PAD: f32 = 10.0
+const NOTE_LINE_H: f32 = 17.0
+const NOTE_MAX_LINES: u64 = 14
+
+// ── Geometry ────────────────────────────────────────────────────────────────
+
+/// Where a cell or its merge is drawn, in points of the grid. `.None` when it is scrolled away.
+priv fn cell_frame(s: DesktopApp, row: u32, col: u32) -> Option<ui.Rect> {
+    let m = app_merge_at(s, row, col) ?? engine.CellMerge { r0: row, c0: col, r1: row, c1: col }
+    let (x, w) = (0.0f32, 0.0f32)
+    let left = APP_GUTTER_W
+    for c in app_drawn_cols(s) {
+        let col_w = app_col_width(s, c)
+        if c >= m.c0 && c <= m.c1 {
+            if w == 0.0 { x = left }
+            w = left + col_w - x
+        }
+        left = left + col_w
+    }
+    let (y, h) = (0.0f32, 0.0f32)
+    let top = COL_HEADER_H
+    for r in app_drawn_rows(s) {
+        let row_h = app_row_height(s, r)
+        if r >= m.r0 && r <= m.r1 {
+            if h == 0.0 { y = top }
+            h = top + row_h - y
+        }
+        top = top + row_h
+    }
+    if w == 0.0 || h == 0.0 { .None } else { .Some(ui.Rect { x, y, w, h }) }
+}
+
+/// Top of the grid in the window.
+priv fn grid_top(s: DesktopApp) -> f32 { MENU_H + RIBBON_H + FORMULA_H + extra_bars_h(s) }
+
+/// `cell_frame` in points of the window. A cell scrolled away gives the start of the grid.
+priv fn cell_window_frame(s: DesktopApp, row: u32, col: u32) -> ui.Rect {
+    let b = cell_frame(s, row, col) ?? ui.Rect { x: APP_GUTTER_W, y: 0.0, w: 0.0, h: COL_HEADER_H }
+    ui.Rect { x: b.x, y: b.y + grid_top(s), w: b.w, h: b.h }
+}
+
+/// Below the cell, or above it when there is more room, and inside the window.
+priv fn popup_origin(s: DesktopApp, at: ui.Rect, w: f32, h: f32) -> (f32, f32) {
+    let below = at.y + at.h
+    let y = if below + h + 4.0 > full_window_h(s) && at.y - h >= 4.0 { at.y - h } else { std.num.min<f32>(below, full_window_h(s) - h - 4.0) }
+    (std.num.max<f32>(std.num.min<f32>(at.x, s.window_w - w - 4.0), 0.0), std.num.max<f32>(y, 0.0))
+}
+
+// ── Buttons in Cells ────────────────────────────────────────────────────────
+
+@derive(Copy)
+priv enum Chip {
+    /// `on` when the column has a condition
+    Filter { col: u32, on: bool }
+    List
+}
+
+/// The button of a cell, given by the first cell of its merge.
+priv fn cell_chip(s: DesktopApp, row: u32, col: u32) -> Option<Chip> {
+    if s.auto_filter is .Some(f) {
+        if f.r0 == row && col >= f.c0 && col <= f.c1 {
+            let on = false
+            for i in 0..f.col_filters.len() { if f.c0 + f.col_filters[i].col_offset == col { on = true } }
+            return .Some(.Filter { col, on })
+        }
+    }
+    if !s.editing && !s.active_list_options.is_empty() && app_active_cell(s) == (row, col) { .Some(.List) } else { .None }
+}
+
+/// Close to the top in cells of any height, clear of the fill handle.
+priv fn chip_top(h: f32, kind: Chip) -> f32 {
+    let most: f32 = if kind is .List { 2.0 } else { 6.0 }
+    std.f32.clamp((h - CHIP_SIZE) / 2.0, 1.0, most)
+}
+
+/// The button under a point of the grid. The cell is the one drawn there.
+priv fn chip_at(s: DesktopApp, row: u32, col: u32, x: f32, y: f32) -> Option<Chip> {
+    let (r, c) = match app_merge_at(s, row, col) {
+        .Some(m) => (m.r0, m.c0)
+        .None => (row, col)
+    }
+    let kind = cell_chip(s, r, c)?
+    let b = cell_frame(s, r, c)?
+    let top = b.y + chip_top(b.h, kind)
+    if x >= b.x + b.w - CHIP_SIZE - CHIP_EDGE - 2.0 && y >= top - 1.0 && y <= top + CHIP_SIZE + 1.0 { .Some(kind) } else { .None }
+}
+
+priv fn paint_chip(p: Palette, w: f32, h: f32, kind: Chip, mut v: ui.View<AppMsg>) {
+    let on = kind is .Filter { on: true, .. }
+    let (x, y) = (w - CHIP_SIZE - CHIP_EDGE, chip_top(h, kind))
+    let line = if on || kind is .List { p.accent } else { p.outline }
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect { x, y, w: CHIP_SIZE, h: CHIP_SIZE }, fill: if on { p.accent } else { p.raised }, radius: 3.0, border_w: 1.0, border_color: line,
+    })
+    let glyph = if on { p.on_accent } else if kind is .List { p.accent } else { p.text }
+    if on {
+        // A funnel
+        for (dx, dy, len, thick) in [(3.0f32, 4.0f32, 10.0f32, 2.0f32), (4.0, 6.0, 8.0, 1.0), (5.0, 7.0, 6.0, 1.0), (6.0, 8.0, 4.0, 1.0), (7.0, 9.0, 2.0, 4.0)] {
+            let _ = paint_block(mut v, x + dx, y + dy, len, thick, glyph)
+        }
+    } else {
+        for i in 0..4u32 { let _ = paint_block(mut v, x + 4.0 + i.to_f32(), y + 6.0 + i.to_f32(), 8.0 - 2.0 * i.to_f32(), 1.0, glyph) }
+    }
+}
+
+// ── Marks in Cells ──────────────────────────────────────────────────────────
+
+/// `bg` is what the cell is filled with. Mixed here, like all tints.
+priv fn paint_data_bar(p: Palette, w: f32, h: f32, bg: ui.Color, c: engine.ViewportCell, mut v: ui.View<AppMsg>) {
+    if c.data_bar_frac <= 0.0 { return }
+    let color = if c.data_bar_rgb is .Some(value) { ui.Color.from_rgb(value, 1.0) } else { p.accent }
+    let len = std.num.max<f32>((w - 4.0) * std.f32.clamp(c.data_bar_frac, 0.0, 1.0), 2.0)
+    let _ = paint_block(mut v, 2.0, 3.0, len, h - 6.0, ui.Color.over_srgb(bg, color, 0.35))
+    let _ = paint_block(mut v, len, 3.0, 2.0, h - 6.0, color)
+}
+
+/// Steps that make up a triangle in the top right corner.
+priv fn paint_note_mark(p: Palette, w: f32, mut v: ui.View<AppMsg>) {
+    for i in 0..3u32 {
+        let len = NOTE_MARK - 2.0 * i.to_f32()
+        let _ = paint_block(mut v, w - 1.0 - len, 2.0 * i.to_f32(), len, 2.0, p.note)
+    }
+}
+
+/// Whether the row number is of a row that an active filter lets through.
+priv fn row_passes_filter(s: DesktopApp, row: u32) -> bool {
+    if s.filtered_rows.is_empty() { return false }
+    match s.auto_filter {
+        .Some(f) => row >= f.r0 && row <= f.r1
+        .None => false
+    }
+}
+
+// ── Menu Entries ────────────────────────────────────────────────────────────
+
+priv fn extra_meta_items(s: DesktopApp) -> u32 {
+    (if s.active_comment.is_some() { 1 } else { 0 }) + (if s.active_hyperlink.is_some() { 2 } else { 0 })
+}
+
+/// Two entries, and `extra_meta_items` more.
+priv fn draw_meta_items(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLooks) {
+    draw_item(mut v, l, Item { key: "note", name: if s.active_comment.is_some() { "Edit Note…" } else { "Add Note…" }, hint: "Shift+F2" }, .OpenNoteEditor)
+    if s.active_comment.is_some() { draw_item(mut v, l, Item { key: "note_del", name: "Delete Note" }, .DeleteNote) }
+    draw_item(mut v, l, Item { key: "link", name: if s.active_hyperlink.is_some() { "Edit Link…" } else { "Add Link…" }, hint: "Ctrl+K" }, .OpenLinkEditor)
+    if s.active_hyperlink.is_some() {
+        draw_item(mut v, l, Item { key: "link_del", name: "Remove Link" }, .DeleteLink)
+        draw_item(mut v, l, Item { key: "link_go", name: "Follow Link" }, .FollowActiveLink)
+    }
+}
+
+// ── Note & Link Bars ────────────────────────────────────────────────────────
+
+/// Below the find bar, and like it.
+priv fn draw_meta_bar(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let bar = bar_box(mut v, FIND_H, p.ribbon)
+    let name = ink(mut v, p.muted, font_text(UI_FONT_PT))
+    let l = pill_looks(p)
+    let look = ui.Style { border: .Some(p.outline), border_w: 1.0, ..l.plain }
+    let spec = field_spec(mut v, p, .Fixed(460.0), p.accent)
+    let at = app_meta_bar_label(s)
+    let icon = ui.Font.sized(11.0, FACE_ICONS)
+    let note = s.note_editor_open
+    v.row(if note { "note" } else { "link" }, ui.Box { gap: 6.0, ..bar }) { mut v =>
+        paint_bottom_line(mut v, s.window_w, p.divider)
+        if note {
+            v.text("name", "Note on $at", name)
+            v.field("note_input", "Text of the note", s.note_input, spec) { move text => .UpdateNoteInput { text: move text } }
+            v.on_key(.Enter, ui.Mods {}, .CommitNote)
+            v.on_key(.Escape, ui.Mods {}, .CancelNote)
+            draw_pill(mut v, "save", "Save", "Save the note", 48.0, look, font_text(UI_FONT_PT), .CommitNote)
+            draw_pill(mut v, "close", ICON_CLOSE, "Close without saving", 26.0, l.plain, icon, .CancelNote)
+        } else {
+            v.text("name", "Link of $at", name)
+            v.field("link_input", "https://… or #Sheet!A1", s.link_input, spec) { move text => .UpdateLinkInput { text: move text } }
+            v.on_key(.Enter, ui.Mods {}, .CommitLink)
+            v.on_key(.Escape, ui.Mods {}, .CancelLink)
+            draw_pill(mut v, "save", "Save", "Save the link", 48.0, look, font_text(UI_FONT_PT), .CommitLink)
+            draw_pill(mut v, "close", ICON_CLOSE, "Close without saving", 26.0, l.plain, icon, .CancelLink)
+        }
+    }
+}
+
+// ── Filter Popup ────────────────────────────────────────────────────────────
+
+/// A condition that is not a choice of values, in words.
+priv fn condition_text(c: Option<engine.FilterCriteria>) -> str {
+    match c {
+        .Some(.Compare { op, value }) => "Now: ${protocol.filter_op_name(op).replace("_", " ")} \"$value\""
+        .Some(.TopN { count, top }) => "Now: ${if top { "top" } else { "bottom" }} $count"
+        _ => ""
+    }
+}
+
+priv fn listed(values: Vec<str>) -> u64 { std.num.min<u64>(values.len(), MAX_LISTED) }
+
+/// Its height, and that of the list in it.
+priv fn filter_popup_h(s: DesktopApp, col: u32) -> (f32, f32) {
+    let extra = (if condition_text(app_col_criteria(s, col)).is_empty() { 0.0f32 } else { FILTER_HEAD_H }) + (if s.filter_popup_values.len() > MAX_LISTED { FILTER_HEAD_H } else { 0.0 })
+    let rest = FILTER_HEAD_H + 2.0 * FILTER_BUTTONS_H + extra + 2.0 * PANEL_PAD
+    let want = std.num.min<u32>(listed(s.filter_popup_values).to_u32(), FILTER_ROWS).to_f32() * PANEL_ROW_H
+    let list = std.f32.clamp(want, PANEL_ROW_H, std.num.max<f32>(full_window_h(s) - rest - 8.0, PANEL_ROW_H))
+    (rest + list, list)
+}
+
+priv fn draw_filter_popup(s: DesktopApp, p: Palette, col: u32, mut v: ui.View<AppMsg>) {
+    let row = match s.auto_filter { .Some(f) => f.r0, .None => 0 }
+    let (h, list_h) = filter_popup_h(s, col)
+    let (x, y) = popup_origin(s, cell_window_frame(s, row, col), FILTER_W, h)
+    let title = ink(mut v, p.text, font_semibold(UI_FONT_PT))
+    let muted = ink(mut v, p.muted, font_text(11.0))
+    let plain_look = ui.Style { border: .Some(p.outline), border_w: 1.0, ..quiet_button(p, p.text) }
+    let primary_look = ui.Style {
+        bg: .Some(p.accent), hover_bg: .Some(ui.Color.over_srgb(p.accent, p.on_accent, 0.12)), pressed_bg: .Some(ui.Color.over_srgb(p.accent, p.on_accent, 0.2)),
+        border: .Some(p.accent), color: .Some(p.on_accent), ..plain_look
+    }
+    let text = font_text(UI_FONT_PT)
+    let box_off = v.style(ui.Style { bg: .Some(p.field), border: .Some(p.outline), border_w: 1.0, radius: 3.0 })
+    let box_on = v.style(ui.Style { bg: .Some(p.accent), border: .Some(p.accent), border_w: 1.0, radius: 3.0 })
+    let tick = ink(mut v, p.on_accent, ui.Font.sized(9.0, FACE_ICONS))
+    let condition = condition_text(app_col_criteria(s, col))
+    let filtered = app_col_criteria(s, col).is_some()
+    let line = ui.Box { h: .Fixed(FILTER_HEAD_H), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }
+    draw_panel(mut v, p, "filter_popup", x, y, FILTER_W, .None) { mut v, l =>
+        v.key(.Enter, ui.Mods {}, .ApplyFilterPopup)
+        v.row("head", line) { mut v =>
+            v.text_box("title", "Filter column ${engine.col_index_to_letters(col)}", .Fill, .Hug, title)
+            v.text("count", "${s.filter_popup_checked.len()} of ${s.filter_popup_values.len()}", muted)
+        }
+        if !condition.is_empty() { v.row("condition", line) { mut v => v.text_box("text", cell_line(condition.clone()), .Fill, .Hug, muted) } }
+        v.row("picks", ui.Box { h: .Fixed(FILTER_BUTTONS_H), gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            draw_pill(mut v, "all", "All", "Check all values", 48.0, plain_look, text, .FilterSelectAll)
+            draw_pill(mut v, "none", "None", "Uncheck all values", 52.0, plain_look, text, .FilterSelectNone)
+        }
+        v.scroll("values", ui.Box { h: .Fixed(list_h) }) { mut v =>
+            for i in 0..listed(s.filter_popup_values) {
+                let val = s.filter_popup_values[i].clone()
+                let on = s.filter_popup_checked.contains(val)
+                let name = if val.is_empty() { "(Blanks)" } else { cell_line(val.clone()) }
+                v.row_at("value", i, ui.Box { h: .Fixed(PANEL_ROW_H), style: l.row, align: .Center, gap: 8.0 }) { mut v =>
+                    v.row("check", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: if on { box_on } else { box_off }, align: .Center, justify: .Center }) { mut v =>
+                        if on { v.text("tick", ICON_CHECK, tick) }
+                    }
+                    v.text_box("name", name, .Fill, .Hug, l.name)
+                }
+                v.on_click(.ToggleFilterValue { val })
+                v.describe_label("$name, ${if on { "shown" } else { "not shown" }}")
+            }
+        }
+        if s.filter_popup_values.len() > MAX_LISTED {
+            v.row("more", line) { mut v =>
+                v.text_box("text", "${s.filter_popup_values.len() - MAX_LISTED} more, only by All and None", .Fill, .Hug, muted)
+            }
+        }
+        v.row("actions", ui.Box { h: .Fixed(FILTER_BUTTONS_H), gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            if filtered { draw_pill(mut v, "clear", "Clear", "Take the condition away", 56.0, plain_look, text, .ClearColFilter { col }) }
+            v.space()
+            draw_pill(mut v, "cancel", "Cancel", "Close without filtering", 60.0, plain_look, text, .CloseOverlays)
+            draw_pill(mut v, "apply", "Apply", "Filter by the checked values", 60.0, primary_look, font_semibold(UI_FONT_PT), .ApplyFilterPopup)
+        }
+    }
+}
+
+// ── List of Options ─────────────────────────────────────────────────────────
+
+priv fn draw_option_list(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let (row, col) = app_active_cell(s)
+    let at = cell_window_frame(s, row, col)
+    let n = listed(s.active_list_options)
+    let w = std.num.max<f32>(at.w, OPTION_MIN_W)
+    let full = panel_h(n.to_u32(), 0)
+    let h = std.num.min<f32>(std.num.min<f32>(full, panel_h(OPTION_ROWS, 0)), full_window_h(s) - 8.0)
+    let (x, y) = popup_origin(s, at, w, h)
+    draw_panel(mut v, p, "option_list", x, y, w, if h < full { .Some(h) } else { .None }) { mut v, l =>
+        for i in 0..n {
+            let value = s.active_list_options[i].clone()
+            let on = std.text.eq_ignore_ascii_case(value, s.formula_input)
+            draw_item(mut v, l, Item { key: "option_$i", name: cell_line(value.clone()), checked: on }, .PickValidationOption { value: move value })
+        }
+    }
+}
+
+// ── Note Card ───────────────────────────────────────────────────────────────
+
+/// Beside the active cell while it has a note. The grid around it stays usable.
+priv fn draw_note_card(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let .Some(note) = s.active_comment else { return }
+    let (row, col) = app_active_cell(s)
+    let .Some(cell) = cell_frame(s, row, col) else { return }
+    let font = font_text(UI_FONT_PT)
+    let lines = wrap_lines(note.text, font, NOTE_W - 2.0 * NOTE_PAD - 3.0, NOTE_MAX_LINES + 1, mut v)
+    if lines.len() > NOTE_MAX_LINES {
+        lines.truncate(NOTE_MAX_LINES)
+        lines[NOTE_MAX_LINES - 1] = "${lines[NOTE_MAX_LINES - 1]}…"
+    }
+    let count = lines.len() + (if note.author.is_empty() { 0 } else { 1 })
+    let h = count.to_f32() * NOTE_LINE_H + 2.0 * NOTE_PAD
+    let right = cell.x + cell.w + 6.0
+    let x = if right + NOTE_W + 4.0 <= grid_w(s) { right } else { std.num.max<f32>(cell.x - NOTE_W - 6.0, 4.0) }
+    let y = std.num.max<f32>(std.num.min<f32>(cell.y + grid_top(s) + 2.0, full_window_h(s) - BOTTOM_H - h - 4.0), 0.0)
+
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, snap_children: true })
+    let card = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(p.raised), border: .Some(p.note), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(NOTE_PAD),
+        shadow_blur: 16.0, shadow_dy: 5.0, shadow_alpha: if p.mode == .Dark { 0.5 } else { 0.18 }, snap_children: true, clip_children: true,
+    })
+    let name = ink(mut v, p.text, font_bold(UI_FONT_PT))
+    let text = ink(mut v, p.text, font)
+    v.col("note_layer", ui.Box { h: .Fill, style: layer, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(NOTE_W), h: .Fixed(h), style: card }) { mut v =>
+            if !note.author.is_empty() { v.text_box("author", cell_line(note.author.clone()), .Fill, .Fixed(NOTE_LINE_H), name) }
+            for i in 0..lines.len() { v.text_box("line_$i", lines[i], .Fill, .Fixed(NOTE_LINE_H), text) }
+        }
+        v.describe_label("Note: ${note.text}")
+    }
+}

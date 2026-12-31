@@ -6,7 +6,8 @@ namespace desktop
 
 // ── Layout ──────────────────────────────────────────────────────────────────
 
-/// Together these make up `APP_CHROME_H`. The find bar is extra; see `app_update`.
+/// Together these make up `APP_CHROME_H`. The find bar and the bar for notes and links, which are as
+/// high, are extra; see `app_update`.
 pub const MENU_H: f32 = 28.0
 pub const RIBBON_H: f32 = 34.0
 pub const FORMULA_H: f32 = 32.0
@@ -31,7 +32,8 @@ const LEVEL_BAR: f32 = 2.0
 const LEVEL_STEP: f32 = 3.0
 const THUMB_MIN: f32 = 28.0
 
-const PANEL_ROW_H: f32 = 24.0
+/// The longest menu, Format, just fits the default window.
+const PANEL_ROW_H: f32 = 21.0
 const PANEL_RULE_H: f32 = 9.0
 const PANEL_PAD: f32 = 4.0
 const MENU_W: f32 = 236.0
@@ -77,6 +79,11 @@ pub fn ribbon_id() -> ui.Id { main_id().child("ribbon") }
 pub fn name_box_id() -> ui.Id { main_id().child("formula").child("name_box") }
 pub fn formula_field_id() -> ui.Id { main_id().child("formula").child("input") }
 pub fn find_field_id() -> ui.Id { main_id().child("find").child("find_input") }
+pub fn note_field_id() -> ui.Id { main_id().child("note").child("note_input") }
+pub fn link_field_id() -> ui.Id { main_id().child("link").child("link_input") }
+pub fn filter_panel_id() -> ui.Id { app_id().child("filter_popup").child("frame").child("panel") }
+pub fn option_panel_id() -> ui.Id { app_id().child("option_list").child("frame").child("panel") }
+pub fn note_card_id() -> ui.Id { app_id().child("note_layer").child("card") }
 pub fn tabs_id() -> ui.Id { main_id().child("bottom").child("tabs") }
 pub fn rename_field_id() -> ui.Id { tabs_id().child("rename_input") }
 pub fn body_id() -> ui.Id { main_id().child("body") }
@@ -107,6 +114,8 @@ priv enum FocusTarget {
     Grid
     Find
     Rename
+    Note
+    Link
 }
 
 /// Fields keep the focus while their own text changes. Everything else gives it back to the grid,
@@ -115,8 +124,11 @@ priv fn focus_target_for(msg: AppMsg) -> FocusTarget {
     match msg {
         .Resized { .. } | .Wheel { .. } | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
             | .UpdateFormulaInput { .. } | .UpdateFindInput { .. } | .UpdateRenameInput { .. } | .RunFindOrGoto
+            | .UpdateNoteInput { .. } | .UpdateLinkInput { .. }
             | .UpdateNameBox { .. } | .ApplyPaste { .. } | .FileSaved { .. } | .FileError { .. } | .ServerNews { .. } => .Keep
         .ToggleFind => .Find
+        .OpenNoteEditor | .CommitNote => .Note
+        .OpenLinkEditor | .CommitLink => .Link
         .OpenRenameSheet | .CommitRenameSheet => .Rename
         _ => .Grid
     }
@@ -149,16 +161,15 @@ pub fn app_update_live(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<Ap
     let start = std.perf.now_ns()
     let had_editor = s.editing && active_cell_drawn(s)
 
-    // The find bar takes room from the rows, so the state sees a window that much shorter
-    let had_find = s.find_open
+    // The bars take room from the rows, so the state sees a window that much shorter
+    let bars_h = extra_bars_h(s)
     let effect: AppEffect = .None
     if msg is .Resized { w, h } {
-        let _ = app_apply(mut s, .Resized { w, h: if had_find { h - FIND_H } else { h } })
+        let _ = app_apply(mut s, .Resized { w, h: h - bars_h })
     } else {
         effect = app_apply(mut s, move msg)
-        if s.find_open != had_find {
-            let h = if s.find_open { s.window_h - FIND_H } else { s.window_h + FIND_H }
-            let _ = app_apply(mut s, .Resized { w: s.window_w, h })
+        if extra_bars_h(s) != bars_h {
+            let _ = app_apply(mut s, .Resized { w: s.window_w, h: s.window_h + bars_h - extra_bars_h(s) })
         }
         s.last_op_us = std.u64.saturating_sub(std.perf.now_ns(), start) / 1000
     }
@@ -171,6 +182,8 @@ pub fn app_update_live(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<Ap
         // Scrolling the cell editor away hands the typing over to the formula bar
         .Keep => { if had_editor && s.editing && !active_cell_drawn(s) { cmds.focus(formula_field_id()) } }
         .Find => cmds.focus(if s.find_open { find_field_id() } else { grid_id() })
+        .Note => cmds.focus(if s.note_editor_open { note_field_id() } else { grid_id() })
+        .Link => cmds.focus(if s.link_editor_open { link_field_id() } else { grid_id() })
         .Rename => cmds.focus(if s.rename_open { rename_field_id() } else { grid_id() })
         .Grid => {
             if effect is .FocusFormulaBar {
@@ -210,6 +223,10 @@ pub enum GridZone {
     RowEdge { row: u32 }
     Cell { row: u32, col: u32 }
     FillHandle
+    /// Opens the filter of a column, in its header
+    FilterButton { col: u32 }
+    /// Opens the list of the active cell
+    ListButton
     Outside
 }
 
@@ -227,8 +244,13 @@ priv fn grid_col_after(s: DesktopApp) -> u32 {
 priv fn grid_w(s: DesktopApp) -> f32 { s.window_w - APP_SCROLLBAR_W }
 priv fn grid_h(s: DesktopApp) -> f32 { s.window_h - APP_CHROME_H + COL_HEADER_H }
 
-/// The state counts the find bar as outside the window.
-priv fn full_window_h(s: DesktopApp) -> f32 { if s.find_open { s.window_h + FIND_H } else { s.window_h } }
+/// Bars that are only there at times.
+priv fn extra_bars_h(s: DesktopApp) -> f32 {
+    (if s.find_open { FIND_H } else { 0.0 }) + (if s.note_editor_open || s.link_editor_open { FIND_H } else { 0.0 })
+}
+
+/// The state counts these bars as outside the window.
+priv fn full_window_h(s: DesktopApp) -> f32 { s.window_h + extra_bars_h(s) }
 
 /// Where the scrolling rows begin.
 priv fn grid_rows_top(s: DesktopApp) -> f32 {
@@ -303,6 +325,7 @@ pub fn grid_zone_at(s: DesktopApp, x: f32, y: f32) -> GridZone {
     let .Some((col, left, w)) = grid_col_at(s, x) else { return .Outside }
     let on_corner = x >= left + w - FILL_HANDLE_REACH && y >= top + h - FILL_HANDLE_REACH
     if on_corner && has_fill_handle(s, row, col) { return .FillHandle }
+    if chip_at(s, row, col, x, y) is .Some(chip) { return if chip is .Filter { col: at, .. } { .FilterButton { col: at } } else { .ListButton } }
     match app_merge_at(s, row, col) {
         .Some(m) => .Cell { row: m.r0, col: m.c0 }
         .None => .Cell { row, col }
@@ -379,6 +402,11 @@ priv fn grid_drag_move(s: DesktopApp, start: GridZone, x: f32, y: f32) -> Option
 /// of zone into another, so the start is looked up again on every move.
 priv fn grid_drag(s: DesktopApp, e: ui.DragEvent) -> Option<AppMsg> {
     let start = grid_zone_at(s, e.start_x - e.rect.x, e.start_y - e.rect.y)
+    // A press on the list button never gets here: it was not there yet when this drag chose the cell
+    if start is .ListButton {
+        let (row, col) = app_active_cell(s)
+        start = .Cell { row, col }
+    }
     match e.kind {
         .Start => grid_press(start, false)
         .Move => grid_drag_move(s, start, e.x - e.rect.x, e.y - e.rect.y)
@@ -392,6 +420,8 @@ priv fn grid_right_press(s: DesktopApp, e: ui.InputEvent) -> ui.Reply<AppMsg> {
     let (row, col) = match grid_zone_at(s, e.x, e.y) {
         .Cell { row, col } => (row, col)
         .FillHandle => (s.focus_row, s.focus_col)
+        .FilterButton { col } => (match s.auto_filter { .Some(f) => f.r0, .None => 0 }, col)
+        .ListButton => app_active_cell(s)
         .ColHeader { col } | .ColEdge { col } => {
             if !app_selects_whole_cols(s) || !app_is_selected(s, 0, col) { return .Send(.SelectCol { col, extend: false }) }
             (0u32, col)
@@ -412,6 +442,8 @@ priv fn grid_input(s: DesktopApp, move e: ui.InputEvent) -> ui.Reply<AppMsg> {
         // A plain press goes on to `grid_drag`, which knows about neither Shift nor double clicks
         .Down { button: .Left, clicks } => {
             let zone = grid_zone_at(s, e.x, e.y)
+            if zone is .FilterButton { col } { return .Send(.OpenFilterPopup { col }) }
+            if zone is .ListButton { return .Send(.ToggleValidationDropdown) }
             if zone is .Cell { row, col } && (row, col) == app_active_cell(s) {
                 if s.editing { return .Pass }
                 if clicks >= 2 && !e.mods.shift { return .Send(.StartEdit) }
@@ -726,10 +758,10 @@ priv fn draw_structure_items(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLook
     draw_item(mut v, l, Item { key: "col_del", name: "Delete $col_noun", enabled: cols < s.total_cols }, .DeleteCol)
 }
 
-const FORMAT_ITEMS: u32 = 29
-const FORMAT_RULES: u32 = 6
+const FORMAT_ITEMS: u32 = 33
+const FORMAT_RULES: u32 = 7
 
-priv fn draw_format_menu(mut v: ui.View<AppMsg>, l: PanelLooks, f: engine.CellFormat) {
+priv fn draw_format_menu(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLooks, f: engine.CellFormat) {
     draw_num_item(mut v, l, f, "general", "Automatic", "1234.5", .General)
     draw_num_item(mut v, l, f, "integer", "Integer", "1,235", .Integer)
     draw_num_item(mut v, l, f, "decimal", "Decimal", "1,234.50", .Decimal2)
@@ -763,6 +795,11 @@ priv fn draw_format_menu(mut v: ui.View<AppMsg>, l: PanelLooks, f: engine.CellFo
     draw_item(mut v, l, Item { key: "row_h", name: "Tall Rows On / Off" }, .ToggleRowHeight)
     draw_item(mut v, l, Item { key: "wider", name: "Wider Columns" }, .AdjustColWidth { delta: COL_WIDTH_STEP })
     draw_item(mut v, l, Item { key: "narrower", name: "Narrower Columns" }, .AdjustColWidth { delta: -COL_WIDTH_STEP })
+    draw_rule(mut v, l, "rule_cond")
+    draw_item(mut v, l, Item { key: "cond_bar", name: "Data Bar (Selection)" }, .AddCondFormatDataBar)
+    draw_item(mut v, l, Item { key: "cond_scale", name: "Color Scale (Selection)" }, .AddCondFormatColorScale)
+    draw_item(mut v, l, Item { key: "cond_positive", name: "Highlight > 0" }, .AddCondFormatHighlightPositive)
+    draw_item(mut v, l, Item { key: "cond_clear", name: "Clear Conditional Formats", enabled: s.cond_format_count > 0 }, .ClearCondFormats)
     draw_rule(mut v, l, "rule_clear")
     draw_item(mut v, l, Item { key: "clear", name: "Clear Formatting" }, .ClearFormat)
 }
@@ -802,7 +839,7 @@ priv fn draw_view_menu(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLooks) {
     draw_item(mut v, l, Item { key: "unfreeze", name: "Unfreeze Panes", enabled: s.freeze_rows > 0 || s.freeze_cols > 0 }, .SetFreeze { rows: 0, cols: 0 })
     draw_rule(mut v, l, "rule_hide")
     draw_item(mut v, l, Item { key: "hide_rows", name: "Hide Rows" }, .HideSelectedRows)
-    draw_item(mut v, l, Item { key: "unhide_rows", name: "Unhide Rows", enabled: !s.hidden_rows.is_empty() }, .UnhideRows)
+    draw_item(mut v, l, Item { key: "unhide_rows", name: "Unhide Rows", enabled: app_has_hand_hidden_rows(s) }, .UnhideRows)
     draw_item(mut v, l, Item { key: "hide_cols", name: "Hide Columns" }, .HideSelectedCols)
     draw_item(mut v, l, Item { key: "unhide_cols", name: "Unhide Columns", enabled: !s.hidden_cols.is_empty() }, .UnhideCols)
     draw_rule(mut v, l, "rule_group")
@@ -846,12 +883,19 @@ priv fn draw_open_menu(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
                     draw_structure_items(s, mut v, l)
                     draw_rule(mut v, l, "rule_sheet")
                     draw_item(mut v, l, Item { key: "sheet", name: "New Sheet" }, .AddSheet)
+                    draw_rule(mut v, l, "rule_meta")
+                    draw_meta_items(s, mut v, l)
                 }
-                .Format => draw_format_menu(mut v, l, active_format(s))
+                .Format => draw_format_menu(s, mut v, l, active_format(s))
                 .Data => {
                     draw_sort_items(s, mut v, l)
                     draw_rule(mut v, l, "rule_freeze")
                     draw_item(mut v, l, Item { key: "freeze", name: "Freeze Top Row", checked: s.freeze_top_row }, .ToggleFreezeRow)
+                    draw_rule(mut v, l, "rule_filter")
+                    draw_item(mut v, l, Item { key: "filter", name: "Toggle Filter", hint: "Ctrl+Shift+L", checked: s.auto_filter.is_some() }, .ToggleAutoFilter)
+                    draw_item(mut v, l, Item { key: "filter_again", name: "Reapply Filter", enabled: s.auto_filter.is_some() }, .ReapplyAutoFilter)
+                    draw_rule(mut v, l, "rule_validation")
+                    draw_item(mut v, l, Item { key: "clear_validation", name: "Clear Validation" }, .ClearValidation)
                 }
                 .View => draw_view_menu(s, mut v, l)
                 .None => {}
@@ -887,19 +931,22 @@ priv fn draw_panel(mut v: ui.View<AppMsg>, p: Palette, key: str, x: f32, y: f32,
     }
 }
 
-const CONTEXT_ITEMS: u32 = 18
-const CONTEXT_RULES: u32 = 4
+const CONTEXT_ITEMS: u32 = 20
+const CONTEXT_RULES: u32 = 5
 
 priv fn panel_h(items: u32, rules: u32) -> f32 { items.to_f32() * PANEL_ROW_H + rules.to_f32() * PANEL_RULE_H + 2.0 * PANEL_PAD }
 
-/// Its height while nothing is hidden.
+/// Its height while nothing is hidden and the active cell has neither a note nor a link.
 priv fn context_menu_h() -> f32 { panel_h(CONTEXT_ITEMS, CONTEXT_RULES) }
 
-/// Its height with the entries for what is hidden, cut to the window.
-priv fn context_panel_h(s: DesktopApp) -> f32 {
-    let more: u32 = (if s.hidden_rows.is_empty() { 0 } else { 1 }) + (if s.hidden_cols.is_empty() { 0 } else { 1 })
-    std.num.min<f32>(panel_h(CONTEXT_ITEMS + more, CONTEXT_RULES), std.num.max<f32>(full_window_h(s) - 8.0, 1.0))
+/// Its height with the entries for those.
+priv fn context_full_h(s: DesktopApp) -> f32 {
+    let more: u32 = (if app_has_hand_hidden_rows(s) { 1 } else { 0 }) + (if s.hidden_cols.is_empty() { 0 } else { 1 })
+    panel_h(CONTEXT_ITEMS + more + extra_meta_items(s), CONTEXT_RULES)
 }
+
+/// Cut to the window.
+priv fn context_panel_h(s: DesktopApp) -> f32 { std.num.min<f32>(context_full_h(s), std.num.max<f32>(full_window_h(s) - 8.0, 1.0)) }
 
 /// Top left corner that keeps the whole menu inside the window.
 pub fn context_menu_origin(s: DesktopApp, cm: ContextMenuState) -> (f32, f32) {
@@ -914,7 +961,7 @@ priv fn draw_context_menu(s: DesktopApp, p: Palette, cm: ContextMenuState, mut v
     let (x, y) = context_menu_origin(s, cm)
     let f = active_format(s)
     let h = context_panel_h(s)
-    let max_h: Option<f32> = if h < context_menu_h() { .Some(h) } else { .None }
+    let max_h: Option<f32> = if h < context_full_h(s) { .Some(h) } else { .None }
     draw_panel(mut v, p, "context_menu", x, y, CONTEXT_W, max_h) { mut v, l =>
         draw_clipboard_items(mut v, l)
         draw_rule(mut v, l, "rule_structure")
@@ -924,8 +971,10 @@ priv fn draw_context_menu(s: DesktopApp, p: Palette, cm: ContextMenuState, mut v
         draw_item(mut v, l, Item { key: "merge", name: "Merge / Unmerge", checked: active_merged(s) }, .ToggleMerge)
         draw_item(mut v, l, Item { key: "hide_rows", name: if r0 == r1 { "Hide Row" } else { "Hide ${r1 - r0 + 1} Rows" } }, .HideSelectedRows)
         draw_item(mut v, l, Item { key: "hide_cols", name: if c0 == c1 { "Hide Column" } else { "Hide ${c1 - c0 + 1} Columns" } }, .HideSelectedCols)
-        if !s.hidden_rows.is_empty() { draw_item(mut v, l, Item { key: "unhide_rows", name: "Unhide Rows" }, .UnhideRows) }
+        if app_has_hand_hidden_rows(s) { draw_item(mut v, l, Item { key: "unhide_rows", name: "Unhide Rows" }, .UnhideRows) }
         if !s.hidden_cols.is_empty() { draw_item(mut v, l, Item { key: "unhide_cols", name: "Unhide Columns" }, .UnhideCols) }
+        draw_rule(mut v, l, "rule_meta")
+        draw_meta_items(s, mut v, l)
         draw_rule(mut v, l, "rule_sort")
         draw_sort_items(s, mut v, l)
         draw_rule(mut v, l, "rule_format")
@@ -1107,6 +1156,7 @@ priv fn cell_color(p: Palette, c: engine.ViewportCell) -> ui.Color {
     if c.value is .Err { .. } { return p.error }
     if c.fmt.text_rgb is .Some(value) { return ui.Color.from_rgb(value, 1.0) }
     if c.fmt.text_color_idx > 0 { return ref_color(p, c.fmt.text_color_idx - 1) }
+    if c.has_hyperlink { return p.accent }
     if c.is_formula && c.fmt.fill_rgb.is_none() { p.formula } else { plain_ink(p, c.fmt) }
 }
 
@@ -1218,16 +1268,17 @@ priv fn span_sides(at: CellSpan, r0: u32, r1: u32, c0: u32, c1: u32) -> Sides {
 priv fn span_overlaps(at: CellSpan, r0: u32, r1: u32, c0: u32, c1: u32) -> bool { at.r0 <= r1 && at.r1 >= r0 && at.c0 <= c1 && at.c1 >= c0 }
 
 /// Background of a cell and the marks below its borders, from back to front.
-priv fn paint_cell(s: DesktopApp, p: Palette, l: GridLooks, at: CellSpan, w: f32, h: f32, fmt: engine.CellFormat, mut v: ui.View<AppMsg>) {
+priv fn paint_cell(s: DesktopApp, p: Palette, l: GridLooks, at: CellSpan, w: f32, h: f32, c: engine.ViewportCell, mut v: ui.View<AppMsg>) {
     // What is behind shows through as the grid line
     let inner = ui.Rect { x: 0.0, y: 0.0, w: w - 1.0, h: h - 1.0 }
-    let fill = format_fill(p, fmt)
+    let fill = format_fill(p, c.fmt)
     let (r0, r1, c0, c1) = l.sel
     let washed = span_overlaps(at, r0, r1, c0, c1) && !l.is_active(at)
     // Tints are mixed here: blending on the GPU works in linear light, which is glaring on dark
     let base = fill ?? p.canvas
     let bg = if !washed { base } else if fill.is_some() { ui.Color.over_srgb(base, p.accent, 0.25) } else { p.selection }
     let _ = v.paint_rect(ui.PaintRect { at: inner, fill: bg })
+    paint_data_bar(p, w, h, bg, c, mut v)
 
     for r in s.formula_refs {
         if !span_overlaps(at, r.start_row, r.end_row, r.start_col, r.end_col) { continue }
@@ -1283,6 +1334,8 @@ priv struct GridLooks {
     letter_on: ui.StyleId
     number: ui.StyleId
     number_on: ui.StyleId
+    /// Rows that a filter lets through
+    number_filtered: ui.StyleId
     edge: ui.StyleId
     /// `app_selection`, `shown_selection` and `app_active_cell`, worked out once.
     sel: (u32, u32, u32, u32)
@@ -1309,6 +1362,7 @@ priv fn grid_looks(s: DesktopApp, mut v: ui.View<AppMsg>, p: Palette) -> GridLoo
         letter_on: ink(mut v, p.text, font_bold(11.5)),
         number: ink(mut v, p.muted, font_number(11.0)),
         number_on: ink(mut v, p.text, font_number(11.0)),
+        number_filtered: ink(mut v, p.accent, font_number(11.0)),
         edge: v.style(edge),
         sel: app_selection(s),
         shown: shown_selection(s),
@@ -1370,12 +1424,17 @@ priv fn draw_cell(s: DesktopApp, p: Palette, l: GridLooks, rows: Vec<engine.View
     let w = if last_frozen { full_w - FREEZE_LINE } else { full_w }
     let span = CellSpan { r0: row, r1: row, c0: c.col, c1: c.col }
     let typing = s.editing && l.is_active(span)
-    v.row_ix(c.col.to_u64(), cell_box(l, c.fmt, typing, w, h, full_w)) { mut v =>
-        paint_cell(s, p, l, span, w, h, c.fmt, mut v)
+    let chip = cell_chip(s, row, c.col)
+    let text_w = if chip.is_some() { w - CHIP_ROOM } else { w }
+    if c.has_hyperlink { c.fmt.underline = true }
+    v.row_ix(c.col.to_u64(), cell_box(l, c.fmt, typing, text_w, h, full_w)) { mut v =>
+        paint_cell(s, p, l, span, w, h, c, mut v)
         paint_borders(mut v, ui.Rect { x: 0.0, y: 0.0, w, h }, drawn_borders(rows, r, at), plain_ink(p, c.fmt))
         paint_outline(s, p, l, span, w, h, mut v)
+        if c.has_comment { paint_note_mark(p, w, mut v) }
+        if chip is .Some(kind) { paint_chip(p, w, h, kind, mut v) }
         if last_frozen { paint_freeze_edge(p, full_w, h, mut v) }
-        draw_cell_content(s, p, typing, row, w, h, c, mut v)
+        draw_cell_content(s, p, typing, row, if typing { w } else { text_w }, h, c, mut v)
     }
 }
 
@@ -1422,12 +1481,19 @@ priv fn draw_merge(
     let looks = GridLooks { active: if l.active == (m.r0, m.c0) { (row, col) } else { l.active }, ..l }
     let has_content = first_drawn(s, m) == .Some((row, col))
     let typing = s.editing && has_content && looks.is_active(span)
-    v.row_ix(col.to_u64(), cell_box(l, top.fmt, typing, w, h, full_w)) { mut v =>
-        paint_cell(s, p, looks, span, w, h, top.fmt, mut v)
+    // In the corner that is last to the right and first from the top, as `chip_at` expects
+    let in_corner = last_col == shown_c1 && (row == shown_r0 || has_content)
+    let chip: Option<Chip> = if in_corner { cell_chip(s, m.r0, m.c0) } else { .None }
+    let text_w = if chip.is_some() { w - CHIP_ROOM } else { w }
+    if top.has_hyperlink { top.fmt.underline = true }
+    v.row_ix(col.to_u64(), cell_box(l, top.fmt, typing, text_w, h, full_w)) { mut v =>
+        paint_cell(s, p, looks, span, w, h, top, mut v)
         paint_merge_borders(s, p, rows, part, w, h, plain_ink(p, top.fmt), mut v)
         paint_outline(s, p, looks, span, w, h, mut v)
+        if in_corner && top.has_comment { paint_note_mark(p, w, mut v) }
+        if chip is .Some(kind) { paint_chip(p, w, h, kind, mut v) }
         if w < full_w { paint_freeze_edge(p, full_w, h, mut v) }
-        if has_content { draw_cell_content(s, p, typing, m.r0, w, h, top, mut v) }
+        if has_content { draw_cell_content(s, p, typing, m.r0, if typing { w } else { text_w }, h, top, mut v) }
     }
 }
 
@@ -1649,10 +1715,10 @@ priv fn draw_grid_row(
         v.col("number", ui.Box { w: .Fixed(APP_GUTTER_W), h: .Fixed(h), style: l.head }) { mut v =>
             paint_header(p, APP_GUTTER_W, h, on, false, mut v)
             for i in 0..(s.row_outlines.lookup(row) ?? 0) { let _ = paint_block(mut v, LEVEL_STEP * i.to_f32(), 0.0, LEVEL_BAR, h, p.formula) }
-            if row > 0 && s.hidden_rows.contains(row - 1) { let _ = paint_block(mut v, 0.0, 0.0, APP_GUTTER_W, GAP_LINE, p.accent) }
-            if s.hidden_rows.contains(row + 1) { let _ = paint_block(mut v, 0.0, h - 1.0 - GAP_LINE, APP_GUTTER_W, GAP_LINE, p.accent) }
+            if row > 0 && app_row_hidden_by_hand(s, row - 1) { let _ = paint_block(mut v, 0.0, 0.0, APP_GUTTER_W, GAP_LINE, p.accent) }
+            if app_row_hidden_by_hand(s, row + 1) { let _ = paint_block(mut v, 0.0, h - 1.0 - GAP_LINE, APP_GUTTER_W, GAP_LINE, p.accent) }
             v.row("name", ui.Box { h: .Fixed(h - ROW_EDGE_H), align: .Center, justify: .Center, pad: ui.Insets { top: ROW_EDGE_H } }) { mut v =>
-                v.text("n", "${row + 1}", if on { l.number_on } else { l.number })
+                v.text("n", "${row + 1}", if row_passes_filter(s, row) { l.number_filtered } else if on { l.number_on } else { l.number })
             }
             v.rect("edge", ui.Box { h: .Fixed(ROW_EDGE_H), style: l.edge })
             v.on_drag { e => row_edge_drag(row, e) }
@@ -1806,6 +1872,11 @@ priv fn draw_shortcuts(mut v: ui.View<AppMsg>) {
     v.key(.Backspace, none, .ClearSelection)
     v.key(.F { n: 2 }, none, .StartEdit)
 
+    v.key(.Down, ui.Mods { opt: true }, .ToggleValidationDropdown)
+    v.key(.F { n: 2 }, shift, .OpenNoteEditor)
+    v.key(.Char { ch: 'k' }, ctrl, .OpenLinkEditor)
+    v.key(.Char { ch: 'l' }, ui.Mods { cmd: true, shift: true }, .ToggleAutoFilter)
+
     v.key(.Char { ch: 'z' }, ctrl, .Undo)
     v.key(.Char { ch: 'y' }, ctrl, .Redo)
     v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
@@ -1833,6 +1904,7 @@ pub fn draw(s: DesktopApp, mut v: ui.View<AppMsg>) {
             draw_ribbon(s, p, mut v)
             draw_formula_bar(s, p, mut v)
             if s.find_open { draw_find(s, p, mut v) }
+            if s.note_editor_open || s.link_editor_open { draw_meta_bar(s, p, mut v) }
             draw_grid(s, p, mut v)
             draw_hscroll(s, p, mut v)
             draw_bottom(s, p, mut v)
@@ -1844,6 +1916,12 @@ pub fn draw(s: DesktopApp, mut v: ui.View<AppMsg>) {
             draw_context_menu(s, p, cm, mut v)
         } else if s.open_menu != .None {
             draw_open_menu(s, p, mut v)
+        } else if s.filter_popup_col is .Some(col) {
+            draw_filter_popup(s, p, col, mut v)
+        } else if s.validation_dropdown_open {
+            draw_option_list(s, p, mut v)
+        } else if s.comment_popup_open && !s.editing {
+            draw_note_card(s, p, mut v)
         }
     }
 }

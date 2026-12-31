@@ -1,0 +1,102 @@
+/// Filter, conditional formats, validations, links and notes: reading them, and what the edits of a
+/// patch need for them.
+namespace server
+
+const NO_FILTER: str = "the sheet has no filter; set_auto_filter adds one"
+
+/// All of them on one sheet, as in `protocol.SheetMetaDto`.
+@derive(std.Json)
+pub struct SheetRulesDto {
+    pub auto_filter: Option<protocol.AutoFilterDto>
+    pub cond_formats: Vec<protocol.CondFormatRuleDto>
+    pub validations: Vec<protocol.DataValidationDto>
+    pub hyperlinks: Vec<protocol.CellHyperlinkDto>
+    pub comments: Vec<protocol.CellCommentDto>
+}
+
+pub fn sheet_rules_dto(wb: engine.Workbook, sheet: engine.SheetId) -> SheetRulesDto {
+    let filter: Option<protocol.AutoFilterDto> = match engine.workbook_get_auto_filter(wb, sheet) {
+        .Some(f) => .Some(protocol.auto_filter_to_dto(f))
+        .None => .None
+    }
+    let conds = engine.workbook_get_cond_formats(wb, sheet)
+    let checks = engine.workbook_get_validations(wb, sheet)
+    let links = engine.workbook_list_hyperlinks(wb, sheet)
+    let notes = engine.workbook_list_comments(wb, sheet)
+    SheetRulesDto {
+        auto_filter: move filter,
+        cond_formats: [protocol.cond_format_to_dto(conds[i]) for i in 0..conds.len()],
+        validations: [protocol.validation_to_dto(checks[i]) for i in 0..checks.len()],
+        hyperlinks: [protocol.hyperlink_to_dto(links[i].0, links[i].1, links[i].2) for i in 0..links.len()],
+        comments: [protocol.comment_to_dto(notes[i].0, notes[i].1, notes[i].2) for i in 0..notes.len()],
+    }
+}
+
+// ── Queries ─────────────────────────────────────────────────────────────────
+
+pub fn doc_filter_values(d: DocSession, req: protocol.FilterValuesReq) -> protocol.FilterValuesResp fails { ApiError } {
+    let sheet = resolve_sheet(d, .None, .Some(req.sheet))?
+    let .Some(filter) = engine.workbook_get_auto_filter(d.wb, sheet) else { fail bad_request(NO_FILTER) }
+    if req.col_offset > filter.c1 - filter.c0 { fail bad_request("the filter has only ${filter.c1 - filter.c0 + 1} columns") }
+    protocol.FilterValuesResp { values: engine.workbook_filter_column_values(d.wb, sheet, req.col_offset) }
+}
+
+pub fn doc_cell_meta(d: DocSession, req: protocol.CellMetaReq) -> protocol.CellMetaResp fails { ApiError } {
+    let sheet = resolve_sheet(d, .None, .Some(req.sheet))?
+    check_cell(req.row, req.col)?
+    cell_meta(d.wb, sheet, req.row, req.col)
+}
+
+pub fn cell_meta(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32) -> protocol.CellMetaResp {
+    let resp = protocol.CellMetaResp { list_options: engine.workbook_validation_list_options(wb, sheet, row, col) }
+    if engine.workbook_get_hyperlink(wb, sheet, row, col) is .Some(link) { resp.hyperlink = .Some(protocol.hyperlink_to_dto(row, col, link)) }
+    if engine.workbook_get_comment(wb, sheet, row, col) is .Some(note) { resp.comment = .Some(protocol.comment_to_dto(row, col, note)) }
+    if engine.workbook_find_validation(wb, sheet, row, col) is .Some(rule) { resp.validation = .Some(protocol.validation_to_dto(rule)) }
+    resp
+}
+
+// ── Edits ───────────────────────────────────────────────────────────────────
+
+priv fn text_of(value: Option<protocol.CellText>) -> Option<str> {
+    match value {
+        .Some(v) => .Some(v.text.clone())
+        .None => .None
+    }
+}
+
+priv fn texts_of(values: Vec<protocol.CellText>) -> Vec<str> { [values[i].text.clone() for i in 0..values.len()] }
+
+/// Refuse an input that a validation of the style `stop` forbids.
+priv fn check_input(
+    mut d: DocSession, sheet: engine.SheetId, row: u32, col: u32, input: engine.CellInput, mut run: PatchRun,
+) fails { ApiError } {
+    let .Some(rule) = engine.workbook_find_validation(d.wb, sheet, row, col) else { return }
+    if rule.error_style != "stop" { return }
+    // The rule may read what earlier edits of the patch write
+    flush(mut d, mut run)
+    if engine.workbook_validate_cell_input(d.wb, sheet, row, col, input) is .Err(reason) {
+        fail bad_request("${protocol.cell_ref_label(row, col)}: $reason")
+    }
+}
+
+/// A column of the filter, counted from its first one.
+priv fn resolve_filter_col(d: DocSession, sheet: engine.SheetId, offset: Option<u32>, col: Option<u32>) -> u32 fails { ApiError } {
+    let .Some(filter) = engine.workbook_get_auto_filter(d.wb, sheet) else { fail bad_request(NO_FILTER) }
+    if offset.is_some() == col.is_some() { fail bad_request("give the column either as col, such as \"B\", or as col_offset") }
+    if offset is .Some(at) { return at }
+    let at: u32 = col ?? 0
+    if at < filter.c0 || at > filter.c1 {
+        fail bad_request("column ${engine.col_index_to_letters(at)} lies outside the filter, ${protocol.range_ref_label(filter.r0, filter.c0, filter.r1, filter.c1)}")
+    }
+    at - filter.c0
+}
+
+/// A cell in a row that the sheet has: links and notes never add rows.
+priv fn resolve_stored_cell(
+    d: DocSession, sheet: Option<str>, sheet_id: Option<u32>, cell: Option<str>, row: Option<u32>, col: Option<u32>,
+) -> (engine.SheetId, u32, u32) fails { ApiError } {
+    let (sid, r, c) = resolve_cell(d, sheet, sheet_id, cell, row, col)?
+    let rows = engine.workbook_sheet_row_count(d.wb, sid)
+    if r >= rows { fail bad_request("the sheet has only $rows rows") }
+    (sid, r, c)
+}

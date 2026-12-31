@@ -1371,6 +1371,7 @@ pub fn workbook_insert_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count
     let inserted_ids = sheet_insert_rows(mut wb.sheets[sidx], insert_at, count, .None)
     let merges = shift_merges(mut wb.sheets[sidx], true, true, insert_at, count)
     cells_moved(mut wb, sheet)
+    let rules = shift_rules(mut wb, sheet, RefEdit.InsertRows { at: insert_at, count })
 
     wb.revision = wb.revision + 1
     let cs = empty_change_set(wb.revision)
@@ -1406,7 +1407,7 @@ pub fn workbook_insert_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count
         inserted_ids: move inserted_ids,
         formula_patches: move patches,
         name_patches: move name_patches,
-    }, move merges)
+    }, move merges, move rules, mut cs)
     cs
 }
 
@@ -1444,6 +1445,7 @@ pub fn workbook_delete_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count
     let deleted_rows = sheet_delete_rows(mut wb.sheets[sidx], at_row, actual)
     let merges = shift_merges(mut wb.sheets[sidx], true, false, at_row, actual)
     cells_moved(mut wb, sheet)
+    let rules = shift_rules(mut wb, sheet, RefEdit.DeleteRows { at: at_row, count: actual })
 
     wb.revision = wb.revision + 1
     let cs = empty_change_set(wb.revision)
@@ -1498,7 +1500,7 @@ pub fn workbook_delete_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count
         deleted_formulas: move deleted_formulas,
         formula_patches: move patches,
         name_patches: move name_patches,
-    }, move merges)
+    }, move merges, move rules, mut cs)
     cs
 }
 
@@ -1513,6 +1515,8 @@ pub fn workbook_reorder_rows(mut wb: Workbook, sheet: SheetId, move new_order: V
     }
     let merges = reorder_merges(mut wb.sheets[sidx], old_to_new.view_of())
     cells_moved(mut wb, sheet)
+    // Rules cover places rather than rows
+    let rules = MovedRules { entries: Vec.new(), refilter: false }
 
     wb.revision = wb.revision + 1
     let cs = empty_change_set(wb.revision)
@@ -1565,7 +1569,7 @@ pub fn workbook_reorder_rows(mut wb: Workbook, sheet: SheetId, move new_order: V
         new_order: move new_order,
         formula_patches: move patches,
         name_patches: move name_patches,
-    }, move merges)
+    }, move merges, move rules, mut cs)
     cs
 }
 
@@ -1689,6 +1693,7 @@ pub fn workbook_insert_cols(mut wb: Workbook, sheet: SheetId, at_col: u32, count
     let merges = shift_merges(mut wb.sheets[sidx], false, true, insert_at, count)
     rekey_formula_cols(mut wb, sheet, insert_at, count, true)
     cells_moved(mut wb, sheet)
+    let rules = shift_rules(mut wb, sheet, RefEdit.InsertCols { at: insert_at, count })
 
     wb.revision = wb.revision + 1
     let cs = empty_change_set(wb.revision)
@@ -1704,7 +1709,7 @@ pub fn workbook_insert_cols(mut wb: Workbook, sheet: SheetId, at_col: u32, count
         count,
         formula_patches: move patches,
         name_patches: move name_patches,
-    }, move merges)
+    }, move merges, move rules, mut cs)
     cs
 }
 
@@ -1737,6 +1742,7 @@ pub fn workbook_delete_cols(mut wb: Workbook, sheet: SheetId, at_col: u32, count
     let merges = shift_merges(mut wb.sheets[sidx], false, false, at_col, actual)
     rekey_formula_cols(mut wb, sheet, at_col, actual, false)
     cells_moved(mut wb, sheet)
+    let rules = shift_rules(mut wb, sheet, RefEdit.DeleteCols { at: at_col, count: actual })
 
     wb.revision = wb.revision + 1
     let cs = empty_change_set(wb.revision)
@@ -1752,7 +1758,7 @@ pub fn workbook_delete_cols(mut wb: Workbook, sheet: SheetId, at_col: u32, count
         deleted_formulas: move deleted_formulas,
         formula_patches: move patches,
         name_patches: move name_patches,
-    }, move merges)
+    }, move merges, move rules, mut cs)
     cs
 }
 
@@ -1791,7 +1797,9 @@ priv fn rename_sheet(mut wb: Workbook, sheet: SheetId, move new_name: str) -> Op
     let .Some(old_name) = workbook_find_sheet_name(wb, sheet) else { return .None }
     if new_name.trim().is_empty() { return .None }
     if new_name == old_name { return .Some(empty_change_set(wb.revision)) }
+    let known = wb.sheet_id_by_lower_name.clone()
     if !set_sheet_name(mut wb, sheet, new_name) { return .None }
+    let rules = move_rules(mut wb, sheet, .None, known)
 
     let bound: Vec<StableCellKey> = Vec.new()
     let name_patches = edit_names(mut wb, sheet, RefEdit.BindSheet, mut bound)
@@ -1802,6 +1810,8 @@ priv fn rename_sheet(mut wb: Workbook, sheet: SheetId, move new_name: str) -> Op
     cs.structural_changed = true
     recalc_into(mut wb, bound.view_of(), mut cs)
 
+    let nested = wb.history.grouping
+    if !nested { history_begin_group(mut wb.history) }
     push_history(mut wb, HistoryEntry.RenameSheet {
         sheet,
         old_name: move old_name,
@@ -1809,6 +1819,8 @@ priv fn rename_sheet(mut wb: Workbook, sheet: SheetId, move new_name: str) -> Op
         formula_patches: move patches,
         name_patches: move name_patches,
     })
+    for e in move rules.entries { history_push(mut wb.history, move e) }
+    if !nested { history_end_group(mut wb.history) }
     .Some(move cs)
 }
 
@@ -1824,6 +1836,7 @@ pub fn workbook_delete_sheet(mut wb: Workbook, sheet: SheetId) -> ChangeSet {
         let _ = uninstall_formula(mut wb, own[i])
     }
 
+    let known = wb.sheet_id_by_lower_name.clone()
     forget_sheet_name(mut wb, sheet, sidx)
     let _ = wb.sheet_names_by_id.remove(sheet)
     let _ = wb.sheet_index_by_id.remove(sheet)
@@ -1835,6 +1848,7 @@ pub fn workbook_delete_sheet(mut wb: Workbook, sheet: SheetId) -> ChangeSet {
     history_clear(mut wb.history)
     cells_moved(mut wb, sheet)
 
+    let _ = move_rules(mut wb, sheet, .Some(RefEdit.DeleteSheet), known)
     drop_names_of_sheet(mut wb, sheet)
     let dirty_formulas: Vec<StableCellKey> = Vec.new()
     let _ = edit_names(mut wb, sheet, RefEdit.DeleteSheet, mut dirty_formulas)
@@ -2259,6 +2273,10 @@ priv fn history_entry_moves_cells(entry: HistoryEntry) -> Option<SheetId> {
         HistoryEntry.SheetHidden { .. } => .None,
         HistoryEntry.RowOutline { .. } => .None,
         HistoryEntry.ColOutline { .. } => .None,
+        HistoryEntry.Rules { .. } => .None,
+        HistoryEntry.RowsFiltered { .. } => .None,
+        HistoryEntry.Hyperlink { .. } => .None,
+        HistoryEntry.Comment { .. } => .None,
         HistoryEntry.RenameSheet { .. } => .None,
         HistoryEntry.DefinedNames { .. } => .None,
     }
@@ -2453,6 +2471,27 @@ priv fn revert_history_entry(
             structural_changed = true
             apply_col_outline(mut wb, sheet, changes.view_of(), true)
         },
+        HistoryEntry.Rules { sheet, old_rules, new_rules: _ } => {
+            structural_changed = true
+            apply_rules(mut wb, sheet, old_rules)
+        },
+        HistoryEntry.RowsFiltered { sheet, changes } => {
+            structural_changed = true
+            apply_rows_filtered(mut wb, sheet, changes.view_of(), true)
+            push_subtotals_reading(wb, sheet, mut dirty_formulas)
+        },
+        HistoryEntry.Hyperlink { sheet, row_id, col, old_link, new_link: _ } => {
+            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
+                sheet_set_hyperlink(mut wb.sheets[sidx], CellFmtKey { row_id, col }, old_link)
+                dirty_keys.push(StableCellKey { sheet, row_id, col })
+            }
+        },
+        HistoryEntry.Comment { sheet, row_id, col, old_comment, new_comment: _ } => {
+            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
+                sheet_set_comment(mut wb.sheets[sidx], CellFmtKey { row_id, col }, old_comment)
+                dirty_keys.push(StableCellKey { sheet, row_id, col })
+            }
+        },
         HistoryEntry.ColWidth { sheet, col, old_width, new_width: _ } => {
             structural_changed = true
             if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
@@ -2644,6 +2683,27 @@ priv fn replay_history_entry(
             structural_changed = true
             apply_col_outline(mut wb, sheet, changes.view_of(), false)
         },
+        HistoryEntry.Rules { sheet, old_rules: _, new_rules } => {
+            structural_changed = true
+            apply_rules(mut wb, sheet, new_rules)
+        },
+        HistoryEntry.RowsFiltered { sheet, changes } => {
+            structural_changed = true
+            apply_rows_filtered(mut wb, sheet, changes.view_of(), false)
+            push_subtotals_reading(wb, sheet, mut dirty_formulas)
+        },
+        HistoryEntry.Hyperlink { sheet, row_id, col, old_link: _, new_link } => {
+            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
+                sheet_set_hyperlink(mut wb.sheets[sidx], CellFmtKey { row_id, col }, new_link)
+                dirty_keys.push(StableCellKey { sheet, row_id, col })
+            }
+        },
+        HistoryEntry.Comment { sheet, row_id, col, old_comment: _, new_comment } => {
+            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
+                sheet_set_comment(mut wb.sheets[sidx], CellFmtKey { row_id, col }, new_comment)
+                dirty_keys.push(StableCellKey { sheet, row_id, col })
+            }
+        },
         HistoryEntry.ColWidth { sheet, col, old_width: _, new_width } => {
             structural_changed = true
             if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
@@ -2767,6 +2827,14 @@ pub fn workbook_read_viewport(
     )
 
     if start_row < end_row {
+        let programs: Vec<CondProgram> = Vec.new()
+        if !wb.sheets[sidx].cond_formats.is_empty() && end_col > start_col {
+            let window = RuleArea { r0: start_row, c0: start_col, r1: end_row - 1, c1: end_col - 1 }
+            cond_prepare_cache(mut wb, sheet, window)
+            programs = cond_programs(wb, sheet, window)
+        }
+        let linked = !wb.sheets[sidx].hyperlinks.is_empty()
+        let noted = !wb.sheets[sidx].comments.is_empty()
         for r in start_row..end_row {
             let rid = wb.sheets[sidx].row_ids[r.to_u64()]
             let top = row_metrics_get_top(wb.sheets[sidx].metrics, total_rows, r)
@@ -2775,11 +2843,17 @@ pub fn workbook_read_viewport(
             for c in start_col..end_col {
                 let is_f = workbook_is_formula(wb, sheet, r, c)
                 let val = workbook_get_value(wb, sheet, r, c)
+                let look = CondFormatResult { fmt: sheet_get_cell_format(wb.sheets[sidx], rid, c) }
+                if !programs.is_empty() { look = cond_apply(wb, programs, CellAddr { sheet, row: r, col: c }, val, look.fmt) }
                 cells_out.push(ViewportCell {
                     col: c,
                     value: move val,
                     is_formula: is_f,
-                    fmt: sheet_get_cell_format(wb.sheets[sidx], rid, c),
+                    fmt: look.fmt,
+                    data_bar_frac: look.data_bar_frac,
+                    data_bar_rgb: look.data_bar_rgb,
+                    has_hyperlink: linked && wb.sheets[sidx].hyperlinks.contains(CellFmtKey { row_id: rid, col: c }),
+                    has_comment: noted && wb.sheets[sidx].comments.contains(CellFmtKey { row_id: rid, col: c }),
                 })
             }
             rows_out.push(ViewportRow {
@@ -2788,7 +2862,7 @@ pub fn workbook_read_viewport(
                 top,
                 height,
                 cells: move cells_out,
-                hidden: wb.sheets[sidx].hidden_rows.contains(rid),
+                hidden: wb.sheets[sidx].hidden_rows.contains(rid) || wb.sheets[sidx].filter_hidden_rows.contains(rid),
             })
         }
     }

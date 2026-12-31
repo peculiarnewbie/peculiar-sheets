@@ -167,6 +167,11 @@ pub struct DeletedRowData {
     pub formats: Vec<(u32, CellFormat)>
     pub hidden: bool = false
     pub outline_level: u8 = 0
+    /// Hidden by the filter
+    pub filtered: bool = false
+    /// Links and notes of the row by column
+    pub hyperlinks: Vec<(u32, CellHyperlink)>
+    pub comments: Vec<(u32, CellComment)>
 }
 
 /// A non-empty cell of a deleted column block.
@@ -207,6 +212,9 @@ pub struct DeletedColsData {
     pub hidden: Vec<u32>
     /// Outline levels by offset
     pub outline_levels: Vec<(u32, u8)>
+    /// Links and notes by row and offset
+    pub hyperlinks: Vec<(RowId, u32, CellHyperlink)>
+    pub comments: Vec<(RowId, u32, CellComment)>
 }
 
 /// Trim trailing blanks and go back to the packed form when only integers are left.
@@ -349,6 +357,15 @@ pub struct Sheet {
     /// Outline levels 1 to 7; rows and columns in no group are absent
     pub row_outline_levels: Map<RowId, u8>
     pub col_outline_levels: Map<u32, u8>
+    /// The filter, conditional formats and validations. Read only: change them with the
+    /// `workbook_*` functions. The `sheet_*` functions leave them alone.
+    pub auto_filter: Option<AutoFilter> = .None
+    pub cond_formats: Vec<CondFormatRule>
+    pub validations: Vec<DataValidation>
+    /// Rows the filter hides, apart from those hidden by hand in `hidden_rows`
+    pub filter_hidden_rows: Set<RowId>
+    pub hyperlinks: Map<CellFmtKey, CellHyperlink>
+    pub comments: Map<CellFmtKey, CellComment>
 }
 
 pub fn sheet_new(id: SheetId, move name: str, initial_rows: u32, initial_cols: u32) -> Sheet {
@@ -385,6 +402,11 @@ pub fn sheet_new(id: SheetId, move name: str, initial_rows: u32, initial_cols: u
         hidden_cols: Set.new(),
         row_outline_levels: Map.new(),
         col_outline_levels: Map.new(),
+        cond_formats: Vec.new(),
+        validations: Vec.new(),
+        filter_hidden_rows: Set.new(),
+        hyperlinks: Map.new(),
+        comments: Map.new(),
     }
 }
 
@@ -536,6 +558,10 @@ priv fn shift_formats_delete(mut s: Sheet, mut removed: DeletedColsData) {
 
 priv fn sheet_set_row_hidden(mut s: Sheet, row_id: RowId, hidden: bool) {
     let _ = if hidden { s.hidden_rows.insert(row_id) } else { s.hidden_rows.remove(row_id) }
+}
+
+priv fn sheet_set_row_filtered(mut s: Sheet, row_id: RowId, hidden: bool) {
+    let _ = if hidden { s.filter_hidden_rows.insert(row_id) } else { s.filter_hidden_rows.remove(row_id) }
 }
 
 priv fn sheet_set_col_hidden(mut s: Sheet, col: u32, hidden: bool) {
@@ -715,6 +741,13 @@ pub fn sheet_restore_deleted_rows(mut s: Sheet, at_row: u32, rows_data: [Deleted
         }
         sheet_set_row_hidden(mut s, rows_data[i].row_id, rows_data[i].hidden)
         sheet_set_row_outline(mut s, rows_data[i].row_id, rows_data[i].outline_level)
+        sheet_set_row_filtered(mut s, rows_data[i].row_id, rows_data[i].filtered)
+        for k in 0..rows_data[i].hyperlinks.len() {
+            s.hyperlinks.insert(CellFmtKey { row_id: rows_data[i].row_id, col: rows_data[i].hyperlinks[k].0 }, rows_data[i].hyperlinks[k].1.clone())
+        }
+        for k in 0..rows_data[i].comments.len() {
+            s.comments.insert(CellFmtKey { row_id: rows_data[i].row_id, col: rows_data[i].comments[k].0 }, rows_data[i].comments[k].1.clone())
+        }
     }
     row_metrics_mark_dirty(mut s.metrics)
 }
@@ -744,9 +777,13 @@ pub fn sheet_delete_rows(mut s: Sheet, at_row: u32, count: u32) -> Vec<DeletedRo
             formats: Vec.new(),
             hidden: s.hidden_rows.remove(rid),
             outline_level: s.row_outline_levels.remove(rid) ?? 0,
+            filtered: s.filter_hidden_rows.remove(rid),
+            hyperlinks: Vec.new(),
+            comments: Vec.new(),
         })
     }
     take_deleted_row_formats(mut s, mut deleted)
+    take_deleted_row_links(mut s, mut deleted)
 
     let new_len = old_len.to_u64() - actual.to_u64()
     let next_ids: Vec<RowId> = Vec.with_capacity(new_len)
@@ -788,6 +825,7 @@ pub fn sheet_insert_cols(mut s: Sheet, at_col: u32, count: u32) {
     s.col_widths = move widths
     shift_formats_insert(mut s, at_col, count)
     shift_col_state_insert(mut s, at_col, count)
+    shift_links_insert(mut s, at_col, count)
     s.col_count = std.num.max(s.col_count, at_col) + count
 }
 
@@ -825,10 +863,13 @@ pub fn sheet_delete_cols(mut s: Sheet, at_col: u32, count: u32) -> DeletedColsDa
         col_formats: Vec.new(),
         hidden: Vec.new(),
         outline_levels: Vec.new(),
+        hyperlinks: Vec.new(),
+        comments: Vec.new(),
     }
     if actual > 0 {
         shift_formats_delete(mut s, mut deleted)
         shift_col_state_delete(mut s, mut deleted)
+        shift_links_delete(mut s, mut deleted)
     }
     deleted
 }
@@ -857,6 +898,14 @@ pub fn sheet_restore_deleted_cols(mut s: Sheet, data: DeletedColsData) {
     for i in 0..data.outline_levels.len() {
         let (offset, level) = data.outline_levels[i]
         sheet_set_col_outline(mut s, data.at_col + offset, level)
+    }
+    for i in 0..data.hyperlinks.len() {
+        let key = CellFmtKey { row_id: data.hyperlinks[i].0, col: data.at_col + data.hyperlinks[i].1 }
+        s.hyperlinks.insert(key, data.hyperlinks[i].2.clone())
+    }
+    for i in 0..data.comments.len() {
+        let key = CellFmtKey { row_id: data.comments[i].0, col: data.at_col + data.comments[i].1 }
+        s.comments.insert(key, data.comments[i].2.clone())
     }
     // Opening the gap unpacked integer rows; pack those that are complete again
     for i in 0..s.row_slots.len() {

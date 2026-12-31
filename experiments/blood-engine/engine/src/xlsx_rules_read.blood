@@ -1,0 +1,535 @@
+namespace engine
+
+// Reading what comes after the cells of a worksheet: filter, conditional formats, validations,
+// links and notes. None of it is worth refusing a file for: what makes no sense or has no
+// counterpart here is left out.
+
+/// Memory of a rule, a link or a note besides its texts, roughly.
+const XLSX_RULE_BYTES: u64 = 256
+
+/// A `<hyperlink>`, whose target is in another part.
+priv struct XlsxLink {
+    area: RuleArea
+    rel: str
+    place: str
+    tooltip: str
+}
+
+// ── References and Values ───────────────────────────────────────────────────
+
+/// Areas of a list of references, `A1 B2:C5`.
+priv fn xlsx_areas(text: str) -> Vec<RuleArea> {
+    let out: Vec<RuleArea> = Vec.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let start = at
+        while at < text.len() && !std.bytes.is_space(text.byte(at)) { at = at + 1 }
+        if at > start {
+            if xlsx_one_area(text[start..at]) is .Some(a) { out.push(a) }
+        }
+        at = at + 1
+    }
+    out
+}
+
+priv fn xlsx_one_area(text: str) -> Option<RuleArea> {
+    if xlsx_area_ref(text) is .Some((top, bottom, left, right)) {
+        return .Some(RuleArea { r0: top.to_u32(), c0: left.to_u32(), r1: bottom.to_u32(), c1: right.to_u32() })
+    }
+    let (row, col) = xlsx_cell_ref(text)?
+    .Some(RuleArea { r0: row.to_u32(), c0: col.to_u32(), r1: row.to_u32(), c1: col.to_u32() })
+}
+
+/// First row and column of any of the areas, which the formulas of a rule are meant for.
+priv fn xlsx_anchor(areas: [RuleArea]) -> (u32, u32) {
+    let row: u32 = std.u32.MAX
+    let col: u32 = std.u32.MAX
+    for a in areas {
+        row = std.num.min(row, a.r0)
+        col = std.num.min(col, a.c0)
+    }
+    (row, col)
+}
+
+/// Formula of a file as rules have it, moved from the anchor to the first cell of an area.
+priv fn xlsx_rule_source(wb: Workbook, text: str, down: u32, right: u32) -> str {
+    let trimmed = text.trim()
+    let source = xlsx_prefix_functions(if trimmed.starts_with("=") { trimmed.clone() } else { "=${trimmed}" }, false)
+    if (down == 0 && right == 0) || !xlsx_formula_fits(source) { return source }
+    workbook_shift_formula_text(wb, source, down.to_i64(), right.to_i64())
+}
+
+/// Content of a formula that is nothing but a text in quotes.
+priv fn xlsx_text_literal(text: str) -> Option<str> {
+    let t = text.trim()
+    if t.len() < 2 || t.byte(0) != 34 || t.byte(t.len() - 1) != 34 { return .None }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 1
+    while at < t.len() - 1 {
+        if t.byte(at) == 34 {
+            // Quotes inside are doubled
+            if at + 1 >= t.len() - 1 || t.byte(at + 1) != 34 { return .None }
+            at = at + 1
+        }
+        out.push_byte(t.byte(at))
+        at = at + 1
+    }
+    .Some(out.to_str() ?? "")
+}
+
+/// A value to compare with, from its formula.
+priv fn xlsx_operand_text(wb: Workbook, text: str, down: u32, right: u32) -> str {
+    let trimmed = text.trim()
+    if xlsx_text_literal(trimmed) is .Some(inner) {
+        // A text that would read as something else stays a formula
+        if literal_operand(inner) is CellValue.Text { .. } && !inner.starts_with("=") { return inner }
+    } else if criteria_parse_number(trimmed).is_some() || literal_operand(trimmed) is CellValue.Bool { .. } {
+        return trimmed
+    }
+    xlsx_rule_source(wb, trimmed, down, right)
+}
+
+priv fn xlsx_cond_op_named(name: str) -> Option<CondOp> {
+    for op in [CondOp.Gt, CondOp.Ge, CondOp.Lt, CondOp.Le, CondOp.Eq, CondOp.Ne, CondOp.Between, CondOp.NotBetween] {
+        if xlsx_cond_op(op) == name { return .Some(op) }
+    }
+    .None
+}
+
+/// Whether another rule with this much text still fits the memory.
+priv fn xlsx_room(mut ld: XlsxLoad, bytes: u64) -> bool {
+    let paid: Result<(), XlsxError> = try xlsx_charge(mut ld, bytes + XLSX_RULE_BYTES)
+    paid.is_ok()
+}
+
+// ── Filter ──────────────────────────────────────────────────────────────────
+
+/// Read an `<autoFilter>`. Columns with conditions the engine does not know are left out; the rows
+/// they hide stay hidden like those hidden by hand.
+priv fn xlsx_read_filter(mut ld: XlsxLoad, sidx: u64, mut x: XlsxXml, node: XlsxNode) fails { XlsxError } {
+    let areas = xlsx_areas(xlsx_attr(x, node, "ref") ?? "")
+    let cols: Vec<ColFilter> = Vec.new()
+    while xlsx_child(mut x, node)? is .Some(column) {
+        if !xlsx_named(x, column, "filterColumn") { continue }
+        let col = xlsx_attr_u64(x, column, "colId")
+        let found: Vec<FilterCriteria> = Vec.new()
+        while xlsx_child(mut x, column)? is .Some(child) {
+            if xlsx_named(x, child, "filters") {
+                let values: Vec<str> = Vec.new()
+                let include_blanks = xlsx_attr_bool(x, child, "blank", false)
+                let known = true
+                while xlsx_child(mut x, child)? is .Some(entry) {
+                    if xlsx_named(x, entry, "filter") {
+                        let val = xlsx_attr(x, entry, "val") ?? ""
+                        if !xlsx_room(mut ld, val.len()) { known = false }
+                        if known { values.push(xlsx_unescape(std.bytes.of_str(val))) }
+                    } else {
+                        // Whole months or years
+                        known = false
+                    }
+                }
+                if known { found.push(FilterCriteria.Values { values: move values, include_blanks }) }
+            } else if xlsx_named(x, child, "customFilters") {
+                let both = xlsx_attr_bool(x, child, "and", false)
+                let own: Vec<FilterCriteria> = Vec.new()
+                while xlsx_child(mut x, child)? is .Some(entry) {
+                    if !xlsx_named(x, entry, "customFilter") { continue }
+                    let val = xlsx_unescape(std.bytes.of_str(xlsx_attr(x, entry, "val") ?? ""))
+                    own.push(xlsx_custom_criteria(xlsx_attr(x, entry, "operator") ?? "equal", val))
+                }
+                if own.len() == 1 || (both && own.len() == 2) {
+                    for i in 0..own.len() { found.push(own[i].clone()) }
+                } else if xlsx_either(own) is .Some(values) {
+                    found.push(move values)
+                }
+            } else if xlsx_named(x, child, "top10") {
+                let top = xlsx_attr_bool(x, child, "top", true)
+                let count = xlsx_attr_f64(x, child, "val") ?? 0.0
+                if xlsx_attr_bool(x, child, "percent", false) {
+                    if xlsx_attr(x, child, "filterVal") is .Some(bound) {
+                        found.push(FilterCriteria.Compare { op: if top { FilterOp.Ge } else { FilterOp.Le }, value: move bound })
+                    }
+                } else if count >= 1.0 && count <= 4294967295.0 {
+                    found.push(FilterCriteria.TopN { count: std.f64.floor(count).to_u32(), top })
+                }
+            }
+        }
+        let .Some(at) = col else { continue }
+        if at >= XLSX_MAX_COLS || cols.len() + found.len() > XLSX_MAX_COLS * 2 { continue }
+        for i in 0..found.len() { cols.push(ColFilter { col_offset: at.to_u32(), criteria: found[i].clone() }) }
+    }
+    if areas.is_empty() { return }
+    let a = areas[0]
+    let kept: Vec<ColFilter> = Vec.new()
+    let seen: Map<u32, u64> = Map.new()
+    for i in 0..cols.len() {
+        let next = AutoFilter { r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, col_filters: [cols[i].clone()] }
+        let before = seen.lookup(cols[i].col_offset) ?? 0
+        let compare = cols[i].criteria is FilterCriteria.Compare { .. }
+        // Of columns given twice the first counts
+        if filter_problem(next).is_some() || before >= (if compare { 2 } else { 1 }) { continue }
+        seen.insert(cols[i].col_offset, if compare { before + 1 } else { 2 })
+        kept.push(cols[i].clone())
+    }
+    ld.wb.sheets[sidx].auto_filter = .Some(AutoFilter { r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, col_filters: move kept })
+}
+
+priv fn xlsx_custom_criteria(operator: str, val: str) -> FilterCriteria {
+    if operator != "equal" && operator != "notEqual" {
+        let op = match operator {
+            "greaterThan" => FilterOp.Gt,
+            "greaterThanOrEqual" => FilterOp.Ge,
+            "lessThan" => FilterOp.Lt,
+            _ => FilterOp.Le,
+        }
+        return FilterCriteria.Compare { op, value: val.clone() }
+    }
+    let equal = operator == "equal"
+    let op = if equal { FilterOp.Eq } else { FilterOp.Ne }
+    // This is how Excel writes blank and not blank
+    if val == " " { return FilterCriteria.Compare { op, value: "" } }
+    let first = val.starts_with("*")
+    let last = val.ends_with("*") && !val.ends_with("~*")
+    if first && last && val.len() > 2 {
+        return FilterCriteria.Compare { op: if equal { FilterOp.Contains } else { FilterOp.NotContains }, value: val[1..val.len() - 1].clone() }
+    }
+    if equal && last && !first && val.len() > 1 {
+        return FilterCriteria.Compare { op: FilterOp.StartsWith, value: val[0..val.len() - 1].clone() }
+    }
+    if equal && first && !last && val.len() > 1 {
+        return FilterCriteria.Compare { op: FilterOp.EndsWith, value: val[1..val.len()].clone() }
+    }
+    FilterCriteria.Compare { op, value: val.clone() }
+}
+
+/// Two conditions of which either will do, if both ask for a certain text.
+priv fn xlsx_either(found: Vec<FilterCriteria>) -> Option<FilterCriteria> {
+    if found.is_empty() { return .None }
+    let values: Vec<str> = Vec.new()
+    for i in 0..found.len() {
+        match found[i] {
+            FilterCriteria.Compare { op, value } => {
+                if op != FilterOp.Eq || value.contains("*") || value.contains("?") || value.contains("~") { return .None }
+                values.push(value.clone())
+            },
+            _ => return .None,
+        }
+    }
+    .Some(FilterCriteria.Values { values: move values, include_blanks: false })
+}
+
+// ── Conditional Formats ─────────────────────────────────────────────────────
+
+/// Read a `<dxf>`. Unlike in cells, black text and the absence of bold are changes here.
+priv fn xlsx_read_dxf(theme: [Option<u32>], mut x: XlsxXml, node: XlsxNode) -> XlsxDxf fails { XlsxError } {
+    let dxf = XlsxDxf {}
+    while xlsx_child(mut x, node)? is .Some(part) {
+        if xlsx_named(x, part, "font") {
+            while xlsx_child(mut x, part)? is .Some(child) {
+                if xlsx_named(x, child, "b") {
+                    dxf.bold = .Some(xlsx_attr_bool(x, child, "val", true))
+                } else if xlsx_named(x, child, "i") {
+                    dxf.italic = .Some(xlsx_attr_bool(x, child, "val", true))
+                } else if xlsx_named(x, child, "color") {
+                    dxf.text = xlsx_resolve_color(theme, x, child)
+                }
+            }
+        } else if xlsx_named(x, part, "fill") {
+            while xlsx_child(mut x, part)? is .Some(pattern) {
+                if !xlsx_named(x, pattern, "patternFill") { continue }
+                let kind = xlsx_attr(x, pattern, "patternType") ?? "solid"
+                let front: Option<u32> = .None
+                while xlsx_child(mut x, pattern)? is .Some(color) {
+                    if kind == "none" { continue }
+                    // Some writers give both colors, with a transparent black for the one not set
+                    let unset = xlsx_attr(x, color, "rgb") == .Some("00000000")
+                    if xlsx_named(x, color, "bgColor") && !unset {
+                        dxf.fill = xlsx_resolve_color(theme, x, color)
+                    } else if xlsx_named(x, color, "fgColor") && !unset {
+                        front = xlsx_resolve_color(theme, x, color)
+                    }
+                }
+                if dxf.fill.is_none() { dxf.fill = front }
+            }
+        }
+    }
+    dxf
+}
+
+/// Read a `<conditionalFormatting>`. Icons, averages, ranks and duplicates have no counterpart and are
+/// left out; scales always run from the smallest to the largest number.
+priv fn xlsx_read_cond_formats(
+    mut ld: XlsxLoad,
+    sidx: u64,
+    mut x: XlsxXml,
+    node: XlsxNode,
+    theme: [Option<u32>],
+) fails { XlsxError } {
+    let areas = xlsx_areas(xlsx_attr(x, node, "sqref") ?? "")
+    let (top, left) = xlsx_anchor(areas.view_of())
+    let buf = std.bytes.Bytes.new()
+    while xlsx_child(mut x, node)? is .Some(entry) {
+        if !xlsx_named(x, entry, "cfRule") { continue }
+        let kind_name = xlsx_attr(x, entry, "type") ?? ""
+        let operator = xlsx_attr(x, entry, "operator") ?? ""
+        let text = xlsx_unescape(std.bytes.of_str(xlsx_attr(x, entry, "text") ?? ""))
+        let priority = std.num.min(xlsx_attr_u64(x, entry, "priority") ?? 0, 2147483647).to_u32()
+        let stop_if_true = xlsx_attr_bool(x, entry, "stopIfTrue", false)
+        let dxf = XlsxDxf {}
+        if xlsx_attr_u64(x, entry, "dxfId") is .Some(id) {
+            if id < ld.dxfs.len() { dxf = ld.dxfs[id] }
+        }
+        let formulas: Vec<str> = Vec.new()
+        let colors: Vec<u32> = Vec.new()
+        while xlsx_child(mut x, entry)? is .Some(child) {
+            if xlsx_named(x, child, "formula") {
+                buf.clear()
+                xlsx_text(mut x, child, mut buf)?
+                formulas.push(xlsx_unescape(buf.view_of()))
+            } else if xlsx_named(x, child, "colorScale") || xlsx_named(x, child, "dataBar") {
+                while xlsx_child(mut x, child)? is .Some(color) {
+                    if !xlsx_named(x, color, "color") { continue }
+                    if xlsx_resolve_color(theme, x, color) is .Some(rgb) { colors.push(rgb) }
+                }
+            }
+        }
+        for a in areas {
+            let kind = xlsx_cond_kind(ld.wb, kind_name, operator, text, formulas, colors.view_of(), a.r0 - top, a.c0 - left)
+            let .Some(known) = move kind else { break }
+            let size = text.len()
+            for i in 0..formulas.len() { size = size + formulas[i].len() }
+            if !xlsx_room(mut ld, size) { break }
+            ld.wb.sheets[sidx].cond_formats.push(CondFormatRule {
+                r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, priority, stop_if_true, kind: move known,
+                fill_rgb: dxf.fill, text_rgb: dxf.text, bold: dxf.bold, italic: dxf.italic,
+            })
+        }
+    }
+}
+
+priv fn xlsx_cond_kind(
+    wb: Workbook,
+    name: str,
+    operator: str,
+    text: str,
+    formulas: Vec<str>,
+    colors: [u32],
+    down: u32,
+    right: u32,
+) -> Option<CondRuleKind> {
+    match name {
+        "cellIs" => {
+            let op = xlsx_cond_op_named(operator)?
+            if formulas.is_empty() { return .None }
+            let val2: Option<str> = .None
+            if op == CondOp.Between || op == CondOp.NotBetween {
+                if formulas.len() < 2 { return .None }
+                val2 = .Some(xlsx_operand_text(wb, formulas[1], down, right))
+            }
+            .Some(CondRuleKind.CellIs { op, val1: xlsx_operand_text(wb, formulas[0], down, right), val2: move val2 })
+        },
+        "containsBlanks" => .Some(CondRuleKind.IsBlank { negated: false }),
+        "notContainsBlanks" => .Some(CondRuleKind.IsBlank { negated: true }),
+        "colorScale" => match colors.len() {
+            2 => .Some(CondRuleKind.ColorScale2 { min_rgb: colors[0], max_rgb: colors[1] }),
+            3 => .Some(CondRuleKind.ColorScale3 { min_rgb: colors[0], mid_rgb: colors[1], max_rgb: colors[2] }),
+            _ => .None,
+        },
+        "dataBar" => if colors.is_empty() { .None } else { .Some(CondRuleKind.DataBar { rgb: colors[0] }) },
+        _ => {
+            if !text.is_empty() {
+                if name == "containsText" { return .Some(CondRuleKind.ContainsText { text: text.clone(), negated: false }) }
+                if name == "notContainsText" { return .Some(CondRuleKind.ContainsText { text: text.clone(), negated: true }) }
+            }
+            // The others spell out what they mean, or have no formula
+            if formulas.is_empty() { return .None }
+            .Some(CondRuleKind.Formula { formula: xlsx_rule_source(wb, formulas[0], down, right) })
+        },
+    }
+}
+
+// ── Validations ─────────────────────────────────────────────────────────────
+
+priv fn xlsx_read_validation(mut ld: XlsxLoad, sidx: u64, mut x: XlsxXml, node: XlsxNode) fails { XlsxError } {
+    let areas = xlsx_areas(xlsx_attr(x, node, "sqref") ?? "")
+    let (top, left) = xlsx_anchor(areas.view_of())
+    let kind_name = xlsx_attr(x, node, "type") ?? "none"
+    let operator = xlsx_attr(x, node, "operator") ?? "between"
+    let style = xlsx_attr(x, node, "errorStyle") ?? "stop"
+    // Without a message Excel accepts everything, so the rule merely informs
+    if !xlsx_attr_bool(x, node, "showErrorMessage", false) || !validation_style_ok(style) { style = "information" }
+    let prompts = xlsx_attr_bool(x, node, "showInputMessage", false)
+    let base = DataValidation {
+        r0: 0, c0: 0, r1: 0, c1: 0,
+        kind: ValidationKind.Any,
+        allow_blank: xlsx_attr_bool(x, node, "allowBlank", false),
+        show_dropdown: !xlsx_attr_bool(x, node, "showDropDown", false),
+        error_style: move style,
+        error_title: xlsx_message(x, node, "errorTitle"),
+        error_msg: xlsx_message(x, node, "error"),
+        prompt_title: if prompts { xlsx_message(x, node, "promptTitle") } else { "" },
+        prompt_msg: if prompts { xlsx_message(x, node, "prompt") } else { "" },
+    }
+    let first = ""
+    let second: Option<str> = .None
+    let buf = std.bytes.Bytes.new()
+    while xlsx_child(mut x, node)? is .Some(child) {
+        let last = xlsx_named(x, child, "formula2")
+        if !last && !xlsx_named(x, child, "formula1") { continue }
+        buf.clear()
+        xlsx_text(mut x, child, mut buf)?
+        let text = xlsx_unescape(buf.view_of())
+        if last { second = .Some(move text) } else { first = move text }
+    }
+    let size = first.len() + (second ?? "").len() + base.error_title.len() + base.error_msg.len()
+        + base.prompt_title.len() + base.prompt_msg.len()
+    for a in areas {
+        let .Some(kind) = move xlsx_validation_kind(ld.wb, kind_name, operator, first, second, a.r0 - top, a.c0 - left) else { return }
+        if !xlsx_room(mut ld, size) { return }
+        let v = base.clone()
+        v.r0 = a.r0
+        v.c0 = a.c0
+        v.r1 = a.r1
+        v.c1 = a.c1
+        v.kind = move kind
+        ld.wb.sheets[sidx].validations.push(move v)
+    }
+}
+
+priv fn xlsx_message(x: XlsxXml, node: XlsxNode, name: str) -> str {
+    xlsx_unescape(std.bytes.of_str(xlsx_attr(x, node, name) ?? ""))
+}
+
+priv fn xlsx_validation_kind(
+    wb: Workbook,
+    name: str,
+    operator: str,
+    first: str,
+    second: Option<str>,
+    down: u32,
+    right: u32,
+) -> Option<ValidationKind> {
+    if name == "none" { return .Some(ValidationKind.Any) }
+    if first.trim().is_empty() { return .None }
+    if name == "custom" { return .Some(ValidationKind.Custom { formula: xlsx_rule_source(wb, first, down, right) }) }
+    if name == "list" {
+        let items: Vec<str> = Vec.new()
+        let .Some(inner) = xlsx_text_literal(first) else {
+            return .Some(ValidationKind.List { items: move items, formula_range: .Some(xlsx_rule_source(wb, first, down, right)) })
+        }
+        let start: u64 = 0
+        for at in 0..inner.len() + 1 {
+            if at < inner.len() && inner.byte(at) != 44 { continue }
+            let item = inner[start..at].trim()
+            if !item.is_empty() { items.push(move item) }
+            start = at + 1
+        }
+        return if items.is_empty() { .None } else { .Some(ValidationKind.List { items: move items, formula_range: .None }) }
+    }
+    let op = xlsx_cond_op_named(operator)?
+    let val1 = xlsx_operand_text(wb, first, down, right)
+    let val2: Option<str> = .None
+    if op == CondOp.Between || op == CondOp.NotBetween { val2 = .Some(xlsx_operand_text(wb, second?, down, right)) }
+    match name {
+        "whole" => .Some(ValidationKind.Whole { op, val1: move val1, val2: move val2 }),
+        // Times are fractions of a day
+        "decimal" | "time" => .Some(ValidationKind.Decimal { op, val1: move val1, val2: move val2 }),
+        "date" => .Some(ValidationKind.Date { op, val1: move val1, val2: move val2 }),
+        "textLength" => .Some(ValidationKind.TextLength { op, val1: move val1, val2: move val2 }),
+        _ => .None,
+    }
+}
+
+// ── Links and Notes ─────────────────────────────────────────────────────────
+
+priv fn xlsx_read_link(x: XlsxXml, node: XlsxNode, mut links: Vec<XlsxLink>) {
+    let areas = xlsx_areas(xlsx_attr(x, node, "ref") ?? "")
+    if areas.is_empty() { return }
+    links.push(XlsxLink {
+        area: areas[0],
+        rel: xlsx_attr(x, node, "id") ?? "",
+        place: xlsx_message(x, node, "location"),
+        tooltip: xlsx_message(x, node, "tooltip"),
+    })
+}
+
+/// Add the links and notes of a sheet, for which its relationships are needed. If those or the notes are
+/// damaged, the sheet goes without.
+priv fn xlsx_read_related(mut ld: XlsxLoad, mut pkg: XlsxPackage, sidx: u64, path: str) {
+    let links = std.mem.replace(mut ld.links, Vec.new())
+    let slash = xlsx_dir_len(path)
+    let dir = path[0..slash].clone()
+    let rels: Vec<XlsxRel> = Vec.new()
+    if xlsx_find_part(pkg, "${dir}_rels/${path[slash..path.len()]}.rels") is .Some(part) {
+        let read: Option<Vec<XlsxRel>> = try xlsx_read_rels(mut pkg, part)
+        rels = read ?? Vec.new()
+    }
+    let targets: Map<str, u64> = Map.new()
+    for i in 0..rels.len() { targets.insert(rels[i].id.clone(), i) }
+
+    for i in 0..links.len() {
+        let url = ""
+        if !links[i].rel.is_empty() {
+            if targets.lookup_str(links[i].rel) is .Some(at) { url = rels[at].target.clone() }
+        }
+        if !links[i].place.is_empty() { url = "${url}#${links[i].place}" }
+        if url.is_empty() { continue }
+        let link = CellHyperlink { url: move url, tooltip: links[i].tooltip.clone() }
+        let a = links[i].area
+        let cells = (a.r1 - a.r0 + 1).to_u64() * (a.c1 - a.c0 + 1).to_u64()
+        let size = link.url.len() + link.tooltip.len() + XLSX_RULE_BYTES
+        // Too large an area gets the link in its first cell only
+        if cells * size > ld.extra_left { a = RuleArea { r0: a.r0, c0: a.c0, r1: a.r0, c1: a.c0 } }
+        for row in a.r0..a.r1 + 1 {
+            let room: Result<(), XlsxError> = try xlsx_ensure_rows(mut ld, sidx, row.to_u64() + 1)
+            if room.is_err() { break }
+            for col in a.c0..a.c1 + 1 {
+                if !xlsx_room(mut ld, link.url.len() + link.tooltip.len()) { break }
+                let row_id = ld.wb.sheets[sidx].row_ids[row.to_u64()]
+                ld.wb.sheets[sidx].hyperlinks.insert(CellFmtKey { row_id, col }, link.clone())
+                ld.wb.sheets[sidx].col_count = std.num.max(ld.wb.sheets[sidx].col_count, col + 1)
+            }
+        }
+    }
+
+    if xlsx_rel_of_kind(rels.view_of(), "/comments") is .Some(target) {
+        if xlsx_find_part(pkg, xlsx_target_path(pkg, dir, target)) is .Some(part) {
+            let _: Result<(), XlsxError> = try xlsx_read_notes(mut ld, mut pkg, sidx, part)
+        }
+    }
+}
+
+priv fn xlsx_read_notes(mut ld: XlsxLoad, mut pkg: XlsxPackage, sidx: u64, part: u64) fails { XlsxError } {
+    let x = xlsx_open_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "comments")?
+    let authors: Vec<str> = Vec.new()
+    let buf = std.bytes.Bytes.new()
+    while xlsx_child(mut x, root)? is .Some(list) {
+        if xlsx_named(x, list, "authors") {
+            while xlsx_child(mut x, list)? is .Some(node) {
+                buf.clear()
+                xlsx_text(mut x, node, mut buf)?
+                authors.push(xlsx_unescape(buf.view_of()))
+            }
+        } else if xlsx_named(x, list, "commentList") {
+            while xlsx_child(mut x, list)? is .Some(node) {
+                if !xlsx_named(x, node, "comment") { continue }
+                let at = xlsx_cell_ref((xlsx_attr(x, node, "ref") ?? "").trim())
+                let author = xlsx_attr_u64(x, node, "authorId") ?? std.u64.MAX
+                let text = ""
+                while xlsx_child(mut x, node)? is .Some(child) {
+                    if xlsx_named(x, child, "text") { text = xlsx_rich_text(mut x, child, mut buf)? }
+                }
+                let .Some((row, col)) = at else { continue }
+                if text.is_empty() { continue }
+                let name = if author < authors.len() { authors[author].clone() } else { "" }
+                xlsx_charge(mut ld, text.len() + name.len() + XLSX_RULE_BYTES)?
+                xlsx_ensure_rows(mut ld, sidx, row + 1)?
+                let row_id = ld.wb.sheets[sidx].row_ids[row]
+                ld.wb.sheets[sidx].comments.insert(CellFmtKey { row_id, col: col.to_u32() }, CellComment { author: move name, text: move text })
+                ld.wb.sheets[sidx].col_count = std.num.max(ld.wb.sheets[sidx].col_count, col.to_u32() + 1)
+            }
+        }
+    }
+    xlsx_finish(mut x)?
+}

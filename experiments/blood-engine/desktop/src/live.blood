@@ -166,6 +166,7 @@ priv fn remote_sync_sheet(mut s: DesktopApp) {
     s.hidden_cols = index_set(s.remote.sheets[at].hidden_cols)
     s.row_outlines = remote_levels(s.remote.sheets[at].row_outlines)
     s.col_outlines = remote_levels(s.remote.sheets[at].col_outlines)
+    remote_sync_rules(mut s, at)
     if s.remote.heights_sheet != s.active_sheet {
         s.remote.heights_sheet = s.active_sheet
         s.remote.row_heights = Map.new()
@@ -208,6 +209,13 @@ priv fn remote_value(c: protocol.ViewportCellDto) -> engine.CellValue {
     }
 }
 
+priv fn remote_rgb(hex: Option<str>) -> Option<u32> {
+    match hex {
+        .Some(text) => protocol.parse_hex_rgb(text)
+        .None => .None
+    }
+}
+
 /// The first `max_rows` rows of a pane, with their first `max_cols` cells, without what is hidden.
 priv fn remote_rows(mut s: DesktopApp, pane: Vec<protocol.ViewportRowDto>, max_rows: u32, max_cols: u32) -> Vec<engine.ViewportRow> {
     let rows = remote_read_rows(mut s, pane, max_rows, max_cols)
@@ -224,7 +232,11 @@ priv fn remote_read_rows(mut s: DesktopApp, pane: Vec<protocol.ViewportRowDto>, 
             let col = pane[i].cells[j].col
             if pane[i].cells[j].kind != "empty" { s.remote.displays.insert(remote_cell_key(row, col), pane[i].cells[j].display.clone()) }
             let fmt = remote_format(mut s, pane[i].cells[j].fmt)
-            cells.push(engine.ViewportCell { col, value: remote_value(pane[i].cells[j]), is_formula: pane[i].cells[j].is_formula, fmt })
+            cells.push(engine.ViewportCell {
+                col, value: remote_value(pane[i].cells[j]), is_formula: pane[i].cells[j].is_formula, fmt,
+                data_bar_frac: pane[i].cells[j].data_bar_frac, data_bar_rgb: remote_rgb(pane[i].cells[j].data_bar_rgb),
+                has_hyperlink: pane[i].cells[j].has_hyperlink, has_comment: pane[i].cells[j].has_comment,
+            })
         }
         out.push(engine.ViewportRow {
             row, row_id: engine.RowId { raw: pane[i].row_id }, top: pane[i].top, height: pane[i].height, cells: move cells,
@@ -461,17 +473,17 @@ priv fn app_server_news(mut s: DesktopApp, events: Vec<protocol.DocEvent>, lost:
 @derive(Copy)
 priv struct EditOutcome { ok: bool, changed: bool = false, cells: u64 = 0 }
 
-/// Send edits as one undo step.
+/// Send edits as one undo step. Of these, only a `SetCell` is held to the validations.
 priv fn remote_patch(mut s: DesktopApp, move ops: Vec<protocol.PatchOp>, move summary: str) -> EditOutcome needs { protocol.Transport } {
     if ops.is_empty() { return EditOutcome { ok: true } }
-    let req = protocol.PatchReq { actor: LIVE_ACTOR, summary: .Some(move summary), ops: move ops }
+    let req = protocol.PatchReq { actor: LIVE_ACTOR, summary: .Some(move summary), enforce_validation: true, ops: move ops }
     remote_edited(mut s, s.remote.client.patch(s.remote.doc_id, req))
 }
 
 priv fn remote_edited(mut s: DesktopApp, move answer: Result<protocol.PatchResp, str>) -> EditOutcome needs { protocol.Transport } {
     match answer {
         .Err(reason) => {
-            s.status_msg = reason.clone()
+            s.status_msg = without_op_number(reason)
             EditOutcome { ok: false }
         }
         .Ok(resp) => {
@@ -486,6 +498,14 @@ priv fn remote_edited(mut s: DesktopApp, move answer: Result<protocol.PatchResp,
             EditOutcome { ok: true, changed, cells: resp.dirty_count }
         }
     }
+}
+
+/// The server names the operation it refused, as in "op 1 (set_cell): …", which says nothing to who typed.
+priv fn without_op_number(reason: str) -> str {
+    if !reason.starts_with("op ") { return reason.clone() }
+    let marker = reason.split("): ")
+    if marker.len() < 2 { return reason.clone() }
+    reason[marker[0].len() + 3..].clone()
 }
 
 /// Edits the active sheet, then says `done`, or that nothing changed.
@@ -506,7 +526,7 @@ priv fn remote_format_range(s: DesktopApp) -> str {
     range_ref_label(r0, c0, r1, c1)
 }
 
-/// False when the server did not take the text. It is then still being edited, so it is not lost.
+/// False when the server did not take the text, as when a validation forbids it. It is then still being edited, so it is not lost.
 priv fn remote_commit(mut s: DesktopApp) -> bool needs { protocol.Transport } {
     if s.formula_input == s.remote.cell_text { return true }
     let (row, col) = app_active_cell(s)
@@ -514,12 +534,14 @@ priv fn remote_commit(mut s: DesktopApp) -> bool needs { protocol.Transport } {
     let op = protocol.PatchOp.SetCell {
         sheet_id: remote_sheet_id(s), row: .Some(row), col: .Some(remote_col(col)), value: protocol.CellText.new(s.formula_input),
     }
+    let problem = app_input_problem(s, s.formula_input)
     let out = remote_patch(mut s, [move op], "Set $label")
     if !out.ok {
         s.editing = true
         return false
     }
     s.status_msg = "Set $label: ${app_count(out.cells, "cell")} updated"
+    if problem is .Some(reason) { s.status_msg = "Note: $reason" }
     true
 }
 

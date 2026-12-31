@@ -858,6 +858,274 @@ test "http: merges, hidden parts and outlines, with undo and files" {
     }
 }
 
+/// One cell as the viewport sends it.
+priv fn view_of(client: protocol.Client, id: str, sheet: u32, row: u32, col: u32) -> Result<protocol.ViewportCellDto, str> needs { protocol.Transport } {
+    let view = client.viewport(id, protocol.ViewportReq { sheet, start_row: row, row_count: 1, start_col: col, col_count: 1 })?
+    .Ok(view.rows[0].cells[0].clone())
+}
+
+/// Patch with one op, or more split by commas.
+priv fn edit(client: protocol.Client, id: str, ops: str) -> Result<protocol.PatchResp, str> needs { protocol.Transport } {
+    client.patch(id, parsed_patch("{\"ops\":[$ops]}")?)
+}
+
+/// Filter, conditional formats, validations, links and notes, as a client sees them.
+priv fn rules_client(base: str, path: str) -> Result<(), str> needs { protocol.Transport } {
+    let client = protocol.Client.new(base, TEST_TOKEN)
+    let doc = client.open_doc(protocol.OpenDocReq { mode: "blank" })?.doc
+    let id = doc.doc_id.clone()
+    let sheet = doc.active_sheet
+    let _ = edit(client, id, """
+        {"op":"set_table","start":"A1","rows":[["Item","Status","Qty"],["a","Open",1],["b","Done",2],["c","Open",4],["d","Late",8],["e","",16]]},
+        {"op":"set_cell","cell":"E1","value":"=SUBTOTAL(9, C2:C6)"}
+        """)?
+    assert cell_of(client, id, sheet, 0, 4)? == "31"
+
+    // ── Filter
+    assert client.filter_values(id, protocol.FilterValuesReq { sheet, col_offset: 0 }).is_err()
+    let placed = edit(client, id, "{\"op\":\"set_auto_filter\",\"range\":\"A1:C6\"}")?
+    assert placed.structural_changed && placed.can_undo && first_sheet(client, id)?.auto_filter == .Some(protocol.AutoFilterDto { r0: 0, c0: 0, r1: 5, c1: 2 })
+    assert client.filter_values(id, protocol.FilterValuesReq { sheet, col_offset: 1 })?.values == ["", "Done", "Late", "Open"]
+    assert client.filter_values(id, protocol.FilterValuesReq { sheet, col_offset: 2 })?.values == ["1", "2", "4", "8", "16"]
+    assert client.filter_values(id, protocol.FilterValuesReq { sheet, col_offset: 3 }).is_err()
+
+    let narrow = "\"ops\":[{\"op\":\"set_col_filter\",\"col\":\"B\",\"filter_kind\":\"values\",\"values\":[\"open\"]}]"
+    let tried = client.patch(id, parsed_patch("{\"dry_run\":true,$narrow}")?)?
+    assert tried.dry_run && tried.dirty_count == 1 && tried.dirty_cells[0].a1 == "E1"
+    assert first_sheet(client, id)?.filtered_rows.is_empty() && cell_of(client, id, sheet, 0, 4)? == "31"
+    let _ = client.patch(id, parsed_patch("{$narrow}")?)?
+    let now = first_sheet(client, id)?
+    assert now.filtered_rows == [2, 4, 5] && now.hidden_rows == [2, 4, 5] && cell_of(client, id, sheet, 0, 4)? == "5"
+    assert now.auto_filter is .Some(f) && f.col_filters == [protocol.ColFilterDto { col_offset: 1, kind: "values", values: ["open"] }]
+    let _ = client.undo(id, "a")?
+    assert first_sheet(client, id)?.filtered_rows.is_empty() && cell_of(client, id, sheet, 0, 4)? == "31"
+    let _ = client.redo(id, "a")?
+    assert first_sheet(client, id)?.filtered_rows == [2, 4, 5] && cell_of(client, id, sheet, 0, 4)? == "5"
+    // Editing does not filter again, but asking to does
+    let _ = edit(client, id, "{\"op\":\"set_cell\",\"cell\":\"B2\",\"value\":\"Done\"}")?
+    assert first_sheet(client, id)?.filtered_rows == [2, 4, 5]
+    let _ = edit(client, id, "{\"op\":\"reapply_auto_filter\"}")?
+    assert first_sheet(client, id)?.filtered_rows == [1, 2, 4, 5] && cell_of(client, id, sheet, 0, 4)? == "4"
+    let _ = edit(client, id, """
+        {"op":"set_col_filter","col_offset":1,"clear":true},{"op":"set_col_filter","col":2,"filter_kind":"top_n","top_n":2}
+        """)?
+    assert first_sheet(client, id)?.filtered_rows == [1, 2, 3] && cell_of(client, id, sheet, 0, 4)? == "24"
+    let _ = edit(client, id, "{\"op\":\"set_auto_filter\",\"clear\":true}")?
+    assert first_sheet(client, id)?.auto_filter.is_none() && first_sheet(client, id)?.filtered_rows.is_empty() && cell_of(client, id, sheet, 0, 4)? == "31"
+    let _ = client.undo(id, "a")?
+    let _ = edit(client, id, "{\"op\":\"set_col_filter\",\"col\":\"C\",\"filter_kind\":\"compare\",\"filter_op\":\"le\",\"filter_value\":4}")?
+    assert first_sheet(client, id)?.filtered_rows == [4, 5] && cell_of(client, id, sheet, 0, 4)? == "7"
+
+    // ── Conditional formats, over the stored ones
+    let _ = edit(client, id, """
+        {"op":"set_format","range":"C2","italic":true},
+        {"op":"add_cond_format","range":"C2:C6","rule_kind":"cell_is","rule_op":"lt","val1":2,"fill_rgb":"#FFC7CE","text_rgb":"9c0006","bold":true}
+        """)?
+    let hit = view_of(client, id, sheet, 1, 2)?
+    assert hit.fmt == protocol.CellFormatDto { italic: true, bold: true, fill_rgb: .Some("#FFC7CE"), text_rgb: .Some("#9C0006") }
+    assert client.cell_input(id, protocol.CellInputReq { sheet, row: 1, col: 2 })?.fmt == protocol.CellFormatDto { italic: true }
+    assert view_of(client, id, sheet, 2, 2)?.fmt.fill_rgb.is_none()
+    let _ = edit(client, id, """
+        {"op":"add_cond_format","range":"C2:C6","rule_kind":"color_scale2","min_rgb":"#000000","max_rgb":"#0F0F0F"},
+        {"op":"add_cond_format","r0":1,"c0":"C","r1":5,"c1":"C","rule_kind":"data_bar","bar_rgb":"#638EC6"}
+        """)?
+    let last = view_of(client, id, sheet, 5, 2)?
+    assert last.fmt.fill_rgb == .Some("#0F0F0F") && last.data_bar_frac == 1.0 && last.data_bar_rgb == .Some("#638EC6")
+    let half = view_of(client, id, sheet, 4, 2)?
+    assert half.data_bar_frac == 0.5 && half.fmt.fill_rgb == .Some("#070707") && view_of(client, id, sheet, 1, 2)?.fmt.fill_rgb == .Some("#FFC7CE")
+    let _ = client.undo(id, "a")?
+    assert first_sheet(client, id)?.cond_formats.len() == 1 && view_of(client, id, sheet, 5, 2)?.data_bar_rgb.is_none()
+    let _ = client.redo(id, "a")?
+    let kinds = first_sheet(client, id)?.cond_formats
+    assert kinds.len() == 3 && kinds[0].priority == 1 && kinds[2].kind == "data_bar" && kinds[2].priority == 3
+    let _ = edit(client, id, "{\"op\":\"remove_cond_format\",\"index\":1}")?
+    assert first_sheet(client, id)?.cond_formats.len() == 2 && view_of(client, id, sheet, 5, 2)?.fmt.fill_rgb.is_none()
+    let _ = edit(client, id, "{\"op\":\"clear_cond_formats\"}")?
+    assert first_sheet(client, id)?.cond_formats.is_empty()
+    for _ in 0..2 { let _ = client.undo(id, "a")? }
+    assert first_sheet(client, id)?.cond_formats == kinds
+
+    // ── Validation
+    let _ = edit(client, id, """
+        {"op":"set_table","start":"G1","rows":[["Open"],["Late"],["Open"]]},
+        {"op":"set_validation","range":"B2:B6","validation_kind":"list","items":["Done"],"formula_range":"=$$G$$1:$$G$$3","error_msg":"Pick a status"},
+        {"op":"set_validation","range":"C2:C6","validation_kind":"whole","validation_op":"between","val1":0,"val2":100},
+        {"op":"set_validation","range":"D2","validation_kind":"whole","validation_op":"gt","val1":0,"error_style":"warning"}
+        """)?
+    let meta = client.cell_meta(id, protocol.CellMetaReq { sheet, row: 2, col: 1 })?
+    assert meta.list_options == ["Done", "Open", "Late"] && meta.hyperlink.is_none() && meta.comment.is_none()
+    assert meta.validation is .Some(v) && v.kind == "list" && v.r0 == 1 && v.r1 == 5 && v.error_msg == "Pick a status"
+    let before = client.doc_state(id)?.doc.revision
+    for dry in ["true", "false"] {
+        for (cell, value, reason) in [("B2", "Nope", "B2: Pick a status"), ("C3", "2.5", "whole number between 0 and 100"), ("C3", "101", "between 0 and 100")] {
+            let body = "{\"dry_run\":$dry,\"enforce_validation\":true,\"ops\":[{\"op\":\"set_cell\",\"cell\":\"A9\",\"value\":1},{\"op\":\"set_cell\",\"cell\":\"$cell\",\"value\":\"$value\"}]}"
+            let (status, text) = raw_request(base, true, "/v1/docs/$id/patch", TEST_TOKEN, .Some(body))
+            assert status == 400 && std.text.contains(text, reason) && std.text.contains(text, "op 2 (set_cell)")
+        }
+    }
+    assert client.doc_state(id)?.doc.revision == before && cell_of(client, id, sheet, 8, 0)? == "" && cell_of(client, id, sheet, 2, 2)? == "2"
+    // Allowed values, a warning, an option that the same patch adds, and no checks unless asked for
+    let _ = client.patch(id, parsed_patch("""
+        {"enforce_validation":true,"ops":[{"op":"set_cell","cell":"C3","value":50},{"op":"set_cell","cell":"D2","value":-1},
+          {"op":"set_cell","cell":"G3","value":"New"},{"op":"set_cell","cell":"B3","value":"new"}]}
+        """)?)?
+    assert cell_of(client, id, sheet, 2, 1)? == "new"
+    let _ = edit(client, id, "{\"op\":\"set_cell\",\"cell\":\"B3\",\"value\":\"Nope\"}")?
+    for _ in 0..2 { let _ = client.undo(id, "a")? }
+    let _ = edit(client, id, "{\"op\":\"clear_validations\",\"range\":\"D1:D9\"}")?
+    assert first_sheet(client, id)?.validations.len() == 2
+    let _ = client.undo(id, "a")?
+    assert first_sheet(client, id)?.validations.len() == 3
+    let _ = client.redo(id, "a")?
+
+    // ── Links and notes, also in the frozen panes
+    let _ = edit(client, id, """
+        {"op":"set_hyperlink","cell":"A1","url":" https://example.com/?a=1&b=2 ","tooltip":"Site"},
+        {"op":"set_comment","row":0,"col":"A","text":"Check\\nthis","author":"Ann"},{"op":"set_freeze","rows":1,"cols":1}
+        """)?
+    let _ = edit(client, id, "{\"op\":\"set_hyperlink\",\"cell\":\"C2\",\"url\":\"#Sheet1!A1\"},{\"op\":\"set_comment\",\"cell\":\"C2\",\"text\":\"n\"}")?
+    assert view_of(client, id, sheet, 1, 2)?.has_hyperlink && view_of(client, id, sheet, 1, 2)?.has_comment
+    let _ = client.undo(id, "a")?
+    assert !view_of(client, id, sheet, 1, 2)?.has_hyperlink && first_sheet(client, id)?.comments.len() == 1
+    let _ = client.redo(id, "a")?
+    let _ = edit(client, id, "{\"op\":\"set_hyperlink\",\"cell\":\"C2\"},{\"op\":\"set_comment\",\"cell\":\"C2\",\"text\":\"\"}")?
+    assert !view_of(client, id, sheet, 1, 2)?.has_hyperlink && !view_of(client, id, sheet, 1, 2)?.has_comment
+
+    // A dry run of every op
+    let revision = client.doc_state(id)?.doc.revision
+    let every = client.patch(id, parsed_patch("""
+        {"dry_run":true,"ops":[{"op":"set_auto_filter","range":"A1:B6"},{"op":"set_col_filter","col":"A","filter_kind":"compare","filter_op":"contains","filter_value":"a"},
+          {"op":"reapply_auto_filter"},{"op":"remove_cond_format","index":0},{"op":"clear_cond_formats"},
+          {"op":"add_cond_format","range":"A:A","rule_kind":"is_blank","fill_rgb":"#010203"},{"op":"clear_validations","range":"A1:Z9"},
+          {"op":"set_validation","range":"A2","validation_kind":"any"},{"op":"set_hyperlink","cell":"A1"},{"op":"set_comment","cell":"A1"}]}
+        """)?)?
+    assert every.dry_run && every.structural_changed && client.doc_state(id)?.doc.revision == revision
+
+    check_rules(client, id)?
+    for file in ["$path.xlsx", "$path.pswb"] {
+        let now = client.list_docs()?.docs[0].doc_id.clone()
+        let saved = client.save(now, protocol.SaveReq { path: .Some(file.clone()) })?
+        let _ = client.close_doc(now, "a")?
+        let again = client.open_doc(protocol.OpenDocReq { path: .Some(saved.path) })?.doc
+        assert again.doc_id != now
+        check_rules(client, again.doc_id)?
+    }
+
+    // MCP
+    let (_, tools) = raw_request(base, true, "/mcp", TEST_TOKEN, .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"))
+    assert (try std.json.Value.parse(tools)).is_ok()
+    for word in ["set_auto_filter", "set_col_filter", "reapply_auto_filter", "add_cond_format", "remove_cond_format", "clear_cond_formats",
+        "set_validation", "clear_validations", "set_hyperlink", "set_comment", "sheets_rules", "sheets_cell_meta", "=$$C2>$$D2", "enforce_validation"] {
+        assert std.text.contains(tools, word)
+    }
+    assert std.text.contains(mcp_tool(base, "sheets_cell_meta", "{\"cell\":\"Sheet1!A1\"}"), "https://example.com/?a=1&b=2")
+    let rules = mcp_tool(base, "sheets_rules", "{}")
+    for word in ["\"top\":", "data_bar", "Pick a status", "\"author\":\"Ann\""] { assert std.text.contains(rules, word) }
+    .Ok(())
+}
+
+/// What `rules_client` leaves in A1:C6, with one row and one column frozen.
+priv fn check_rules(client: protocol.Client, id: str) -> Result<(), str> needs { protocol.Transport } {
+    let s = first_sheet(client, id)?
+    let .Some(filter) = s.auto_filter else { return .Err("the filter is gone") }
+    assert filter.r1 == 5 && filter.c1 == 2
+    // The comparison took the place of the top_n condition
+    assert filter.col_filters.len() == 1 && filter.col_filters[0].op == .Some("le") && filter.col_filters[0].value == .Some("4")
+    assert s.filtered_rows == [4, 5] && cell_of(client, id, s.id, 0, 4)? == "7"
+    assert s.cond_formats.len() == 3 && s.cond_formats[0].kind == "cell_is" && s.cond_formats[0].fill_rgb == .Some("#FFC7CE")
+    assert s.cond_formats[1].kind == "color_scale2" && s.cond_formats[2].bar_rgb == .Some("#638EC6")
+    assert s.validations.len() == 2
+    assert s.hyperlinks == [protocol.CellHyperlinkDto { row: 0, col: 0, a1: "A1", url: "https://example.com/?a=1&b=2", tooltip: "Site" }]
+    assert s.comments == [protocol.CellCommentDto { row: 0, col: 0, a1: "A1", author: "Ann", text: "Check\nthis" }]
+    let seen = client.inspect(id)?.sheets[0].clone()
+    assert seen.has_filter && seen.cond_format_count == 3 && seen.validation_count == 2 && seen.hyperlink_count == 1 && seen.comment_count == 1
+    let meta = client.cell_meta(id, protocol.CellMetaReq { sheet: s.id, row: 0, col: 0 })?
+    assert meta.hyperlink == .Some(s.hyperlinks[0].clone()) && meta.comment == .Some(s.comments[0].clone()) && meta.validation.is_none()
+
+    let view = client.viewport(id, protocol.ViewportReq { sheet: s.id, start_row: 1, row_count: 5, start_col: 1, col_count: 2, include_frozen_panes: true })?
+    assert view.rows[4].hidden && view.rows[4].cells[1].data_bar_frac == 1.0 && view.rows[0].cells[1].fmt.bold
+    assert view.frozen_corner_rows[0].cells[0].has_hyperlink && view.frozen_corner_rows[0].cells[0].has_comment
+    assert !view.frozen_rows[0].cells[0].has_hyperlink && !view.frozen_cols_rows[0].cells[0].has_comment
+    // The bar in a pane of its own
+    let wide = client.viewport(id, protocol.ViewportReq { sheet: s.id, start_row: 5, row_count: 1, start_col: 2, col_count: 1 })?
+    assert wide.rows[0].cells[0].data_bar_rgb == .Some("#638EC6")
+    .Ok(())
+}
+
+test "http: filter, conditional formats, validation, links and notes, with undo and files" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(temp, "blood-sheets-rules-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(0)?
+        defer handle.release()
+        let base = "http://127.0.0.1:${srv.port()}"
+        let path = std.path.join(dir, "rules")
+        let state = std.sync.Mutex.new<HttpState>(HttpState.new(TEST_TOKEN, "t", 42))
+        let (ran, outcome) = scope {
+            let clients = fork {
+                let outcome = rules_client(base, path)
+                let _ = protocol.Client.new(base, TEST_TOKEN).shutdown()
+                outcome
+            }
+            let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
+            (ran, std.tasks.Task.join<Result<(), str>, std.tasks.NoError>(move clients).ok() ?? .Err("the client crashed"))
+        }
+        let _ = std.sync.Mutex.into_inner<HttpState>(move state)
+        assert outcome == .Ok(())
+        assert ran
+    }
+}
+
+test "store: refused filters, conditional formats, validations, links and notes" {
+    provide { std.sys.MemFs } {
+        let st = ServerStore.new("t")
+        let _ = blank(mut st)?
+        for (op, reason) in [
+            ("{\"op\":\"set_auto_filter\"}", "such as A1:C2"),
+            ("{\"op\":\"set_col_filter\",\"col\":0,\"clear\":true}", "has no filter"),
+            ("{\"op\":\"reapply_auto_filter\"}", "has no filter"),
+            ("{\"op\":\"add_cond_format\",\"range\":\"A1\",\"rule_kind\":\"icons\"}", "color_scale3"),
+            ("{\"op\":\"add_cond_format\",\"range\":\"A1\",\"rule_kind\":\"formula\",\"formula\":\"=1+\"}", "not a valid formula"),
+            ("{\"op\":\"add_cond_format\",\"range\":\"A1\",\"rule_kind\":\"cell_is\",\"rule_op\":\"between\",\"val1\":1}", "second value"),
+            ("{\"op\":\"remove_cond_format\"}", "index"),
+            ("{\"op\":\"remove_cond_format\",\"index\":0}", "the sheet has 0"),
+            ("{\"op\":\"set_validation\",\"range\":\"A1\",\"validation_kind\":\"list\"}", "needs options"),
+            ("{\"op\":\"set_validation\",\"range\":\"A1\",\"validation_kind\":\"any\",\"error_style\":\"loud\"}", "error style"),
+            ("{\"op\":\"clear_validations\"}", "such as A1:C2"),
+            ("{\"op\":\"set_hyperlink\",\"url\":\"x\"}", "row and col"),
+            ("{\"op\":\"set_comment\",\"cell\":\"A900000\",\"text\":\"x\"}", "has only"),
+        ] {
+            let (status, message) = refused_with(mut st, op)
+            assert status == 400 && std.text.contains(message, reason)
+        }
+        assert st.docs[0].revision == 1 && !doc_can_undo(st.docs[0])
+        let _ = patch(mut st, "[{\"op\":\"set_auto_filter\",\"range\":\"B1:C9\"}]")?
+        for (fields, reason) in [
+            ("\"col\":\"A\",\"clear\":true", "outside the filter, B1:C9"),
+            ("\"col_offset\":2,\"clear\":true", "outside the filter"),
+            ("\"clear\":true", "either as col"),
+            ("\"col\":\"B\"", "filter_kind"),
+            ("\"col\":\"B\",\"filter_kind\":\"values\"", "hide every row"),
+            ("\"col\":\"B\",\"filter_kind\":\"top_n\",\"top_n\":0", "at least 1"),
+            ("\"col\":\"B\",\"filter_kind\":\"compare\",\"filter_op\":\"like\",\"filter_value\":1", "starts_with"),
+        ] {
+            let (status, message) = refused_with(mut st, "{\"op\":\"set_col_filter\",$fields}")
+            assert status == 400 && std.text.contains(message, reason)
+        }
+        // A later op that fails takes the earlier ones back
+        assert refusal(mut st, """
+            [{"op":"set_auto_filter","clear":true},{"op":"set_validation","range":"A1","validation_kind":"any"},{"op":"set_comment","cell":"A1","text":"x"},
+             {"op":"add_cond_format","range":"A1","rule_kind":"data_bar","bar_rgb":"#010203"},{"op":"remove_cond_format","index":1}]
+            """) != ""
+        let state = doc_state(st.docs[0]).sheets[0].clone()
+        assert state.auto_filter.is_some() && state.validations.is_empty() && state.comments.is_empty() && state.cond_formats.is_empty()
+        // Nothing to do is no change
+        assert patch(mut st, "[{\"op\":\"clear_cond_formats\"},{\"op\":\"reapply_auto_filter\"},{\"op\":\"set_hyperlink\",\"cell\":\"A1\"}]")?.revision == 2
+    }
+}
+
 /// Serves on `port` until a client of the shared transport has called and stopped it.
 priv fn serve_once(port: u16) -> (u16, bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, protocol.Transport }

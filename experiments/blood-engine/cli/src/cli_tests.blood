@@ -68,21 +68,35 @@ test "args: mistakes are refused" {
 }
 
 test "args: every command has help" {
-    for name in ["docs", "open", "close", "inspect", "audit", "read", "set", "fill", "format", "freeze", "merge", "unmerge", "hide", "unhide", "outline", "patch", "eval", "find", "undo", "redo", "save", "convert", "server", "mcp"] {
+    for name in ["docs", "open", "close", "inspect", "audit", "read", "set", "fill", "format", "freeze", "merge", "unmerge", "hide", "unhide", "outline", "filter", "cond-format", "validate", "link", "comment", "patch", "eval", "find", "undo", "redo", "save", "convert", "server", "mcp"] {
         assert own_flags(name).is_some()
         assert help_text(name).starts_with("Usage: ps_cli $name")
         assert help_text("").contains(name)
+    }
+    for op in ["set_auto_filter", "set_col_filter", "reapply_auto_filter", "add_cond_format", "remove_cond_format", "clear_cond_formats",
+        "set_validation", "clear_validations", "set_hyperlink", "set_comment"] { assert help_text("patch").contains(op) }
+    for name in ["filter", "cond-format", "validate", "link", "comment"] {
+        for flag in rule_flags(name) { assert help_text(name).contains(flag) }
+        for flag in ["--sheet", "--dry-run", "--save", "--summary"] { assert help_text(name).contains(flag) }
     }
 }
 
 /// The JSON of the edit that `format`, `freeze` or a command about structure sends.
 priv fn op_json(args: Vec<str>) -> str {
     let o: CliArgs = match parse_args(args) { .Ok(parsed) => move parsed, .Err(reason) => return "refused: $reason" }
-    let made = match o.command {
+    let made: Result<protocol.PatchOp, str> = match o.command {
         "format" => format_op(o, o.words[0])
         "merge" | "unmerge" => merge_op(o, o.words[0])
         "hide" | "unhide" => hide_op(o, o.words)
         "outline" => outline_op(o, o.words)
+        "filter" => filter_op(o, o.words)
+        "cond-format" => cond_format_op(o, o.words)
+        "validate" => validate_op(o, o.words)
+        "link" | "comment" => match cell_note_op(o, o.words) {
+            .Ok(.Some(op)) => .Ok(op)
+            .Ok(.None) => return "reads"
+            .Err(reason) => .Err(reason.clone())
+        }
         _ => freeze_op(o, o.words)
     }
     match made { .Ok(op) => std.json.encode(op), .Err(reason) => "refused: $reason" }
@@ -183,6 +197,103 @@ test "args: outline" {
     for bad in refused { assert op_json(bad).starts_with("refused") }
 }
 
+test "args: filter" {
+    assert sends(["filter", "Data!A1:C9"], ["\"op\":\"set_auto_filter\"", "\"range\":\"Data!A1:C9\"", "\"clear\":false"])
+    assert sends(["filter", "off", "--sheet", "Data"], ["\"op\":\"set_auto_filter\"", "\"clear\":true", "\"sheet\":\"Data\""])
+    assert sends(["filter", "reapply"], ["\"op\":\"reapply_auto_filter\""])
+    assert sends(["filter", "col", "b", "values", "Open, \"1,200\"", "--blanks"], [
+        "\"op\":\"set_col_filter\"", "\"col\":1", "\"filter_kind\":\"values\"", "\"values\":[\"Open\",\"1,200\"]", "\"include_blanks\":true",
+    ])
+    assert sends(["filter", "col", "0", "values", "--blanks"], ["\"col_offset\":0", "\"values\":[]", "\"include_blanks\":true"])
+    assert sends(["filter", "col", "2", "where", ">=", "-5"], ["\"col_offset\":2", "\"filter_kind\":\"compare\"", "\"filter_op\":\"ge\"", "\"filter_value\":\"-5\""])
+    assert sends(["filter", "col", "C", "top", "3"], ["\"col\":2", "\"filter_kind\":\"top_n\"", "\"top_n\":3", "\"top\":true"])
+    assert sends(["filter", "col", "C", "bottom", "3"], ["\"top_n\":3", "\"top\":false"])
+    assert sends(["filter", "col", "C", "clear"], ["\"op\":\"set_col_filter\"", "\"clear\":true"])
+    let refused: Vec<Vec<str>> = [
+        ["filter"], ["filter", "budget"], ["filter", "A1:B2", "x"], ["filter", "off", "--blanks"], ["filter", "col", "B"], ["filter", "col", "?", "clear"],
+        ["filter", "col", "B", "values"], ["filter", "col", "B", "values", " , "], ["filter", "col", "B", "values", "a", "b"],
+        ["filter", "col", "B", "where", "ge"], ["filter", "col", "B", "where", "like", "x"], ["filter", "col", "B", "top"], ["filter", "col", "B", "top", "0"],
+        ["filter", "col", "B", "top", "3", "--blanks"], ["filter", "col", "B", "clear", "x"], ["filter", "col", "B", "sort"], ["filter", "A1:B2", "--bold"],
+    ]
+    for bad in refused { assert op_json(bad).starts_with("refused") }
+}
+
+test "args: items between commas" {
+    assert split_items(" a ,, b c ,\"x, \"\"y\"\"\", 5\" pipe,") == ["a", "b c", "x, \"y\"", "5\" pipe"]
+    assert split_items("").is_empty() && split_items(" , ").is_empty()
+    assert split_items("é") == ["é"]
+}
+
+test "args: cond-format" {
+    assert sends(["cond-format", "add", "C2:C9", "--when", "gt", "-5", "--fill", "#ffc7ce", "--color", "9c0006", "--bold", "--italic", "--stop", "--sheet", "Data"], [
+        "\"op\":\"add_cond_format\"", "\"range\":\"C2:C9\"", "\"sheet\":\"Data\"", "\"rule_kind\":\"cell_is\"", "\"rule_op\":\"gt\"", "\"val1\":\"-5\"",
+        "\"fill_rgb\":\"#FFC7CE\"", "\"text_rgb\":\"#9C0006\"", "\"bold\":true", "\"italic\":true", "\"stop_if_true\":true",
+    ])
+    // The words of an option end where they have to, wherever it stands
+    assert sends(["cond-format", "--when", "between", "1", "5", "--bold", "add", "C2:C9"], ["\"range\":\"C2:C9\"", "\"rule_op\":\"between\"", "\"val1\":\"1\"", "\"val2\":\"5\""])
+    assert sends(["cond-format", "--when=<", "=$$B$$1", "add", "C2:C9", "--bold"], ["\"rule_op\":\"lt\"", "\"val1\":\"=$$B$$1\""])
+    assert sends(["cond-format", "add", "A:A", "--contains", "late", "--not", "--italic"], ["\"rule_kind\":\"contains_text\"", "\"text\":\"late\"", "\"negated\":true"])
+    assert sends(["cond-format", "add", "A:A", "--blank", "--fill", "#000000"], ["\"rule_kind\":\"is_blank\"", "\"negated\":false"])
+    assert sends(["cond-format", "add", "A2:C9", "--formula", "=$$C2>5", "--bold"], ["\"rule_kind\":\"formula\"", "\"formula\":\"=$$C2>5\""])
+    assert sends(["cond-format", "add", "C2:C9", "--scale", "#ffffff", "#ff0000"], ["\"rule_kind\":\"color_scale2\"", "\"min_rgb\":\"#FFFFFF\"", "\"max_rgb\":\"#FF0000\""])
+    assert sends(["cond-format", "--scale", "#ffffff", "#00ff00", "#ff0000", "add", "C2:C9"], [
+        "\"rule_kind\":\"color_scale3\"", "\"min_rgb\":\"#FFFFFF\"", "\"mid_rgb\":\"#00FF00\"", "\"max_rgb\":\"#FF0000\"", "\"range\":\"C2:C9\"",
+    ])
+    assert sends(["cond-format", "add", "C2:C9", "--bar", "#638ec6"], ["\"rule_kind\":\"data_bar\"", "\"bar_rgb\":\"#638EC6\""])
+    assert sends(["cond-format", "remove", "1"], ["\"op\":\"remove_cond_format\"", "\"index\":1"])
+    assert sends(["cond-format", "clear", "--sheet", "Data"], ["\"op\":\"clear_cond_formats\"", "\"sheet\":\"Data\""])
+    let refused: Vec<Vec<str>> = [
+        ["cond-format"], ["cond-format", "add"], ["cond-format", "add", "A1", "--bold"], ["cond-format", "add", "x.xlsx", "--blank", "--bold"],
+        ["cond-format", "add", "A1", "--blank"], ["cond-format", "add", "A1", "--blank", "--bar", "#000000"], ["cond-format", "add", "A1", "--bar", "#000000", "--bold"],
+        ["cond-format", "add", "A1", "--when", "gt", "5", "--not", "--bold"], ["cond-format", "add", "A1", "--when", "gt", "5", "6", "--bold"],
+        ["cond-format", "add", "A1", "--when", "gt", "--bold"], ["cond-format", "add", "A1", "--when", "between", "5", "--bold"],
+        ["cond-format", "add", "A1", "--when", "like", "5", "--bold"], ["cond-format", "add", "A1", "--when"], ["cond-format", "add", "A1", "--scale", "#000000"],
+        ["cond-format", "add", "A1", "--scale", "#000000", "red"], ["cond-format", "add", "A1", "--bar", "3"], ["cond-format", "add", "A1", "--blank", "--fill", "3"],
+        ["cond-format", "add", "A1", "--contains", "", "--bold"], ["cond-format", "remove"], ["cond-format", "remove", "x"], ["cond-format", "remove", "-1"],
+        ["cond-format", "clear", "A1"], ["cond-format", "clear", "--bold"], ["cond-format", "add", "A1", "--blank", "--underline"],
+    ]
+    for bad in refused { assert op_json(bad).starts_with("refused") }
+}
+
+test "args: validate" {
+    assert sends(["validate", "set", "D2:D9", "--list", "Open, Late,Done", "--error-style", "warning", "--error-title", "T", "--error-msg", "M", "--prompt-title", "PT",
+        "--prompt-msg", "PM", "--no-blank", "--no-dropdown"], [
+        "\"op\":\"set_validation\"", "\"range\":\"D2:D9\"", "\"validation_kind\":\"list\"", "\"items\":[\"Open\",\"Late\",\"Done\"]", "\"allow_blank\":false",
+        "\"show_dropdown\":false", "\"error_style\":\"warning\"", "\"error_title\":\"T\"", "\"error_msg\":\"M\"", "\"prompt_title\":\"PT\"", "\"prompt_msg\":\"PM\"",
+    ])
+    assert sends(["validate", "set", "D2", "--list-range", "=Lists!A1:A9"], [
+        "\"validation_kind\":\"list\"", "\"items\":[]", "\"formula_range\":\"=Lists!A1:A9\"", "\"allow_blank\":true", "\"show_dropdown\":true", "\"error_style\":\"stop\"",
+    ])
+    assert sends(["validate", "set", "D2", "--whole", "between", "1", "10"], ["\"validation_kind\":\"whole\"", "\"validation_op\":\"between\"", "\"val1\":\"1\"", "\"val2\":\"10\""])
+    assert sends(["validate", "set", "D2", "--decimal", ">", "0.5"], ["\"validation_kind\":\"decimal\"", "\"validation_op\":\"gt\"", "\"val1\":\"0.5\""])
+    assert sends(["validate", "set", "D2", "--date", "ge", "2027-01-31"], ["\"validation_kind\":\"date\"", "\"val1\":\"2027-01-31\""])
+    assert sends(["validate", "set", "D2", "--length", "le", "8"], ["\"validation_kind\":\"text_length\"", "\"validation_op\":\"le\""])
+    assert sends(["validate", "set", "D2", "--custom", "=D2>C2"], ["\"validation_kind\":\"custom\"", "\"formula\":\"=D2>C2\""])
+    assert sends(["validate", "clear", "Data!D2:D9"], ["\"op\":\"clear_validations\"", "\"range\":\"Data!D2:D9\""])
+    let refused: Vec<Vec<str>> = [
+        ["validate"], ["validate", "set", "D2"], ["validate", "set", "--list", "a"], ["validate", "set", "x.xlsx", "--list", "a"], ["validate", "clear"],
+        ["validate", "set", "D2", "--list", ","], ["validate", "set", "D2", "--list", "a", "--whole", "gt", "1"], ["validate", "set", "D2", "--whole", "gt"],
+        ["validate", "set", "D2", "--whole", "between", "1"], ["validate", "set", "D2", "--list", "a", "--error-style", "loud"],
+        ["validate", "set", "D2", "--whole", "gt", "1", "--no-dropdown"], ["validate", "clear", "D2", "--no-blank"], ["validate", "clear", "D2", "--list", "a"],
+    ]
+    for bad in refused { assert op_json(bad).starts_with("refused") }
+}
+
+test "args: link and comment" {
+    assert sends(["link", "Data!B2", "https://example.com/?a=1&b=2", "--tooltip", "Site"], [
+        "\"op\":\"set_hyperlink\"", "\"cell\":\"Data!B2\"", "\"url\":\"https://example.com/?a=1&b=2\"", "\"tooltip\":\"Site\"",
+    ])
+    assert sends(["link", "B2", "--clear", "--sheet", "Data"], ["\"op\":\"set_hyperlink\"", "\"cell\":\"B2\"", "\"url\":null", "\"sheet\":\"Data\""])
+    assert sends(["comment", "B2", "Check this", "--author", "Ann"], ["\"op\":\"set_comment\"", "\"cell\":\"B2\"", "\"text\":\"Check this\"", "\"author\":\"Ann\""])
+    assert sends(["comment", "B2", "--clear"], ["\"op\":\"set_comment\"", "\"text\":null"])
+    assert op_json(["link", "B2"]) == "reads" && op_json(["comment", "Data!B2", "--json"]) == "reads"
+    let refused: Vec<Vec<str>> = [
+        ["link"], ["link", "A1:B2"], ["link", "https://example.com"], ["link", "B2", "x", "--clear"], ["link", "B2", ""], ["link", "B2", "--tooltip", "t"],
+        ["link", "B2", "--save"], ["comment", "B2", "--dry-run"], ["comment", "B2", "--author", "Ann"], ["comment", "B2", "a", "b"], ["comment", "B2", "x", "--tooltip", "t"],
+    ]
+    for bad in refused { assert op_json(bad).starts_with("refused") }
+}
+
 test "args: CELL=VALUE" {
     assert parse_assignment("A1=5") == .Some(("A1", "5"))
     assert parse_assignment("A1=") == .Some(("A1", ""))
@@ -221,6 +332,16 @@ test "args: which word is the workbook" {
         assert split_of(["unhide", "C:/w/b.xlsx", "3:5"]) == "C:/w/b.xlsx|3:5"
         assert split_of(["outline", "cols", "show", "0"]) == "-|cols|show|0"
         assert split_of(["outline", "doc_1", "rows", "2:5", "1"]) == "doc_1|rows|2:5|1"
+        assert split_of(["filter", "A1:C9"]) == "-|A1:C9"
+        assert split_of(["filter", "off"]) == "-|off"
+        assert split_of(["filter", "col", "B", "clear"]) == "-|col|B|clear"
+        assert split_of(["filter", "b.xlsx", "reapply"]) == "b.xlsx|reapply"
+        assert split_of(["cond-format", "add", "A1", "--blank", "--bold"]) == "-|add|A1"
+        assert split_of(["cond-format", "doc_1", "clear"]) == "doc_1|clear"
+        assert split_of(["validate", "b.xlsx", "clear", "A1"]) == "b.xlsx|clear|A1"
+        assert split_of(["link", "A1", "https://example.com/b.xlsx"]) == "-|A1|https://example.com/b.xlsx"
+        assert split_of(["link", "doc_1", "Data!A1"]) == "doc_1|Data!A1"
+        assert split_of(["comment", "b.xlsx", "A1", "hello"]) == "b.xlsx|A1|hello"
         assert split_of(["eval", "SUM(A1:A2)", "=1"]) == "-|SUM(A1:A2)|=1"
         assert split_of(["eval", "A1/B1"]) == "-|A1/B1"
         assert split_of(["eval", "x/b.xlsx", "A1/B1"]) == "x/b.xlsx|A1/B1"
@@ -307,6 +428,25 @@ test "render: merges and hidden things" {
     s.hidden_row_count = 1
     let text = inspect_sheet_text(s)
     assert text.starts_with("\n## Sheet: S\n") && text.contains("0 errors\nmerges: 3; hidden: 1 row, 2 cols\n\n|")
+}
+
+test "render: filter, rules, links and comments" {
+    let s = protocol.InspectSheetDto {
+        id: 1, name: "S", total_rows: 9, total_cols: 9, used_rows: 0, used_cols: 0, formula_count: 0, error_count: 0, columns: [], preview_rows: [],
+    }
+    s.comment_count = 2
+    assert inspect_sheet_text(s).ends_with("Empty (grid 9 x 9)\ncomments: 2\n")
+    s.used_rows = 1
+    s.merge_count = 1
+    s.has_filter = true
+    s.cond_format_count = 2
+    s.validation_count = 1
+    s.hyperlink_count = 1
+    assert inspect_sheet_text(s).contains("0 errors\nmerges: 1\nfilter: on; cond-formats: 2; validations: 1; links: 1; comments: 2\n\n|")
+
+    assert link_text("S!A1", .None) == "S!A1 has no link.\n" && comment_text("S!A1", .None) == "S!A1 has no comment.\n"
+    assert link_text("S!A1", .Some(protocol.CellHyperlinkDto { row: 0, col: 0, a1: "A1", url: "https://x/a|b\u{1B}[31m" })) == "S!A1: https://x/a|b [31m\n"
+    assert comment_text("S!A1", .Some(protocol.CellCommentDto { row: 0, col: 0, a1: "A1", author: "Ann", text: "é\r\nb" })) == "S!A1 (Ann): é\nb\n"
 }
 
 test "render: failures as text and as JSON" {
@@ -793,6 +933,124 @@ test "daemon: merge, hide, unhide and outline" {
     provide { std.sys.Host, protocol.Transport.Live } {
         let rig = new_rig("structure")?
         let outcome = check_structure(rig)
+        rig.finish()
+        assert outcome == .Ok(())
+    }
+}
+
+priv fn check_rules(rig: Rig) -> Result<(), str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let (csv, id) = open_parts(rig)?
+    let plain = rig.ok(["inspect"])?
+    for part in ["filter:", "cond-formats:", "validations:", "links:", "comments:"] { if plain.contains(part) { return .Err("there is no $part yet: $plain") } }
+
+    // Filter: SUBTOTAL(9, ...) counts what is shown. Bolt 5, Nut 7, Gear 2, and a blank name with 100
+    let _ = rig.ok(["set", "B5=100", "E1==SUBTOTAL(9, B2:B5)"])?
+    want(rig.refused(["filter", "reapply"])?, "no filter")?
+    want(rig.ok(["filter", "A1:C5", "--dry-run"])?, "Dry run")?
+    if rig.ok(["inspect"])?.contains("filter:") { return .Err("a dry run added a filter") }
+    want(rig.ok(["filter", csv, "Parts!A1:C5", "--summary", "Narrow"])?, "Narrow\n$id: revision")?
+    want(rig.ok(["inspect"])?, "\nfilter: on\n")?
+    let steps: Vec<(Vec<str>, str)> = [
+        (["filter", "col", "A", "values", "bolt,Gear"], "7\n"),
+        (["filter", "col", "0", "values", "Nut", "--blanks"], "107\n"),
+        (["filter", id.clone(), "col", "A", "clear", "--sheet", "Parts"], "114\n"),
+        (["filter", "col", "B", "where", "lt", "7"], "7\n"),
+        (["filter", "col", "1", "top", "2"], "107\n"),
+        (["filter", "col", "B", "bottom", "1"], "2\n"),
+        // Editing does not filter again: Gear stays the only one shown
+        (["set", "B2=1"], "2\n"),
+        (["filter", "reapply"], "1\n"),
+        (["filter", "off"], "110\n"),
+        (["undo"], "1\n"),
+        (["filter", "col", "B", "where", "ge", "7"], "107\n"),
+    ]
+    for (words, sum) in steps {
+        let _ = rig.ok(words)?
+        same(rig.ok(["read", "E1", "--csv"])?, sum)?
+    }
+    want(rig.refused(["filter", "col", "D", "clear"])?, "outside the filter")?
+
+    // Conditional formats
+    let _ = rig.ok(["cond-format", "add", "B2:B5", "--when", "between", "5", "10", "--fill", "#FFC7CE", "--color", "#9C0006", "--bold", "--stop"])?
+    let _ = rig.ok(["cond-format", id.clone(), "add", "Parts!C2:C5", "--scale", "#FFFFFF", "#00FF00", "#FF0000"])?
+    let _ = rig.ok(["cond-format", "add", "B2:B5", "--bar", "#638EC6", "--sheet", "Parts"])?
+    let _ = rig.ok(["cond-format", "add", "A2:A5", "--contains", "u", "--not", "--italic"])?
+    let _ = rig.ok(["cond-format", "add", "A2:A5", "--formula", "=$$B2>50", "--bold"])?
+    want(rig.ok(["inspect"])?, "\nfilter: on; cond-formats: 5\n")?
+    let _ = rig.ok(["cond-format", "remove", "4"])?
+    let _ = rig.ok(["cond-format", "remove", "3"])?
+    want(rig.refused(["cond-format", "remove", "3"])?, "no conditional format 3")?
+    let _ = rig.ok(["cond-format", "clear"])?
+    if rig.ok(["inspect"])?.contains("cond-formats:") { return .Err("the rules are still there") }
+    let _ = rig.ok(["undo"])?
+    want(rig.ok(["inspect"])?, "cond-formats: 3\n")?
+
+    // Validations
+    let _ = rig.ok(["validate", "set", "D2:D5", "--list", "Open, Late,Done", "--error-msg", "Pick a status", "--no-blank"])?
+    let _ = rig.ok(["validate", id.clone(), "set", "Parts!B2:B5", "--whole", "between", "0", "1000", "--error-style", "warning"])?
+    let _ = rig.ok(["validate", "set", "C2:C5", "--decimal", "ge", "0"])?
+    want(rig.refused(["validate", "set", "C2", "--whole", "gt", "many"])?, "not a number")?
+    want(rig.ok(["inspect"])?, "validations: 3\n")?
+    let _ = rig.ok(["validate", "clear", "C3"])?
+    want(rig.ok(["inspect"])?, "validations: 2\n")?
+
+    // Links and comments
+    let url = "https://example.com/?a=1&b=2"
+    same(rig.ok(["link", "A2"])?, "Parts!A2 has no link.\n")?
+    let _ = rig.ok(["link", "A2", url.clone(), "--tooltip", "Shop"])?
+    let _ = rig.ok(["link", id.clone(), "Parts!A3", "#Parts!A1"])?
+    same(rig.ok(["link", id.clone(), "Parts!A2"])?, "Parts!A2: $url\nTooltip: Shop\n")?
+    same(rig.ok(["link", "A3", "--sheet", "parts"])?, "Parts!A3: #Parts!A1\n")?
+    want(json_field(rig.ok(["link", "A2", "--json"])?, "hyperlink"), url)?
+    let _ = rig.ok(["link", "A3", "--clear"])?
+    same(rig.ok(["link", "A3"])?, "Parts!A3 has no link.\n")?
+    same(rig.ok(["read", "A2", "--csv"])?, "Bolt\n")?
+    want(rig.refused(["link", "Nope!A1"])?, "no sheet")?
+
+    same(rig.ok(["comment", "B2"])?, "Parts!B2 has no comment.\n")?
+    let _ = rig.ok(["comment", "B2", "Check\nthis", "--author", "Ann"])?
+    let _ = rig.ok(["comment", id.clone(), "Parts!B3", "Fine"])?
+    same(rig.ok(["comment", "B2"])?, "Parts!B2 (Ann): Check\nthis\n")?
+    same(rig.ok(["comment", "Parts!B3"])?, "Parts!B3: Fine\n")?
+    want(rig.ok(["inspect"])?, "\nfilter: on; cond-formats: 3; validations: 2; links: 1; comments: 2\n")?
+    let _ = rig.ok(["comment", "B3", "--clear"])?
+    same(rig.ok(["comment", "B3"])?, "Parts!B3 has no comment.\n")?
+    let seen = rig.ok(["inspect", "--json"])?
+    for part in ["\"has_filter\":true", "\"cond_format_count\":3", "\"validation_count\":2", "\"hyperlink_count\":1", "\"comment_count\":1"] { want(seen, part)? }
+
+    // Into a file, and out of it again by the engine and by the daemon
+    let book = std.path.join(rig.dir, "Rules.xlsx")
+    let _ = rig.ok(["save", book.clone()])?
+    want(rig.ok(["comment", "C2", "Saved", "--save"])?, "Saved Rules.xlsx")?
+    match load_book(book) {
+        .Ok(wb) => {
+            let sheet = wb.sheets[0].id
+            if engine.workbook_list_filtered_rows(wb, sheet) != [1, 3] { return .Err("the filtered rows were not saved") }
+            let looks = engine.workbook_get_cond_formats(wb, sheet)
+            if looks.len() != 3 { return .Err("${looks.len()} conditional formats were saved") }
+            let first = std.json.encode(protocol.cond_format_to_dto(looks[0]))
+            for part in ["\"kind\":\"cell_is\"", "\"op\":\"between\"", "\"val2\":\"10\"", "\"fill_rgb\":\"#FFC7CE\"", "\"bold\":true", "\"stop_if_true\":true"] { want(first, part)? }
+            want(std.json.encode(protocol.cond_format_to_dto(looks[1])), "\"mid_rgb\":\"#00FF00\"")?
+            want(std.json.encode(protocol.cond_format_to_dto(looks[2])), "\"bar_rgb\":\"#638EC6\"")?
+            if engine.workbook_validation_list_options(wb, sheet, 2, 3) != ["Open", "Late", "Done"] { return .Err("the list was not saved") }
+            if engine.workbook_validate_cell_input(wb, sheet, 2, 3, protocol.parse_user_input("Lost")) != .Err("Pick a status") { return .Err("the message was not saved") }
+        }
+        .Err(reason) => return .Err(reason.clone())
+    }
+    let _ = rig.ok(["close", id])?
+    let _ = rig.ok(["open", book])?
+    want(rig.ok(["inspect"])?, "\nfilter: on; cond-formats: 3; validations: 2; links: 1; comments: 2\n")?
+    same(rig.ok(["read", "E1", "--csv"])?, "107\n")?
+    same(rig.ok(["link", "A2"])?, "Parts!A2: $url\nTooltip: Shop\n")?
+    same(rig.ok(["comment", "B2"])?, "Parts!B2 (Ann): Check\nthis\n")
+}
+
+@timeout(ms: 60000)
+test "daemon: filter, cond-format, validate, link and comment" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let rig = new_rig("rules")?
+        let outcome = check_rules(rig)
         rig.finish()
         assert outcome == .Ok(())
     }

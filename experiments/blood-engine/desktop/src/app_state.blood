@@ -169,6 +169,36 @@ pub struct DesktopApp {
     pub row_outlines: Map<u32, u8>
     pub col_outlines: Map<u32, u8>
 
+    pub auto_filter: Option<engine.AutoFilter>
+    /// Those of `hidden_rows` that the filter hides.
+    pub filtered_rows: Set<u32>
+    pub cond_format_count: u64
+
+    /// Of the active cell.
+    pub active_hyperlink: Option<engine.CellHyperlink>
+    pub active_comment: Option<engine.CellComment>
+    pub active_validation: Option<engine.DataValidation>
+    /// What its list offers. Empty without a list, or when that has no button.
+    pub active_list_options: Vec<str>
+    /// The cell these were last read for.
+    pub meta_cell: Option<(engine.SheetId, u32, u32)>
+    /// The note of the active cell shows beside it.
+    pub comment_popup_open: bool
+    pub validation_dropdown_open: bool
+
+    /// Column of the sheet whose filter is open, all of its values, and those to be shown. `""` stands
+    /// for blanks.
+    pub filter_popup_col: Option<u32>
+    pub filter_popup_values: Vec<str>
+    pub filter_popup_checked: Set<str>
+
+    /// The bar for a note or a link, at most one of them, and the cell it is for.
+    pub note_editor_open: bool
+    pub note_input: str
+    pub link_editor_open: bool
+    pub link_input: str
+    pub meta_bar_cell: (engine.SheetId, u32, u32)
+
     /// What this app copied last, to tell its own text from other apps' on paste.
     pub clip_tsv: str
     pub clip_origin: Option<(engine.SheetId, u32, u32)>
@@ -274,6 +304,47 @@ pub enum AppMsg {
     UngroupSelectedRows
     CollapseAllRowGroups
     ExpandAllRowGroups
+
+    // Filter
+    /// Takes the filter of the sheet away, or puts one on the selection or the table around the cursor.
+    ToggleAutoFilter
+    /// Filters again, as editing cells does not.
+    ReapplyAutoFilter
+    /// `col` is a column of the sheet, here and below.
+    OpenFilterPopup { col: u32 }
+    ToggleFilterValue { val: str }
+    FilterSelectAll
+    FilterSelectNone
+    ApplyFilterPopup
+    ClearColFilter { col: u32 }
+
+    // Conditional formats on the selection
+    AddCondFormatDataBar
+    AddCondFormatColorScale
+    AddCondFormatHighlightPositive
+    /// Those of the whole sheet.
+    ClearCondFormats
+
+    // Validation
+    /// The list of the active cell, or without one the filter of its column.
+    ToggleValidationDropdown
+    PickValidationOption { value: str }
+    /// Of the selection.
+    ClearValidation
+
+    // Notes and links. The editors are for the cell that is active when they open
+    OpenNoteEditor
+    UpdateNoteInput { text: str }
+    CommitNote
+    CancelNote
+    DeleteNote
+    OpenLinkEditor
+    UpdateLinkInput { text: str }
+    CommitLink
+    CancelLink
+    DeleteLink
+    /// Goes to a place in the workbook; any other address is only shown.
+    FollowActiveLink
 
     // Formatting of the selection; whole columns get a column format
     ApplyNumFormat { fmt: engine.NumberFormat }
@@ -441,6 +512,24 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         hidden_cols: Set.new(),
         row_outlines: Map.new(),
         col_outlines: Map.new(),
+        auto_filter: .None,
+        filtered_rows: Set.new(),
+        cond_format_count: 0,
+        active_hyperlink: .None,
+        active_comment: .None,
+        active_validation: .None,
+        active_list_options: Vec.new(),
+        meta_cell: .None,
+        comment_popup_open: false,
+        validation_dropdown_open: false,
+        filter_popup_col: .None,
+        filter_popup_values: Vec.new(),
+        filter_popup_checked: Set.new(),
+        note_editor_open: false,
+        note_input: "",
+        link_editor_open: false,
+        link_input: "",
+        meta_bar_cell: (first, 0, 0),
         clip_tsv: "",
         clip_origin: .None,
         clip_is_cut: false,
@@ -691,6 +780,7 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
             id: engine.SheetId { raw: s.remote.sheets[i].id }, name: s.remote.sheets[i].name.clone(), hidden: s.remote.sheets[i].hidden,
         } for i in 0..s.remote.sheets.len()]
         remote_refresh_selection(mut s)
+        remote_read_meta(mut s)
         return
     }
 
@@ -711,6 +801,7 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
     } else {
         Vec.new()
     }
+    app_read_meta(mut s)
     app_refresh_viewport(mut s)
 }
 
@@ -718,6 +809,7 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
 /// cell relies on these.
 priv fn app_sync_sheet(mut s: DesktopApp) {
     if s.remote.live { remote_sync_sheet(mut s) } else { app_read_sheet(mut s) }
+    app_check_filter_popup(mut s)
     s.display_col_count = std.num.max<u32>(s.total_cols, APP_MIN_DISPLAY_COLS)
     let last_row = std.u32.saturating_sub(s.total_rows, 1)
     // A wide window shows blank columns past the last one, and those can be selected as well
@@ -750,6 +842,7 @@ priv fn app_read_sheet(mut s: DesktopApp) {
     s.merges = engine.workbook_get_merges(s.wb, s.active_sheet)
     s.hidden_rows = index_set(engine.workbook_list_hidden_rows(s.wb, s.active_sheet))
     s.hidden_cols = index_set(engine.workbook_list_hidden_cols(s.wb, s.active_sheet))
+    app_read_rules(mut s)
     let widths: Map<u32, f32> = Map.new()
     let row_levels: Map<u32, u8> = Map.new()
     let col_levels: Map<u32, u8> = Map.new()
@@ -1139,16 +1232,29 @@ priv fn app_note_change(mut s: DesktopApp) {
 /// Write a pending edit into the active cell. Text that was not changed is not written, so it
 /// neither adds an undo step nor retypes the cell.
 ///
-/// False when the server refused it or did not answer: the edit then stays open.
+/// False when a validation forbids it, or the server refused it or did not answer: the edit then stays
+/// open.
 priv fn app_commit_pending(mut s: DesktopApp) -> bool needs { protocol.Transport } {
     if !s.editing { return true }
     s.editing = false
     if s.remote.live { return remote_commit(mut s) }
     let (row, col) = app_active_cell(s)
     if s.formula_input == clip_cell_text(s.wb, s.active_sheet, row, col) { return true }
+    let problem = app_input_problem(s, s.formula_input)
+    if problem is .Some(reason) {
+        let style = engine.workbook_find_validation(s.wb, s.active_sheet, row, col)
+        if style is .Some(rule) {
+            if rule.error_style == "stop" {
+                s.status_msg = "${cell_ref_label(row, col)}: $reason"
+                s.editing = true
+                return false
+            }
+        }
+    }
     let input = parse_user_input(s.formula_input)
     let changes = engine.workbook_set_cell(mut s.wb, s.active_sheet, row, col, move input)
     s.status_msg = "Set ${cell_ref_label(row, col)}: ${app_count(changes.dirty_cells.len(), "cell")} updated"
+    if problem is .Some(reason) { s.status_msg = "Note: $reason" }
     app_note_change(mut s)
     true
 }
@@ -1809,6 +1915,8 @@ priv fn app_msg_kind(msg: AppMsg) -> AppMsgKind {
             | .UpdateRenameInput { .. } | .CancelRenameSheet
             | .ToggleFind | .UpdateFindInput { .. } | .CloseFind
             | .ToggleTheme | .ToggleFreezeRow | .SetFreeze { .. } | .FreezeToActiveCell | .CancelNameBox | .CloseOverlays
+            | .ToggleFilterValue { .. } | .FilterSelectAll | .FilterSelectNone | .PickValidationOption { .. }
+            | .UpdateNoteInput { .. } | .CancelNote | .UpdateLinkInput { .. } | .CancelLink
             | .FileError { .. } | .ServerNews { .. } => .KeepsEdit
         .NewBlank | .LoadSample50k | .TriggerOpen | .RequestCloseWindow
             | .ConfirmSaveAndContinue | .ConfirmDiscardAndContinue | .CancelConfirm
@@ -1824,6 +1932,11 @@ priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
         s.open_menu = .None
         s.context_menu = .None
     }
+    // `ApplyFilterPopup` needs what is checked, and closes the popup itself
+    if !(msg is .Resized { .. } | .OpenFilterPopup { .. } | .ToggleFilterValue { .. } | .FilterSelectAll | .FilterSelectNone
+        | .ApplyFilterPopup) { close_filter_popup(mut s) }
+    if !(msg is .Resized { .. } | .ToggleValidationDropdown) { s.validation_dropdown_open = false }
+    if msg is .CloseOverlays | .CancelEdit { s.comment_popup_open = false }
     if view_only { return }
     if !(msg is .UpdateNameBox { .. } | .CommitNameBox) { s.name_box_editing = false }
     if !(msg is .UpdateFillDrag { .. } | .EndFillDrag) { s.fill_drag_active = false }
@@ -2009,6 +2122,35 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .UngroupSelectedRows => app_group_rows(mut s, false)
         .CollapseAllRowGroups => app_show_levels(mut s, 0)
         .ExpandAllRowGroups => app_show_levels(mut s, engine.MAX_OUTLINE_LEVEL)
+
+        .ToggleAutoFilter => app_toggle_filter(mut s)
+        .ReapplyAutoFilter => app_reapply_filter(mut s)
+        .OpenFilterPopup { col } => app_open_filter_popup(mut s, col)
+        .ToggleFilterValue { val } => app_toggle_filter_value(mut s, val)
+        .FilterSelectAll => app_check_all(mut s)
+        .FilterSelectNone => { s.filter_popup_checked = Set.new() }
+        .ApplyFilterPopup => app_apply_filter_popup(mut s)
+        .ClearColFilter { col } => app_set_col_filter(mut s, col, .None)
+        .AddCondFormatDataBar => app_add_cond_format(mut s, .DataBar { rgb: BAR_RGB }, "Data bars")
+        .AddCondFormatColorScale => {
+            app_add_cond_format(mut s, .ColorScale3 { min_rgb: SCALE_LOW_RGB, mid_rgb: SCALE_MID_RGB, max_rgb: SCALE_HIGH_RGB }, "Color scale")
+        }
+        .AddCondFormatHighlightPositive => app_add_cond_format(mut s, .CellIs { op: .Gt, val1: "0", val2: .None }, "Highlight above 0")
+        .ClearCondFormats => app_clear_cond_formats(mut s)
+        .ToggleValidationDropdown => app_toggle_dropdown(mut s)
+        .PickValidationOption { value } => app_pick_option(mut s, move value)
+        .ClearValidation => app_clear_validation(mut s)
+        .OpenNoteEditor => app_open_meta_bar(mut s, true)
+        .UpdateNoteInput { text } => { s.note_input = move text }
+        .CommitNote => app_commit_note(mut s)
+        .CancelNote => { s.note_editor_open = false }
+        .DeleteNote => { let _ = app_write_note(mut s, app_active_at(s), "") }
+        .OpenLinkEditor => app_open_meta_bar(mut s, false)
+        .UpdateLinkInput { text } => { s.link_input = move text }
+        .CommitLink => app_commit_link(mut s)
+        .CancelLink => { s.link_editor_open = false }
+        .DeleteLink => { let _ = app_write_link(mut s, app_active_at(s), "") }
+        .FollowActiveLink => app_follow_link(mut s)
 
         .ApplyNumFormat { fmt } => app_format_selection(mut s, .Num { fmt })
         .ToggleBold => {

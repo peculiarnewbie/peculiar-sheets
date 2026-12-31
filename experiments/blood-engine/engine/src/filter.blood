@@ -1,0 +1,373 @@
+namespace engine
+
+// The auto filter of a sheet: a header row with rows below it, of which only those meeting the
+// conditions of all columns are shown. Which rows it hides is worked out when the filter changes or
+// is applied again, not on every edit, as in Excel.
+
+@derive(Copy, Eq, Hash)
+pub enum FilterOp {
+    Eq
+    Ne
+    Gt
+    Ge
+    Lt
+    Le
+    Contains
+    NotContains
+    StartsWith
+    EndsWith
+}
+
+@derive(Eq)
+pub enum FilterCriteria {
+    /// Rows whose text, formatted or not, is one of `values` (ignoring case), or that are blank if
+    /// `include_blanks`. The value "" also stands for blanks.
+    Values { values: Vec<str>, include_blanks: bool }
+    /// Numbers and dates compare with numbers, text with text. `Eq`, `Ne` and the four text
+    /// operators look at the text shown, where `*` and `?` are wildcards and `~` escapes them.
+    /// `Eq` and `Ne` with "" mean blank and not blank.
+    Compare { op: FilterOp, value: str }
+    /// The `count` largest or smallest numbers of the column, and any that tie with the last one
+    TopN { count: u32, top: bool }
+}
+
+@derive(Eq)
+pub struct ColFilter {
+    /// 0-based column offset from `AutoFilter.c0`
+    pub col_offset: u32
+    pub criteria: FilterCriteria
+}
+
+/// The area of the filter, with its header in row `r0`. A column has one entry in `col_filters`, or
+/// two comparisons that both must hold.
+@derive(Eq)
+pub struct AutoFilter {
+    pub r0: u32
+    pub c0: u32
+    pub r1: u32
+    pub c1: u32
+    pub col_filters: Vec<ColFilter>
+}
+
+priv fn filter_area(f: AutoFilter) -> RuleArea {
+    RuleArea { r0: f.r0, c0: f.c0, r1: f.r1, c1: f.c1 }
+}
+
+priv fn filter_condition_count(f: Option<AutoFilter>) -> u64 {
+    match f {
+        .Some(filter) => filter.col_filters.len(),
+        .None => 0,
+    }
+}
+
+// ── Public API ──────────────────────────────────────────────────────────────
+
+pub fn workbook_get_auto_filter(wb: Workbook, sheet: SheetId) -> Option<AutoFilter> {
+    let sidx = wb.sheet_index_by_id.lookup(sheet)?
+    wb.sheets[sidx].auto_filter.clone()
+}
+
+/// Set the filter of a sheet, or with `.None` remove it and show its rows again, as one undo step.
+/// The corners may come in any order. SUBTOTAL formulas follow.
+pub fn workbook_set_auto_filter(mut wb: Workbook, sheet: SheetId, filter: Option<AutoFilter>) -> Result<ChangeSet, str> {
+    if !wb.sheet_index_by_id.contains(sheet) { return .Err("unknown sheet") }
+    let next: Option<AutoFilter> = .None
+    if filter is .Some(f) {
+        let a = rule_area(f.r0, f.c0, f.r1, f.c1)?
+        let checked = AutoFilter { r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, col_filters: f.col_filters.clone() }
+        if filter_problem(checked) is .Some(reason) { return .Err(move reason) }
+        next = .Some(move checked)
+    }
+    .Ok(change_filter(mut wb, sheet, move next))
+}
+
+/// Set the condition of one column of the filter, replacing those it has, or with `.None` remove it.
+pub fn workbook_set_col_filter(
+    mut wb: Workbook,
+    sheet: SheetId,
+    col_offset: u32,
+    criteria: Option<FilterCriteria>,
+) -> Result<ChangeSet, str> {
+    if !wb.sheet_index_by_id.contains(sheet) { return .Err("unknown sheet") }
+    let .Some(filter) = workbook_get_auto_filter(wb, sheet) else { return .Err("the sheet has no filter") }
+    if col_offset > filter.c1 - filter.c0 { return .Err("the column lies outside the filter") }
+    let cols: Vec<ColFilter> = Vec.new()
+    let placed = false
+    for i in 0..filter.col_filters.len() {
+        if filter.col_filters[i].col_offset != col_offset {
+            cols.push(filter.col_filters[i].clone())
+        } else if !placed && criteria is .Some(c) {
+            cols.push(ColFilter { col_offset, criteria: c.clone() })
+            placed = true
+        }
+    }
+    if !placed && criteria is .Some(c) { cols.push(ColFilter { col_offset, criteria: c.clone() }) }
+    filter.col_filters = move cols
+    if filter_problem(filter) is .Some(reason) { return .Err(move reason) }
+    .Ok(change_filter(mut wb, sheet, .Some(move filter)))
+}
+
+/// Work out again which rows the filter hides, after cells were edited. If it hides the same ones,
+/// neither the revision nor the history changes.
+pub fn workbook_reapply_auto_filter(mut wb: Workbook, sheet: SheetId) -> ChangeSet {
+    let filter = workbook_get_auto_filter(wb, sheet)
+    if filter.is_none() { return empty_change_set(wb.revision) }
+    change_filter(mut wb, sheet, move filter)
+}
+
+/// Different texts shown in a column below the header, for a list to choose from: numbers in
+/// order, then text in order, ignoring case. "" comes first if there are blanks. Hidden rows count.
+pub fn workbook_filter_column_values(wb: Workbook, sheet: SheetId, col_offset: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return out }
+    let .Some(filter) = wb.sheets[sidx].auto_filter.clone() else { return out }
+    if col_offset > filter.c1 - filter.c0 { return out }
+    let col = filter.c0 + col_offset
+    let seen: Set<str> = Set.new()
+    // Blank, number or text; the number; the text in lowercase; the text
+    let found: Vec<(u8, f64, str, str)> = Vec.new()
+    for row in filter.r0 + 1..filter_end(wb, sheet, filter) {
+        let v = workbook_get_value(wb, sheet, row, col)
+        let blank = value_is_blank(v)
+        let shown = if blank { "" } else { workbook_format_cell_value(wb, v, workbook_get_cell_format(wb, sheet, row, col)) }
+        let lower = std.text.lower(shown)
+        if !seen.insert(lower.clone()) { continue }
+        let rank: u8 = if blank { 0 } else if number_in(v).is_some() { 1 } else { 2 }
+        found.push((rank, number_in(v) ?? 0.0, move lower, move shown))
+    }
+    found.sort_by { a, b =>
+        if a.0 != b.0 {
+            if a.0 < b.0 { Ordering.Less } else { Ordering.Greater }
+        } else if a.1 != b.1 {
+            if a.1 < b.1 { Ordering.Less } else { Ordering.Greater }
+        } else if a.2 == b.2 {
+            Ordering.Equal
+        } else if a.2 < b.2 {
+            Ordering.Less
+        } else {
+            Ordering.Greater
+        }
+    }
+    for i in 0..found.len() { out.push(found[i].3.clone()) }
+    out
+}
+
+/// Whether the filter hides a row, no matter if it is hidden by hand as well.
+pub fn workbook_is_row_filtered(wb: Workbook, sheet: SheetId, row: u32) -> bool {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return false }
+    if wb.sheets[sidx].filter_hidden_rows.is_empty() { return false }
+    match sheet_get_row_id(wb.sheets[sidx], row) {
+        .Some(id) => wb.sheets[sidx].filter_hidden_rows.contains(id),
+        .None => false,
+    }
+}
+
+/// Rows the filter hides by their current index, ascending.
+pub fn workbook_list_filtered_rows(wb: Workbook, sheet: SheetId) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return out }
+    for id in wb.sheets[sidx].filter_hidden_rows.items_view() {
+        if sheet_get_physical_row(wb.sheets[sidx], id) is .Some(row) { out.push(row) }
+    }
+    sort_indices(mut out)
+    out
+}
+
+// ── Changes ─────────────────────────────────────────────────────────────────
+
+/// Why the conditions of a filter cannot be used.
+priv fn filter_problem(f: AutoFilter) -> Option<str> {
+    for i in 0..f.col_filters.len() {
+        let c = f.col_filters[i]
+        if c.col_offset > f.c1 - f.c0 { return .Some("the column lies outside the filter") }
+        if c.criteria is FilterCriteria.TopN { count, .. } {
+            if count == 0 { return .Some("the number of rows to keep must be at least 1") }
+        }
+        let others: u64 = 0
+        for k in 0..i {
+            if f.col_filters[k].col_offset != c.col_offset { continue }
+            others = others + 1
+            let both = c.criteria is FilterCriteria.Compare { .. } && f.col_filters[k].criteria is FilterCriteria.Compare { .. }
+            if !both || others > 1 { return .Some("a column can have one condition, or two comparisons") }
+        }
+    }
+    .None
+}
+
+/// Put a filter in place and apply it.
+priv fn change_filter(mut wb: Workbook, sheet: SheetId, move next: Option<AutoFilter>) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let old = sheet_rules(wb.sheets[sidx])
+    wb.sheets[sidx].auto_filter = move next
+    let new = sheet_rules(wb.sheets[sidx])
+    let changes = filter_changes(wb, sheet)
+    if old == new && changes.is_empty() { return empty_change_set(wb.revision) }
+
+    wb.revision = wb.revision + 1
+    let cs = empty_change_set(wb.revision)
+    cs.structural_changed = true
+    let nested = wb.history.grouping
+    if !nested { history_begin_group(mut wb.history) }
+    if old != new { history_push(mut wb.history, HistoryEntry.Rules { sheet, old_rules: move old, new_rules: move new }) }
+    if !changes.is_empty() {
+        apply_rows_filtered(mut wb, sheet, changes.view_of(), false)
+        let dirty: Vec<StableCellKey> = Vec.new()
+        push_subtotals_reading(wb, sheet, mut dirty)
+        if !dirty.is_empty() { recalc_into(mut wb, dirty.view_of(), mut cs) }
+        push_history(mut wb, HistoryEntry.RowsFiltered { sheet, changes: move changes })
+    }
+    if !nested { history_end_group(mut wb.history) }
+    cs
+}
+
+/// Set whether the filter hides rows, or with `revert` the opposite.
+priv fn apply_rows_filtered(mut wb: Workbook, sheet: SheetId, changes: [(RowId, bool)], revert: bool) {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    for i in 0..changes.len() {
+        let (id, hidden) = changes[i]
+        sheet_set_row_filtered(mut wb.sheets[sidx], id, hidden != revert)
+    }
+}
+
+// ── Matching ────────────────────────────────────────────────────────────────
+
+/// Row after the last one of the filter that exists.
+priv fn filter_end(wb: Workbook, sheet: SheetId, f: AutoFilter) -> u32 {
+    std.num.max(f.r0 + 1, std.num.min(f.r1 + 1, workbook_sheet_row_count(wb, sheet)))
+}
+
+/// A condition prepared for many cells.
+priv enum FilterMatcher {
+    /// Texts in lowercase
+    Values { wanted: Set<str>, blanks: bool }
+    Compare { op: FilterOp, want: CellValue, pattern: WildcardPattern, blank: bool }
+    /// Numbers from this one on, up or down
+    Limit { limit: Option<f64>, top: bool }
+}
+
+priv fn filter_matcher(wb: Workbook, sheet: SheetId, f: AutoFilter, c: ColFilter) -> FilterMatcher {
+    match c.criteria {
+        FilterCriteria.Values { values, include_blanks } => {
+            let wanted: Set<str> = Set.new()
+            let blanks = include_blanks
+            for i in 0..values.len() {
+                if values[i].is_empty() { blanks = true }
+                let _ = wanted.insert(std.text.lower(values[i]))
+            }
+            FilterMatcher.Values { wanted: move wanted, blanks }
+        },
+        FilterCriteria.Compare { op, value } => {
+            let source = match op {
+                FilterOp.Contains | FilterOp.NotContains => "*${value}*",
+                FilterOp.StartsWith => "${value}*",
+                FilterOp.EndsWith => "*${value}",
+                _ => value.clone(),
+            }
+            FilterMatcher.Compare { op, want: literal_operand(value), pattern: wildcard_compile(source), blank: value.is_empty() }
+        },
+        FilterCriteria.TopN { count, top } => {
+            let xs: Vec<f64> = Vec.new()
+            for row in f.r0 + 1..filter_end(wb, sheet, f) {
+                if number_in(workbook_get_value(wb, sheet, row, f.c0 + c.col_offset)) is .Some(x) { xs.push(x) }
+            }
+            sort_numbers(mut xs)
+            let n = std.num.min(count.to_u64(), xs.len())
+            let limit: Option<f64> = if n == 0 { .None } else if top { .Some(xs[xs.len() - n]) } else { .Some(xs[n - 1]) }
+            FilterMatcher.Limit { limit, top }
+        },
+    }
+}
+
+priv fn filter_keeps(wb: Workbook, m: FilterMatcher, sheet: SheetId, row: u32, col: u32) -> bool {
+    let v = workbook_get_value(wb, sheet, row, col)
+    match m {
+        FilterMatcher.Values { wanted, blanks } => {
+            if value_is_blank(v) { return blanks }
+            wanted.contains(std.text.lower(cell_value_to_display(v)))
+                || wanted.contains(std.text.lower(workbook_format_value(wb, sheet, row, col)))
+        },
+        FilterMatcher.Limit { limit, top } => {
+            let .Some(bound) = limit else { return false }
+            number_in(v) is .Some(x) && (if top { x >= bound } else { x <= bound })
+        },
+        FilterMatcher.Compare { op, want, pattern, blank } => match op {
+            FilterOp.Gt | FilterOp.Ge | FilterOp.Lt | FilterOp.Le => {
+                // Numbers stored as text count as numbers
+                let own = match v {
+                    CellValue.Text { val } => match criteria_parse_number(val) {
+                        .Some(n) => CellValue.Float { val: n },
+                        .None => cell_value_clone(v),
+                    },
+                    _ => cell_value_clone(v),
+                }
+                let .Some(order) = operand_order(own, want) else { return false }
+                match op {
+                    FilterOp.Gt => order > 0,
+                    FilterOp.Ge => order >= 0,
+                    FilterOp.Lt => order < 0,
+                    _ => order <= 0,
+                }
+            },
+            _ => {
+                let empty = value_is_blank(v)
+                let found = if blank && op is FilterOp.Eq | FilterOp.Ne {
+                    empty
+                } else if empty {
+                    false
+                } else {
+                    let equal = op is FilterOp.Eq | FilterOp.Ne && number_in(v).is_some() && operand_order(v, want) == .Some(0)
+                    equal || wildcard_matches(pattern, cell_value_to_display(v))
+                        || wildcard_matches(pattern, workbook_format_value(wb, sheet, row, col))
+                }
+                found != (op is FilterOp.Ne | FilterOp.NotContains)
+            },
+        },
+    }
+}
+
+/// Rows whose state differs from what the filter now asks for.
+priv fn filter_changes(wb: Workbook, sheet: SheetId) -> Vec<(RowId, bool)> {
+    let changes: Vec<(RowId, bool)> = Vec.new()
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return changes }
+    let matchers: Vec<(u32, FilterMatcher)> = Vec.new()
+    let first: u32 = 0
+    let end: u32 = 0
+    if wb.sheets[sidx].auto_filter is .Some(f) {
+        first = f.r0 + 1
+        end = filter_end(wb, sheet, f)
+        for i in 0..f.col_filters.len() {
+            matchers.push((f.c0 + f.col_filters[i].col_offset, filter_matcher(wb, sheet, f, f.col_filters[i])))
+        }
+    }
+    if matchers.is_empty() && wb.sheets[sidx].filter_hidden_rows.is_empty() { return changes }
+    for i in 0..wb.sheets[sidx].row_ids.len() {
+        let row = i.to_u32()
+        let hidden = false
+        if row >= first && row < end {
+            for k in 0..matchers.len() {
+                if !filter_keeps(wb, matchers[k].1, sheet, row, matchers[k].0) {
+                    hidden = true
+                    break
+                }
+            }
+        }
+        let id = wb.sheets[sidx].row_ids[i]
+        if wb.sheets[sidx].filter_hidden_rows.contains(id) != hidden { changes.push((id, hidden)) }
+    }
+    changes
+}
+
+/// Apply the filters of a workbook read from a file that has rows hidden by hand and by filters all
+/// marked alike: those a filter hides are its own. Gives the subtotals to compute again.
+priv fn apply_loaded_filters(mut wb: Workbook) -> Vec<StableCellKey> {
+    let dirty: Vec<StableCellKey> = Vec.new()
+    for i in 0..wb.sheets.len() {
+        let sheet = wb.sheets[i].id
+        let changes = filter_changes(wb, sheet)
+        if changes.is_empty() { continue }
+        apply_rows_filtered(mut wb, sheet, changes.view_of(), false)
+        for k in 0..changes.len() { sheet_set_row_hidden(mut wb.sheets[i], changes[k].0, false) }
+        push_subtotals_reading(wb, sheet, mut dirty)
+    }
+    dirty
+}

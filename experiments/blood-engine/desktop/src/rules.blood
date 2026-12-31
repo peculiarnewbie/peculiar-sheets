@@ -1,0 +1,646 @@
+/// The filter, conditional formats, validations, links and notes of the active sheet: what the window
+/// keeps of them, and the edits that change them. `overlays.blood` draws them.
+namespace desktop
+
+/// Colors of the presets in the Format menu, those of Excel.
+const BAR_RGB: u32 = 0x448AFF
+const SCALE_LOW_RGB: u32 = 0xF8696B
+const SCALE_MID_RGB: u32 = 0xFFEB84
+const SCALE_HIGH_RGB: u32 = 0x63BE7B
+const POSITIVE_FILL_RGB: u32 = 0xC6EFCE
+const POSITIVE_TEXT_RGB: u32 = 0x006100
+
+/// Rows looked at together when finding the end of a table.
+const TABLE_CHUNK: u32 = 2000
+
+// ── Reading State ───────────────────────────────────────────────────────────
+
+/// Close what no longer fits the filter of the sheet, which has just been read.
+priv fn app_check_filter_popup(mut s: DesktopApp) {
+    let .Some(col) = s.filter_popup_col else { return }
+    if filter_offset(s, col).is_none() { close_filter_popup(mut s) }
+}
+
+priv fn close_filter_popup(mut s: DesktopApp) {
+    s.filter_popup_col = .None
+    s.filter_popup_values = Vec.new()
+    s.filter_popup_checked = Set.new()
+}
+
+/// Of a column of the sheet, its place in the filter. `.None` when the filter does not have it.
+priv fn filter_offset(s: DesktopApp, col: u32) -> Option<u32> {
+    let .Some(f) = s.auto_filter else { return .None }
+    if col >= f.c0 && col <= f.c1 { .Some(col - f.c0) } else { .None }
+}
+
+/// The condition of a column of the sheet, the first one if it has two.
+pub fn app_col_criteria(s: DesktopApp, col: u32) -> Option<engine.FilterCriteria> {
+    let .Some(f) = s.auto_filter else { return .None }
+    for i in 0..f.col_filters.len() { if f.c0 + f.col_filters[i].col_offset == col { return .Some(f.col_filters[i].criteria.clone()) } }
+    .None
+}
+
+/// Hidden rows that were hidden by hand. The filter shows its own again only when it changes.
+priv fn app_hand_hidden_rows(s: DesktopApp) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    for row in s.hidden_rows.items_view() { if !s.filtered_rows.contains(row) { let _ = out.insert(row) } }
+    out
+}
+
+priv fn app_has_hand_hidden_rows(s: DesktopApp) -> bool { s.hidden_rows.len() > s.filtered_rows.len() }
+
+priv fn app_row_hidden_by_hand(s: DesktopApp, row: u32) -> bool { s.hidden_rows.contains(row) && !s.filtered_rows.contains(row) }
+
+/// Link, note, validation and list options of the active cell.
+priv struct ActiveMeta {
+    link: Option<engine.CellHyperlink> = .None
+    comment: Option<engine.CellComment> = .None
+    validation: Option<engine.DataValidation> = .None
+    options: Vec<str> = []
+}
+
+/// A note opens with its cell, and stays closed once dismissed until the cursor moves.
+priv fn app_take_meta(mut s: DesktopApp, move meta: ActiveMeta) {
+    let ActiveMeta { link, comment, validation, options } = move meta
+    let (row, col) = app_active_cell(s)
+    let cell = (s.active_sheet, row, col)
+    if comment.is_none() {
+        s.comment_popup_open = false
+    } else if s.meta_cell != .Some(cell) || s.active_comment != comment {
+        s.comment_popup_open = true
+    }
+    s.meta_cell = .Some(cell)
+    s.active_hyperlink = move link
+    s.active_comment = move comment
+    s.active_validation = move validation
+    s.active_list_options = move options
+    if s.active_list_options.is_empty() { s.validation_dropdown_open = false }
+}
+
+priv fn offers_list(rule: Option<engine.DataValidation>) -> bool {
+    match rule {
+        .Some(v) => v.show_dropdown && v.kind is .List { .. }
+        .None => false
+    }
+}
+
+priv fn app_read_meta(mut s: DesktopApp) {
+    let (row, col) = app_active_cell(s)
+    let validation = engine.workbook_find_validation(s.wb, s.active_sheet, row, col)
+    let options = if offers_list(validation) { engine.workbook_validation_list_options(s.wb, s.active_sheet, row, col) } else { Vec.new() }
+    let meta = ActiveMeta {
+        link: engine.workbook_get_hyperlink(s.wb, s.active_sheet, row, col),
+        comment: engine.workbook_get_comment(s.wb, s.active_sheet, row, col), validation, options,
+    }
+    app_take_meta(mut s, move meta)
+}
+
+/// All but the options comes with the state of the document, so moving the cursor asks for nothing in
+/// cells without a list.
+priv fn remote_read_meta(mut s: DesktopApp) needs { protocol.Transport } {
+    let meta = ActiveMeta {}
+    let (row, col) = app_active_cell(s)
+    if remote_sheet_at(s, s.active_sheet) is .Some(at) {
+        for i in 0..s.remote.sheets[at].hyperlinks.len() {
+            if s.remote.sheets[at].hyperlinks[i].row == row && s.remote.sheets[at].hyperlinks[i].col == col {
+                meta.link = .Some(protocol.hyperlink_from_dto(s.remote.sheets[at].hyperlinks[i]))
+            }
+        }
+        for i in 0..s.remote.sheets[at].comments.len() {
+            if s.remote.sheets[at].comments[i].row == row && s.remote.sheets[at].comments[i].col == col {
+                meta.comment = .Some(protocol.comment_from_dto(s.remote.sheets[at].comments[i]))
+            }
+        }
+        // Where validations overlap, the last one counts
+        for i in 0..s.remote.sheets[at].validations.len() {
+            let d = s.remote.sheets[at].validations[i].clone()
+            if row >= d.r0 && row <= d.r1 && col >= d.c0 && col <= d.c1 { meta.validation = protocol.validation_from_dto(d).ok() }
+        }
+    }
+    if offers_list(meta.validation) && s.remote.lost.is_none() {
+        let req = protocol.CellMetaReq { sheet: s.active_sheet.raw, row, col }
+        if s.remote.client.cell_meta(s.remote.doc_id, req) is .Ok(got) { meta.options = got.list_options.clone() }
+    }
+    app_take_meta(mut s, move meta)
+}
+
+/// The filter and the number of conditional formats, from the last `remote_pull`.
+priv fn remote_sync_rules(mut s: DesktopApp, at: u64) {
+    s.auto_filter = match s.remote.sheets[at].auto_filter {
+        .Some(d) => protocol.auto_filter_from_dto(d).ok()
+        .None => .None
+    }
+    s.filtered_rows = index_set(s.remote.sheets[at].filtered_rows)
+    s.cond_format_count = s.remote.sheets[at].cond_formats.len()
+}
+
+priv fn app_read_rules(mut s: DesktopApp) {
+    s.auto_filter = engine.workbook_get_auto_filter(s.wb, s.active_sheet)
+    s.filtered_rows = index_set(engine.workbook_list_filtered_rows(s.wb, s.active_sheet))
+    s.cond_format_count = engine.workbook_get_cond_formats(s.wb, s.active_sheet).len()
+}
+
+// ── Edits ───────────────────────────────────────────────────────────────────
+
+/// Report an edit of the workbook in this process: `done`, `same` if it changed nothing, or why not.
+priv fn app_note_edit(mut s: DesktopApp, before: u64, result: Result<engine.ChangeSet, str>, done: str, same: str) -> bool {
+    match result {
+        .Err(reason) => {
+            s.status_msg = reason.clone()
+            false
+        }
+        .Ok(_) => {
+            s.status_msg = if s.wb.revision == before { same.clone() } else { done.clone() }
+            true
+        }
+    }
+}
+
+// ── Validation ──────────────────────────────────────────────────────────────
+
+/// What the validation of the active cell says against the text about to be written there, by the rule
+/// as this window knows it. `.None` when it is fine.
+priv fn app_input_problem(s: DesktopApp, text: str) -> Option<str> {
+    let (row, col) = app_active_cell(s)
+    if !s.remote.live { return engine.workbook_validate_cell_input(s.wb, s.active_sheet, row, col, parse_user_input(text)).err() }
+    // The server refuses what `stop` forbids, but says nothing about the other styles. Rules without
+    // formulas can be judged here, on a sheet of its own.
+    let .Some(rule) = s.active_validation.clone() else { return .None }
+    if rule.error_style == "stop" || text.starts_with("=") { return .None }
+    if rule.kind is .List { items, .. } {
+        // Of a list from a range, only its options are known here, which may be too long for a rule
+        if !s.active_list_options.is_empty() {
+            for option in s.active_list_options { if std.text.eq_ignore_ascii_case(option, text.trim()) { return .None } }
+        } else if items.is_empty() { return .None }
+    } else if validation_reads_cells(rule.kind) { return .None }
+    let trial = engine.workbook_new()
+    let sheet = engine.workbook_create_sheet(mut trial, "Trial", 1, 1)
+    rule.r0 = 0
+    rule.c0 = 0
+    rule.r1 = 0
+    rule.c1 = 0
+    if rule.kind is .List { items, .. } {
+        // Any option will do for the message
+        let known: Vec<str> = if items.is_empty() { ["…"] } else { items.clone() }
+        rule.kind = .List { items: move known, formula_range: .None }
+    }
+    if engine.workbook_set_validation(mut trial, sheet, rule).is_err() { return .None }
+    engine.workbook_validate_cell_input(trial, sheet, 0, 0, parse_user_input(text)).err()
+}
+
+priv fn validation_reads_cells(kind: engine.ValidationKind) -> bool {
+    match kind {
+        .Any => false
+        .List { formula_range, .. } => formula_range.is_some()
+        .Whole { val1, val2, .. } | .Decimal { val1, val2, .. } | .Date { val1, val2, .. } | .TextLength { val1, val2, .. } => {
+            val1.starts_with("=") || (val2.clone() ?? "").starts_with("=")
+        }
+        .Custom { .. } => true
+    }
+}
+
+priv fn active_error_style(s: DesktopApp) -> str {
+    match s.active_validation {
+        .Some(rule) => rule.error_style.clone()
+        .None => ""
+    }
+}
+
+/// Alt+Down opens the list of the active cell, or its filter.
+priv fn app_toggle_dropdown(mut s: DesktopApp) needs { protocol.Transport } {
+    if !s.active_list_options.is_empty() {
+        s.validation_dropdown_open = !s.validation_dropdown_open
+        return
+    }
+    let (row, col) = app_active_cell(s)
+    if s.auto_filter is .Some(f) { if f.r0 == row && filter_offset(s, col).is_some() { return app_open_filter_popup(mut s, col) } }
+    s.status_msg = "${cell_ref_label(row, col)} has no list to choose from"
+}
+
+/// Writes the option as if it was typed. It takes the place of what is being typed.
+priv fn app_pick_option(mut s: DesktopApp, move value: str) needs { protocol.Transport } {
+    s.validation_dropdown_open = false
+    s.formula_input = move value
+    s.editing = true
+    if !app_commit_pending(mut s) { s.editing = false }
+}
+
+priv fn app_clear_validation(mut s: DesktopApp) needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = app_selection(s)
+    let label = app_selection_label(s)
+    let (done, same) = ("Cleared the validation of $label", "$label has no validation")
+    if s.remote.live {
+        let op = protocol.PatchOp.ClearValidations {
+            sheet_id: remote_sheet_id(s), r0: .Some(r0), c0: .Some(remote_col(c0)), r1: .Some(r1), c1: .Some(remote_col(c1)),
+        }
+        let _ = remote_edit(mut s, [move op], done, same)
+        return
+    }
+    let before = s.wb.revision
+    let cs = engine.workbook_clear_validations(mut s.wb, s.active_sheet, r0, c0, r1, c1)
+    let _ = app_note_edit(mut s, before, .Ok(move cs), done, same)
+}
+
+// ── Finding a Table ─────────────────────────────────────────────────────────
+
+/// Which cells of a block have content, row by row. Ends early where the sheet does.
+priv fn app_filled(s: DesktopApp, r0: u32, r1: u32, c0: u32, c1: u32) -> Result<Vec<Vec<bool>>, str> needs { protocol.Transport } {
+    let out: Vec<Vec<bool>> = Vec.new()
+    if !s.remote.live {
+        for row in r0..=r1 { out.push([!app_is_blank(s, s.active_sheet, row, col) for col in c0..=c1]) }
+        return .Ok(move out)
+    }
+    let row = r0
+    while row <= r1 {
+        let part = s.remote.client.read_range(s.remote.doc_id, protocol.ReadRangeReq {
+            sheet: .Some(remote_sheet_name(s, s.active_sheet)), range: .Some(range_ref_label(row, c0, r1, c1)), max_rows: .Some(TABLE_CHUNK),
+        })?
+        if part.row_count == 0 { break }
+        for i in 0..part.rows.len() {
+            out.push([part.rows[i][k].kind != "empty" || part.rows[i][k].formula.is_some() for k in 0..part.rows[i].len()])
+        }
+        if !part.truncated { break }
+        row = row + part.row_count
+    }
+    .Ok(move out)
+}
+
+priv fn has_filled(row: Vec<bool>) -> bool {
+    for on in row { if on { return true } }
+    false
+}
+
+/// Filled cells of a row in one stretch around `col`.
+priv fn filled_run(s: DesktopApp, row: u32, col: u32) -> Result<(u32, u32), str> needs { protocol.Transport } {
+    let seen = app_filled(s, row, row, 0, std.num.max<u32>(s.total_cols, col + 1) - 1)?
+    let (first, last) = (col, col)
+    if seen.is_empty() { return .Ok((first, last)) }
+    while first > 0 && seen[0][(first - 1).to_u64()] { first = first - 1 }
+    while (last + 1).to_u64() < seen[0].len() && seen[0][(last + 1).to_u64()] { last = last + 1 }
+    .Ok((first, last))
+}
+
+/// The table around a filled cell, up to the next blank row and column: first row, last row, first
+/// column, last column.
+priv fn app_table_around(s: DesktopApp, row: u32, col: u32) -> Result<(u32, u32, u32, u32), str> needs { protocol.Transport } {
+    let (c0, c1) = filled_run(s, row, col)?
+    let top = row
+    while top > 0 {
+        let from = std.u32.saturating_sub(top, TABLE_CHUNK)
+        let above = app_filled(s, from, top - 1, c0, c1)?
+        let i = above.len()
+        while i > 0 && has_filled(above[i - 1]) { i = i - 1 }
+        let next = from + i.to_u32()
+        let whole = i == 0 && next < top
+        top = next
+        if !whole { break }
+    }
+    // The header may be wider than the row the cursor is in
+    if !app_is_table_cell(s, top, c0)? { return .Ok((top, table_end(s, row, c0, c1)?, c0, c1)) }
+    let (h0, h1) = filled_run(s, top, c0)?
+    let (left, right) = (std.num.min<u32>(c0, h0), std.num.max<u32>(c1, h1))
+    .Ok((top, table_end(s, row, left, right)?, left, right))
+}
+
+priv fn app_is_table_cell(s: DesktopApp, row: u32, col: u32) -> Result<bool, str> needs { protocol.Transport } {
+    let seen = app_filled(s, row, row, col, col)?
+    .Ok(!seen.is_empty() && has_filled(seen[0]))
+}
+
+/// Last row before the next blank one after `row`.
+priv fn table_end(s: DesktopApp, row: u32, c0: u32, c1: u32) -> Result<u32, str> needs { protocol.Transport } {
+    let end = row
+    while end + 1 < s.total_rows {
+        let to = std.num.min<u32>(end + TABLE_CHUNK, s.total_rows - 1)
+        let below = app_filled(s, end + 1, to, c0, c1)?
+        let n: u64 = 0
+        while n < below.len() && has_filled(below[n]) { n = n + 1 }
+        let done = n < (to - end).to_u64()
+        end = end + n.to_u32()
+        if done { break }
+    }
+    .Ok(end)
+}
+
+/// What a new filter covers: the selection if it has more than one row, else the table around the
+/// active cell. Whole columns end with their table.
+priv fn app_filter_range(s: DesktopApp) -> Result<(u32, u32, u32, u32), str> needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = app_selection(s)
+    if r1 > r0 && app_merge_at(s, r0, c0) != .Some(engine.CellMerge { r0, c0, r1, c1 }) {
+        if !app_selects_whole_cols(s) { return .Ok((r0, r1, c0, c1)) }
+        let first = shown_from(0, s.total_rows, s.hidden_rows) ?? 0
+        return .Ok((first, table_end(s, first, c0, c1)?, c0, c1))
+    }
+    let (row, col) = app_active_cell(s)
+    if !app_is_table_cell(s, row, col)? { return .Err("Select a cell of the table to filter, or all of its cells") }
+    app_table_around(s, row, col)
+}
+
+// ── Filter ──────────────────────────────────────────────────────────────────
+
+priv fn app_toggle_filter(mut s: DesktopApp) needs { protocol.Transport } {
+    if s.auto_filter.is_some() {
+        if s.remote.live {
+            let _ = remote_edit(mut s, [.SetAutoFilter { sheet_id: remote_sheet_id(s), clear: true }], "Removed the filter", "There is no filter")
+            return
+        }
+        let before = s.wb.revision
+        let result = engine.workbook_set_auto_filter(mut s.wb, s.active_sheet, .None)
+        let _ = app_note_edit(mut s, before, result, "Removed the filter", "There is no filter")
+        return
+    }
+    match app_filter_range(s) {
+        .Err(reason) => { s.status_msg = reason.clone() }
+        .Ok((r0, r1, c0, c1)) => {
+            if r0 == r1 {
+                s.status_msg = "A filter needs rows below its header"
+                return
+            }
+            let done = "Filter on ${range_ref_label(r0, c0, r1, c1)}"
+            if s.remote.live {
+                let op = protocol.PatchOp.SetAutoFilter {
+                    sheet_id: remote_sheet_id(s), r0: .Some(r0), c0: .Some(remote_col(c0)), r1: .Some(r1), c1: .Some(remote_col(c1)),
+                }
+                let _ = remote_edit(mut s, [move op], done.clone(), done)
+                return
+            }
+            let before = s.wb.revision
+            let result = engine.workbook_set_auto_filter(mut s.wb, s.active_sheet, .Some(engine.AutoFilter { r0, c0, r1, c1, col_filters: [] }))
+            let _ = app_note_edit(mut s, before, result, done, done)
+        }
+    }
+}
+
+priv fn app_reapply_filter(mut s: DesktopApp) needs { protocol.Transport } {
+    if s.auto_filter.is_none() {
+        s.status_msg = "There is no filter"
+        return
+    }
+    let (done, same) = ("Filtered again", "The filter is up to date")
+    if s.remote.live {
+        let _ = remote_edit(mut s, [.ReapplyAutoFilter { sheet_id: remote_sheet_id(s) }], done, same)
+        return
+    }
+    let before = s.wb.revision
+    let cs = engine.workbook_reapply_auto_filter(mut s.wb, s.active_sheet)
+    let _ = app_note_edit(mut s, before, .Ok(move cs), done, same)
+}
+
+/// The values of a column with those checked that it shows. A condition of another kind does not say
+/// which these are, so all are.
+priv fn app_open_filter_popup(mut s: DesktopApp, col: u32) needs { protocol.Transport } {
+    close_filter_popup(mut s)
+    let .Some(col_offset) = filter_offset(s, col) else {
+        s.status_msg = "Column ${engine.col_index_to_letters(col)} is not in the filter"
+        return
+    }
+    if s.remote.live {
+        match s.remote.client.filter_values(s.remote.doc_id, protocol.FilterValuesReq { sheet: s.active_sheet.raw, col_offset }) {
+            .Ok(got) => { s.filter_popup_values = got.values.clone() }
+            .Err(reason) => {
+                s.status_msg = reason.clone()
+                return
+            }
+        }
+    } else {
+        s.filter_popup_values = engine.workbook_filter_column_values(s.wb, s.active_sheet, col_offset)
+    }
+    s.filter_popup_col = .Some(col)
+    app_check_all(mut s)
+    if app_col_criteria(s, col) is .Some(.Values { values, include_blanks }) {
+        let wanted: Set<str> = Set.new()
+        for text in values { let _ = wanted.insert(std.text.lower(text)) }
+        if include_blanks { let _ = wanted.insert("") }
+        let checked: Set<str> = Set.new()
+        for text in s.filter_popup_values { if wanted.contains(std.text.lower(text)) { let _ = checked.insert(text.clone()) } }
+        s.filter_popup_checked = move checked
+    }
+}
+
+priv fn app_check_all(mut s: DesktopApp) {
+    let all: Set<str> = Set.new()
+    for text in s.filter_popup_values { let _ = all.insert(text.clone()) }
+    s.filter_popup_checked = move all
+}
+
+priv fn app_toggle_filter_value(mut s: DesktopApp, val: str) {
+    if !s.filter_popup_checked.remove(val) { let _ = s.filter_popup_checked.insert(val.clone()) }
+}
+
+/// Everything checked means no condition.
+priv fn app_apply_filter_popup(mut s: DesktopApp) needs { protocol.Transport } {
+    let .Some(col) = s.filter_popup_col else { return }
+    let letter = engine.col_index_to_letters(col)
+    if s.filter_popup_checked.is_empty() {
+        s.status_msg = "Check at least one value of column $letter"
+        return
+    }
+    if s.filter_popup_checked.len() == s.filter_popup_values.len() {
+        let old = app_col_criteria(s, col)
+        close_filter_popup(mut s)
+        // Another kind of condition was not shown as checks, so leaving them alone keeps it
+        if old is .Some(.Compare { .. } | .TopN { .. }) {
+            s.status_msg = "Column $letter keeps its condition; Clear takes it away"
+        } else { app_set_col_filter(mut s, col, .None) }
+        return
+    }
+    let values: Vec<str> = Vec.new()
+    for text in s.filter_popup_values { if !text.is_empty() && s.filter_popup_checked.contains(text) { values.push(text.clone()) } }
+    let include_blanks = s.filter_popup_checked.contains("")
+    close_filter_popup(mut s)
+    app_set_col_filter(mut s, col, .Some(.Values { values: move values, include_blanks }))
+}
+
+/// `.None` shows all of the column again.
+priv fn app_set_col_filter(mut s: DesktopApp, col: u32, criteria: Option<engine.FilterCriteria>) needs { protocol.Transport } {
+    let letter = engine.col_index_to_letters(col)
+    let .Some(offset) = filter_offset(s, col) else {
+        s.status_msg = "Column $letter is not in the filter"
+        return
+    }
+    let (done, same) = if criteria.is_some() { ("Filtered by column $letter", "Column $letter is filtered like this already") } else {
+        ("Showing all of column $letter", "Column $letter has no condition")
+    }
+    let ok = if s.remote.live {
+        let op: protocol.PatchOp = match criteria {
+            .Some(.Values { values, include_blanks }) => .SetColFilter {
+                sheet_id: remote_sheet_id(s), col_offset: .Some(offset), filter_kind: .Some("values"),
+                values: [protocol.CellText.new(text) for text in values], include_blanks,
+            }
+            _ => .SetColFilter { sheet_id: remote_sheet_id(s), col_offset: .Some(offset), clear: true }
+        }
+        remote_edit(mut s, [move op], done.clone(), same)
+    } else {
+        let before = s.wb.revision
+        let result = engine.workbook_set_col_filter(mut s.wb, s.active_sheet, offset, criteria)
+        app_note_edit(mut s, before, result, done, same)
+    }
+    if !ok || s.status_msg != done { return }
+    app_sync_sheet(mut s)
+    if s.auto_filter is .Some(f) {
+        let rows = f.r1 - f.r0
+        let left = std.u32.saturating_sub(rows, s.filtered_rows.len().to_u32())
+        s.status_msg = "$done: $left of ${app_count(rows.to_u64(), "row")}"
+    }
+}
+
+// ── Conditional Formats ─────────────────────────────────────────────────────
+
+priv fn app_add_cond_format(mut s: DesktopApp, kind: engine.CondRuleKind, what: str) needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = app_selection(s)
+    let done = "$what on ${app_selection_label(s)}"
+    let rule = engine.CondFormatRule { r0, c0, r1, c1, priority: 0, kind: kind.clone() }
+    if kind is .CellIs { .. } {
+        rule.fill_rgb = .Some(POSITIVE_FILL_RGB)
+        rule.text_rgb = .Some(POSITIVE_TEXT_RGB)
+    }
+    if !s.remote.live {
+        let before = s.wb.revision
+        let result = engine.workbook_add_cond_format(mut s.wb, s.active_sheet, rule)
+        let _ = app_note_edit(mut s, before, result, done, done)
+        return
+    }
+    let d = protocol.cond_format_to_dto(rule)
+    let op = protocol.PatchOp.AddCondFormat {
+        sheet_id: remote_sheet_id(s), r0: .Some(r0), c0: .Some(remote_col(c0)), r1: .Some(r1), c1: .Some(remote_col(c1)),
+        rule_kind: d.kind.clone(), rule_op: d.op.clone(), val1: remote_text(d.val1), val2: remote_text(d.val2),
+        min_rgb: d.min_rgb.clone(), mid_rgb: d.mid_rgb.clone(), max_rgb: d.max_rgb.clone(), bar_rgb: d.bar_rgb.clone(),
+        fill_rgb: d.fill_rgb.clone(), text_rgb: d.text_rgb.clone(),
+    }
+    let _ = remote_edit(mut s, [move op], done.clone(), done)
+}
+
+priv fn remote_text(text: Option<str>) -> Option<protocol.CellText> {
+    match text {
+        .Some(t) => .Some(protocol.CellText.new(t))
+        .None => .None
+    }
+}
+
+/// Those of the whole sheet.
+priv fn app_clear_cond_formats(mut s: DesktopApp) needs { protocol.Transport } {
+    let (done, same) = ("Cleared ${app_count(s.cond_format_count, "conditional format")}", "This sheet has no conditional formats")
+    if s.remote.live {
+        let _ = remote_edit(mut s, [.ClearCondFormats { sheet_id: remote_sheet_id(s) }], done, same)
+        return
+    }
+    let before = s.wb.revision
+    let cs = engine.workbook_clear_cond_formats(mut s.wb, s.active_sheet)
+    let _ = app_note_edit(mut s, before, .Ok(move cs), done, same)
+}
+
+// ── Notes & Links ───────────────────────────────────────────────────────────
+
+/// The bar for a note or a link, of which one is open at a time. It keeps to its cell when the cursor
+/// moves on.
+priv fn app_open_meta_bar(mut s: DesktopApp, note: bool) {
+    s.note_editor_open = note
+    s.link_editor_open = !note
+    let (row, col) = app_active_cell(s)
+    s.meta_bar_cell = (s.active_sheet, row, col)
+    s.note_input = match s.active_comment { .Some(cm) => cm.text.clone(), .None => "" }
+    s.link_input = match s.active_hyperlink { .Some(link) => link.url.clone(), .None => "" }
+}
+
+/// Where the open bar writes, such as `B3`.
+pub fn app_meta_bar_label(s: DesktopApp) -> str {
+    let (sheet, row, col) = s.meta_bar_cell
+    let cell = cell_ref_label(row, col)
+    if sheet == s.active_sheet { return cell }
+    for t in s.tabs { if t.id == sheet { return "${t.name}!$cell" } }
+    cell
+}
+
+priv fn app_commit_note(mut s: DesktopApp) needs { protocol.Transport } {
+    if !s.note_editor_open { return }
+    if app_write_note(mut s, s.meta_bar_cell, s.note_input.trim()) { s.note_editor_open = false }
+}
+
+/// An empty text takes the note away. The author of the old one stays.
+priv fn app_write_note(mut s: DesktopApp, at: (engine.SheetId, u32, u32), text: str) -> bool needs { protocol.Transport } {
+    let (sheet, row, col) = at
+    let label = cell_ref_label(row, col)
+    let (done, same) = if text.is_empty() { ("Deleted the note of $label", "$label has no note") } else { ("Saved the note of $label", "The note of $label is the same") }
+    if s.remote.live {
+        let op = protocol.PatchOp.SetComment {
+            sheet_id: .Some(sheet.raw), row: .Some(row), col: .Some(remote_col(col)), text: .Some(text.clone()), author: .Some(remote_note_author(s, at)),
+        }
+        return remote_edit(mut s, [move op], done, same)
+    }
+    let author = match engine.workbook_get_comment(s.wb, sheet, row, col) { .Some(cm) => cm.author.clone(), .None => "" }
+    let before = s.wb.revision
+    let cs = engine.workbook_set_comment(mut s.wb, sheet, row, col, .Some(engine.CellComment { author, text: text.clone() }))
+    app_note_edit(mut s, before, .Ok(move cs), done, same)
+}
+
+priv fn remote_note_author(s: DesktopApp, at: (engine.SheetId, u32, u32)) -> str {
+    let .Some(i) = remote_sheet_at(s, at.0) else { return "" }
+    for k in 0..s.remote.sheets[i].comments.len() {
+        if s.remote.sheets[i].comments[k].row == at.1 && s.remote.sheets[i].comments[k].col == at.2 { return s.remote.sheets[i].comments[k].author.clone() }
+    }
+    ""
+}
+
+priv fn app_commit_link(mut s: DesktopApp) needs { protocol.Transport } {
+    if !s.link_editor_open { return }
+    if app_write_link(mut s, s.meta_bar_cell, s.link_input.trim()) { s.link_editor_open = false }
+}
+
+/// An empty address takes the link away.
+priv fn app_write_link(mut s: DesktopApp, at: (engine.SheetId, u32, u32), url: str) -> bool needs { protocol.Transport } {
+    let (sheet, row, col) = at
+    let label = cell_ref_label(row, col)
+    let (done, same) = if url.is_empty() { ("Removed the link of $label", "$label has no link") } else { ("Linked $label to ${live_note_text(url)}", "The link of $label is the same") }
+    if s.remote.live {
+        let op = protocol.PatchOp.SetHyperlink { sheet_id: .Some(sheet.raw), row: .Some(row), col: .Some(remote_col(col)), url: .Some(url.clone()) }
+        return remote_edit(mut s, [move op], done, same)
+    }
+    let before = s.wb.revision
+    let cs = engine.workbook_set_hyperlink(mut s.wb, sheet, row, col, .Some(engine.CellHyperlink { url: url.clone() }))
+    app_note_edit(mut s, before, .Ok(move cs), done, same)
+}
+
+priv fn app_active_at(s: DesktopApp) -> (engine.SheetId, u32, u32) {
+    let (row, col) = app_active_cell(s)
+    (s.active_sheet, row, col)
+}
+
+/// The sheet, if one is named, and the cells that an address such as `#'Q1 Plan'!B2` leads to.
+pub fn parse_place_link(url: str) -> Option<(Option<str>, str)> {
+    if !url.starts_with("#") { return .None }
+    let place: str = url[1..url.len()].clone()
+    let .Some(mark) = (try std.text.rfind(place, "!")).ok() else { return .Some((.None, place.replace("$", ""))) }
+    let sheet: str = place[0..mark].clone()
+    if sheet.len() >= 2 && sheet.starts_with("'") && sheet.ends_with("'") { sheet = sheet[1..sheet.len() - 1].clone().replace("''", "'") }
+    .Some((.Some(sheet), place[mark + 1..place.len()].clone().replace("$", "")))
+}
+
+/// Places in the workbook are gone to. Addresses come from files and other people, so they are shown,
+/// not opened.
+priv fn app_follow_link(mut s: DesktopApp) needs { protocol.Transport } {
+    let .Some(link) = s.active_hyperlink.clone() else {
+        s.status_msg = "${app_selection_label(s)} has no link"
+        return
+    }
+    let shown = live_note_text(link.url)
+    let .Some((name, cells)) = parse_place_link(link.url) else {
+        let lower = std.text.lower(link.url)
+        let web = lower.starts_with("https://") || lower.starts_with("http://")
+        s.status_msg = if web { "Link: $shown" } else { "This kind of link is not supported: $shown" }
+        return
+    }
+    if parse_goto_range(cells).is_none() {
+        s.status_msg = "$shown is not a place in this workbook"
+        return
+    }
+    if name is .Some(wanted) {
+        let target: Option<engine.SheetId> = .None
+        for t in s.tabs { if !t.hidden && std.text.eq_ignore_ascii_case(t.name, wanted) { target = .Some(t.id) } }
+        let .Some(sheet) = target else {
+            s.status_msg = "There is no sheet called $wanted to go to"
+            return
+        }
+        if sheet != s.active_sheet { app_open_sheet(mut s, sheet) }
+    }
+    s.status_msg = if app_goto(mut s, cells) { "Went to ${app_active_sheet_name(s)}!${app_selection_label(s)}" } else { "$shown lies outside the sheet" }
+}

@@ -1,0 +1,197 @@
+namespace engine
+
+// Hyperlinks and notes of cells. Like formats they belong to a row by its id, so they stay with
+// their cell when rows and columns move, and deleted rows and columns take them along until undo.
+
+@derive(Eq)
+pub struct CellHyperlink {
+    /// An address, or `#` and a place in this workbook such as `#Summary!A1`
+    pub url: str
+    pub tooltip: str = ""
+}
+
+@derive(Eq)
+pub struct CellComment {
+    pub author: str = ""
+    pub text: str
+}
+
+// ── Hyperlinks ──────────────────────────────────────────────────────────────
+
+pub fn workbook_get_hyperlink(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<CellHyperlink> {
+    let sidx = wb.sheet_index_by_id.lookup(sheet)?
+    if wb.sheets[sidx].hyperlinks.is_empty() { return .None }
+    let row_id = sheet_get_row_id(wb.sheets[sidx], row)?
+    wb.sheets[sidx].hyperlinks.lookup(CellFmtKey { row_id, col })
+}
+
+/// Give a cell a link, or take it away with `.None` or an empty address. Like formatting this never
+/// grows the sheet: cells below its rows or right of the addressable columns are left alone.
+pub fn workbook_set_hyperlink(mut wb: Workbook, sheet: SheetId, row: u32, col: u32, link: Option<CellHyperlink>) -> ChangeSet {
+    let .Some((sidx, row_id)) = link_cell(wb, sheet, row, col) else { return empty_change_set(wb.revision) }
+    let key = CellFmtKey { row_id, col }
+    let new: Option<CellHyperlink> = .None
+    if link is .Some(l) { if !l.url.is_empty() { new = .Some(l.clone()) } }
+    let old: Option<CellHyperlink> = wb.sheets[sidx].hyperlinks.lookup(key)
+    if old == new { return empty_change_set(wb.revision) }
+    sheet_set_hyperlink(mut wb.sheets[sidx], key, new)
+    record_cell_extra(mut wb, sheet, row, key, HistoryEntry.Hyperlink { sheet, row_id, col, old_link: move old, new_link: move new })
+}
+
+/// Links by row and column, in that order.
+pub fn workbook_list_hyperlinks(wb: Workbook, sheet: SheetId) -> Vec<(u32, u32, CellHyperlink)> {
+    let out: Vec<(u32, u32, CellHyperlink)> = Vec.new()
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return out }
+    for (row, key) in placed_keys(wb.sheets[sidx], wb.sheets[sidx].hyperlinks.keys_view()) {
+        if wb.sheets[sidx].hyperlinks.lookup(key) is .Some(link) { out.push((row, key.col, link.clone())) }
+    }
+    out
+}
+
+// ── Notes ───────────────────────────────────────────────────────────────────
+
+pub fn workbook_get_comment(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<CellComment> {
+    let sidx = wb.sheet_index_by_id.lookup(sheet)?
+    if wb.sheets[sidx].comments.is_empty() { return .None }
+    let row_id = sheet_get_row_id(wb.sheets[sidx], row)?
+    wb.sheets[sidx].comments.lookup(CellFmtKey { row_id, col })
+}
+
+/// Give a cell a note, or take it away with `.None` or an empty text. Never grows the sheet, see
+/// `workbook_set_hyperlink`.
+pub fn workbook_set_comment(mut wb: Workbook, sheet: SheetId, row: u32, col: u32, comment: Option<CellComment>) -> ChangeSet {
+    let .Some((sidx, row_id)) = link_cell(wb, sheet, row, col) else { return empty_change_set(wb.revision) }
+    let key = CellFmtKey { row_id, col }
+    let new: Option<CellComment> = .None
+    if comment is .Some(c) { if !c.text.is_empty() { new = .Some(c.clone()) } }
+    let old: Option<CellComment> = wb.sheets[sidx].comments.lookup(key)
+    if old == new { return empty_change_set(wb.revision) }
+    sheet_set_comment(mut wb.sheets[sidx], key, new)
+    record_cell_extra(mut wb, sheet, row, key, HistoryEntry.Comment { sheet, row_id, col, old_comment: move old, new_comment: move new })
+}
+
+/// Notes by row and column, in that order.
+pub fn workbook_list_comments(wb: Workbook, sheet: SheetId) -> Vec<(u32, u32, CellComment)> {
+    let out: Vec<(u32, u32, CellComment)> = Vec.new()
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return out }
+    for (row, key) in placed_keys(wb.sheets[sidx], wb.sheets[sidx].comments.keys_view()) {
+        if wb.sheets[sidx].comments.lookup(key) is .Some(comment) { out.push((row, key.col, comment.clone())) }
+    }
+    out
+}
+
+// ── Storage ─────────────────────────────────────────────────────────────────
+
+/// Index of the sheet and id of the row of a cell that can have a link or a note.
+priv fn link_cell(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<(u64, RowId)> {
+    let sidx = wb.sheet_index_by_id.lookup(sheet)?
+    if col.to_u64() >= MAX_REF_COLS { return .None }
+    let row_id = sheet_get_row_id(wb.sheets[sidx], row)?
+    .Some((sidx, row_id))
+}
+
+priv fn record_cell_extra(mut wb: Workbook, sheet: SheetId, row: u32, key: CellFmtKey, move entry: HistoryEntry) -> ChangeSet {
+    wb.revision = wb.revision + 1
+    let cs = empty_change_set(wb.revision)
+    cs.dirty_cells.push(DirtyCell { sheet, row, row_id: key.row_id, col: key.col })
+    cs.dirty_rows.push(DirtyRow { sheet, row, row_id: key.row_id })
+    history_push(mut wb.history, move entry)
+    cs
+}
+
+priv fn sheet_set_hyperlink(mut s: Sheet, key: CellFmtKey, link: Option<CellHyperlink>) {
+    match link {
+        .Some(l) => s.hyperlinks.insert(key, l.clone()),
+        .None => { let _ = s.hyperlinks.remove(key) },
+    }
+}
+
+priv fn sheet_set_comment(mut s: Sheet, key: CellFmtKey, comment: Option<CellComment>) {
+    match comment {
+        .Some(c) => s.comments.insert(key, c.clone()),
+        .None => { let _ = s.comments.remove(key) },
+    }
+}
+
+/// Keys with their current row, by row and column.
+priv fn placed_keys(s: Sheet, keys: [CellFmtKey]) -> Vec<(u32, CellFmtKey)> {
+    let out: Vec<(u32, CellFmtKey)> = Vec.with_capacity(keys.len())
+    for key in keys {
+        if s.row_index_by_id.lookup(key.row_id) is .Some(row) { out.push((row, key)) }
+    }
+    out.sort_by { a, b =>
+        if a.0 < b.0 || (a.0 == b.0 && a.1.col < b.1.col) {
+            Ordering.Less
+        } else if a.0 == b.0 && a.1.col == b.1.col {
+            Ordering.Equal
+        } else {
+            Ordering.Greater
+        }
+    }
+    out
+}
+
+/// Take the links and notes of rows that are about to be returned as deleted.
+priv fn take_deleted_row_links(mut s: Sheet, mut deleted: Vec<DeletedRowData>) {
+    if s.hyperlinks.is_empty() && s.comments.is_empty() { return }
+    let index: Map<RowId, u64> = Map.with_capacity(deleted.len())
+    for i in 0..deleted.len() { index.insert(deleted[i].row_id, i) }
+    for key in s.hyperlinks.keys_view().to_vec() {
+        let .Some(at) = index.lookup(key.row_id) else { continue }
+        if move s.hyperlinks.remove(key) is .Some(link) { deleted[at].hyperlinks.push((key.col, move link)) }
+    }
+    for key in s.comments.keys_view().to_vec() {
+        let .Some(at) = index.lookup(key.row_id) else { continue }
+        if move s.comments.remove(key) is .Some(comment) { deleted[at].comments.push((key.col, move comment)) }
+    }
+}
+
+priv fn shift_links_insert(mut s: Sheet, at_col: u32, count: u32) {
+    // From the right, so that none lands on one that has yet to move
+    for key in keys_from_col(s.hyperlinks.keys_view(), at_col, true) {
+        if move s.hyperlinks.remove(key) is .Some(link) { s.hyperlinks.insert(CellFmtKey { row_id: key.row_id, col: key.col + count }, move link) }
+    }
+    for key in keys_from_col(s.comments.keys_view(), at_col, true) {
+        if move s.comments.remove(key) is .Some(comment) { s.comments.insert(CellFmtKey { row_id: key.row_id, col: key.col + count }, move comment) }
+    }
+}
+
+/// Close the gap of a deleted column block, handing the links and notes inside it to `removed`.
+priv fn shift_links_delete(mut s: Sheet, mut removed: DeletedColsData) {
+    let at_col = removed.at_col
+    let count = removed.count
+    for key in keys_from_col(s.hyperlinks.keys_view(), at_col, false) {
+        let .Some(link) = move s.hyperlinks.remove(key) else { continue }
+        if key.col - at_col < count {
+            removed.hyperlinks.push((key.row_id, key.col - at_col, move link))
+        } else {
+            s.hyperlinks.insert(CellFmtKey { row_id: key.row_id, col: key.col - count }, move link)
+        }
+    }
+    for key in keys_from_col(s.comments.keys_view(), at_col, false) {
+        let .Some(comment) = move s.comments.remove(key) else { continue }
+        if key.col - at_col < count {
+            removed.comments.push((key.row_id, key.col - at_col, move comment))
+        } else {
+            s.comments.insert(CellFmtKey { row_id: key.row_id, col: key.col - count }, move comment)
+        }
+    }
+}
+
+/// Keys from a column on, ordered by column.
+priv fn keys_from_col(keys: [CellFmtKey], at_col: u32, descending: bool) -> Vec<CellFmtKey> {
+    let out: Vec<CellFmtKey> = Vec.new()
+    for key in keys {
+        if key.col >= at_col { out.push(key) }
+    }
+    out.sort_by { a, b =>
+        if a.col == b.col {
+            Ordering.Equal
+        } else if (a.col < b.col) != descending {
+            Ordering.Less
+        } else {
+            Ordering.Greater
+        }
+    }
+    out
+}

@@ -1,0 +1,417 @@
+namespace engine
+
+// Data validation: what may be typed into cells. The engine does not enforce it: writing cells works
+// as ever, and whoever takes input asks `workbook_validate_cell_input` first.
+
+/// `val1` and `val2` are spelled as in `CondRuleKind`: a literal, or with a leading `=` a formula
+/// whose references are meant for the first cell of the rule.
+@derive(Eq)
+pub enum ValidationKind {
+    Any
+    /// Options given here (`items`), or by a range or formula like `=Lists!$A$1:$A$10`
+    /// (`formula_range`), or both.
+    List { items: Vec<str>, formula_range: Option<str> }
+    Whole { op: CondOp, val1: str, val2: Option<str> }
+    Decimal { op: CondOp, val1: str, val2: Option<str> }
+    /// Date serials or ISO dates
+    Date { op: CondOp, val1: str, val2: Option<str> }
+    TextLength { op: CondOp, val1: str, val2: Option<str> }
+    /// Must be true with the new content in place
+    Custom { formula: str }
+}
+
+@derive(Eq)
+pub struct DataValidation {
+    pub r0: u32
+    pub c0: u32
+    pub r1: u32
+    pub c1: u32
+    pub kind: ValidationKind
+    pub allow_blank: bool = true
+    pub show_dropdown: bool = true
+    /// `"stop"`, `"warning"`, or `"information"`
+    pub error_style: str = "stop"
+    pub error_title: str = ""
+    pub error_msg: str = ""
+    pub prompt_title: str = ""
+    pub prompt_msg: str = ""
+}
+
+/// Longest list of options Excel stores in a rule, commas included.
+const MAX_INLINE_LIST: u64 = 255
+
+priv fn validation_area(v: DataValidation) -> RuleArea {
+    RuleArea { r0: v.r0, c0: v.c0, r1: v.r1, c1: v.c1 }
+}
+
+/// The kind with `f` applied to everything that can be a formula.
+priv fn validation_kind_map(kind: ValidationKind, f: (str) -> str) -> ValidationKind {
+    let second: Option<str> = match kind {
+        ValidationKind.List { formula_range, .. } => formula_range.clone(),
+        ValidationKind.Whole { val2, .. } => val2.clone(),
+        ValidationKind.Decimal { val2, .. } => val2.clone(),
+        ValidationKind.Date { val2, .. } => val2.clone(),
+        ValidationKind.TextLength { val2, .. } => val2.clone(),
+        _ => .None,
+    }
+    if second is .Some(text) { second = .Some(f(text)) }
+    match kind {
+        ValidationKind.Any => ValidationKind.Any,
+        ValidationKind.List { items, .. } => ValidationKind.List { items: items.clone(), formula_range: move second },
+        ValidationKind.Whole { op, val1, .. } => ValidationKind.Whole { op, val1: f(val1), val2: move second },
+        ValidationKind.Decimal { op, val1, .. } => ValidationKind.Decimal { op, val1: f(val1), val2: move second },
+        ValidationKind.Date { op, val1, .. } => ValidationKind.Date { op, val1: f(val1), val2: move second },
+        ValidationKind.TextLength { op, val1, .. } => ValidationKind.TextLength { op, val1: f(val1), val2: move second },
+        ValidationKind.Custom { formula } => ValidationKind.Custom { formula: f(formula) },
+    }
+}
+
+// ── Public API ──────────────────────────────────────────────────────────────
+
+/// Validations of a sheet in the order they were added. Where they overlap, the last one counts.
+pub fn workbook_get_validations(wb: Workbook, sheet: SheetId) -> Vec<DataValidation> {
+    match wb.sheet_index_by_id.lookup(sheet) {
+        .Some(sidx) => wb.sheets[sidx].validations.clone(),
+        .None => Vec.new(),
+    }
+}
+
+/// Add a validation, in place of the one for exactly the same cells if there is any. `.Err` says what
+/// is wrong with it.
+pub fn workbook_set_validation(mut wb: Workbook, sheet: SheetId, rule: DataValidation) -> Result<ChangeSet, str> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err("unknown sheet") }
+    let a = rule_area(rule.r0, rule.c0, rule.r1, rule.c1)?
+    let next = rule.clone()
+    next.r0 = a.r0
+    next.c0 = a.c0
+    next.r1 = a.r1
+    next.c1 = a.c1
+    next.kind = checked_validation_kind(wb, rule.kind)?
+    if !validation_style_ok(next.error_style) { return .Err("the error style must be stop, warning or information") }
+
+    let old = sheet_rules(wb.sheets[sidx])
+    let kept: Vec<DataValidation> = Vec.with_capacity(old.validations.len() + 1)
+    for i in 0..old.validations.len() {
+        if validation_area(old.validations[i]) != a { kept.push(old.validations[i].clone()) }
+    }
+    kept.push(move next)
+    wb.sheets[sidx].validations = move kept
+    .Ok(record_rules(mut wb, sheet, move old))
+}
+
+/// Remove every validation that has a cell between two corners.
+pub fn workbook_clear_validations(mut wb: Workbook, sheet: SheetId, r0: u32, c0: u32, r1: u32, c1: u32) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let area = RuleArea { r0: std.num.min(r0, r1), c0: std.num.min(c0, c1), r1: std.num.max(r0, r1), c1: std.num.max(c0, c1) }
+    let old = sheet_rules(wb.sheets[sidx])
+    let kept: Vec<DataValidation> = Vec.new()
+    for i in 0..old.validations.len() {
+        if !rule_areas_overlap(validation_area(old.validations[i]), area) { kept.push(old.validations[i].clone()) }
+    }
+    wb.sheets[sidx].validations = move kept
+    record_rules(mut wb, sheet, move old)
+}
+
+/// The validation in effect for a cell.
+pub fn workbook_find_validation(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<DataValidation> {
+    let sidx = wb.sheet_index_by_id.lookup(sheet)?
+    let i = wb.sheets[sidx].validations.len()
+    while i > 0 {
+        i = i - 1
+        if rule_area_has(validation_area(wb.sheets[sidx].validations[i]), row, col) { return .Some(wb.sheets[sidx].validations[i].clone()) }
+    }
+    .None
+}
+
+/// Options for a cell with a list validation, as they are shown, without blanks and repeats. Empty
+/// for cells without one, and when the range cannot be read.
+pub fn workbook_validation_list_options(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let .Some(rule) = workbook_find_validation(wb, sheet, row, col) else { return out }
+    if rule.kind is ValidationKind.List { items, formula_range } {
+        let entries = list_entries(wb, rule, CellAddr { sheet, row, col }, items, formula_range) ?? Vec.new()
+        for i in 0..entries.len() { out.push(entries[i].0.clone()) }
+    }
+    out
+}
+
+/// Whether a cell may get this content. `.Err` has the message of the rule, or one that says what
+/// is expected. It is the same for all error styles: only `"stop"` means that the input should not go
+/// through. Text that reads as a number or an ISO date passes as one. Formulas are judged by their
+/// result.
+pub fn workbook_validate_cell_input(wb: Workbook, sheet: SheetId, row: u32, col: u32, input: CellInput) -> Result<(), str> {
+    let .Some(rule) = workbook_find_validation(wb, sheet, row, col) else { return .Ok(()) }
+    match validation_problem(wb, rule, CellAddr { sheet, row, col }, input) {
+        .Some(reason) => .Err(if rule.error_msg.is_empty() { reason.clone() } else { rule.error_msg.clone() }),
+        .None => .Ok(()),
+    }
+}
+
+// ── Checks ──────────────────────────────────────────────────────────────────
+
+priv fn validation_style_ok(style: str) -> bool {
+    style == "stop" || style == "warning" || style == "information"
+}
+
+priv fn checked_validation_kind(wb: Workbook, kind: ValidationKind) -> Result<ValidationKind, str> {
+    .Ok(match kind {
+        ValidationKind.Any => ValidationKind.Any,
+        ValidationKind.List { items, formula_range } => {
+            let kept: Vec<str> = Vec.new()
+            let length: u64 = 0
+            for i in 0..items.len() {
+                let item = items[i].trim()
+                if item.is_empty() { continue }
+                if item.contains(",") { return .Err("an option cannot contain a comma; put the options in cells and use their range") }
+                length = length + std.text.char_count(item) + (if kept.is_empty() { 0 } else { 1 })
+                kept.push(move item)
+            }
+            if length > MAX_INLINE_LIST {
+                return .Err("the options are longer than ${MAX_INLINE_LIST} characters together; put them in cells and use their range")
+            }
+            let range: Option<str> = .None
+            if formula_range is .Some(source) {
+                if !source.trim().is_empty() { range = .Some(checked_formula(wb, source)?) }
+            }
+            if kept.is_empty() && range.is_none() { return .Err("a list needs options") }
+            ValidationKind.List { items: move kept, formula_range: move range }
+        },
+        ValidationKind.Whole { op, val1, val2 } => {
+            let (a, b) = checked_operands(wb, op, val1, val2)?
+            ValidationKind.Whole { op, val1: checked_number(move a)?, val2: checked_second(move b)? }
+        },
+        ValidationKind.Decimal { op, val1, val2 } => {
+            let (a, b) = checked_operands(wb, op, val1, val2)?
+            ValidationKind.Decimal { op, val1: checked_number(move a)?, val2: checked_second(move b)? }
+        },
+        ValidationKind.Date { op, val1, val2 } => {
+            let (a, b) = checked_operands(wb, op, val1, val2)?
+            ValidationKind.Date { op, val1: checked_number(move a)?, val2: checked_second(move b)? }
+        },
+        ValidationKind.TextLength { op, val1, val2 } => {
+            let (a, b) = checked_operands(wb, op, val1, val2)?
+            ValidationKind.TextLength { op, val1: checked_number(move a)?, val2: checked_second(move b)? }
+        },
+        ValidationKind.Custom { formula } => ValidationKind.Custom { formula: checked_formula(wb, formula)? },
+    })
+}
+
+priv fn checked_number(move text: str) -> Result<str, str> {
+    if !text.starts_with("=") && !cell_value_is_numeric(literal_operand(text)) { return .Err("\"${text}\" is not a number") }
+    .Ok(move text)
+}
+
+priv fn checked_second(move text: Option<str>) -> Result<Option<str>, str> {
+    let .Some(second) = move text else { return .Ok(.None) }
+    let checked = checked_number(move second)?
+    .Ok(.Some(move checked))
+}
+
+/// Options as shown and as the plain value reads. `.None` when the range cannot be read.
+priv fn list_entries(
+    wb: Workbook,
+    rule: DataValidation,
+    cell: CellAddr,
+    items: Vec<str>,
+    formula_range: Option<str>,
+) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = Vec.new()
+    let seen: Set<str> = Set.new()
+    for i in 0..items.len() { push_option(mut out, mut seen, items[i].clone(), items[i].clone()) }
+    let .Some(source) = formula_range else { return .Some(move out) }
+    let ast = rule_ast(wb, source)?
+    let program = rule_program(wb, cell, ast, (cell.row - rule.r0).to_i64(), (cell.col - rule.c0).to_i64())
+    let area: Option<ResolvedRangeRect> = workbook_resolve_range_arg(wb, cell.sheet, program, program.root)
+    if program.nodes[program.root.to_u64()] is ExprNode.CellRef { r } {
+        let sheet = resolve_ref_sheet(r.sheet_name, r.target_sheet, cell.sheet, wb)?
+        area = .Some(ResolvedRangeRect { sheet, start_row: r.row, end_row: r.row, start_col: r.col, end_col: r.col, empty: false })
+    }
+    if area is .Some(rect) {
+        let rows = workbook_sheet_row_count(wb, rect.sheet)
+        let cols = workbook_sheet_col_count(wb, rect.sheet)
+        if rect.empty { return .Some(move out) }
+        for row in rect.start_row..std.num.max(rect.start_row, std.num.min(rect.end_row + 1, rows)) {
+            for col in rect.start_col..std.num.max(rect.start_col, std.num.min(rect.end_col + 1, cols)) {
+                let v = workbook_get_value(wb, rect.sheet, row, col)
+                if v is CellValue.Err { .. } { continue }
+                push_option(mut out, mut seen, workbook_format_value(wb, rect.sheet, row, col), cell_value_to_display(v))
+            }
+        }
+        return .Some(move out)
+    }
+    match move eval_full(wb, cell.sheet, program, program.root) {
+        EvalResult.One { v } => {
+            if v is CellValue.Err { .. } { return .None }
+            push_option(mut out, mut seen, cell_value_to_display(v), cell_value_to_display(v))
+        },
+        EvalResult.Many { a } => {
+            for i in 0..a.data.len() {
+                if a.data[i] is CellValue.Err { .. } { continue }
+                push_option(mut out, mut seen, cell_value_to_display(a.data[i]), cell_value_to_display(a.data[i]))
+            }
+        },
+    }
+    .Some(move out)
+}
+
+priv fn push_option(mut out: Vec<(str, str)>, mut seen: Set<str>, move shown: str, move raw: str) {
+    if shown.trim().is_empty() || !seen.insert(shown.clone()) { return }
+    out.push((move shown, move raw))
+}
+
+/// What is wrong with an input, `.None` if nothing.
+priv fn validation_problem(wb: Workbook, rule: DataValidation, cell: CellAddr, input: CellInput) -> Option<str> {
+    if rule.kind is ValidationKind.Any { return .None }
+    let blank = match input {
+        CellInput.Empty => true,
+        CellInput.Text { val } => val.is_empty(),
+        _ => false,
+    }
+    if blank { return if rule.allow_blank { .None } else { .Some("This cell cannot be empty.") } }
+    if rule.kind is ValidationKind.Custom { formula } {
+        return if custom_holds(wb, rule, cell, input, formula) { .None } else { .Some("This value does not meet the rule of the cell.") }
+    }
+    let v = input_value(wb, cell, input)
+    match rule.kind {
+        ValidationKind.List { items, formula_range } => {
+            // A list that cannot be read, or that has nothing to offer, allows everything
+            let entries = list_entries(wb, rule, cell, items, formula_range)?
+            if entries.is_empty() { return .None }
+            let text = cell_value_to_display(v)
+            let lower = std.text.lower(text)
+            let number = value_number(v, false)
+            for i in 0..entries.len() {
+                if std.text.lower(entries[i].0) == lower || std.text.lower(entries[i].1) == lower { return .None }
+                if number.is_some() && criteria_parse_number(entries[i].1) == number { return .None }
+            }
+            let shown: Vec<str> = Vec.new()
+            for i in 0..std.num.min(entries.len(), 10) { shown.push(entries[i].0.clone()) }
+            let more = if entries.len() > 10 { ", …" } else { "" }
+            .Some("Choose one of: ${std.text.join(shown, ", ")}${more}")
+        },
+        ValidationKind.Whole { op, val1, val2 } => {
+            let whole = value_number(v, false)
+            if whole is .Some(x) { if std.f64.trunc(x) != x { whole = .None } }
+            number_problem(wb, rule, cell, "Enter a whole number", whole, op, val1, val2, false)
+        },
+        ValidationKind.Decimal { op, val1, val2 } => {
+            number_problem(wb, rule, cell, "Enter a number", value_number(v, false), op, val1, val2, false)
+        },
+        ValidationKind.Date { op, val1, val2 } => {
+            let day = value_number(v, true)
+            if day is .Some(x) { if x < 0.0 || x >= MAX_DATE_SERIAL.to_f64() + 1.0 { day = .None } }
+            number_problem(wb, rule, cell, "Enter a date", day, op, val1, val2, true)
+        },
+        ValidationKind.TextLength { op, val1, val2 } => {
+            let length: Option<f64> = if v is CellValue.Err { .. } { .None } else { .Some(std.text.char_count(cell_value_to_display(v)).to_f64()) }
+            number_problem(wb, rule, cell, "Enter text with a length", length, op, val1, val2, false)
+        },
+        _ => .None,
+    }
+}
+
+/// Value an input gives the cell, a formula being computed in its place.
+priv fn input_value(wb: Workbook, cell: CellAddr, input: CellInput) -> CellValue {
+    match input {
+        CellInput.Empty => CellValue.Empty,
+        CellInput.Int { val } => CellValue.Int { val },
+        CellInput.Float { val } => CellValue.Float { val },
+        CellInput.Bool { val } => CellValue.Bool { val },
+        CellInput.Text { val } => CellValue.Text { val: val.clone() },
+        CellInput.Formula { source } => match rule_ast(wb, source) {
+            .Some(ast) => eval_rule(wb, cell, ast, 0, 0),
+            .None => CellValue.Err { err: CellError.Parse },
+        },
+    }
+}
+
+/// The number a value is or reads as.
+priv fn value_number(v: CellValue, dates: bool) -> Option<f64> {
+    if v is CellValue.Text { val } {
+        if dates && date_parse_text(val) is .Some(serial) { return .Some(serial.to_f64()) }
+        return criteria_parse_number(val)
+    }
+    number_in(v)
+}
+
+/// Check a number against the bounds of a rule; without one the input is of the wrong kind.
+priv fn number_problem(
+    wb: Workbook,
+    rule: DataValidation,
+    cell: CellAddr,
+    ask: str,
+    x: Option<f64>,
+    op: CondOp,
+    val1: str,
+    val2: Option<str>,
+    date: bool,
+) -> Option<str> {
+    let down = (cell.row - rule.r0).to_i64()
+    let right = (cell.col - rule.c0).to_i64()
+    let a = operand_value(wb, cell, rule_operand(wb, val1), down, right)
+    let b: Option<CellValue> = .None
+    if val2 is .Some(text) { b = .Some(operand_value(wb, cell, rule_operand(wb, text), down, right)) }
+    if x is .Some(n) {
+        if cond_op_holds(op, CellValue.Float { val: n }, a, b) { return .None }
+    }
+    let low = shown_bound(a, date)
+    let high = shown_bound(b ?? CellValue.Empty, date)
+    .Some(match op {
+        CondOp.Gt => "${ask} greater than ${low}.",
+        CondOp.Ge => "${ask} greater than or equal to ${low}.",
+        CondOp.Lt => "${ask} less than ${low}.",
+        CondOp.Le => "${ask} less than or equal to ${low}.",
+        CondOp.Eq => "${ask} equal to ${low}.",
+        CondOp.Ne => "${ask} not equal to ${low}.",
+        CondOp.Between => "${ask} between ${low} and ${high}.",
+        CondOp.NotBetween => "${ask} not between ${low} and ${high}.",
+    })
+}
+
+priv fn shown_bound(v: CellValue, date: bool) -> str {
+    if v is CellValue.Empty { return "0" }
+    if date { format_cell_value(v, CellFormat { num_fmt: NumberFormat.DateIso }) } else { cell_value_to_display(v) }
+}
+
+/// Whether a formula is true once the cell has the new content.
+priv fn custom_holds(wb: Workbook, rule: DataValidation, cell: CellAddr, input: CellInput, formula: str) -> bool {
+    let .Some(ast) = rule_ast(wb, formula) else { return false }
+    let down = (cell.row - rule.r0).to_i64()
+    let right = (cell.col - rule.c0).to_i64()
+    let program = rule_program(wb, cell, ast, down, right)
+    let result = if !(input is CellInput.Formula { .. }) && put_own_value(wb, cell, mut program, input_value(wb, cell, input)) {
+        first_value(eval_full(wb, cell.sheet, program, program.root))
+    } else {
+        // Ranges with the cell in them, or formulas that depend on it: try it out on a copy
+        let copy = wb.clone()
+        let _ = workbook_set_cell(mut copy, cell.sheet, cell.row, cell.col, cell_input_clone(input))
+        eval_rule(copy, cell, ast, down, right)
+    }
+    cell_value_as_bool(result) ?? false
+}
+
+/// Put the new value in place of the references to the cell. False if that is not enough, because the
+/// formula has ranges or reads other formulas.
+priv fn put_own_value(wb: Workbook, cell: CellAddr, mut program: ExprArena, v: CellValue) -> bool {
+    let own: Vec<u64> = Vec.new()
+    for i in 0..program.nodes.len() {
+        match program.nodes[i] {
+            ExprNode.RangeRef { .. } | ExprNode.SpillRef { .. } => return false,
+            ExprNode.Call { name, .. } => {
+                // These want the reference itself
+                if name == "ROW" || name == "COLUMN" || name == "ROWS" || name == "COLUMNS" || name == "INDIRECT" { return false }
+            },
+            ExprNode.CellRef { r } => {
+                let .Some(sheet) = resolve_ref_sheet(r.sheet_name, r.target_sheet, cell.sheet, wb) else { continue }
+                if sheet == cell.sheet && r.row == cell.row && r.col == cell.col {
+                    own.push(i)
+                } else if workbook_is_formula(wb, sheet, r.row, r.col) || workbook_get_spill_anchor(wb, sheet, r.row, r.col).is_some() {
+                    return false
+                }
+            },
+            _ => {},
+        }
+    }
+    for i in own { program.nodes[i] = value_node(v) }
+    true
+}

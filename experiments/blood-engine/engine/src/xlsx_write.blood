@@ -21,6 +21,9 @@ priv struct XlsxWriter {
     /// The `<si>` elements so far
     strings: std.bytes.Bytes
     string_uses: u64
+    /// Formats of conditional formats, by index into `dxfs`
+    dxf_index: Map<XlsxDxf, u64>
+    dxfs: Vec<XlsxDxf>
 }
 
 priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { XlsxError } {
@@ -32,6 +35,8 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
         string_index: Map.new(),
         strings: std.bytes.Bytes.new(),
         string_uses: 0,
+        dxf_index: Map.new(),
+        dxfs: Vec.new(),
     }
     let _ = xlsx_xf(mut w, cell_format_default())
 
@@ -44,20 +49,30 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
             break
         }
     }
+    let noted = [!xlsx_notes(wb, wb.sheets[i].id).is_empty() for i in 0..count]
     let archive = zip.Archive.new()
-    xlsx_put(mut archive, "[Content_Types].xml", xlsx_content_types(count))?
+    xlsx_put(mut archive, "[Content_Types].xml", xlsx_content_types(noted.view_of()))?
     xlsx_put(mut archive, "_rels/.rels", xlsx_root_rels())?
     xlsx_put(mut archive, "xl/workbook.xml", xlsx_workbook_xml(wb, w.names, active))?
     xlsx_put(mut archive, "xl/_rels/workbook.xml.rels", xlsx_workbook_rels(count))?
+    let shape_block: u64 = 1
     for i in 0..count {
         let (frozen_rows, frozen_cols) = workbook_get_freeze(wb, wb.sheets[i].id)
         for id in frozen_sheets {
             if id == wb.sheets[i].id { frozen_rows = std.num.max(frozen_rows, 1) }
         }
         let pane = xlsx_pane(frozen_rows, frozen_cols)
-        xlsx_put(mut archive, "xl/worksheets/sheet${i + 1}.xml", xlsx_sheet_xml(mut w, wb, wb.sheets[i], i == active, pane)?)?
+        let rels = std.bytes.Bytes.new()
+        let sheet = xlsx_sheet_xml(mut w, wb, i, i == active, pane, mut rels)?
+        xlsx_put(mut archive, "xl/worksheets/sheet${i + 1}.xml", sheet)?
+        if !rels.is_empty() { xlsx_put(mut archive, "xl/worksheets/_rels/sheet${i + 1}.xml.rels", xlsx_rels_xml(rels))? }
+        if noted[i] {
+            let notes = xlsx_notes(wb, wb.sheets[i].id)
+            xlsx_put(mut archive, "xl/comments${i + 1}.xml", xlsx_comments_xml(notes))?
+            xlsx_put(mut archive, "xl/drawings/vmlDrawing${i + 1}.vml", xlsx_notes_drawing(notes, mut shape_block))?
+        }
     }
-    xlsx_put(mut archive, "xl/styles.xml", xlsx_styles_xml(wb, w.formats.view_of()))?
+    xlsx_put(mut archive, "xl/styles.xml", xlsx_styles_xml(wb, w.formats.view_of(), w.dxfs.view_of()))?
     xlsx_put(mut archive, "xl/sharedStrings.xml", xlsx_strings_xml(w))?
     zip.Archive.to_bytes(archive)
 }
@@ -132,17 +147,22 @@ priv fn xlsx_truncate_name(name: str, max: u64) -> str {
 
 // ── Package Parts ───────────────────────────────────────────────────────────
 
-priv fn xlsx_content_types(sheets: u64) -> std.bytes.Bytes {
+/// `noted` tells for each sheet whether it has notes.
+priv fn xlsx_content_types(noted: [bool]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str(XLSX_XML_HEAD)
     out.push_str(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#)
     out.push_str(r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#)
     out.push_str(r#"<Default Extension="xml" ContentType="application/xml"/>"#)
+    let any = false
+    for has in noted { any = any || has }
+    if any { out.push_str("<Default Extension=\"vml\" ContentType=\"${XLSX_VML_TYPE}\"/>") }
     xlsx_push_override(mut out, "workbook.xml", "sheet.main")
     xlsx_push_override(mut out, "styles.xml", "styles")
     xlsx_push_override(mut out, "sharedStrings.xml", "sharedStrings")
-    for i in 0..sheets {
+    for i in 0..noted.len() {
         xlsx_push_override(mut out, "worksheets/sheet${i + 1}.xml", "worksheet")
+        if noted[i] { xlsx_push_override(mut out, "comments${i + 1}.xml", "comments") }
     }
     out.push_str("</Types>")
     out
@@ -150,6 +170,16 @@ priv fn xlsx_content_types(sheets: u64) -> std.bytes.Bytes {
 
 priv fn xlsx_push_override(mut out: std.bytes.Bytes, part: str, kind: str) {
     out.push_str("<Override PartName=\"/xl/${part}\" ContentType=\"${XLSX_CONTENT_TYPE}.${kind}+xml\"/>")
+}
+
+/// A relationship part with these entries.
+priv fn xlsx_rels_xml(entries: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<Relationships xmlns=\"${XLSX_PKG_REL_NS}\">")
+    out.push_bytes(entries.view_of())
+    out.push_str("</Relationships>")
+    out
 }
 
 priv fn xlsx_root_rels() -> std.bytes.Bytes {
@@ -193,8 +223,11 @@ priv fn xlsx_workbook_xml(wb: Workbook, names: Map<SheetId, str>, active: u64) -
         out.push_str(" r:id=\"rId${i + 1}\"/>")
     }
     out.push_str("</sheets>")
-    if !wb.name_records.is_empty() {
+    let filters = std.bytes.Bytes.new()
+    xlsx_push_filter_names(mut filters, wb, names)
+    if !wb.name_records.is_empty() || !filters.is_empty() {
         out.push_str("<definedNames>")
+        out.push_bytes(filters.view_of())
         for i in 0..wb.name_records.len() { xlsx_push_name(mut out, wb, wb.name_records[i], names) }
         out.push_str("</definedNames>")
     }
@@ -363,7 +396,7 @@ priv fn xlsx_format_color(rgb: Option<u32>, idx: u8, palette: [u32]) -> Option<u
     if at == 0 { .None } else { .Some(palette[at - 1]) }
 }
 
-priv fn xlsx_styles_xml(wb: Workbook, formats: [CellFormat]) -> std.bytes.Bytes {
+priv fn xlsx_styles_xml(wb: Workbook, formats: [CellFormat], dxfs: [XlsxDxf]) -> std.bytes.Bytes {
     // Written first, as this fills the table
     let table = xlsx_style_table()
     let xfs = std.bytes.Bytes.new()
@@ -404,7 +437,9 @@ priv fn xlsx_styles_xml(wb: Workbook, formats: [CellFormat]) -> std.bytes.Bytes 
 
     out.push_str("<cellXfs count=\"${formats.len()}\">")
     out.push_bytes(xfs.view_of())
-    out.push_str(r#"</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#)
+    out.push_str(r#"</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>"#)
+    xlsx_push_dxfs(mut out, dxfs)
+    out.push_str("</styleSheet>")
     out
 }
 
@@ -576,7 +611,16 @@ priv fn xlsx_pane(frozen_rows: u32, frozen_cols: u32) -> str {
     out
 }
 
-priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, pane: str) -> std.bytes.Bytes fails { XlsxError } {
+/// The part of a sheet, and in `rels` the relationships it needs.
+priv fn xlsx_sheet_xml(
+    mut w: XlsxWriter,
+    wb: Workbook,
+    sidx: u64,
+    first: bool,
+    pane: str,
+    mut rels: std.bytes.Bytes,
+) -> std.bytes.Bytes fails { XlsxError } {
+    let s = wb.sheets[sidx]
     let styles = xlsx_cell_styles(mut w, s)
     let cols = xlsx_styled_cols(s)
 
@@ -607,7 +651,9 @@ priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, p
 
     let out = std.bytes.Bytes.with_capacity(std.num.min(1024 + rows * (32 + width * 24), 67108864))
     out.push_str(XLSX_XML_HEAD)
-    out.push_str("<worksheet xmlns=\"${XLSX_MAIN_NS}\"><dimension ref=\"A1")
+    out.push_str("<worksheet xmlns=\"${XLSX_MAIN_NS}\"")
+    if !s.hyperlinks.is_empty() || !s.comments.is_empty() { out.push_str(" xmlns:r=\"${XLSX_REL_NS}\"") }
+    out.push_str("><dimension ref=\"A1")
     if rows > 1 || width > 1 {
         out.push_str(":${col_index_to_letters(std.num.max(width, 1).to_u32() - 1)}${std.num.max(rows, 1)}")
     }
@@ -659,7 +705,7 @@ priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, p
     for row in 0..std.num.min(sheet_row_count(s), XLSX_MAX_ROWS.to_u32()) {
         let row_id = s.row_ids[row.to_u64()]
         let height = row_metrics_get_override(s.metrics, row_id)
-        let hidden = s.hidden_rows.contains(row_id)
+        let hidden = s.hidden_rows.contains(row_id) || s.filter_hidden_rows.contains(row_id)
         let level = s.row_outline_levels.lookup(row_id)
         let own_end = used_width(s, row)
         let row_end = own_end
@@ -707,12 +753,22 @@ priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, p
         out.push_str("</row>")
     }
     out.push_str("</sheetData>")
+    xlsx_push_filter(mut out, s)
     if !s.merges.is_empty() {
         out.push_str("<mergeCells count=\"${s.merges.len()}\">")
         for m in s.merges {
             out.push_str("<mergeCell ref=\"${col_index_to_letters(m.c0)}${m.r0 + 1}:${col_index_to_letters(m.c1)}${m.r1 + 1}\"/>")
         }
         out.push_str("</mergeCells>")
+    }
+    xlsx_push_cond_formats(mut out, mut w, wb, s)
+    xlsx_push_validations(mut out, w, wb, s)
+    let rel_count: u64 = 0
+    xlsx_push_links(mut out, mut rels, mut rel_count, wb, s.id)
+    if !xlsx_notes(wb, s.id).is_empty() {
+        xlsx_push_rel(mut rels, rel_count + 1, "comments", "../comments${sidx + 1}.xml")
+        xlsx_push_rel(mut rels, rel_count + 2, "vmlDrawing", "../drawings/vmlDrawing${sidx + 1}.vml")
+        out.push_str("<legacyDrawing r:id=\"rId${rel_count + 2}\"/>")
     }
     out.push_str("</worksheet>")
     out
