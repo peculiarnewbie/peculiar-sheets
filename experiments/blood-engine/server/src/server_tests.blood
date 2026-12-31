@@ -200,13 +200,140 @@ test "store: save, reload and attach" {
         let again = st.open(protocol.OpenDocReq { path: .Some(saved.path) })?.doc
         assert again.doc_id != id && !again.unsaved
         assert shown(st, "A1:A2")? == "1/$$2.00"
-        assert st.docs[0].wb.sheets[0].name == "Sheet1" && !doc_can_undo(st.docs[0]) && st.docs[0].frozen.len() == 1
+        assert st.docs[0].wb.sheets[0].name == "Sheet1" && !doc_can_undo(st.docs[0]) && doc_state(st.docs[0]).sheets[0].frozen_top_row
         assert doc_state(st.docs[0]).sheets[0].rows >= NEW_SHEET_ROWS
 
         // A CSV copy keeps the document where it is
         let copy = st.save(again.doc_id, protocol.SaveReq { path: .Some(std.path.join(dir, "a.csv")) })?
         assert st.docs[0].title == "a.xlsx"
         assert std.sys.Fs.exists(copy.path)?
+    }
+}
+
+/// Format of a cell as clients get it.
+priv fn format_of(st: ServerStore, cell: str) -> protocol.CellFormatDto fails { ApiError } {
+    doc_read(st.docs[0], protocol.ReadRangeReq { range: .Some(cell.clone()) })?.rows[0][0].fmt.clone()
+}
+
+/// Styles of the top, right, bottom and left border of a cell; "" without any.
+priv fn border_of(st: ServerStore, cell: str) -> str fails { ApiError } {
+    match format_of(st, cell)?.borders {
+        .Some(b) => "${b.top.style} ${b.right.style} ${b.bottom.style} ${b.left.style}"
+        .None => ""
+    }
+}
+
+test "store: presets and codes, palette and RGB replace each other" {
+    provide { std.sys.MemFs } {
+        let st = ServerStore.new("t")
+        let _ = blank(mut st)?
+        let _ = patch(mut st, """
+            [{"op":"set_cell","cell":"A1","value":1234.5},
+             {"op":"set_format","range":"A1","num_fmt":"currency","fill_idx":2,"text_color_idx":3}]
+            """)?
+        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"A1\",\"custom_num_fmt\":\"0.000\",\"fill_rgb\":\"ffe4b5\",\"text_rgb\":\"#1E40AF\"}]")?
+        assert shown(st, "A1")? == "1234.500"
+        let own = format_of(st, "A1")?
+        assert own.num_fmt == "general" && own.custom_num_fmt == .Some("0.000") && own.fill_rgb == .Some("#FFE4B5") && own.text_rgb == .Some("#1E40AF")
+        assert doc_cell_input(st.docs[0], protocol.CellInputReq { sheet: st.docs[0].active_sheet.raw, row: 0, col: 0 })?.fmt == own
+        assert doc_find(st.docs[0], protocol.FindReq { query: "1234.5" })?.matches[0].display == "1234.500"
+
+        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"A1\",\"num_fmt\":\"integer\",\"fill_idx\":1,\"text_color_idx\":0}]")?
+        assert format_of(st, "A1")? == protocol.CellFormatDto { num_fmt: "integer", fill_idx: 1 }
+        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"A1\",\"custom_num_fmt\":\"0.0\",\"fill_rgb\":\"#010203\"}]")?
+        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"A1\",\"custom_num_fmt\":\"\",\"fill_rgb\":\"\"}]")?
+        assert format_of(st, "A1")? == protocol.CellFormatDto { fill_idx: 1 }
+
+        // The column format reaches cells without one of their own, and the document's state
+        let _ = patch(mut st, "[{\"op\":\"set_cell\",\"cell\":\"C2\",\"value\":0.25},{\"op\":\"set_col_format\",\"col\":\"C\",\"custom_num_fmt\":\"0.00E+00\",\"italic\":true}]")?
+        let _ = patch(mut st, "[{\"op\":\"set_col_format\",\"col\":\"C\",\"font_size\":20}]")?
+        assert shown(st, "C2")? == "2.50E-01"
+        let col = protocol.CellFormatDto { custom_num_fmt: .Some("0.00E+00"), italic: true, font_size: 20 }
+        assert format_of(st, "C9")? == col && doc_state(st.docs[0]).sheets[0].col_formats[0].fmt == col
+        let _ = patch(mut st, "[{\"op\":\"set_col_format\",\"col\":\"C\",\"fmt\":{\"bold\":true}}]")?
+        assert format_of(st, "C9")? == protocol.CellFormatDto { bold: true }
+
+        for bad in ["\"valign\":\"up\"", "\"font_size\":100", "\"fill_rgb\":\"red\"", "\"border_preset\":\"left\"", "\"border_rgb\":\"#000000\"",
+            "\"border_preset\":\"all\",\"border_style\":\"wavy\"", "\"borders\":{\"top\":{\"style\":\"x\"}}", "\"range\":\"A1\""] {
+            assert refusal(mut st, "[{\"op\":\"set_format\",\"range\":\"A1\",$bad}]") != ""
+        }
+        assert refusal(mut st, "[{\"op\":\"set_format\",\"range\":\"A1\"}]") != "" && refusal(mut st, "[{\"op\":\"set_col_format\",\"col\":0}]") != ""
+    }
+}
+
+test "store: border presets draw on cells, ranges and columns" {
+    provide { std.sys.MemFs } {
+        let st = ServerStore.new("t")
+        let _ = blank(mut st)?
+        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"B2:D4\",\"border_preset\":\"outer\",\"border_style\":\"medium\",\"border_rgb\":\"#FF0000\"}]")?
+        assert border_of(st, "B2")? == "medium none none medium" && border_of(st, "D4")? == "none medium medium none"
+        assert border_of(st, "C2")? == "medium none none none" && border_of(st, "C3")? == "" && border_of(st, "E2")? == ""
+        assert format_of(st, "B2")?.borders is .Some(b) && b.top.rgb == .Some("#FF0000") && b.right.rgb.is_none()
+        // Other lines stay
+        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"B2:D2\",\"border_preset\":\"bottom\"},{\"op\":\"set_format\",\"range\":\"C3:C4\",\"border_preset\":\"top\"}]")?
+        assert border_of(st, "B2")? == "medium none thin medium" && border_of(st, "C3")? == "thin none none none" && border_of(st, "C4")? == "none none medium none"
+        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"B2:C3\",\"border_preset\":\"all\"}]")?
+        assert border_of(st, "C3")? == "thin thin thin thin"
+        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"A1:E9\",\"border_preset\":\"none\"}]")?
+        assert border_of(st, "B2")? == "" && border_of(st, "D4")? == ""
+        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"A1:B1\",\"borders\":{\"left\":{\"style\":\"double\"}}}]")?
+        assert border_of(st, "B1")? == "none none none double"
+
+        // Whole columns: sides in the column format, ends in their cells
+        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"G5\",\"bold\":true},{\"op\":\"set_format\",\"range\":\"G:H\",\"border_preset\":\"outer\"}]")?
+        assert border_of(st, "G1")? == "thin none none thin" && border_of(st, "H1000")? == "none thin thin none"
+        assert border_of(st, "G5")? == "none none none thin" && format_of(st, "G5")?.bold && border_of(st, "H7")? == "none thin none none"
+        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"G:H\",\"border_preset\":\"none\"}]")?
+        assert border_of(st, "G1")? == "" && border_of(st, "H1000")? == "" && border_of(st, "G5")? == ""
+        // A column format leaves the cells' own formats alone but for the line
+        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"J1\",\"bold\":true},{\"op\":\"set_col_format\",\"col\":\"J\",\"italic\":true,\"border_preset\":\"top\"}]")?
+        let first = format_of(st, "J1")?
+        assert first.bold && !first.italic && border_of(st, "J1")? == "thin none none none"
+        assert format_of(st, "J2")? == protocol.CellFormatDto { italic: true }
+    }
+}
+
+test "store: freezing is an edit with undo, and frozen rows stay put" {
+    provide { std.sys.MemFs } {
+        let st = ServerStore.new("t")
+        let id = blank(mut st)?
+        let _ = patch(mut st, "[{\"op\":\"set_table\",\"rows\":[[\"z\"],[\"y\"],[3],[1],[2]]}]")?
+        let froze = patch(mut st, "[{\"op\":\"set_freeze\",\"rows\":2}]")?
+        assert froze.revision == 3 && froze.structural_changed && froze.can_undo && froze.unsaved
+        assert st.event_after(id, 2)? is .Some(ev) && ev.structural_changed && ev.revision == 3
+        // Nothing to do is no change
+        assert patch(mut st, "[{\"op\":\"set_freeze\",\"rows\":2}]")?.revision == 3
+        let _ = patch(mut st, "[{\"op\":\"sort_col\",\"col\":\"A\"}]")?
+        assert shown(st, "A1:A5")? == "z/y/1/2/3"
+
+        // The axis left out stays; the older field sets both
+        let _ = patch(mut st, "[{\"op\":\"set_freeze\",\"cols\":3}]")?
+        let sheet = st.docs[0].active_sheet
+        assert engine.workbook_get_freeze(st.docs[0].wb, sheet) == (2, 3)
+        let _ = patch(mut st, "[{\"op\":\"set_freeze\",\"frozen_top_row\":true}]")?
+        assert engine.workbook_get_freeze(st.docs[0].wb, sheet) == (1, 0)
+        let _ = patch(mut st, "[{\"op\":\"set_freeze\",\"frozen_top_row\":false}]")?
+        let state = doc_state(st.docs[0]).sheets[0].clone()
+        assert !state.frozen_top_row && state.freeze_rows == 0
+        for _ in 0..2 { let _ = doc_undo_redo(mut st.docs[0], "a", true)? }
+        let seen = doc_inspect(st.docs[0]).sheets[0].clone()
+        assert seen.frozen_top_row && seen.freeze_rows == 2 && seen.freeze_cols == 3
+        // A refused patch and an undone sheet leave it as it was
+        assert refusal(mut st, "[{\"op\":\"set_freeze\",\"rows\":0,\"cols\":0},{\"op\":\"set_freeze\",\"rows\":1048576}]") != ""
+        let _ = patch(mut st, "[{\"op\":\"add_sheet\"},{\"op\":\"set_freeze\",\"rows\":7,\"cols\":0}]")?
+        let _ = doc_undo_redo(mut st.docs[0], "a", true)?
+        assert engine.workbook_get_freeze(st.docs[0].wb, sheet) == (2, 3)
+
+        // Only the panes that are asked for and out of place
+        let view = protocol.ViewportReq { sheet: sheet.raw, row_count: 4, col_count: 5, include_frozen_panes: true }
+        let top = doc_viewport(mut st.docs[0], view)?
+        assert top.frozen_row is .None && top.frozen_rows.len() == 2 && top.frozen_cols_rows.is_empty() && top.frozen_corner_rows.is_empty()
+        view.start_col = 10
+        let right = doc_viewport(mut st.docs[0], view)?
+        assert right.frozen_cols_rows.len() == 4 && right.frozen_cols_rows[0].cells.len() == 3 && right.frozen_corner_rows.len() == 2
+        view.include_frozen_panes = false
+        let bare = doc_viewport(mut st.docs[0], view)?
+        assert bare.freeze_rows == 2 && bare.freeze_cols == 3 && bare.frozen_rows.is_empty() && bare.frozen_corner_rows.is_empty()
     }
 }
 
@@ -369,6 +496,98 @@ test "http: two clients share a workbook, and MCP and shutdown work" {
         let _ = std.sync.Mutex.into_inner<HttpState>(move state)
         assert outcome == .Ok(())
         assert ran && stopped && handle.is_done()
+    }
+}
+
+priv fn parsed_patch(json: str) -> Result<protocol.PatchReq, str> {
+    match move try std.json.decode<protocol.PatchReq>(json) {
+        .Ok(req) => .Ok(move req)
+        .Err(bad) => .Err("the test's own patch is wrong: ${bad.format()}")
+    }
+}
+
+/// Rich styles and frozen panes, as a client sees them. `path` is the file to save to.
+priv fn styled_client(base: str, path: str) -> Result<(), str> needs { protocol.Transport } {
+    let client = protocol.Client.new(base, TEST_TOKEN)
+    let doc = client.open_doc(protocol.OpenDocReq { mode: "blank" })?.doc
+    let id = doc.doc_id.clone()
+    let _ = client.patch(id, parsed_patch("""
+        {"ops":[{"op":"set_table","start":"A1","rows":[["Item","Price"],["","EUR"],["Bolt",1234.5],["Nut",2]]}]}
+        """)?)?
+    let done = client.patch(id, parsed_patch("""
+        {"ops":[{"op":"set_format","range":"B3:B4","italic":true,"underline":true,"strikethrough":true,"font_size":14,"wrap_text":true,
+                 "valign":"top","fill_rgb":"#FFE4B5","text_rgb":"#1E40AF","custom_num_fmt":"€#,##0.00","border_preset":"outer"},
+                {"op":"set_freeze","rows":2,"cols":1}]}
+        """)?)?
+    assert done.structural_changed && done.dirty_count == 2
+
+    let line = protocol.BorderSideDto { style: "thin" }
+    let want = protocol.CellFormatDto {
+        italic: true, underline: true, strikethrough: true, font_size: 14, wrap_text: true, valign: "top",
+        fill_rgb: .Some("#FFE4B5"), text_rgb: .Some("#1E40AF"), custom_num_fmt: .Some("€#,##0.00"),
+        borders: .Some(protocol.CellBordersDto { top: line.clone(), right: line.clone(), left: line.clone() }),
+    }
+    let req = protocol.ViewportReq { sheet: doc.active_sheet, start_row: 2, row_count: 3, start_col: 1, col_count: 2, include_frozen_panes: true }
+    check_styled(client.viewport(id, req)?, want)
+
+    let _ = client.undo(id, "desktop")?
+    let plain = client.viewport(id, req)?
+    assert cell_text(plain, 2, 1) == "1234.5" && plain.rows[0].cells[0].fmt == protocol.CellFormatDto {}
+    assert plain.freeze_rows == 0 && plain.freeze_cols == 0 && plain.frozen_rows.is_empty() && plain.frozen_corner_rows.is_empty()
+    let _ = client.redo(id, "desktop")?
+    check_styled(client.viewport(id, req)?, want)
+
+    // Files hold the code only, so its preset is now the nearest one, which shows nowhere
+    want.num_fmt = "currency"
+    for file in ["$path.xlsx", "$path.pswb"] {
+        let now = client.list_docs()?.docs[0].doc_id.clone()
+        let saved = client.save(now, protocol.SaveReq { path: .Some(file.clone()) })?
+        let _ = client.close_doc(now, "a")?
+        let again = client.open_doc(protocol.OpenDocReq { path: .Some(saved.path) })?.doc
+        assert again.doc_id != now
+        check_styled(client.viewport(again.doc_id, protocol.ViewportReq { sheet: again.active_sheet, ..req })?, want)
+    }
+    let (_, tools) = raw_request(base, true, "/mcp", TEST_TOKEN, .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"))
+    assert (try std.json.Value.parse(tools)).is_ok()
+    for word in ["custom_num_fmt", "€#,##0.00", "strikethrough", "border_preset", "fill_rgb", "valign"] { assert std.text.contains(tools, word) }
+    .Ok(())
+}
+
+/// The view of `styled_client` from B3 on, with 2 rows and 1 column frozen.
+priv fn check_styled(view: protocol.ViewportResp, want: protocol.CellFormatDto) {
+    assert cell_text(view, 2, 1) == "€1,234.50" && cell_text(view, 3, 1) == "€2.00"
+    assert view.rows[0].cells[0].fmt == want
+    assert view.freeze_rows == 2 && view.freeze_cols == 1
+    assert view.frozen_rows.len() == 2 && view.frozen_rows[1].cells[0].display == "EUR" && view.frozen_rows[1].cells.len() == 2
+    assert view.frozen_row is .Some(top) && top.row == 0 && top.cells == view.frozen_rows[0].cells
+    assert view.frozen_cols_rows.len() == 3 && view.frozen_cols_rows[0].row == 2 && view.frozen_cols_rows[0].cells.len() == 1
+    assert view.frozen_cols_rows[0].cells[0].display == "Bolt"
+    assert view.frozen_corner_rows.len() == 2 && view.frozen_corner_rows[0].cells.len() == 1 && view.frozen_corner_rows[0].cells[0].display == "Item"
+}
+
+test "http: rich styles and frozen panes, with undo and files" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(temp, "blood-sheets-style-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(0)?
+        defer handle.release()
+        let base = "http://127.0.0.1:${srv.port()}"
+        let path = std.path.join(dir, "styled")
+        let state = std.sync.Mutex.new<HttpState>(HttpState.new(TEST_TOKEN, "t", 42))
+        let (ran, outcome) = scope {
+            let clients = fork {
+                let outcome = styled_client(base, path)
+                let _ = protocol.Client.new(base, TEST_TOKEN).shutdown()
+                outcome
+            }
+            let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
+            (ran, std.tasks.Task.join<Result<(), str>, std.tasks.NoError>(move clients).ok() ?? .Err("the client crashed"))
+        }
+        let _ = std.sync.Mutex.into_inner<HttpState>(move state)
+        assert outcome == .Ok(())
+        assert ran
     }
 }
 

@@ -164,7 +164,7 @@ test "snapshot_restores_everything" {
 
 test "snapshot_of_an_empty_workbook" {
     let saved = workbook_save_snapshot(workbook_new())
-    assert saved.len() == 20
+    assert saved.len() == 24
     let .Ok(loaded) = workbook_load_snapshot(saved.view_of()) else {
         assert false
         return
@@ -184,8 +184,8 @@ test "snapshot_rejects_bad_data" {
     magic[0] = 81
     assert sn_error(magic.view_of()) == "invalid snapshot: not a workbook"
     let version = saved.clone()
-    version[4] = 4
-    assert sn_error(version.view_of()) == "invalid snapshot: unsupported version 4"
+    version[4] = 5
+    assert sn_error(version.view_of()) == "invalid snapshot: unsupported version 5"
     // No single damaged byte may trap
     for i in 0..saved.len() {
         let broken = saved.clone()
@@ -211,7 +211,7 @@ test "snapshot_keeps_formats" {
     let _ = workbook_set_cell_formats(mut wb, data, move edits)
 
     let saved = workbook_save_snapshot(wb)
-    assert saved[4] == 3
+    assert saved[4] == 4
     let .Ok(loaded) = workbook_load_snapshot(saved.view_of()) else {
         assert false
         return
@@ -253,10 +253,10 @@ test "snapshot_v1_still_loads" {
     assert wb.sheets[0].col_widths.lookup(1) == .Some(90.0)
     assert wb.sheets[0].cell_formats.is_empty() && wb.sheets[0].col_formats.is_empty()
 
-    // Saved again it is version 3 and can hold formats
+    // Saved again it is version 4 and can hold formats
     let _ = workbook_set_col_format(mut wb, s, 0, CellFormat { num_fmt: NumberFormat.DateIso })
     let upgraded = workbook_save_snapshot(wb)
-    assert upgraded[4] == 3
+    assert upgraded[4] == 4
     let .Ok(again) = workbook_load_snapshot(upgraded.view_of()) else {
         assert false
         return
@@ -269,19 +269,80 @@ test "snapshot_v1_still_loads" {
     assert sn_error(old.view_of()) == "invalid snapshot: truncated"
 }
 
+/// Written by the version 3 code: sheet "Old" with 1234.5 and =A1*2, a column of currency aligned
+/// right, and a cell of its own format.
+priv fn sn_v3_file() -> Vec<u8> {
+    [
+        80, 83, 87, 66, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 79, 108, 100, 3, 0, 0, 0, 3, 0, 0, 0,
+        0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 74, 147, 64, 2, 1, 0,
+        0, 0, 5, 5, 0, 0, 0, 61, 65, 49, 42, 50, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 3, 5,
+    ]
+}
+
+/// Version 2 is version 3 without the list of names, here an empty one.
+priv fn sn_v2_file() -> Vec<u8> {
+    let old = sn_v3_file()
+    old[4] = 2
+    for _ in 0..4 { let _ = try old.remove(16) }
+    old
+}
+
+test "snapshot_v2_and_v3_files_still_load" {
+    let s = SheetId { raw: 0 }
+    for old in [sn_v2_file(), sn_v3_file()] {
+        let .Ok(wb) = workbook_load_snapshot(old.view_of()) else {
+            assert false
+            return
+        }
+        assert workbook_format_value(wb, s, 0, 0) == "$$1,234.50"
+        assert workbook_format_value(wb, s, 1, 0) == "2,469.00"
+        assert workbook_get_col_format(wb, s, 0) == CellFormat { num_fmt: NumberFormat.Currency, align: CellAlign.Right }
+        assert workbook_get_cell_format(wb, s, 1, 0)
+            == CellFormat { num_fmt: NumberFormat.Decimal2, bold: true, fill_idx: 3, text_color_idx: 5 }
+        assert workbook_get_freeze(wb, s) == (0, 0)
+        assert wb.custom_num_fmts.is_empty()
+        // Saved again it is version 4
+        let upgraded = workbook_save_snapshot(wb)
+        assert upgraded[4] == 4
+        let .Ok(again) = workbook_load_snapshot(upgraded.view_of()) else {
+            assert false
+            return
+        }
+        assert fz_diff(fm_state(wb), fm_state(again)) == ""
+        for cut in 0..old.len() { assert sn_error(old.view_of()[0..cut]) == "invalid snapshot: truncated" }
+    }
+    // Their formats have a byte for bold and none for flags
+    let broken = sn_v3_file()
+    broken[broken.len() - 3] = 2
+    assert sn_error(broken.view_of()) == "invalid snapshot: bad boolean"
+}
+
 test "snapshot_rejects_bad_formats" {
     let wb = sn_sheet(1, 1)
     let s = SheetId { raw: 0 }
-    let _ = workbook_set_cell_formats(mut wb, s, [CellFormatEdit { row: 0, col: 0, fmt: CellFormat { bold: true } }])
+    let fmt = CellFormat {
+        num_fmt: NumberFormat.Integer,
+        align: CellAlign.Left,
+        valign: VerticalAlign.Top,
+        custom_num_fmt_id: workbook_intern_num_fmt(mut wb, "0.000"),
+        borders: CellBorders { left: BorderSide { style: BorderStyle.Thin } },
+    }
+    let _ = workbook_set_cell_formats(mut wb, s, [CellFormatEdit { row: 0, col: 0, fmt }])
     let saved = workbook_save_snapshot(wb)
-    // The file ends with: row id u64, col u32, number format, alignment, bold, fill, text color
+    // The file ends with: row id u64, col u32, flags u16, number format, alignment, vertical
+    // alignment, custom format u32, four border sides
     let end = saved.len()
     let cases: Vec<(u64, u8, str)> = [
-        (17, 9, "format of an unknown row"),
-        (6, 9, "format of a column out of range"),
-        (5, 7, "bad number format"),
-        (4, 4, "bad alignment"),
-        (3, 2, "bad boolean"),
+        (25, 9, "format of an unknown row"),
+        (14, 9, "format of a column out of range"),
+        (12, 255, "bad format flags"),
+        (11, 7, "bad number format"),
+        (10, 4, "bad alignment"),
+        (9, 3, "bad vertical alignment"),
+        (8, 2, "unknown custom number format"),
+        (1, 7, "bad border style"),
+        (1, 129, "truncated"),
     ]
     for i in 0..cases.len() {
         let broken = saved.clone()

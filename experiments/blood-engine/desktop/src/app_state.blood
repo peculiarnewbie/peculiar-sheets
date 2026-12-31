@@ -103,10 +103,12 @@ pub struct DesktopApp {
     pub visible_cols: u32
 
     pub theme: ThemeMode
-    /// Row 1 of the active sheet stays on screen and out of sorting.
+    /// Rows at the top and columns at the left of the active sheet that stay on screen; the rows also
+    /// stay out of sorting. The document owns both, `app_note_freeze` copies them here.
+    pub freeze_rows: u32
+    pub freeze_cols: u32
+    /// `freeze_rows` is at least 1.
     pub freeze_top_row: bool
-    /// The same for the sheets that are not active.
-    pub freeze_by_sheet: Map<engine.SheetId, bool>
 
     /// The active cell, which the formula bar shows and edits. The selection spans from here...
     pub anchor_row: u32
@@ -162,8 +164,16 @@ pub struct DesktopApp {
 
     /// Caches written by `app_refresh`, read by drawing.
     pub rows: Vec<engine.ViewportRow>
-    /// The frozen row, only when it is not in `rows` because the sheet is scrolled.
+    /// The frozen panes beside `rows`, as much of them as fits the window. A pane is empty while the
+    /// sheet is not scrolled away from it, as `rows` then has its cells.
+    /// Frozen rows, in the columns of `rows`.
+    pub frozen_rows: Vec<engine.ViewportRow>
+    /// The first of `frozen_rows`.
     pub frozen_row: Option<engine.ViewportRow>
+    /// The rows of `rows`, in the frozen columns.
+    pub frozen_cols_rows: Vec<engine.ViewportRow>
+    /// Frozen rows in the frozen columns. Drawn only when scrolled both ways, else another pane has them.
+    pub frozen_corner_rows: Vec<engine.ViewportRow>
     pub total_rows: u32
     pub total_cols: u32
     /// Columns to scroll through. More than `total_cols` in a narrow sheet: the rest are blank, can
@@ -235,14 +245,29 @@ pub enum AppMsg {
     ApplyNumFormat { fmt: engine.NumberFormat }
     /// Bold unless the active cell already is.
     ToggleBold
+    ToggleItalic
+    ToggleUnderline
+    ToggleStrikethrough
+    ToggleWrapText
     SetAlign { align: engine.CellAlign }
+    SetVerticalAlign { valign: engine.VerticalAlign }
     /// 0 takes the fill away.
     SetFill { fill_idx: u8 }
+    /// 24-bit 0xRRGGBB in place of a palette color. `.None` takes either away.
+    SetFillRgb { rgb: Option<u32> }
+    SetTextRgb { rgb: Option<u32> }
+    /// Thin lines: `"all"` around every cell, or `"outer"`, `"top"` or `"bottom"` on the edges of the
+    /// selection. `"none"` takes all borders away.
+    SetBorders { preset: str }
     ClearFormat
 
     // View options
     ToggleTheme
+    /// One frozen row or none; frozen columns stay.
     ToggleFreezeRow
+    SetFreeze { rows: u32, cols: u32 }
+    /// Freeze everything above and to the left of the active cell.
+    FreezeToActiveCell
 
     // Header selection
     SelectCol { col: u32, extend: bool }
@@ -342,8 +367,9 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         visible_rows: 1,
         visible_cols: 1,
         theme: .Dark,
+        freeze_rows: 0,
+        freeze_cols: 0,
         freeze_top_row: false,
-        freeze_by_sheet: Map.new(),
         anchor_row: 0,
         anchor_col: 0,
         focus_row: 0,
@@ -377,7 +403,10 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         clip_is_cut: false,
         clip_cut_bounds: .None,
         rows: Vec.new(),
+        frozen_rows: Vec.new(),
         frozen_row: .None,
+        frozen_cols_rows: Vec.new(),
+        frozen_corner_rows: Vec.new(),
         total_rows: 0,
         total_cols: 0,
         display_col_count: APP_MIN_DISPLAY_COLS,
@@ -398,13 +427,8 @@ pub fn desktop_app_new_blank() -> DesktopApp {
 }
 
 pub fn desktop_app_from_loaded(move loaded: LoadedWorkbook) -> DesktopApp {
-    let LoadedWorkbook { wb, path, summary, frozen_sheets } = move loaded
-    let app = app_from_workbook(move wb, .Some(move path), move summary)
-    if frozen_sheets.is_empty() { return app }
-    for sheet in frozen_sheets { app.freeze_by_sheet.insert(sheet, true) }
-    app.freeze_top_row = app.freeze_by_sheet.lookup(app.active_sheet) ?? false
-    app_refresh(mut app)
-    app
+    let LoadedWorkbook { wb, path, summary } = move loaded
+    app_from_workbook(move wb, .Some(move path), move summary)
 }
 
 /// "Data" is an order book: a frozen header and 49,999 orders. The first 1,000 orders calculate their
@@ -416,11 +440,8 @@ pub fn desktop_app_new_sample_50k() -> DesktopApp {
     let summary = engine.workbook_create_sheet(mut wb, "Summary", 100, 8)
     app_fill_sample_data(mut wb, data)
     app_fill_sample_summary(mut wb, summary)
-
-    let app = app_from_workbook(move wb, .None, "Loaded sample with $SAMPLE_ROWS rows")
-    app.freeze_top_row = true
-    app_refresh(mut app)
-    app
+    let _ = engine.workbook_set_freeze(mut wb, data, 1, 0)
+    app_from_workbook(move wb, .None, "Loaded sample with $SAMPLE_ROWS rows")
 }
 
 priv fn app_header_format() -> engine.CellFormat { engine.CellFormat { bold: true, fill_idx: 1, align: .Center } }
@@ -559,13 +580,19 @@ priv fn active_format(s: DesktopApp) -> engine.CellFormat {
     engine.workbook_get_cell_format(s.wb, s.active_sheet, s.anchor_row, s.anchor_col)
 }
 
-/// Sheets whose top row is frozen, in tab order.
+/// Text a cell shows, with its number format. The server writes that of its own document.
+pub fn app_cell_text(s: DesktopApp, row: u32, c: engine.ViewportCell) -> str {
+    if s.remote.live {
+        if s.remote.displays.lookup(remote_cell_key(row, c.col)) is .Some(text) { return text.clone() }
+    }
+    engine.workbook_format_cell_value(s.wb, c.value, c.fmt)
+}
+
+/// Sheets with frozen rows, in tab order.
 pub fn app_frozen_sheets(s: DesktopApp) -> Vec<engine.SheetId> {
     let frozen: Vec<engine.SheetId> = Vec.new()
     for i in 0..s.wb.sheets.len() {
-        let id = s.wb.sheets[i].id
-        // The map may be out of date for the active sheet
-        if if id == s.active_sheet { s.freeze_top_row } else { s.freeze_by_sheet.lookup(id) ?? false } { frozen.push(id) }
+        if s.wb.sheets[i].freeze_rows > 0 { frozen.push(s.wb.sheets[i].id) }
     }
     frozen
 }
@@ -647,11 +674,19 @@ priv fn app_sync_sheet(mut s: DesktopApp) {
     s.focus_col = std.num.min<u32>(s.focus_col, last_col)
 }
 
-/// Size and widths of the active sheet of `wb`, or of the first one if it is gone.
+priv fn app_note_freeze(mut s: DesktopApp, rows: u32, cols: u32) {
+    s.freeze_rows = rows
+    s.freeze_cols = cols
+    s.freeze_top_row = rows > 0
+}
+
+/// Size, widths and frozen panes of the active sheet of `wb`, or of the first one if it is gone.
 priv fn app_read_sheet(mut s: DesktopApp) {
     if !s.wb.sheet_index_by_id.contains(s.active_sheet) { s.active_sheet = s.wb.sheets[0].id }
     s.total_rows = engine.workbook_sheet_row_count(s.wb, s.active_sheet)
     s.total_cols = engine.workbook_sheet_col_count(s.wb, s.active_sheet)
+    let (freeze_rows, freeze_cols) = engine.workbook_get_freeze(s.wb, s.active_sheet)
+    app_note_freeze(mut s, freeze_rows, freeze_cols)
     // An empty read brings the engine's row offsets up to date
     let _ = engine.workbook_read_viewport(mut s.wb, s.active_sheet, 0, 0, 0, 0)
 
@@ -674,25 +709,71 @@ priv fn app_refresh_viewport(mut s: DesktopApp) needs { protocol.Transport } {
         }
         return
     }
-    s.rows = app_preview_heights(s, app_read_rows(mut s, s.scroll_row, s.visible_rows))
-    s.frozen_row = .None
-    if s.freeze_top_row && s.scroll_row > 0 {
-        for row in move app_read_rows(mut s, 0, 1) { s.frozen_row = .Some(move row) }
-    }
+    let (top, _) = app_fit_frozen_rows(s)
+    let (left, _) = app_fit_frozen_cols(s)
+    let (row, rows, col, cols) = (s.scroll_row, s.visible_rows, s.scroll_col, s.visible_cols)
+    let main = app_read_rows(mut s, row, rows, col, cols)
+    let above = app_read_rows(mut s, 0, top, col, cols)
+    let beside = app_read_rows(mut s, row, rows, 0, left)
+    let corner = app_read_rows(mut s, 0, top, 0, left)
+    app_take_panes(mut s, move main, move above, move beside, move corner)
     s.revision = s.wb.revision
 }
+
+/// Keep what was read of the visible cells, leaving out the panes that `main` covers.
+priv fn app_take_panes(
+    mut s: DesktopApp, move main: Vec<engine.ViewportRow>, move above: Vec<engine.ViewportRow>,
+    move beside: Vec<engine.ViewportRow>, move corner: Vec<engine.ViewportRow>,
+) {
+    let (down, right) = (s.scroll_row > 0, s.scroll_col > 0)
+    s.rows = app_preview_heights(s, move main)
+    s.frozen_rows = if down { app_preview_heights(s, move above) } else { Vec.new() }
+    s.frozen_row = if s.frozen_rows.is_empty() { .None } else { .Some(s.frozen_rows[0].clone()) }
+    s.frozen_cols_rows = if right && s.freeze_cols > 0 { app_preview_heights(s, move beside) } else { Vec.new() }
+    s.frozen_corner_rows = if (down || right) && s.freeze_cols > 0 { app_preview_heights(s, move corner) } else { Vec.new() }
+}
+
+/// How many frozen rows are drawn, and their height together: all, or as many as the window has room for.
+priv fn app_fit_frozen_rows(s: DesktopApp) -> (u32, f32) {
+    let rows: u32 = 0
+    let used: f32 = 0.0
+    while rows < std.num.min<u32>(s.freeze_rows, s.total_rows) && used < app_grid_h(s) {
+        used = used + app_row_height(s, rows)
+        rows = rows + 1
+    }
+    (rows, used)
+}
+
+/// The same for the frozen columns and their width.
+priv fn app_fit_frozen_cols(s: DesktopApp) -> (u32, f32) {
+    let cols: u32 = 0
+    let used: f32 = 0.0
+    while cols < std.num.min<u32>(s.freeze_cols, APP_MAX_VISIBLE_COLS) && used < app_grid_w(s) {
+        used = used + app_col_width(s, cols)
+        cols = cols + 1
+    }
+    (cols, used)
+}
+
+/// Frozen columns drawn beside the scrolling ones. None before the sheet scrolls sideways: `rows` then
+/// begins with them.
+pub fn app_pinned_cols(s: DesktopApp) -> u32 { if s.scroll_col > 0 { app_fit_frozen_cols(s).0 } else { 0 } }
+
+/// Scroll position 0 shows the sheet from its start, frozen part included. Any other is the first row or
+/// column after the frozen ones, which must not show twice.
+priv fn app_past_frozen(at: u32, frozen: u32) -> u32 { if at == 0 { 0 } else { std.num.max<u32>(at, frozen) } }
 
 /// Clamp the scroll position and work out which rows and columns are visible.
 priv fn app_fit_view(mut s: DesktopApp) needs { protocol.Transport } {
     app_need_heights(mut s, 0, false)
     app_need_heights(mut s, std.u32.saturating_sub(s.total_rows, 1), true)
-    s.scroll_row = std.num.min<u32>(s.scroll_row, app_max_scroll_row(s))
-    s.scroll_col = std.num.min<u32>(s.scroll_col, app_max_scroll_col(s))
+    s.scroll_row = std.num.min<u32>(app_past_frozen(s.scroll_row, s.freeze_rows), app_max_scroll_row(s))
+    s.scroll_col = std.num.min<u32>(app_past_frozen(s.scroll_col, s.freeze_cols), app_max_scroll_col(s))
 
     app_need_heights(mut s, s.scroll_row, false)
 
     let room = app_grid_h(s)
-    if s.freeze_top_row && s.scroll_row > 0 { room = room - app_row_height(s, 0) }
+    if s.scroll_row > 0 { room = room - app_fit_frozen_rows(s).1 }
     let used: f32 = 0.0
     let row = s.scroll_row
     while row < s.total_rows && used < room {
@@ -702,20 +783,20 @@ priv fn app_fit_view(mut s: DesktopApp) needs { protocol.Transport } {
     s.visible_rows = std.num.max<u32>(row - s.scroll_row, 1)
 
     // Past the end of the sheet, blank columns fill the window
+    room = app_grid_w(s)
+    if s.scroll_col > 0 { room = room - app_fit_frozen_cols(s).1 }
     used = 0.0
     let cols: u32 = 0
-    while cols < APP_MAX_VISIBLE_COLS && (s.scroll_col + cols).to_u64() < engine.MAX_REF_COLS && used < app_grid_w(s) {
+    while cols < APP_MAX_VISIBLE_COLS && (s.scroll_col + cols).to_u64() < engine.MAX_REF_COLS && used < room {
         used = used + app_col_width(s, s.scroll_col + cols)
         cols = cols + 1
     }
     s.visible_cols = std.num.max<u32>(cols, 1)
 }
 
-/// Rows of the visible columns.
-priv fn app_read_rows(mut s: DesktopApp, from: u32, count: u32) -> Vec<engine.ViewportRow> {
-    let .Some(slice) = move engine.workbook_read_viewport(mut s.wb, s.active_sheet, from, count, s.scroll_col, s.visible_cols) else {
-        return Vec.new()
-    }
+priv fn app_read_rows(mut s: DesktopApp, row: u32, rows: u32, col: u32, cols: u32) -> Vec<engine.ViewportRow> {
+    if rows == 0 || cols == 0 { return Vec.new() }
+    let .Some(slice) = move engine.workbook_read_viewport(mut s.wb, s.active_sheet, row, rows, col, cols) else { return Vec.new() }
     move slice.rows
 }
 
@@ -749,14 +830,13 @@ priv fn app_row_height(s: DesktopApp, row: u32) -> f32 {
     }
 }
 
-/// First row to show so that `last` is the bottom row and fully visible. A frozen row takes its room
-/// first and never has to be scrolled to.
+/// First row to show so that `last` is the bottom row and fully visible. Frozen rows take their room
+/// first and never have to be scrolled to.
 priv fn app_top_row_for(s: DesktopApp, last: u32) -> u32 {
-    let first: u32 = if s.freeze_top_row { 1 } else { 0 }
-    if last < first { return 0 }
+    if last < s.freeze_rows { return 0 }
     let row = last
-    let used = app_row_height(s, row) + if s.freeze_top_row { app_row_height(s, 0) } else { 0.0f32 }
-    while row > first {
+    let used = app_row_height(s, row) + app_fit_frozen_rows(s).1
+    while row > s.freeze_rows {
         used = used + app_row_height(s, row - 1)
         if used > app_grid_h(s) { return row }
         row = row - 1
@@ -765,14 +845,15 @@ priv fn app_top_row_for(s: DesktopApp, last: u32) -> u32 {
 }
 
 priv fn app_left_col_for(s: DesktopApp, last: u32) -> u32 {
+    if last < s.freeze_cols { return 0 }
     let col = last
-    let used = app_col_width(s, col)
-    while col > 0 {
+    let used = app_col_width(s, col) + app_fit_frozen_cols(s).1
+    while col > s.freeze_cols {
         used = used + app_col_width(s, col - 1)
-        if used > app_grid_clear_w(s) { break }
+        if used > app_grid_clear_w(s) { return col }
         col = col - 1
     }
-    col
+    0
 }
 
 priv fn app_max_scroll_row(s: DesktopApp) -> u32 { app_top_row_for(s, std.u32.saturating_sub(s.total_rows, 1)) }
@@ -786,13 +867,14 @@ priv fn app_reveal_focus(mut s: DesktopApp) needs { protocol.Transport } {
 }
 
 priv fn app_reveal_row(mut s: DesktopApp, row: u32) needs { protocol.Transport } {
-    if s.freeze_top_row && row == 0 { return }
+    if row < s.freeze_rows { return }
     app_need_heights(mut s, 0, false)
     app_need_heights(mut s, row, true)
     s.scroll_row = std.num.min<u32>(row, std.num.max<u32>(s.scroll_row, app_top_row_for(s, row)))
 }
 
 priv fn app_reveal_col(mut s: DesktopApp, col: u32) {
+    if col < s.freeze_cols { return }
     s.scroll_col = std.num.min<u32>(col, std.num.max<u32>(s.scroll_col, app_left_col_for(s, col)))
 }
 
@@ -870,8 +952,6 @@ priv fn app_commit_name_box(mut s: DesktopApp) needs { protocol.Transport } {
 }
 
 priv fn app_open_sheet(mut s: DesktopApp, sheet: engine.SheetId) needs { protocol.Transport } {
-    s.freeze_by_sheet.insert(s.active_sheet, s.freeze_top_row)
-    s.freeze_top_row = s.freeze_by_sheet.lookup(sheet) ?? false
     s.active_sheet = sheet
     s.scroll_row = 0
     s.scroll_col = 0
@@ -1081,18 +1161,79 @@ priv fn app_fill_local(mut s: DesktopApp, target: u32) {
 priv enum FormatPatch {
     Num { fmt: engine.NumberFormat }
     Bold { on: bool }
+    Italic { on: bool }
+    Underline { on: bool }
+    Strikethrough { on: bool }
+    Wrap { on: bool }
     Align { align: engine.CellAlign }
+    VAlign { valign: engine.VerticalAlign }
     Fill { fill_idx: u8 }
+    FillRgb { rgb: Option<u32> }
+    TextRgb { rgb: Option<u32> }
+    Borders { preset: BorderPreset }
     Clear
 }
 
-priv fn app_patch_format(f: engine.CellFormat, patch: FormatPatch) -> engine.CellFormat {
+/// The border presets of the server's `set_format`, which draws the same lines.
+@derive(Copy, Eq)
+priv enum BorderPreset { All, Outer, Top, Bottom, None }
+
+priv fn border_preset_from_name(name: str) -> Option<BorderPreset> {
+    match name {
+        "all" => .Some(.All)
+        "outer" => .Some(.Outer)
+        "top" => .Some(.Top)
+        "bottom" => .Some(.Bottom)
+        "none" => .Some(.None)
+        _ => .None
+    }
+}
+
+/// Edges of the selection that a cell lies on.
+@derive(Copy)
+priv struct CellEdges { top: bool, right: bool, bottom: bool, left: bool }
+
+priv fn app_edges(s: DesktopApp, row: u32, col: u32) -> CellEdges {
+    let (r0, r1, c0, c1) = app_selection(s)
+    CellEdges { top: row == r0, right: col == c1, bottom: row == r1, left: col == c0 }
+}
+
+priv fn app_patch_borders(old: engine.CellBorders, preset: BorderPreset, at: CellEdges) -> engine.CellBorders {
+    if preset == .None { return engine.CellBorders {} }
+    let line = engine.BorderSide { style: .Thin }
+    let (all, outer) = (preset == .All, preset == .Outer)
+    engine.CellBorders {
+        top: if all || (at.top && (outer || preset == .Top)) { line } else { old.top },
+        right: if all || (at.right && outer) { line } else { old.right },
+        bottom: if all || (at.bottom && (outer || preset == .Bottom)) { line } else { old.bottom },
+        left: if all || (at.left && outer) { line } else { old.left },
+    }
+}
+
+/// A preset number format or palette color takes the place of the custom one, and the other way round.
+priv fn app_patch_format(f: engine.CellFormat, patch: FormatPatch, at: CellEdges) -> engine.CellFormat {
     match patch {
-        .Num { fmt } => engine.CellFormat { num_fmt: fmt, ..f }
+        .Num { fmt } => engine.CellFormat { num_fmt: fmt, custom_num_fmt_id: 0, ..f }
         .Bold { on } => engine.CellFormat { bold: on, ..f }
+        .Italic { on } => engine.CellFormat { italic: on, ..f }
+        .Underline { on } => engine.CellFormat { underline: on, ..f }
+        .Strikethrough { on } => engine.CellFormat { strikethrough: on, ..f }
+        .Wrap { on } => engine.CellFormat { wrap_text: on, ..f }
         .Align { align } => engine.CellFormat { align, ..f }
-        .Fill { fill_idx } => engine.CellFormat { fill_idx, ..f }
+        .VAlign { valign } => engine.CellFormat { valign, ..f }
+        .Fill { fill_idx } => engine.CellFormat { fill_idx, fill_rgb: .None, ..f }
+        .FillRgb { rgb } => engine.CellFormat { fill_idx: 0, fill_rgb: rgb, ..f }
+        .TextRgb { rgb } => engine.CellFormat { text_color_idx: 0, text_rgb: rgb, ..f }
+        .Borders { preset } => engine.CellFormat { borders: app_patch_borders(f.borders, preset, at), ..f }
         .Clear => engine.cell_format_default()
+    }
+}
+
+/// Only the 24 bits of a color.
+priv fn app_rgb(rgb: Option<u32>) -> Option<u32> {
+    match rgb {
+        .Some(value) => .Some(value & 0xFFFFFF)
+        .None => .None
     }
 }
 
@@ -1114,7 +1255,7 @@ priv fn app_own_format(s: DesktopApp, row: u32, col: u32, want: engine.CellForma
 }
 
 /// One undo step. Whole columns change their column format, and the cells in them that have a format
-/// of their own; any other selection changes cell by cell.
+/// of their own, as do the first and last cells for lines there; any other selection changes cell by cell.
 priv fn app_format_selection(mut s: DesktopApp, patch: FormatPatch) needs { protocol.Transport } {
     if s.remote.live { return remote_format_selection(mut s, patch) }
     let (r0, r1, c0, c1) = app_selection(s)
@@ -1124,7 +1265,8 @@ priv fn app_format_selection(mut s: DesktopApp, patch: FormatPatch) needs { prot
     engine.history_begin_group(mut s.wb.history)
     if app_selects_whole_cols(s) {
         for col in c0..=c1 {
-            let fmt = app_patch_format(engine.workbook_get_col_format(s.wb, sheet, col), patch)
+            let at = CellEdges { top: false, bottom: false, ..app_edges(s, r0, col) }
+            let fmt = app_patch_format(engine.workbook_get_col_format(s.wb, sheet, col), patch, at)
             let _ = engine.workbook_set_col_format(mut s.wb, sheet, col, fmt)
         }
         let at = s.wb.sheet_index_by_id.lookup(sheet) ?? 0
@@ -1133,13 +1275,21 @@ priv fn app_format_selection(mut s: DesktopApp, patch: FormatPatch) needs { prot
             let .Some(row) = engine.workbook_get_physical_row(s.wb, sheet, key.row_id) else { continue }
             let .Some(own) = s.wb.sheets[at].cell_formats.lookup(key) else { continue }
             let col_fmt = engine.workbook_get_col_format(s.wb, sheet, key.col)
-            let fmt = app_own_format(s, row, key.col, app_patch_format(own, patch), col_fmt)
+            let fmt = app_own_format(s, row, key.col, app_patch_format(own, patch, app_edges(s, row, key.col)), col_fmt)
             edits.push(engine.CellFormatEdit { row, col: key.col, fmt })
+        }
+        if patch is .Borders { preset: .Outer | .Top | .Bottom } {
+            for row in [r0, r1] {
+                for col in c0..=c1 {
+                    let want = app_patch_format(engine.workbook_get_cell_format(s.wb, sheet, row, col), patch, app_edges(s, row, col))
+                    app_push_format(s, mut edits, row, col, want)
+                }
+            }
         }
     } else {
         for row in r0..=r1 {
             for col in c0..=c1 {
-                let want = app_patch_format(engine.workbook_get_cell_format(s.wb, sheet, row, col), patch)
+                let want = app_patch_format(engine.workbook_get_cell_format(s.wb, sheet, row, col), patch, app_edges(s, row, col))
                 app_push_format(s, mut edits, row, col, want)
             }
         }
@@ -1153,13 +1303,29 @@ priv fn app_format_selection(mut s: DesktopApp, patch: FormatPatch) needs { prot
     }
 }
 
+// ── Frozen Panes ────────────────────────────────────────────────────────────
+
+priv fn app_freeze_text(rows: u32, cols: u32) -> str {
+    if rows == 0 && cols == 0 { return "Unfroze panes" }
+    let (top, left) = (app_count(rows.to_u64(), "row"), app_count(cols.to_u64(), "column"))
+    if cols == 0 { "Froze $top" } else if rows == 0 { "Froze $left" } else { "Froze $top and $left" }
+}
+
+/// Freeze the first `rows` rows and `cols` columns, as one undo step. At least one row can scroll.
+priv fn app_set_freeze(mut s: DesktopApp, rows: u32, cols: u32) needs { protocol.Transport } {
+    let top = std.num.min<u32>(rows, std.u32.saturating_sub(s.total_rows, 1))
+    let left = std.num.min<u32>(cols, engine.MAX_REF_COLS.to_u32() - 1)
+    let done = app_freeze_text(top, left)
+    if s.remote.live { return remote_freeze(mut s, top, left, move done) }
+    let _ = engine.workbook_set_freeze(mut s.wb, s.active_sheet, top, left)
+    s.status_msg = move done
+}
+
 // ── Rows & Columns ──────────────────────────────────────────────────────────
 
 priv fn app_sort(mut s: DesktopApp, ascending: bool) needs { protocol.Transport } {
     if s.remote.live { return remote_sort(mut s, ascending) }
-    let order = build_sort_row_order_from(
-        s.wb, s.active_sheet, s.anchor_col, ascending, if s.freeze_top_row { 1 } else { 0 }
-    )
+    let order = build_sort_row_order_from(s.wb, s.active_sheet, s.anchor_col, ascending, s.freeze_rows)
     let sorted = true
     for i in 0..order.len() {
         if engine.workbook_get_row_id(s.wb, s.active_sheet, i.to_u32()) != .Some(order[i]) {
@@ -1437,6 +1603,13 @@ priv fn app_wheel_steps(distance: f32, step: f32) -> (i64, f32) {
     (steps, distance - steps.to_f32() * step)
 }
 
+/// Scroll position `delta` steps from `at`. The first `frozen` rows or columns count as scrolled past from
+/// the start, so that the first step already moves something.
+priv fn app_scrolled(at: u32, delta: i64, count: u32, frozen: u32) -> u32 {
+    let to = app_offset(if delta > 0 { std.num.max<u32>(at, frozen) } else { at }, delta, count)
+    if to <= frozen { 0 } else { to }
+}
+
 priv fn app_wheel(mut s: DesktopApp, dx: f32, dy: f32, shift: bool) {
     // Shift turns a vertical wheel sideways
     let (x, y) = if shift { (dx + dy, 0.0f32) } else { (dx, dy) }
@@ -1444,8 +1617,8 @@ priv fn app_wheel(mut s: DesktopApp, dx: f32, dy: f32, shift: bool) {
     let (cols, rest_x) = app_wheel_steps(s.wheel_rest_x + x, s.default_col_w)
     s.wheel_rest_y = rest_y
     s.wheel_rest_x = rest_x
-    s.scroll_row = app_offset(s.scroll_row, rows, s.total_rows)
-    s.scroll_col = app_offset(s.scroll_col, cols, s.display_col_count)
+    s.scroll_row = app_scrolled(s.scroll_row, rows, s.total_rows, s.freeze_rows)
+    s.scroll_col = app_scrolled(s.scroll_col, cols, s.display_col_count, s.freeze_cols)
 }
 
 // ── Update ──────────────────────────────────────────────────────────────────
@@ -1468,7 +1641,7 @@ priv fn app_msg_kind(msg: AppMsg) -> AppMsgKind {
         .StartEdit | .StartEditWithChar { .. } | .UpdateFormulaInput { .. } | .CancelEdit | .Undo | .Redo
             | .UpdateRenameInput { .. } | .CancelRenameSheet
             | .ToggleFind | .UpdateFindInput { .. } | .CloseFind
-            | .ToggleTheme | .ToggleFreezeRow | .CancelNameBox | .CloseOverlays
+            | .ToggleTheme | .ToggleFreezeRow | .SetFreeze { .. } | .FreezeToActiveCell | .CancelNameBox | .CloseOverlays
             | .FileError { .. } | .ServerNews { .. } => .KeepsEdit
         .NewBlank | .LoadSample50k | .TriggerOpen | .RequestCloseWindow
             | .ConfirmSaveAndContinue | .ConfirmDiscardAndContinue | .CancelConfirm
@@ -1530,8 +1703,8 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             s.window_h = h
         }
         .Wheel { dx, dy, shift } => app_wheel(mut s, dx, dy, shift)
-        .ScrollRows { delta } => { s.scroll_row = app_offset(s.scroll_row, delta.to_i64(), s.total_rows) }
-        .ScrollCols { delta } => { s.scroll_col = app_offset(s.scroll_col, delta.to_i64(), s.display_col_count) }
+        .ScrollRows { delta } => { s.scroll_row = app_scrolled(s.scroll_row, delta.to_i64(), s.total_rows, s.freeze_rows) }
+        .ScrollCols { delta } => { s.scroll_col = app_scrolled(s.scroll_col, delta.to_i64(), s.display_col_count, s.freeze_cols) }
         .JumpTo { row, col } => {
             s.scroll_row = row
             s.scroll_col = col
@@ -1541,8 +1714,9 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .MoveCursor { drow, dcol, extend } => app_move_cursor(mut s, drow.to_i64(), dcol.to_i64(), extend)
         .Home { ctrl } => {
             let row = if ctrl { 0 } else { s.anchor_row }
-            // With a frozen row, A1 is always in view and would not scroll
+            // Frozen cells are always in view and would not scroll
             if ctrl { s.scroll_row = 0 }
+            s.scroll_col = 0
             app_select(mut s, row, 0, false)
         }
         .End { ctrl } => {
@@ -1550,11 +1724,11 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             app_select(mut s, row, std.u32.saturating_sub(s.total_cols, 1), false)
         }
         .Page { down, extend } => {
-            // Until the sheet scrolls, `visible_rows` counts the frozen row too
-            let kept: i64 = if s.freeze_top_row && s.scroll_row == 0 { 2 } else { 1 }
+            // Until the sheet scrolls, `visible_rows` counts the frozen rows too
+            let kept = if s.scroll_row == 0 { app_fit_frozen_rows(s).0.to_i64() + 1 } else { 1i64 }
             let page = std.num.max<i64>(s.visible_rows.to_i64() - kept, 1)
             let delta = if down { page } else { -page }
-            s.scroll_row = app_offset(s.scroll_row, delta, s.total_rows)
+            s.scroll_row = app_scrolled(s.scroll_row, delta, s.total_rows, s.freeze_rows)
             app_move_cursor(mut s, delta, 0, extend)
         }
 
@@ -1657,19 +1831,37 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             let on = !active_format(s).bold
             app_format_selection(mut s, .Bold { on })
         }
+        .ToggleItalic => {
+            let on = !active_format(s).italic
+            app_format_selection(mut s, .Italic { on })
+        }
+        .ToggleUnderline => {
+            let on = !active_format(s).underline
+            app_format_selection(mut s, .Underline { on })
+        }
+        .ToggleStrikethrough => {
+            let on = !active_format(s).strikethrough
+            app_format_selection(mut s, .Strikethrough { on })
+        }
+        .ToggleWrapText => {
+            let on = !active_format(s).wrap_text
+            app_format_selection(mut s, .Wrap { on })
+        }
         .SetAlign { align } => app_format_selection(mut s, .Align { align })
+        .SetVerticalAlign { valign } => app_format_selection(mut s, .VAlign { valign })
         .SetFill { fill_idx } => { if fill_idx <= APP_FILL_COLORS { app_format_selection(mut s, .Fill { fill_idx }) } }
+        .SetFillRgb { rgb } => app_format_selection(mut s, .FillRgb { rgb: app_rgb(rgb) })
+        .SetTextRgb { rgb } => app_format_selection(mut s, .TextRgb { rgb: app_rgb(rgb) })
+        .SetBorders { preset } => match border_preset_from_name(preset) {
+            .Some(known) => app_format_selection(mut s, .Borders { preset: known })
+            .None => { s.status_msg = "There are no \"$preset\" borders" }
+        }
         .ClearFormat => app_format_selection(mut s, .Clear)
 
         .ToggleTheme => { s.theme = if s.theme == .Dark { .Light } else { .Dark } }
-        .ToggleFreezeRow => {
-            if s.remote.live {
-                remote_freeze(mut s, !s.freeze_top_row)
-                return .None
-            }
-            s.freeze_top_row = !s.freeze_top_row
-            s.status_msg = if s.freeze_top_row { "Top row frozen" } else { "Top row unfrozen" }
-        }
+        .ToggleFreezeRow => app_set_freeze(mut s, if s.freeze_rows > 0 { 0 } else { 1 }, s.freeze_cols)
+        .SetFreeze { rows, cols } => app_set_freeze(mut s, rows, cols)
+        .FreezeToActiveCell => app_set_freeze(mut s, s.anchor_row, s.anchor_col)
 
         .SelectCol { col, extend } => app_select_col(mut s, col, extend)
         .SelectRow { row, extend } => app_select_row(mut s, row, extend)

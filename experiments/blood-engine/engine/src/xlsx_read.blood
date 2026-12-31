@@ -115,7 +115,13 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
         ld.strings = xlsx_read_strings(mut pkg, part)?
     }
     if xlsx_find_related(pkg, rels.view_of(), dir, "/styles", "styles.xml") is .Some(part) {
-        ld.formats = xlsx_read_styles(mut pkg, part)?
+        let theme: Vec<Option<u32>> = Vec.new()
+        if xlsx_find_related(pkg, rels.view_of(), dir, "/theme", "theme/theme1.xml") is .Some(theme_part) {
+            // A file is of use without its theme
+            let slots: Option<Vec<Option<u32>>> = try xlsx_read_theme(mut pkg, theme_part)
+            theme = slots ?? Vec.new()
+        }
+        ld.formats = xlsx_read_styles(mut pkg, part, theme.view_of(), mut ld.wb)?
     }
 
     // Shared formulas are rewritten while reading, which takes the names of all sheets
@@ -366,44 +372,221 @@ priv fn xlsx_read_strings(mut pkg: XlsxPackage, part: u64) -> Vec<str> fails { X
     strings
 }
 
-// ── Styles ──────────────────────────────────────────────────────────────────
+// ── Colors ──────────────────────────────────────────────────────────────────
 
-/// What the engine keeps of a font.
-@derive(Copy)
-priv struct XlsxFont {
-    bold: bool
-    color_idx: u8
+/// Theme colors in the order style parts count them, which has light and dark swapped against the
+/// order of `<a:clrScheme>`.
+const XLSX_THEME_SLOTS: [str; 12] = [
+    "lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink",
+]
+
+/// Colors by `indexed`, the palette of old Excel versions. 64 and up are system colors.
+const XLSX_INDEXED_COLORS: [u32; 64] = [
+    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF,
+    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF,
+    0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080, 0xC0C0C0, 0x808080,
+    0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF,
+    0x000080, 0xFF00FF, 0xFFFF00, 0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF,
+    0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99, 0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99,
+    0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699, 0x969696,
+    0x003366, 0x339966, 0x003300, 0x333300, 0x993300, 0x993366, 0x333399, 0x333333,
+]
+
+/// Colors of the theme by `XLSX_THEME_SLOTS`.
+priv fn xlsx_read_theme(mut pkg: XlsxPackage, part: u64) -> Vec<Option<u32>> fails { XlsxError } {
+    let x = xlsx_open_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "theme")?
+    let slots: Vec<Option<u32>> = Vec.filled(XLSX_THEME_SLOTS.len(), .None)
+    while xlsx_child(mut x, root)? is .Some(elements) {
+        if !xlsx_named(x, elements, "themeElements") { continue }
+        while xlsx_child(mut x, elements)? is .Some(scheme) {
+            if !xlsx_named(x, scheme, "clrScheme") { continue }
+            while xlsx_child(mut x, scheme)? is .Some(entry) {
+                let slot: Option<u64> = .None
+                for i in 0..XLSX_THEME_SLOTS.len() {
+                    if xlsx_named(x, entry, XLSX_THEME_SLOTS[i]) { slot = .Some(i) }
+                }
+                while xlsx_child(mut x, entry)? is .Some(color) {
+                    let .Some(at) = slot else { continue }
+                    // System colors come with the value they had when the file was saved
+                    if xlsx_named(x, color, "srgbClr") {
+                        slots[at] = xlsx_rgb(x, color, "val")
+                    } else if xlsx_named(x, color, "sysClr") {
+                        slots[at] = xlsx_rgb(x, color, "lastClr")
+                    }
+                }
+            }
+        }
+    }
+    xlsx_finish(mut x)?
+    slots
 }
 
-priv fn xlsx_read_styles(mut pkg: XlsxPackage, part: u64) -> Vec<CellFormat> fails { XlsxError } {
+/// Color of a `<color>`, `<fgColor>` or the like. `.None` for automatic and system colors, and for
+/// what the file does not define.
+priv fn xlsx_resolve_color(theme: [Option<u32>], x: XlsxXml, node: XlsxNode) -> Option<u32> {
+    if xlsx_attr_bool(x, node, "auto", false) { return .None }
+    let base: Option<u32> = .None
+    if xlsx_attr(x, node, "rgb").is_some() {
+        base = xlsx_rgb(x, node, "rgb")
+    } else if xlsx_attr(x, node, "theme").is_some() {
+        let slot = xlsx_attr_u64(x, node, "theme") ?? std.u64.MAX
+        if slot < theme.len() { base = theme[slot] }
+    } else if xlsx_attr_u64(x, node, "indexed") is .Some(index) {
+        if index < XLSX_INDEXED_COLORS.len() { base = .Some(XLSX_INDEXED_COLORS[index]) }
+    }
+    let rgb = base?
+    .Some(xlsx_tint(rgb, xlsx_attr_f64(x, node, "tint") ?? 0.0))
+}
+
+/// Lighten a color for a `tint` above 0, up to white at 1, or darken it, down to black at -1. Only
+/// the lightness of its hue, saturation and lightness changes.
+priv fn xlsx_tint(rgb: u32, tint: f64) -> u32 {
+    if tint == 0.0 { return rgb }
+    let t = std.f64.clamp(tint, -1.0, 1.0)
+    let r = (rgb / 65536 % 256).to_f64() / 255.0
+    let g = (rgb / 256 % 256).to_f64() / 255.0
+    let b = (rgb % 256).to_f64() / 255.0
+    let high = std.f64.max(r, std.f64.max(g, b))
+    let low = std.f64.min(r, std.f64.min(g, b))
+    let light = (high + low) / 2.0
+    let chroma = high - low
+    let saturation = if chroma == 0.0 { 0.0 } else { chroma / (1.0 - std.f64.abs(2.0 * light - 1.0)) }
+    let new_light = if t > 0.0 { light * (1.0 - t) + t } else { light * (1.0 + t) }
+    // At the same hue and saturation, every channel keeps its place between low and high
+    let new_chroma = saturation * (1.0 - std.f64.abs(2.0 * new_light - 1.0))
+    let new_low = new_light - new_chroma / 2.0
+    let scale = if chroma == 0.0 { 0.0 } else { new_chroma / chroma }
+    xlsx_channel(new_low + (r - low) * scale) * 65536
+        + xlsx_channel(new_low + (g - low) * scale) * 256
+        + xlsx_channel(new_low + (b - low) * scale)
+}
+
+priv fn xlsx_channel(value: f64) -> u32 {
+    std.f64.round(std.f64.clamp(value, 0.0, 1.0) * 255.0).to_u32()
+}
+
+// ── Styles ──────────────────────────────────────────────────────────────────
+
+/// Number formats of the style part: codes by id, and what became of those in use so far.
+priv struct XlsxNumFmts {
+    codes: Map<u64, str>
+    known: Map<u64, (NumberFormat, u32)>
+}
+
+/// Preset and custom format of a number format id. A custom code comes with the preset nearest to
+/// it, which stands in where the code cannot be shown.
+priv fn xlsx_num_fmt(mut fmts: XlsxNumFmts, mut wb: Workbook, id: u64) -> (NumberFormat, u32) {
+    if fmts.known.lookup(id) is .Some(found) { return found }
+    let code: Option<str> = fmts.codes.lookup(id)
+    let nearest = match code {
+        .Some(text) => xlsx_number_format(text),
+        .None => xlsx_builtin_format(id),
+    }
+    let custom: u32 = 0
+    let text = code ?? xlsx_builtin_code(id)
+    if xlsx_preset_format(text) is .Some(preset) {
+        nearest = preset
+    } else {
+        custom = workbook_intern_num_fmt(mut wb, text)
+    }
+    fmts.known.insert(id, (nearest, custom))
+    (nearest, custom)
+}
+
+/// Codes of the built-in times and exponents, for which there is no preset.
+priv fn xlsx_builtin_code(id: u64) -> str {
+    match id {
+        11 => "0.00E+00",
+        18 => "h:mm AM/PM",
+        19 => "h:mm:ss AM/PM",
+        20 => "h:mm",
+        21 => "h:mm:ss",
+        22 => "m/d/yy h:mm",
+        45 => "mm:ss",
+        46 => "[h]:mm:ss",
+        47 => "mm:ss.0",
+        48 => "##0.0E+0",
+        _ => "",
+    }
+}
+
+/// The preset that shows exactly what a code does. Quotes, escapes and the locale of US English,
+/// which Excel puts into its own codes, make no difference.
+priv fn xlsx_preset_format(code: str) -> Option<NumberFormat> {
+    let plain = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < code.len() {
+        let after = skip_literal(code, at)
+        if after == at {
+            plain.push_byte(std.text.ascii_lower(code.byte(at)))
+            at = at + 1
+            continue
+        }
+        let literal: view str = code[at..after]
+        if literal == r"[$$-409]" || literal == r"[$$]" || literal == r#""$""# || literal == r"\$" {
+            plain.push_byte(36)
+        } else if literal == r"\ " || literal == r"\," || literal == r"\-" {
+            plain.push_byte(literal.byte(1))
+        } else if literal != r"[$-409]" {
+            return .None
+        }
+        at = after
+    }
+    let text = plain.to_str() ?? ""
+    if text.ends_with(";@") { text = text[0..text.len() - 2].clone() }
+    match text {
+        r"#,##0" => .Some(NumberFormat.Integer),
+        r"#,##0.00" => .Some(NumberFormat.Decimal2),
+        r"$#,##0.00" => .Some(NumberFormat.Currency),
+        r"0.0%" => .Some(NumberFormat.Percent),
+        r"yyyy-mm-dd" => .Some(NumberFormat.DateIso),
+        r"mmm d, yyyy" => .Some(NumberFormat.DateShort),
+        _ => .None,
+    }
+}
+
+priv fn xlsx_read_styles(
+    mut pkg: XlsxPackage,
+    part: u64,
+    theme: [Option<u32>],
+    mut wb: Workbook,
+) -> Vec<CellFormat> fails { XlsxError } {
     let x = xlsx_open_part(mut pkg, part)?
     let root = xlsx_root(mut x, "styleSheet")?
-    let num_fmts: Map<u64, NumberFormat> = Map.new()
-    let fonts: Vec<XlsxFont> = Vec.new()
-    let fills: Vec<u8> = Vec.new()
+    let num_fmts = XlsxNumFmts { codes: Map.new(), known: Map.new() }
+    // Each a format with nothing but the font, the fill or the borders set
+    let fonts: Vec<CellFormat> = Vec.new()
+    let fills: Vec<CellFormat> = Vec.new()
+    let borders: Vec<CellBorders> = Vec.new()
     let formats: Vec<CellFormat> = Vec.new()
     while xlsx_child(mut x, root)? is .Some(list) {
         if xlsx_named(x, list, "numFmts") {
             while xlsx_child(mut x, list)? is .Some(node) {
                 let .Some(id) = xlsx_attr_u64(x, node, "numFmtId") else { continue }
-                num_fmts.insert(id, xlsx_number_format(xlsx_attr(x, node, "formatCode") ?? ""))
+                num_fmts.codes.insert(id, xlsx_attr(x, node, "formatCode") ?? "")
             }
         } else if xlsx_named(x, list, "fonts") {
-            while xlsx_child(mut x, list)? is .Some(node) { fonts.push(xlsx_read_font(mut x, node)?) }
+            while xlsx_child(mut x, list)? is .Some(node) { fonts.push(xlsx_read_font(theme, mut x, node)?) }
         } else if xlsx_named(x, list, "fills") {
-            while xlsx_child(mut x, list)? is .Some(node) { fills.push(xlsx_read_fill(mut x, node)?) }
+            while xlsx_child(mut x, list)? is .Some(node) { fills.push(xlsx_read_fill(theme, mut x, node)?) }
+        } else if xlsx_named(x, list, "borders") {
+            while xlsx_child(mut x, list)? is .Some(node) { borders.push(xlsx_read_borders(theme, mut x, node)?) }
         } else if xlsx_named(x, list, "cellXfs") {
             while xlsx_child(mut x, list)? is .Some(node) {
-                let num_fmt = xlsx_attr_u64(x, node, "numFmtId") ?? 0
                 let font = xlsx_attr_u64(x, node, "fontId") ?? 0
                 let fill = xlsx_attr_u64(x, node, "fillId") ?? 0
-                let fmt = CellFormat { num_fmt: num_fmts.lookup(num_fmt) ?? xlsx_builtin_format(num_fmt) }
-                // The schema fixes the order of the lists, so fonts and fills are known by now
-                if font < fonts.len() {
-                    fmt.bold = fonts[font].bold
-                    fmt.text_color_idx = fonts[font].color_idx
+                let border = xlsx_attr_u64(x, node, "borderId") ?? 0
+                // The schema fixes the order of the lists, so fonts, fills and borders are known by now
+                let fmt = if font < fonts.len() { fonts[font] } else { cell_format_default() }
+                if fill < fills.len() {
+                    fmt.fill_idx = fills[fill].fill_idx
+                    fmt.fill_rgb = fills[fill].fill_rgb
                 }
-                if fill < fills.len() { fmt.fill_idx = fills[fill] }
+                if border < borders.len() { fmt.borders = borders[border] }
+                let (num_fmt, custom) = xlsx_num_fmt(mut num_fmts, mut wb, xlsx_attr_u64(x, node, "numFmtId") ?? 0)
+                fmt.num_fmt = num_fmt
+                fmt.custom_num_fmt_id = custom
                 while xlsx_child(mut x, node)? is .Some(child) {
                     if !xlsx_named(x, child, "alignment") { continue }
                     fmt.align = match xlsx_attr(x, child, "horizontal") ?? "" {
@@ -412,6 +595,12 @@ priv fn xlsx_read_styles(mut pkg: XlsxPackage, part: u64) -> Vec<CellFormat> fai
                         "right" => CellAlign.Right,
                         _ => CellAlign.Auto,
                     }
+                    fmt.valign = match xlsx_attr(x, child, "vertical") ?? "" {
+                        "top" => VerticalAlign.Top,
+                        "bottom" => VerticalAlign.Bottom,
+                        _ => VerticalAlign.Middle,
+                    }
+                    fmt.wrap_text = xlsx_attr_bool(x, child, "wrapText", false)
                 }
                 formats.push(fmt)
             }
@@ -421,34 +610,85 @@ priv fn xlsx_read_styles(mut pkg: XlsxPackage, part: u64) -> Vec<CellFormat> fai
     formats
 }
 
-priv fn xlsx_read_font(mut x: XlsxXml, node: XlsxNode) -> XlsxFont fails { XlsxError } {
-    let font = XlsxFont { bold: false, color_idx: 0 }
+priv fn xlsx_read_font(theme: [Option<u32>], mut x: XlsxXml, node: XlsxNode) -> CellFormat fails { XlsxError } {
+    let font = cell_format_default()
     while xlsx_child(mut x, node)? is .Some(child) {
         if xlsx_named(x, child, "b") {
             font.bold = xlsx_attr_bool(x, child, "val", true)
+        } else if xlsx_named(x, child, "i") {
+            font.italic = xlsx_attr_bool(x, child, "val", true)
+        } else if xlsx_named(x, child, "strike") {
+            font.strikethrough = xlsx_attr_bool(x, child, "val", true)
+        } else if xlsx_named(x, child, "u") {
+            font.underline = (xlsx_attr(x, child, "val") ?? "single") != "none"
+        } else if xlsx_named(x, child, "sz") {
+            if xlsx_attr_f64(x, child, "val") is .Some(points) {
+                let size = std.f64.clamp(std.f64.round(points), 6.0, 72.0).to_u8()
+                font.font_size = if size == XLSX_FONT_SIZE { 0 } else { size }
+            }
         } else if xlsx_named(x, child, "color") {
-            if xlsx_rgb(x, child) is .Some(rgb) { font.color_idx = xlsx_exact_color(rgb, XLSX_TEXT_COLORS) }
+            // The text color of the theme is what cells have by default, whatever it looks like
+            if xlsx_attr_u64(x, child, "theme") == .Some(1) && xlsx_attr(x, child, "tint").is_none() { continue }
+            let rgb = xlsx_resolve_color(theme, x, child) ?? 0
+            if rgb == 0 { continue }
+            font.text_color_idx = xlsx_exact_color(rgb, XLSX_TEXT_COLORS)
+            if font.text_color_idx == 0 { font.text_rgb = .Some(rgb) }
         }
     }
     font
 }
 
-priv fn xlsx_read_fill(mut x: XlsxXml, node: XlsxNode) -> u8 fails { XlsxError } {
-    let fill: u8 = 0
+priv fn xlsx_read_fill(theme: [Option<u32>], mut x: XlsxXml, node: XlsxNode) -> CellFormat fails { XlsxError } {
+    let fill = cell_format_default()
     while xlsx_child(mut x, node)? is .Some(pattern) {
         if !xlsx_named(x, pattern, "patternFill") { continue }
         let solid = (xlsx_attr(x, pattern, "patternType") ?? "") == "solid"
         while xlsx_child(mut x, pattern)? is .Some(color) {
             if !solid || !xlsx_named(x, color, "fgColor") { continue }
-            if xlsx_rgb(x, color) is .Some(rgb) { fill = xlsx_fill_idx(rgb) }
+            if xlsx_resolve_color(theme, x, color) is .Some(rgb) {
+                fill.fill_idx = xlsx_exact_color(rgb, XLSX_FILLS)
+                if fill.fill_idx == 0 { fill.fill_rgb = .Some(rgb) }
+            }
         }
     }
     fill
 }
 
-/// The `rgb` attribute, `AARRGGBB` or `RRGGBB`. Alpha means nothing here: many writers leave it 0.
-priv fn xlsx_rgb(x: XlsxXml, node: XlsxNode) -> Option<u32> {
-    let text = xlsx_attr(x, node, "rgb")?
+priv fn xlsx_read_borders(theme: [Option<u32>], mut x: XlsxXml, node: XlsxNode) -> CellBorders fails { XlsxError } {
+    let borders = CellBorders {}
+    while xlsx_child(mut x, node)? is .Some(edge) {
+        let side = BorderSide { style: xlsx_border_style(xlsx_attr(x, edge, "style") ?? "") }
+        // Newer editions of the standard speak of start and end
+        let left = xlsx_named(x, edge, "left") || xlsx_named(x, edge, "start")
+        let right = xlsx_named(x, edge, "right") || xlsx_named(x, edge, "end")
+        let top = xlsx_named(x, edge, "top")
+        let bottom = xlsx_named(x, edge, "bottom")
+        while xlsx_child(mut x, edge)? is .Some(color) {
+            if side.style != BorderStyle.None && xlsx_named(x, color, "color") { side.rgb = xlsx_resolve_color(theme, x, color) }
+        }
+        if left { borders.left = side }
+        if right { borders.right = side }
+        if top { borders.top = side }
+        if bottom { borders.bottom = side }
+    }
+    borders
+}
+
+priv fn xlsx_border_style(name: str) -> BorderStyle {
+    match name {
+        "thin" | "hair" => BorderStyle.Thin,
+        "medium" | "mediumDashDot" | "mediumDashDotDot" => BorderStyle.Medium,
+        "thick" => BorderStyle.Thick,
+        "dashed" | "mediumDashed" | "dashDot" | "dashDotDot" | "slantDashDot" => BorderStyle.Dashed,
+        "dotted" => BorderStyle.Dotted,
+        "double" => BorderStyle.Double,
+        _ => BorderStyle.None,
+    }
+}
+
+/// A color attribute, `AARRGGBB` or `RRGGBB`. Alpha means nothing here: many writers leave it 0.
+priv fn xlsx_rgb(x: XlsxXml, node: XlsxNode, name: str) -> Option<u32> {
+    let text = xlsx_attr(x, node, name)?
     if text.len() != 6 && text.len() != 8 { return .None }
     let rgb: u32 = 0
     for i in text.len() - 6..text.len() {
@@ -640,14 +880,17 @@ priv fn xlsx_read_sheet(mut ld: XlsxLoad, sidx: u64, path: str, data: [u8]) fail
         if xlsx_named(x, node, "dimension") {
             xlsx_presize(mut ld, sidx, xlsx_attr(x, node, "ref") ?? "")
         } else if xlsx_named(x, node, "sheetViews") {
+            let id = ld.wb.sheets[sidx].id
             while xlsx_child(mut x, node)? is .Some(view_node) {
                 while xlsx_child(mut x, view_node)? is .Some(pane) {
-                    if !xlsx_named(x, pane, "pane") || (xlsx_attr_f64(x, pane, "ySplit") ?? 0.0) < 1.0 { continue }
+                    if !xlsx_named(x, pane, "pane") { continue }
                     let state = xlsx_attr(x, pane, "state") ?? ""
-                    let id = ld.wb.sheets[sidx].id
-                    if (state == "frozen" || state == "frozenSplit") && !xlsx_has_sheet(ld.frozen_sheets.view_of(), id) {
-                        ld.frozen_sheets.push(id)
-                    }
+                    // The first view of a sheet counts
+                    if (state != "frozen" && state != "frozenSplit") || workbook_get_freeze(ld.wb, id) != (0, 0) { continue }
+                    let rows = xlsx_split(x, pane, "ySplit", XLSX_MAX_ROWS)
+                    ld.wb.sheets[sidx].freeze_rows = rows
+                    ld.wb.sheets[sidx].freeze_cols = xlsx_split(x, pane, "xSplit", XLSX_MAX_COLS)
+                    if rows > 0 { ld.frozen_sheets.push(id) }
                 }
             }
         } else if xlsx_named(x, node, "cols") {
@@ -664,11 +907,10 @@ priv fn xlsx_read_sheet(mut ld: XlsxLoad, sidx: u64, path: str, data: [u8]) fail
     xlsx_finish(mut x)?
 }
 
-priv fn xlsx_has_sheet(ids: [SheetId], id: SheetId) -> bool {
-    for other in ids {
-        if other == id { return true }
-    }
-    false
+/// Rows or columns before a frozen split, of which at least one stays free to scroll.
+priv fn xlsx_split(x: XlsxXml, pane: XlsxNode, name: str, limit: u64) -> u32 {
+    let count = std.f64.clamp(xlsx_attr_f64(x, pane, name) ?? 0.0, 0.0, (limit - 1).to_f64())
+    std.f64.floor(count).to_u32()
 }
 
 /// Size a sheet by its `<dimension>`, which is only a hint: rows are added as they turn up.

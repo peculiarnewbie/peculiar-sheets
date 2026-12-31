@@ -493,3 +493,102 @@ test "remote: the command line" {
         assert stop_server(move srv)
     }
 }
+
+test "remote: rich formats reach the server and come back" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("rich")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        live_enter(mut r, "text")
+        live_pick(mut r, 0, 0)
+        live_ctrl(mut r, 'i')
+        live_ctrl(mut r, 'u')
+        live_send(mut r, .ToggleStrikethrough)
+        live_send(mut r, .ToggleWrapText)
+        live_send(mut r, .SetVerticalAlign { valign: .Bottom })
+        live_send(mut r, .SetFill { fill_idx: 2 })
+        live_send(mut r, .SetFillRgb { rgb: .Some(0xFEF3C7) })
+        live_send(mut r, .SetTextRgb { rgb: .Some(0x1E3A5F) })
+        let f = agent_sees(who, doc, 0, 0).fmt
+        assert f.italic && f.underline && f.strikethrough && f.wrap_text && f.valign == "bottom"
+        assert f.fill_idx == 0 && f.fill_rgb == .Some("#FEF3C7") && f.text_rgb == .Some("#1E3A5F")
+        assert r.st.app.rows[0].cells[0].fmt == active_format(r.st.app) && active_format(r.st.app).fill_rgb == .Some(0xFEF3C7)
+        live_send(mut r, .ToggleItalic)
+        live_send(mut r, .SetFillRgb { rgb: .None })
+        live_send(mut r, .SetTextRgb { rgb: .None })
+        f = agent_sees(who, doc, 0, 0).fmt
+        assert !f.italic && f.fill_rgb == .None && f.text_rgb == .None
+
+        // The same lines as in a local document
+        let local = desktop_app_new_blank()
+        for preset in ["outer", "none", "all", "none", "top", "bottom"] {
+            for msg in [AppMsg.SelectCell { row: 1, col: 1, extend: false }, .SelectCell { row: 3, col: 3, extend: true }, .SetBorders { preset: preset.clone() }] {
+                let _ = app_apply_msg(mut local, msg.clone())
+                live_send(mut r, msg.clone())
+            }
+            for row in 0..5u64 {
+                for col in 0..5u64 { assert r.st.app.rows[row].cells[col].fmt.borders == local.rows[row].cells[col].fmt.borders }
+            }
+        }
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: custom number formats show as the server writes them" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("codes")?
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        let _ = agent_does(srv.client, doc, "Numbers", [
+            agent_sets("A1", "1234.5"), agent_sets("A2", "0.5"), agent_sets("A3", "12345"),
+            .SetFormat { range: "A1", custom_num_fmt: .Some("€#,##0.00") },
+            .SetFormat { range: "A2", custom_num_fmt: .Some("hh:mm:ss") },
+            .SetFormat { range: "A3", custom_num_fmt: .Some("0.00E+00") },
+        ])
+        live_send(mut r, .CloseOverlays)
+        // The text a screen reader gets has `?` for each byte that is not ASCII
+        assert app_cell_text(r.st.app, 0, r.st.app.rows[0].cells[0]) == "€1,234.50" && drawn(r, 0, 0).contains("1,234.50")
+        assert drawn(r, 1, 0).contains("12:00:00")
+        assert drawn(r, 2, 0).contains("1.23E+04")
+        assert !has_num_fmt(active_format(r.st.app), .General)
+        // A preset takes the place of the code
+        live_pick(mut r, 0, 0)
+        live_send(mut r, .ApplyNumFormat { fmt: .Integer })
+        assert drawn(r, 0, 0).contains("1,235") && has_num_fmt(active_format(r.st.app), .Integer)
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: frozen panes come from the server, and undo" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("panes")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        let _ = agent_does(who, doc, "Froze", [
+            agent_sets("A1", "corner"), agent_sets("H2", "above"), agent_sets("A101", "beside"), agent_sets("H101", "main"),
+            .SetFreeze { rows: .Some(2), cols: .Some(1) },
+        ])
+        live_send(mut r, .CloseOverlays)
+        assert (r.st.app.freeze_rows, r.st.app.freeze_cols) == (2, 1) && r.st.app.freeze_top_row
+        live_send(mut r, .JumpTo { row: 100, col: 5 })
+        let top = grid_id().child("frozen")
+        assert r.scene.a11y.speak(top.index(0).index(0).child("value")).contains("corner")
+        assert r.scene.a11y.speak(top.index(1).index(7).child("value")).contains("above")
+        assert drawn(r, 100, 0).contains("beside") && drawn(r, 100, 7).contains("main")
+        assert r.st.app.frozen_corner_rows.len() == 2 && r.st.app.frozen_rows.len() == 2
+        assert grid_zone_at(r.st.app, APP_GUTTER_W + 20.0, COL_HEADER_H + 40.0) == .Cell { row: 1, col: 0 }
+
+        live_send(mut r, .ToggleFreezeRow)
+        assert (r.st.app.freeze_rows, r.st.app.freeze_cols) == (0, 1)
+        live_ctrl(mut r, 'z')
+        assert (r.st.app.freeze_rows, r.st.app.freeze_cols) == (2, 1)
+        live_pick(mut r, 4, 3)
+        live_send(mut r, .FreezeToActiveCell)
+        if who.doc_state(doc) is .Ok(state) { assert state.sheets[0].freeze_rows == 4 && state.sheets[0].freeze_cols == 3 } else { assert false }
+        live_send(mut r, .SetFreeze { rows: 0, cols: 0 })
+        assert !r.st.app.freeze_top_row && r.st.app.frozen_rows.is_empty()
+        assert stop_server(move srv)
+    }
+}

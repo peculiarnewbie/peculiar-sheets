@@ -186,22 +186,47 @@ priv fn is_decimal_number(text: str) -> bool {
 //
 // Little-endian; `str` is a u32 byte length and UTF-8, `f64` its bits, `list` a u32 count and items.
 //
-//   "PSWB", version u32, sheet count u32, next sheet id u32, defined names list(name), then per
-//   sheet:
-//   id u32, name str, col count u32, next row id u64, row count u32, row ids u64..., rows...,
+//   "PSWB", version u32, sheet count u32, next sheet id u32, defined names list(name), custom
+//   number formats list(code str), then per sheet:
+//   id u32, name str, col count u32, frozen rows u32, frozen columns u32, next row id u64,
+//   row count u32, row ids u64..., rows...,
 //   row heights list(row id u64, f64), column widths list(col u32, f64),
 //   column formats list(col u32, format), cell formats list(row id u64, col u32, format)
 //
 //   row:  0 empty | 1 list(i64) | 2 list(cell)
 //   cell: 0 empty | 1 i64 | 2 f64 | 3 bool u8 | 4 text str | 5 formula str
 //   name: name str, scope u32 (0 workbook, else sheet id + 1), formula str
-//   format: number format u8, alignment u8, bold u8, fill u8, text color u8
+//   format: flags u16, then a field for each of the flags below that says so, lowest flag first
+//   side: border style u8, 128 more if a color follows
+//   color: red u8, green u8, blue u8
 //
-// Version 1 lacks both format lists, versions 1 and 2 the defined names; both still load.
+// Older versions still load. Version 1 lacks both format lists, versions 1 and 2 the defined names,
+// and versions 1 to 3 the custom number formats and frozen rows and columns; their format is
+//   number format u8, alignment u8, bold u8, fill u8, text color u8
 // Cached formula values and the undo history are not stored.
 
 const SNAPSHOT_MAGIC: str = "PSWB"
-const SNAPSHOT_VERSION: u32 = 3
+const SNAPSHOT_VERSION: u32 = 4
+
+// Flags of a format, and the field each brings along
+const SNAPSHOT_FMT_NUMBER: u16 = 1 // u8
+const SNAPSHOT_FMT_ALIGN: u16 = 2 // u8
+const SNAPSHOT_FMT_FILL: u16 = 4 // u8
+const SNAPSHOT_FMT_TEXT_COLOR: u16 = 8 // u8
+const SNAPSHOT_FMT_BOLD: u16 = 16
+const SNAPSHOT_FMT_ITALIC: u16 = 32
+const SNAPSHOT_FMT_UNDERLINE: u16 = 64
+const SNAPSHOT_FMT_STRIKE: u16 = 128
+const SNAPSHOT_FMT_WRAP: u16 = 256
+const SNAPSHOT_FMT_SIZE: u16 = 512 // u8
+const SNAPSHOT_FMT_VALIGN: u16 = 1024 // u8
+const SNAPSHOT_FMT_FILL_RGB: u16 = 2048 // color
+const SNAPSHOT_FMT_TEXT_RGB: u16 = 4096 // color
+const SNAPSHOT_FMT_CUSTOM: u16 = 8192 // u32, counted from 1
+const SNAPSHOT_FMT_BORDERS: u16 = 16384 // top, right, bottom and left side
+const SNAPSHOT_FMT_ALL: u16 = 32767
+
+const SNAPSHOT_SIDE_COLOR: u8 = 128
 
 /// Widest sheet a snapshot may declare; far beyond `ZZZ`, but keeps a corrupt count from turning
 /// into an endless scan.
@@ -231,6 +256,8 @@ pub fn workbook_save_snapshot(wb: Workbook) -> Vec<u8> {
         })
         put_str(mut out, wb.defined_names[i].formula)
     }
+    out.push_u32_le(wb.custom_num_fmts.len().to_u32())
+    for i in 0..wb.custom_num_fmts.len() { put_str(mut out, wb.custom_num_fmts[i]) }
     for i in 0..wb.sheets.len() {
         save_sheet(mut out, wb, wb.sheets[i])
     }
@@ -241,6 +268,8 @@ priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
     out.push_u32_le(s.id.raw)
     put_str(mut out, s.name)
     out.push_u32_le(s.col_count)
+    out.push_u32_le(s.freeze_rows)
+    out.push_u32_le(s.freeze_cols)
     out.push_u64_le(s.next_row_id)
     out.push_u32_le(sheet_row_count(s))
     for i in 0..s.row_ids.len() { out.push_u64_le(s.row_ids[i].raw) }
@@ -281,22 +310,70 @@ priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
     out.push_u32_le(s.col_formats.len().to_u32())
     for col in s.col_formats.keys_view() {
         out.push_u32_le(col)
-        put_format(mut out, sheet_get_col_format(s, col))
+        put_format(mut out, wb, sheet_get_col_format(s, col))
     }
     out.push_u32_le(s.cell_formats.len().to_u32())
     for key in s.cell_formats.keys_view() {
         out.push_u64_le(key.row_id.raw)
         out.push_u32_le(key.col)
-        put_format(mut out, s.cell_formats.lookup(key) ?? cell_format_default())
+        put_format(mut out, wb, s.cell_formats.lookup(key) ?? cell_format_default())
     }
 }
 
-priv fn put_format(mut out: std.bytes.Bytes, f: CellFormat) {
-    out.push_byte(number_format_code(f.num_fmt))
-    out.push_byte(cell_align_code(f.align))
-    out.push_byte(if f.bold { 1 } else { 0 })
-    out.push_byte(f.fill_idx)
-    out.push_byte(f.text_color_idx)
+priv fn put_format(mut out: std.bytes.Bytes, wb: Workbook, f: CellFormat) {
+    let d = cell_format_default()
+    // An id without a code would make the file invalid, and shows nothing anyway
+    let custom = if f.custom_num_fmt_id.to_u64() <= wb.custom_num_fmts.len() { f.custom_num_fmt_id } else { 0 }
+    let flags: u16 = 0
+    if f.num_fmt != d.num_fmt { flags = flags | SNAPSHOT_FMT_NUMBER }
+    if f.align != d.align { flags = flags | SNAPSHOT_FMT_ALIGN }
+    if f.fill_idx != 0 { flags = flags | SNAPSHOT_FMT_FILL }
+    if f.text_color_idx != 0 { flags = flags | SNAPSHOT_FMT_TEXT_COLOR }
+    if f.bold { flags = flags | SNAPSHOT_FMT_BOLD }
+    if f.italic { flags = flags | SNAPSHOT_FMT_ITALIC }
+    if f.underline { flags = flags | SNAPSHOT_FMT_UNDERLINE }
+    if f.strikethrough { flags = flags | SNAPSHOT_FMT_STRIKE }
+    if f.wrap_text { flags = flags | SNAPSHOT_FMT_WRAP }
+    if f.font_size != 0 { flags = flags | SNAPSHOT_FMT_SIZE }
+    if f.valign != d.valign { flags = flags | SNAPSHOT_FMT_VALIGN }
+    if f.fill_rgb.is_some() { flags = flags | SNAPSHOT_FMT_FILL_RGB }
+    if f.text_rgb.is_some() { flags = flags | SNAPSHOT_FMT_TEXT_RGB }
+    if custom != 0 { flags = flags | SNAPSHOT_FMT_CUSTOM }
+    if f.borders != d.borders { flags = flags | SNAPSHOT_FMT_BORDERS }
+    out.push_u16_le(flags)
+
+    if f.num_fmt != d.num_fmt { out.push_byte(number_format_code(f.num_fmt)) }
+    if f.align != d.align { out.push_byte(cell_align_code(f.align)) }
+    if f.fill_idx != 0 { out.push_byte(f.fill_idx) }
+    if f.text_color_idx != 0 { out.push_byte(f.text_color_idx) }
+    if f.font_size != 0 { out.push_byte(f.font_size) }
+    if f.valign != d.valign { out.push_byte(vertical_align_code(f.valign)) }
+    if f.fill_rgb is .Some(rgb) { put_rgb(mut out, rgb) }
+    if f.text_rgb is .Some(rgb) { put_rgb(mut out, rgb) }
+    if custom != 0 { out.push_u32_le(custom) }
+    if f.borders != d.borders {
+        put_side(mut out, f.borders.top)
+        put_side(mut out, f.borders.right)
+        put_side(mut out, f.borders.bottom)
+        put_side(mut out, f.borders.left)
+    }
+}
+
+priv fn put_rgb(mut out: std.bytes.Bytes, rgb: u32) {
+    out.push_byte((rgb / 65536 % 256).to_u8())
+    out.push_byte((rgb / 256 % 256).to_u8())
+    out.push_byte((rgb % 256).to_u8())
+}
+
+priv fn put_side(mut out: std.bytes.Bytes, side: BorderSide) {
+    let style = border_style_code(side.style)
+    match side.rgb {
+        .Some(rgb) => {
+            out.push_byte(style + SNAPSHOT_SIDE_COLOR)
+            put_rgb(mut out, rgb)
+        },
+        .None => out.push_byte(style),
+    }
 }
 
 priv fn save_cell(mut out: std.bytes.Bytes, wb: Workbook, cell: RawCell, addr: CellAddr) {
@@ -400,8 +477,14 @@ priv fn load_workbook(data: [u8]) -> Workbook fails { SnapshotError } {
             })
         }
     }
+    if version >= 4 {
+        for _ in 0..take_count(mut r, 4)? {
+            let _ = add_num_fmt(mut wb, take_str(mut r)?)
+        }
+    }
+    let num_fmts = wb.custom_num_fmts.len()
     for _ in 0..sheet_count {
-        let s = load_sheet(mut r, version, mut formulas)?
+        let s = load_sheet(mut r, version, num_fmts, mut formulas)?
         if s.id.raw >= wb.next_sheet_id || wb.sheet_index_by_id.contains(s.id) { fail bad_snapshot("bad sheet id") }
         wb.sheet_index_by_id.insert(s.id, wb.sheets.len())
         wb.sheet_id_by_lower_name.insert(std.text.ascii_lower_str(s.name), s.id)
@@ -447,12 +530,21 @@ priv fn install_saved_formulas(mut wb: Workbook, move formulas: Vec<SavedFormula
     recalc_formulas(mut wb, keys.view_of())
 }
 
-priv fn load_sheet(mut r: std.bytes.Reader, version: u32, mut formulas: Vec<SavedFormula>) -> Sheet fails { SnapshotError } {
+priv fn load_sheet(
+    mut r: std.bytes.Reader,
+    version: u32,
+    num_fmts: u64,
+    mut formulas: Vec<SavedFormula>,
+) -> Sheet fails { SnapshotError } {
     let id = SheetId { raw: take_u32(mut r)? }
     let name = take_str(mut r)?
     let col_count = take_u32(mut r)?
     if col_count > SNAPSHOT_MAX_COLS { fail bad_snapshot("too many columns") }
     let s = sheet_new(id, move name, 0, col_count)
+    if version >= 4 {
+        s.freeze_rows = take_u32(mut r)?
+        s.freeze_cols = take_u32(mut r)?
+    }
     s.next_row_id = take_u64(mut r)?
 
     // A row takes its id and at least a tag
@@ -480,20 +572,23 @@ priv fn load_sheet(mut r: std.bytes.Reader, version: u32, mut formulas: Vec<Save
         let col = take_u32(mut r)?
         s.col_widths.insert(col, std.f64.from_bits(take_u64(mut r)?))
     }
-    if version >= 2 { load_formats(mut r, mut s)? }
+    if version >= 2 { load_formats(mut r, version, num_fmts, mut s)? }
     s
 }
 
-priv fn load_formats(mut r: std.bytes.Reader, mut s: Sheet) fails { SnapshotError } {
-    for _ in 0..take_count(mut r, 9)? {
+priv fn load_formats(mut r: std.bytes.Reader, version: u32, num_fmts: u64, mut s: Sheet) fails { SnapshotError } {
+    let format_bytes: u64 = if version >= 4 { 2 } else { 5 }
+    for _ in 0..take_count(mut r, 4 + format_bytes)? {
         let col = take_format_col(mut r)?
-        let _ = sheet_set_col_format(mut s, col, take_format(mut r)?)
+        let fmt = if version >= 4 { take_format(mut r, num_fmts)? } else { take_old_format(mut r)? }
+        let _ = sheet_set_col_format(mut s, col, fmt)
     }
-    for _ in 0..take_count(mut r, 17)? {
+    for _ in 0..take_count(mut r, 12 + format_bytes)? {
         let row_id = RowId { raw: take_u64(mut r)? }
         if !s.row_index_by_id.contains(row_id) { fail bad_snapshot("format of an unknown row") }
         let col = take_format_col(mut r)?
-        let _ = sheet_set_cell_format(mut s, row_id, col, take_format(mut r)?)
+        let fmt = if version >= 4 { take_format(mut r, num_fmts)? } else { take_old_format(mut r)? }
+        let _ = sheet_set_cell_format(mut s, row_id, col, fmt)
     }
 }
 
@@ -504,7 +599,58 @@ priv fn take_format_col(mut r: std.bytes.Reader) -> u32 fails { SnapshotError } 
     col
 }
 
-priv fn take_format(mut r: std.bytes.Reader) -> CellFormat fails { SnapshotError } {
+priv fn take_format(mut r: std.bytes.Reader, num_fmts: u64) -> CellFormat fails { SnapshotError } {
+    let flags = r.u16_le() ?? fail bad_snapshot("truncated")
+    if flags > SNAPSHOT_FMT_ALL { fail bad_snapshot("bad format flags") }
+    let f = CellFormat {
+        bold: flags & SNAPSHOT_FMT_BOLD != 0,
+        italic: flags & SNAPSHOT_FMT_ITALIC != 0,
+        underline: flags & SNAPSHOT_FMT_UNDERLINE != 0,
+        strikethrough: flags & SNAPSHOT_FMT_STRIKE != 0,
+        wrap_text: flags & SNAPSHOT_FMT_WRAP != 0,
+    }
+    if flags & SNAPSHOT_FMT_NUMBER != 0 {
+        f.num_fmt = number_format_from_code(take_u8(mut r)?) ?? fail bad_snapshot("bad number format")
+    }
+    if flags & SNAPSHOT_FMT_ALIGN != 0 {
+        f.align = cell_align_from_code(take_u8(mut r)?) ?? fail bad_snapshot("bad alignment")
+    }
+    if flags & SNAPSHOT_FMT_FILL != 0 { f.fill_idx = take_u8(mut r)? }
+    if flags & SNAPSHOT_FMT_TEXT_COLOR != 0 { f.text_color_idx = take_u8(mut r)? }
+    if flags & SNAPSHOT_FMT_SIZE != 0 { f.font_size = take_u8(mut r)? }
+    if flags & SNAPSHOT_FMT_VALIGN != 0 {
+        f.valign = vertical_align_from_code(take_u8(mut r)?) ?? fail bad_snapshot("bad vertical alignment")
+    }
+    if flags & SNAPSHOT_FMT_FILL_RGB != 0 { f.fill_rgb = .Some(take_rgb(mut r)?) }
+    if flags & SNAPSHOT_FMT_TEXT_RGB != 0 { f.text_rgb = .Some(take_rgb(mut r)?) }
+    if flags & SNAPSHOT_FMT_CUSTOM != 0 {
+        f.custom_num_fmt_id = take_u32(mut r)?
+        if f.custom_num_fmt_id.to_u64() > num_fmts { fail bad_snapshot("unknown custom number format") }
+    }
+    if flags & SNAPSHOT_FMT_BORDERS != 0 {
+        f.borders.top = take_side(mut r)?
+        f.borders.right = take_side(mut r)?
+        f.borders.bottom = take_side(mut r)?
+        f.borders.left = take_side(mut r)?
+    }
+    f
+}
+
+priv fn take_rgb(mut r: std.bytes.Reader) -> u32 fails { SnapshotError } {
+    let red = take_u8(mut r)?.to_u32()
+    let green = take_u8(mut r)?.to_u32()
+    red * 65536 + green * 256 + take_u8(mut r)?.to_u32()
+}
+
+priv fn take_side(mut r: std.bytes.Reader) -> BorderSide fails { SnapshotError } {
+    let code = take_u8(mut r)?
+    let colored = code >= SNAPSHOT_SIDE_COLOR
+    let style = border_style_from_code(if colored { code - SNAPSHOT_SIDE_COLOR } else { code }) ?? fail bad_snapshot("bad border style")
+    BorderSide { style, rgb: if colored { Option.Some(take_rgb(mut r)?) } else { Option.None } }
+}
+
+/// Format of versions 2 and 3.
+priv fn take_old_format(mut r: std.bytes.Reader) -> CellFormat fails { SnapshotError } {
     CellFormat {
         num_fmt: number_format_from_code(take_u8(mut r)?) ?? fail bad_snapshot("bad number format"),
         align: cell_align_from_code(take_u8(mut r)?) ?? fail bad_snapshot("bad alignment"),

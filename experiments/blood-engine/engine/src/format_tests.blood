@@ -247,39 +247,99 @@ test "format_reaches_the_viewport" {
     assert view.rows[1].cells[1].fmt == FM_BOLD
 }
 
-/// Formats and the row they sit on, sorted by position.
+/// Every field of a format, in short.
+priv fn fm_text(f: CellFormat) -> str {
+    let out = "${number_format_code(f.num_fmt)}/${f.custom_num_fmt_id} ${cell_align_code(f.align)}${vertical_align_code(f.valign)}"
+    out.push(" fill ${f.fill_idx}/${f.fill_rgb ?? 99999999} text ${f.text_color_idx}/${f.text_rgb ?? 99999999} size ${f.font_size}")
+    out.push(" ${f.bold}${f.italic}${f.underline}${f.strikethrough}${f.wrap_text}")
+    for side in [f.borders.top, f.borders.right, f.borders.bottom, f.borders.left] {
+        out.push(" ${border_style_code(side.style)}/${side.rgb ?? 99999999}")
+    }
+    out
+}
+
+/// Formats and the row they sit on, sorted by position, and what is frozen.
 priv fn fm_state(wb: Workbook) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     let s = wb.sheets[0]
     out.push("rows ${s.row_ids.len()} cols ${s.col_count} cells ${s.cell_formats.len()} columns ${s.col_formats.len()}")
+    out.push("frozen ${s.freeze_rows} ${s.freeze_cols}")
     for col in 0..40 {
         let c = col.to_u32()
-        out.push("col ${col} fill ${sheet_get_col_format(s, c).fill_idx}")
+        out.push("col ${col} ${fm_text(sheet_get_col_format(s, c))}")
         for row in 0..s.row_ids.len() {
-            let fill = sheet_get_cell_format(s, s.row_ids[row], c).fill_idx
-            out.push("row ${row} id ${s.row_ids[row].raw} col ${col} fill ${fill}")
+            let fmt = fm_text(sheet_get_cell_format(s, s.row_ids[row], c))
+            out.push("row ${row} id ${s.row_ids[row].raw} col ${col} ${fmt}")
         }
     }
     out
 }
 
+const FM_BORDER_STYLES: [BorderStyle; 7] = [
+    BorderStyle.None, BorderStyle.Thin, BorderStyle.Medium, BorderStyle.Thick, BorderStyle.Dashed, BorderStyle.Dotted,
+    BorderStyle.Double,
+]
+const FM_VALIGNS: [VerticalAlign; 3] = [VerticalAlign.Middle, VerticalAlign.Top, VerticalAlign.Bottom]
+
+/// `.None` or any color but black, which text in files does not keep.
+priv fn fm_random_rgb(mut random: std.Tape) -> Option<u32> {
+    if random.pick(3) == 0 { return .None }
+    .Some(1 + fz_u32(mut random, 0xFFFFFF))
+}
+
+priv fn fm_random_side(mut random: std.Tape) -> BorderSide {
+    let style = FM_BORDER_STYLES[random.pick(7)]
+    if style == BorderStyle.None { return BorderSide {} }
+    BorderSide { style, rgb: fm_random_rgb(mut random) }
+}
+
+/// Any format that files keep as it is, with custom number formats up to `customs`.
+priv fn fm_random_format(mut random: std.Tape, customs: u64) -> CellFormat {
+    let f = CellFormat {
+        num_fmt: XT_NUM_FMTS[random.pick(7)],
+        align: XT_ALIGNS[random.pick(4)],
+        bold: random.pick(2) == 1,
+        italic: random.pick(2) == 1,
+        underline: random.pick(2) == 1,
+        strikethrough: random.pick(2) == 1,
+        wrap_text: random.pick(2) == 1,
+        valign: FM_VALIGNS[random.pick(3)],
+        fill_rgb: fm_random_rgb(mut random),
+        text_rgb: fm_random_rgb(mut random),
+        custom_num_fmt_id: fz_u32(mut random, customs + 1),
+        borders: CellBorders {
+            top: fm_random_side(mut random),
+            right: fm_random_side(mut random),
+            bottom: fm_random_side(mut random),
+            left: fm_random_side(mut random),
+        },
+    }
+    if f.fill_rgb.is_none() { f.fill_idx = random.pick(7).to_u8() }
+    if f.text_rgb.is_none() { f.text_color_idx = random.pick(7).to_u8() }
+    if random.pick(2) == 1 { f.font_size = 12 + random.pick(61).to_u8() }
+    f
+}
+
 test "fuzz_formats_survive_structural_undo_redo" (seed: u64, mut random: std.Tape) {
     let wb = fm_book(4, 4)
     let s = SheetId { raw: 0 }
+    let _ = workbook_intern_num_fmt(mut wb, "0.000")
+    let _ = workbook_intern_num_fmt(mut wb, "€#,##0.00")
     let states: Vec<Vec<str>> = Vec.new()
     states.push(fm_state(wb))
     for _ in 0..5 + random.pick(12) {
         let steps = wb.history.undo_stack.len()
         let row = fz_u32(mut random, 5)
         let col = fz_u32(mut random, 6)
-        let fill = random.pick(4).to_u8()
+        // Mostly plain, as absence of a format matters as much as its fields
+        let fmt = if random.pick(4) == 3 { fm_random_format(mut random, 2) } else { CellFormat { fill_idx: random.pick(4).to_u8() } }
         let count = 1 + fz_u32(mut random, 2)
-        match random.pick(7) {
+        match random.pick(8) {
             0 => {
-                let _ = fm_set(mut wb, row, col, CellFormat { fill_idx: fill })
+                let _ = fm_set(mut wb, row, col, fmt)
             },
             1 => {
-                let _ = workbook_set_col_format(mut wb, s, col, CellFormat { fill_idx: fill })
+                let _ = workbook_set_col_format(mut wb, s, col, fmt)
             },
             2 => {
                 let _ = workbook_insert_rows(mut wb, s, row, count)
@@ -292,6 +352,9 @@ test "fuzz_formats_survive_structural_undo_redo" (seed: u64, mut random: std.Tap
             },
             5 => {
                 let _ = workbook_delete_cols(mut wb, s, col, count)
+            },
+            6 => {
+                let _ = workbook_set_freeze(mut wb, s, row, col)
             },
             _ => {
                 let order = fz_permutation(mut random, wb, s)

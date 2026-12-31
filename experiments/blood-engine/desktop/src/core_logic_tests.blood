@@ -173,7 +173,7 @@ test "core: a workbook file keeps sheets, formulas and column widths" {
         core_do(mut s, .AdjustColWidth { delta: 32.0 })
         core_do(mut s, .AddSheet)
         core_type(mut s, 0, 0, "=Sheet1!B1+1")
-        assert save_workbook_file(s.wb, s.active_sheet, [], "/budget.PSWB") is .Ok(_)
+        assert save_workbook_file(s.wb, s.active_sheet, "/budget.PSWB") is .Ok(_)
 
         let .Ok(loaded) = move load_workbook_file("/budget.PSWB") else { assert false; return }
         core_do(mut s, .FileLoaded { loaded: move loaded })
@@ -206,8 +206,8 @@ test "core: an .xlsx file gets blank rows below its content, and references stay
 
         let .Ok(loaded) = move load_workbook_file("/small.xlsx") else { assert false; return }
         assert loaded.summary == "Opened small.xlsx (2 sheets)"
-        assert loaded.frozen_sheets.is_empty()
         let s = desktop_app_from_loaded(move loaded)
+        assert app_frozen_sheets(s).is_empty()
         for i in 0..2u64 { assert engine.workbook_sheet_row_count(s.wb, s.tabs[i].id) == NEW_SHEET_ROWS }
         assert s.total_rows == NEW_SHEET_ROWS
         assert !s.can_undo
@@ -255,7 +255,7 @@ test "core: CSV and TSV import, CSV export" {
         assert core_value(s, 2, 0) == "6"
         assert !s.can_undo
         assert !s.unsaved
-        assert save_workbook_file(s.wb, s.active_sheet, [], "/out.csv") is .Ok(_)
+        assert save_workbook_file(s.wb, s.active_sheet, "/out.csv") is .Ok(_)
         assert std.sys.Fs.read_text("/out.csv")? == "name,qty\r\n\"a, b\",3\r\n6,TRUE\r\n"
 
         std.sys.write_text("/t.tsv", "a,b\t1\nsay \"hi\"\t2\n")?
@@ -277,7 +277,7 @@ test "core: file errors are reported" {
         let .Err(bad) = move load_workbook_file("/bad.xlsx") else { assert false; return }
         assert bad.starts_with("Cannot open bad.xlsx: ")
         let empty = engine.workbook_new()
-        let .Err(unsaved) = save_workbook_file(empty, engine.SheetId { raw: 0 }, [], "/none.xlsx") else { assert false; return }
+        let .Err(unsaved) = save_workbook_file(empty, engine.SheetId { raw: 0 }, "/none.xlsx") else { assert false; return }
         assert unsaved.starts_with("Cannot save none.xlsx: ")
         assert load_workbook_file("/none.xlsx") is .Err("Cannot open none.xlsx: file not found")
         std.sys.Fs.write("/bad.csv", [0xFFu8, 0xFEu8])?
@@ -960,7 +960,8 @@ test "core: a frozen row is kept apart once the sheet scrolls" {
     core_do(mut s, .JumpTo { row: 100, col: 0 })
     core_do(mut s, .ToggleFreezeRow)
     assert s.frozen_row is .None
-    assert !s.can_undo
+    // Unfreezing is an edit of the workbook
+    assert s.can_undo && s.unsaved
 }
 
 test "core: sorting keeps a frozen header in place" {
@@ -1226,4 +1227,176 @@ test "core: saving first, then going on" {
     assert core_value(s, 0, 0) == ""
     assert s.file_path is .None
     assert !s.unsaved
+}
+
+// ── Rich Formats ────────────────────────────────────────────────────────────
+
+priv fn core_fmt(s: DesktopApp, row: u32, col: u32) -> engine.CellFormat { engine.workbook_get_cell_format(s.wb, s.active_sheet, row, col) }
+
+test "core: rich format messages change the selection, one undo step each" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 0, "x")
+    core_select(mut s, 0, 0, 1, 1)
+    core_do(mut s, .ToggleItalic)
+    core_do(mut s, .ToggleUnderline)
+    core_do(mut s, .ToggleStrikethrough)
+    core_do(mut s, .ToggleWrapText)
+    core_do(mut s, .SetVerticalAlign { valign: .Top })
+    let f = core_fmt(s, 1, 1)
+    assert f.italic && f.underline && f.strikethrough && f.wrap_text && f.valign == .Top
+    core_do(mut s, .Undo)
+    assert core_fmt(s, 1, 1).valign == .Middle && core_fmt(s, 1, 1).wrap_text
+    core_do(mut s, .ToggleItalic)
+    assert !core_fmt(s, 0, 0).italic && !core_fmt(s, 1, 1).italic && core_fmt(s, 0, 0).underline
+
+    // A palette color and an RGB color replace each other
+    core_do(mut s, .SetFill { fill_idx: 2 })
+    core_do(mut s, .SetFillRgb { rgb: .Some(0xFEF3C7) })
+    assert core_fmt(s, 0, 0).fill_rgb == .Some(0xFEF3C7) && core_fmt(s, 0, 0).fill_idx == 0
+    core_do(mut s, .SetFill { fill_idx: 2 })
+    assert core_fmt(s, 0, 0).fill_rgb == .None && core_fmt(s, 0, 0).fill_idx == 2
+    core_do(mut s, .SetFillRgb { rgb: .None })
+    assert core_fmt(s, 0, 0).fill_idx == 0
+    core_do(mut s, .SetTextRgb { rgb: .Some(0xFF1E3A5F) })
+    assert core_fmt(s, 0, 0).text_rgb == .Some(0x1E3A5F)
+    core_do(mut s, .SetTextRgb { rgb: .None })
+    assert core_fmt(s, 0, 0).text_rgb == .None
+}
+
+test "core: border presets draw on every cell or on the edges of the selection" {
+    let s = desktop_app_new_blank()
+    let (line, none) = (engine.BorderSide { style: .Thin }, engine.BorderSide {})
+    core_select(mut s, 1, 1, 3, 3)
+    core_do(mut s, .SetBorders { preset: "outer" })
+    assert core_fmt(s, 1, 1).borders == engine.CellBorders { top: line, left: line, right: none, bottom: none }
+    assert core_fmt(s, 2, 2).borders == engine.CellBorders {}
+    assert core_fmt(s, 3, 3).borders == engine.CellBorders { bottom: line, right: line, top: none, left: none }
+    core_do(mut s, .SetBorders { preset: "all" })
+    assert core_fmt(s, 2, 2).borders == engine.CellBorders { top: line, right: line, bottom: line, left: line }
+    core_do(mut s, .SetBorders { preset: "none" })
+    assert core_fmt(s, 1, 1).borders == engine.CellBorders {}
+    core_do(mut s, .SetBorders { preset: "top" })
+    core_do(mut s, .SetBorders { preset: "bottom" })
+    assert core_fmt(s, 1, 2).borders == engine.CellBorders { top: line } && core_fmt(s, 3, 2).borders == engine.CellBorders { bottom: line }
+    let revision = s.revision
+    core_do(mut s, .SetBorders { preset: "wavy" })
+    assert s.revision == revision && s.status_msg.contains("wavy")
+
+    // Whole columns: the sides go to the column format, the ends to the cells there
+    core_do(mut s, .SelectCol { col: 5, extend: false })
+    core_do(mut s, .SelectCol { col: 6, extend: true })
+    core_do(mut s, .SetBorders { preset: "outer" })
+    assert engine.workbook_get_col_format(s.wb, s.active_sheet, 5).borders == engine.CellBorders { left: line }
+    assert core_fmt(s, 0, 6).borders == engine.CellBorders { top: line, right: line }
+    assert core_fmt(s, NEW_SHEET_ROWS - 1, 5).borders == engine.CellBorders { bottom: line, left: line }
+    assert core_fmt(s, 500, 6).borders == engine.CellBorders { right: line }
+}
+
+test "core: neighbors share the edge between them" {
+    let s = desktop_app_new_blank()
+    core_select(mut s, 0, 0, 1, 1)
+    core_do(mut s, .SetBorders { preset: "all" })
+    let (line, none) = (engine.BorderSide { style: .Thin }, engine.BorderSide {})
+    assert drawn_borders(s.rows, 0, 0) == engine.CellBorders { top: line, right: line, bottom: line, left: line }
+    assert drawn_borders(s.rows, 1, 1) == engine.CellBorders { top: none, right: line, bottom: line, left: none }
+    // The heavier line wins
+    s.rows[0].cells[1].fmt.borders.left = engine.BorderSide { style: .Thick }
+    assert drawn_borders(s.rows, 0, 0).right == none && drawn_borders(s.rows, 0, 1).left.style == .Thick
+}
+
+test "core: custom number formats show, and a preset replaces them" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 0, "1234.5")
+    core_type(mut s, 1, 0, "0.5")
+    core_type(mut s, 2, 0, "12345")
+    let edits: Vec<engine.CellFormatEdit> = Vec.new()
+    let codes = ["€#,##0.00", "hh:mm:ss", "0.00E+00"]
+    for i in 0..3u32 {
+        let id = engine.workbook_intern_num_fmt(mut s.wb, codes[i.to_u64()])
+        edits.push(engine.CellFormatEdit { row: i, col: 0, fmt: engine.CellFormat { custom_num_fmt_id: id } })
+    }
+    let _ = engine.workbook_set_cell_formats(mut s.wb, s.active_sheet, move edits)
+    core_do(mut s, .SelectCell { row: 0, col: 0, extend: false })
+    assert [app_cell_text(s, i.to_u32(), s.rows[i].cells[0]) for i in 0..3u64] == ["€1,234.50", "12:00:00", "1.23E+04"]
+    core_do(mut s, .ApplyNumFormat { fmt: .Integer })
+    assert core_fmt(s, 0, 0).custom_num_fmt_id == 0
+    assert app_cell_text(s, 0, s.rows[0].cells[0]) == "1,235"
+}
+
+test "core: a light fill gets dark ink and a dark one light ink, in both themes" {
+    for mode in [ThemeMode.Dark, ThemeMode.Light] {
+        let p = palette(mode)
+        for fill in [0xFEF3C7u32, 0xDCFCE7, 0xFFFFFF] { assert plain_ink(p, engine.CellFormat { fill_rgb: .Some(fill) }).r < 0.05 }
+        for fill in [0x1E3A5Fu32, 0x000000] { assert plain_ink(p, engine.CellFormat { fill_rgb: .Some(fill) }).r > 0.8 }
+    }
+    assert cell_font_pt(0) == CELL_FONT_PT && cell_font_pt(11) == CELL_FONT_PT
+    assert cell_font_pt(6) == 8.0 && cell_font_pt(72) == 28.0
+}
+
+// ── Frozen Panes ────────────────────────────────────────────────────────────
+
+test "core: rows and columns freeze together, and undo" {
+    let s = desktop_app_new_blank()
+    core_do(mut s, .SetFreeze { rows: 2, cols: 1 })
+    assert (s.freeze_rows, s.freeze_cols) == (2, 1) && s.freeze_top_row && s.unsaved
+    assert engine.workbook_get_freeze(s.wb, s.active_sheet) == (2, 1)
+    assert s.frozen_rows.is_empty() && s.frozen_cols_rows.is_empty() && s.frozen_corner_rows.is_empty()
+    core_do(mut s, .Undo)
+    assert (s.freeze_rows, s.freeze_cols) == (0, 0) && !s.freeze_top_row
+    core_do(mut s, .Redo)
+    assert (s.freeze_rows, s.freeze_cols) == (2, 1)
+
+    core_do(mut s, .JumpTo { row: 100, col: 5 })
+    assert s.rows[0].row == 100 && s.rows[0].cells[0].col == 5
+    assert [r.row for r in s.frozen_rows] == [0, 1] && s.frozen_rows[1].cells[0].col == 5
+    assert s.frozen_cols_rows.len() == s.rows.len() && s.frozen_cols_rows[0].row == 100
+    assert s.frozen_cols_rows[0].cells.len() == 1 && s.frozen_cols_rows[0].cells[0].col == 0
+    assert s.frozen_corner_rows.len() == 2 && s.frozen_corner_rows[1].cells[0].col == 0
+
+    // The top row toggle leaves the columns alone
+    core_do(mut s, .ToggleFreezeRow)
+    assert (s.freeze_rows, s.freeze_cols) == (0, 1)
+    core_do(mut s, .ToggleFreezeRow)
+    assert (s.freeze_rows, s.freeze_cols) == (1, 1)
+    core_do(mut s, .SelectCell { row: 3, col: 2, extend: false })
+    core_do(mut s, .FreezeToActiveCell)
+    assert (s.freeze_rows, s.freeze_cols) == (3, 2)
+    // More than fits: the window reads no more than it can show
+    core_do(mut s, .SetFreeze { rows: 5000, cols: 0 })
+    assert s.freeze_rows == NEW_SHEET_ROWS - 1
+    core_do(mut s, .JumpTo { row: 999, col: 0 })
+    assert s.frozen_rows.len() < 60
+}
+
+test "core: scrolling never shows a frozen row or column twice" {
+    let s = desktop_app_new_blank()
+    core_do(mut s, .SetFreeze { rows: 3, cols: 2 })
+    for to in 0..8u32 {
+        core_do(mut s, .JumpTo { row: to, col: to })
+        for r in s.frozen_rows { assert r.row < s.rows[0].row }
+        if s.scroll_col > 0 { assert s.frozen_cols_rows[0].cells[1].col < s.rows[0].cells[0].col }
+    }
+    core_do(mut s, .JumpTo { row: 0, col: 0 })
+    // The first step moves the first row that can scroll, and the way back ends at the start
+    core_do(mut s, .ScrollRows { delta: 1 })
+    core_do(mut s, .ScrollCols { delta: 1 })
+    assert s.scroll_row == 4 && s.scroll_col == 3
+    core_do(mut s, .ScrollRows { delta: -1 })
+    core_do(mut s, .ScrollCols { delta: -1 })
+    assert s.scroll_row == 0 && s.scroll_col == 0
+    // Selecting a frozen cell does not scroll, the last cell comes into full view
+    core_do(mut s, .End { ctrl: true })
+    let (row, col) = (s.scroll_row, s.scroll_col)
+    assert row > 900 && col > 2
+    assert s.rows[s.rows.len() - 1].row == NEW_SHEET_ROWS - 1
+    core_do(mut s, .SelectCell { row: 1, col: 1, extend: false })
+    assert s.scroll_row == row && s.scroll_col == col
+}
+
+test "core: a sort leaves all frozen rows in place" {
+    let s = desktop_app_new_blank()
+    for r in 0..4u32 { core_type(mut s, r, 0, ["Title", "Name", "b", "a"][r.to_u64()]) }
+    core_do(mut s, .SetFreeze { rows: 2, cols: 0 })
+    core_do(mut s, .SortActiveCol { ascending: true })
+    assert core_col_a(s, 4) == "Title,Name,a,b"
 }

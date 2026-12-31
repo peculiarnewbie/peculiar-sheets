@@ -68,10 +68,59 @@ test "args: mistakes are refused" {
 }
 
 test "args: every command has help" {
-    for name in ["docs", "open", "close", "inspect", "audit", "read", "set", "fill", "patch", "eval", "find", "undo", "redo", "save", "convert", "server", "mcp"] {
+    for name in ["docs", "open", "close", "inspect", "audit", "read", "set", "fill", "format", "freeze", "patch", "eval", "find", "undo", "redo", "save", "convert", "server", "mcp"] {
         assert own_flags(name).is_some()
         assert help_text(name).starts_with("Usage: ps_cli $name")
         assert help_text("").contains(name)
+    }
+}
+
+/// The JSON of the edit that `format` or `freeze` sends.
+priv fn op_json(args: Vec<str>) -> str {
+    let o: CliArgs = match parse_args(args) { .Ok(parsed) => move parsed, .Err(reason) => return "refused: $reason" }
+    let made = if o.command == "format" { format_op(o, o.words[0]) } else { freeze_op(o, o.words) }
+    match made { .Ok(op) => std.json.encode(op), .Err(reason) => "refused: $reason" }
+}
+
+test "args: format" {
+    let rich = op_json([
+        "format", "A1:D10", "--sheet", "Data", "--bold", "--no-italic", "--underline", "--strike", "--no-wrap", "--size", "14",
+        "--align=center", "--valign", "top", "--num-fmt", "€#,##0.00", "--fill", "#1e40af", "--color", "ffffff",
+        "--border", "outer", "--border-style", "double", "--border-color", "#ff0000",
+    ])
+    for part in [
+        "\"op\":\"set_format\"", "\"range\":\"A1:D10\"", "\"sheet\":\"Data\"", "\"bold\":true", "\"italic\":false", "\"underline\":true",
+        "\"strikethrough\":true", "\"wrap_text\":false", "\"font_size\":14", "\"align\":\"center\"", "\"valign\":\"top\"",
+        "\"custom_num_fmt\":\"€#,##0.00\"", "\"fill_rgb\":\"#1E40AF\"", "\"text_rgb\":\"#FFFFFF\"", "\"border_preset\":\"outer\"",
+        "\"border_style\":\"double\"", "\"border_rgb\":\"#FF0000\"",
+    ] { assert rich.contains(part) }
+    let plain = op_json(["format", "C:C", "--num-fmt", "currency", "--fill", "3", "--color", "none"])
+    assert plain.contains("\"num_fmt\":\"currency\"") && !plain.contains("custom_num_fmt")
+    assert plain.contains("\"fill_idx\":3") && plain.contains("\"text_color_idx\":0") && !plain.contains("_rgb")
+    // The last of two wins, also when it is of the other kind
+    let last = op_json(["format", "A1", "--fill", "3", "--fill", "#000001", "--num-fmt", "0.0", "--num-fmt", "percent", "--bold", "--no-bold"])
+    assert last.contains("\"fill_rgb\":\"#000001\"") && !last.contains("\"fill_idx\":3") && !last.contains("custom_num_fmt") && last.contains("\"bold\":false")
+    assert op_json(["format", "A1", "--clear"]).contains("\"clear\":true")
+
+    assert op_json(["format", "b.xlsx", "--bold"]).contains("is not a range")
+    assert args_refusal(["format", "A1"]).contains("what to change")
+    assert args_refusal(["set", "A1=1", "--bold"]) == "set has no option --bold"
+    for bad in [
+        ["--size", "5"], ["--size", "73"], ["--size", "300"], ["--size", "x"], ["--align", "top"], ["--valign", "left"], ["--fill", "7"],
+        ["--fill", "red"], ["--color", "#12345"], ["--border", "left"], ["--border-style", "thin"], ["--border-color", "#000000"],
+        ["--num-fmt", ""],
+    ] { assert args_refusal(["format", "A1", bad[0].clone(), bad[1].clone()]).contains(bad[0]) }
+    assert args_refusal(["format", "A1", "--border", "all", "--border-style", "wavy"]).contains("wavy")
+    assert args_refusal(["format", "A1", "--border", "none", "--border-style", "thin"]).contains("need --border")
+}
+
+test "args: freeze" {
+    assert op_json(["freeze", "2", "1"]).contains("\"rows\":2,\"cols\":1")
+    assert op_json(["freeze", "2"]).contains("\"rows\":2,\"cols\":0")
+    assert op_json(["freeze", "off", "--sheet", "Data"]).contains("\"rows\":0,\"cols\":0")
+    let refused: Vec<Vec<str>> = [["freeze"], ["freeze", "off", "1"], ["freeze", "1", "2", "3"], ["freeze", "1", "B"], ["freeze", "--", "-1"]]
+    for bad in refused {
+        assert op_json(bad).starts_with("refused")
     }
 }
 
@@ -98,6 +147,12 @@ test "args: which word is the workbook" {
         assert split_of(["set", "A1=1", "B1=2"]) == "-|A1=1|B1=2"
         assert split_of(["set", "doc_1", "A1=1"]) == "doc_1|A1=1"
         assert split_of(["fill", "E2:E9"]) == "-|E2:E9"
+        assert split_of(["format", "C:C", "--bold"]) == "-|C:C"
+        assert split_of(["format", "b.xlsx", "Data!B:D", "--bold"]) == "b.xlsx|Data!B:D"
+        assert split_of(["freeze", "2", "1"]) == "-|2|1"
+        assert split_of(["freeze", "off"]) == "-|off"
+        assert split_of(["freeze", "doc_1", "off"]) == "doc_1|off"
+        assert split_of(["freeze", "b.xlsx", "2", "1"]) == "b.xlsx|2|1"
         assert split_of(["eval", "SUM(A1:A2)", "=1"]) == "-|SUM(A1:A2)|=1"
         assert split_of(["eval", "A1/B1"]) == "-|A1/B1"
         assert split_of(["eval", "x/b.xlsx", "A1/B1"]) == "x/b.xlsx|A1/B1"
@@ -157,6 +212,20 @@ test "render: a range" {
     assert read_csv(r, true) == "1200,=B2/240\n"
 }
 
+test "render: frozen rows and columns" {
+    let s = protocol.InspectSheetDto {
+        id: 1, name: "S", total_rows: 9, total_cols: 9, used_rows: 0, used_cols: 0, formula_count: 0, error_count: 0, columns: [], preview_rows: [],
+    }
+    assert inspect_sheet_text(s).ends_with("Empty (grid 9 x 9)\n")
+    s.freeze_cols = 1
+    assert inspect_sheet_text(s).ends_with(", frozen 1C\n")
+    s.freeze_rows = 2
+    assert inspect_sheet_text(s).ends_with(", frozen 2R×1C\n")
+    s.used_rows = 1
+    s.freeze_cols = 0
+    assert inspect_sheet_text(s).contains("(grid 9 x 9), frozen 2R, 0 formulas")
+}
+
 test "render: failures as text and as JSON" {
     assert failed(false, "failed", "no").err == "ps_cli: no\n"
     let done = failed(true, "usage", "a \"b\"")
@@ -196,14 +265,14 @@ test "convert: csv to xlsx to pswb to xlsx to csv" {
 
         match load_book(three) {
             .Ok(book) => {
-                assert book.wb.sheets[0].name == "Parts"
-                assert engine.workbook_get_formula_text(book.wb, book.wb.sheets[0].id, 2, 2) == .Some("=B3*2")
-                assert engine.workbook_format_value(book.wb, book.wb.sheets[0].id, 2, 2) == "14"
+                assert book.sheets[0].name == "Parts"
+                assert engine.workbook_get_formula_text(book, book.sheets[0].id, 2, 2) == .Some("=B3*2")
+                assert engine.workbook_format_value(book, book.sheets[0].id, 2, 2) == "14"
             }
             .Err(reason) => assert reason == ""
         }
         match load_book(two) {
-            .Ok(book) => assert engine.sheet_row_count(book.wb.sheets[0]) >= SHEET_ROWS
+            .Ok(book) => assert engine.sheet_row_count(book.sheets[0]) >= SHEET_ROWS
             .Err(reason) => assert reason == ""
         }
     }
@@ -216,9 +285,9 @@ test "convert: tsv in, a chosen sheet out, and refusals" {
         assert convert_file("/w/a.tsv", "/w/a.csv", .None).is_ok()
         assert std.sys.Fs.read_text("/w/a.csv")?.replace("\r", "").trim() == "a,\"b,c\"\n1,2"
 
-        let book: FileBook = match move load_book("/w/a.tsv") { .Ok(b) => move b, .Err(_) => FileBook { wb: engine.workbook_new() } }
-        let second = engine.workbook_create_sheet(mut book.wb, "Second", 10, 5)
-        let _ = engine.workbook_set_cell(mut book.wb, second, 0, 0, protocol.parse_user_input("here"))
+        let book: engine.Workbook = match move load_book("/w/a.tsv") { .Ok(b) => move b, .Err(_) => engine.workbook_new() }
+        let second = engine.workbook_create_sheet(mut book, "Second", 10, 5)
+        let _ = engine.workbook_set_cell(mut book, second, 0, 0, protocol.parse_user_input("here"))
         match store_book(mut book, "/w/first.csv", .None) { .Ok(lost) => assert lost.len() == 1, .Err(e) => assert e == "" }
         assert store_book(mut book, "/w/second.csv", .Some("second")).is_ok()
         assert std.sys.Fs.read_text("/w/second.csv")?.starts_with("here")
@@ -430,9 +499,9 @@ priv fn check_editing(rig: Rig) -> Result<(), str>
     same(json_field(json_field(both, "saved"), "unsaved"), "false")?
     match load_book(book) {
         .Ok(got) => {
-            let sheet = got.wb.sheets[0].id
-            same(engine.workbook_format_value(got.wb, sheet, 4, 2), "4")?
-            same(engine.workbook_get_formula_text(got.wb, sheet, 3, 3) ?? "", "=B4*C4")?
+            let sheet = got.sheets[0].id
+            same(engine.workbook_format_value(got, sheet, 4, 2), "4")?
+            same(engine.workbook_get_formula_text(got, sheet, 3, 3) ?? "", "=B4*C4")?
         }
         .Err(reason) => return .Err(reason.clone())
     }
@@ -450,6 +519,91 @@ test "daemon: set, fill, patch, audit, undo, redo and save" {
     provide { std.sys.Host, protocol.Transport.Live } {
         let rig = new_rig("edit")?
         let outcome = check_editing(rig)
+        rig.finish()
+        assert outcome == .Ok(())
+    }
+}
+
+/// The format of a cell of the first sheet, as JSON.
+priv fn fmt_json(wb: engine.Workbook, row: u32, col: u32) -> str {
+    std.json.encode(protocol.cell_format_to_dto_in(wb, engine.workbook_get_cell_format(wb, wb.sheets[0].id, row, col)))
+}
+
+priv fn check_formatting(rig: Rig) -> Result<(), str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let (csv, id) = open_parts(rig)?
+    let _ = rig.ok(["set", "C2=1234.5"])?
+    want(rig.ok(["format", "C2:C4", "--num-fmt", "€#,##0.00", "--dry-run"])?, "Dry run")?
+    want(rig.ok(["read", "C2"])?, "| 1234.5 |")?
+    want(rig.ok(["format", csv, "Parts!C2:C4", "--num-fmt", "€#,##0.00", "--italic", "--summary", "Euros"])?, "Euros\n$id: revision 3")?
+    want(rig.ok(["read", "C2"])?, "| €1,234.50 |")?
+    same(rig.ok(["read", "C2", "--csv"])?, "1234.5\n")?
+
+    let _ = rig.ok([
+        "format", id.clone(), "A1:C1", "--bold", "--underline", "--strike", "--wrap", "--size", "14", "--align", "center", "--valign", "top",
+        "--fill", "#1E40AF", "--color", "#FFFFFF", "--border", "all", "--border-style", "double", "--border-color", "#FF0000",
+    ])?
+    let _ = rig.ok(["format", "A2:C4", "--sheet", "Parts", "--border", "outer", "--border-style", "medium"])?
+    let _ = rig.ok(["format", "B:B", "--num-fmt", "decimal2", "--fill", "3"])?
+    want(rig.ok(["read", "B3"])?, "| 7.00 |")?
+    let head = rig.ok(["read", "A1", "--json"])?
+    for part in ["\"bold\":true", "\"font_size\":14", "\"fill_rgb\":\"#1E40AF\"", "\"text_rgb\":\"#FFFFFF\"", "\"left\":{\"style\":\"double\",\"rgb\":\"#FF0000\"}"] { want(head, part)? }
+
+    want(rig.ok(["freeze", "2", "1", "--dry-run"])?, "Dry run")?
+    if rig.ok(["inspect"])?.contains("frozen") { return .Err("a dry run froze the sheet") }
+    let _ = rig.ok(["freeze", id.clone(), "2", "1", "--sheet", "Parts"])?
+    want(rig.ok(["inspect"])?, ", frozen 2R×1C, ")?
+    let seen = rig.ok(["inspect", "--json"])?
+    want(seen, "\"freeze_rows\":2,\"freeze_cols\":1")?
+    let _ = rig.ok(["freeze", "off"])?
+    if rig.ok(["inspect"])?.contains("frozen") { return .Err("the sheet is still frozen") }
+    let _ = rig.ok(["undo"])?
+    want(rig.ok(["inspect"])?, "frozen 2R×1C")?
+    want(rig.refused(["format", "Nope!A1", "--bold"])?, "no sheet")?
+    want(rig.refused(["freeze", "1", "--sheet", "Nope"])?, "no sheet")?
+
+    // Through every format and back
+    let one = std.path.join(rig.dir, "one.xlsx")
+    let two = std.path.join(rig.dir, "two.pswb")
+    let three = std.path.join(rig.dir, "three.xlsx")
+    let _ = rig.ok(["save", one.clone()])?
+    // `ok` also wants no note about something lost
+    let _ = rig.ok(["convert", one, two.clone()])?
+    let _ = rig.ok(["convert", two.clone(), three.clone()])?
+    for path in [two, three.clone()] {
+        let wb: engine.Workbook = match move load_book(path) { .Ok(b) => move b, .Err(reason) => return .Err(reason.clone()) }
+        let sheet = wb.sheets[0].id
+        if engine.workbook_get_freeze(wb, sheet) != (2, 1) { return .Err("$path lost the frozen panes") }
+        same(engine.workbook_format_value(wb, sheet, 1, 2), "€1,234.50")?
+        same(engine.workbook_format_value(wb, sheet, 2, 1), "7.00")?
+        let top = fmt_json(wb, 0, 0)
+        for part in [
+            "\"bold\":true", "\"underline\":true", "\"strikethrough\":true", "\"wrap_text\":true", "\"font_size\":14", "\"align\":\"center\"",
+            "\"valign\":\"top\"", "\"fill_rgb\":\"#1E40AF\"", "\"text_rgb\":\"#FFFFFF\"", "\"left\":{\"style\":\"double\",\"rgb\":\"#FF0000\"}",
+        ] { want(top, part)? }
+        let price = fmt_json(wb, 1, 2)
+        for part in ["\"custom_num_fmt\":\"€#,##0.00\"", "\"italic\":true", "\"right\":{\"style\":\"medium\"}", "\"left\":{\"style\":\"none\"}"] { want(price, part)? }
+    }
+
+    // A file as the target: opened, changed and saved
+    let _ = rig.ok(["format", three.clone(), "A1", "--clear", "--save"])?
+    let _ = rig.ok(["freeze", three.clone(), "0", "3", "--save"])?
+    want(rig.ok(["inspect", three.clone()])?, "frozen 3C")?
+    match load_book(three) {
+        .Ok(wb) => {
+            if engine.workbook_get_freeze(wb, wb.sheets[0].id) != (0, 3) { return .Err("the new freeze was not saved") }
+            if !engine.cell_format_is_default(engine.workbook_get_cell_format(wb, wb.sheets[0].id, 0, 0)) { return .Err("A1 was not cleared: ${fmt_json(wb, 0, 0)}") }
+        }
+        .Err(reason) => return .Err(reason.clone())
+    }
+    .Ok(())
+}
+
+@timeout(ms: 60000)
+test "daemon: format, freeze and convert with both" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let rig = new_rig("format")?
+        let outcome = check_formatting(rig)
         rig.finish()
         assert outcome == .Ok(())
     }

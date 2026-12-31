@@ -42,13 +42,14 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
     xlsx_put(mut archive, "xl/workbook.xml", xlsx_workbook_xml(wb, w.names))?
     xlsx_put(mut archive, "xl/_rels/workbook.xml.rels", xlsx_workbook_rels(count))?
     for i in 0..count {
-        let frozen = false
+        let (frozen_rows, frozen_cols) = workbook_get_freeze(wb, wb.sheets[i].id)
         for id in frozen_sheets {
-            if id == wb.sheets[i].id { frozen = true }
+            if id == wb.sheets[i].id { frozen_rows = std.num.max(frozen_rows, 1) }
         }
-        xlsx_put(mut archive, "xl/worksheets/sheet${i + 1}.xml", xlsx_sheet_xml(mut w, wb, wb.sheets[i], i == 0, frozen)?)?
+        let pane = xlsx_pane(frozen_rows, frozen_cols)
+        xlsx_put(mut archive, "xl/worksheets/sheet${i + 1}.xml", xlsx_sheet_xml(mut w, wb, wb.sheets[i], i == 0, pane)?)?
     }
-    xlsx_put(mut archive, "xl/styles.xml", xlsx_styles_xml(w.formats.view_of()))?
+    xlsx_put(mut archive, "xl/styles.xml", xlsx_styles_xml(wb, w.formats.view_of()))?
     xlsx_put(mut archive, "xl/sharedStrings.xml", xlsx_strings_xml(w))?
     zip.Archive.to_bytes(archive)
 }
@@ -264,67 +265,235 @@ priv fn xlsx_palette_idx(idx: u8) -> u64 {
 
 priv fn xlsx_push_rgb(mut out: std.bytes.Bytes, rgb: u32) {
     out.push_str(" rgb=\"FF")
-    out.push_hex(rgb.to_u64(), 6, .Upper)
+    out.push_hex((rgb % 16777216).to_u64(), 6, .Upper)
     out.push_str("\"/>")
 }
 
-priv fn xlsx_styles_xml(formats: [CellFormat]) -> std.bytes.Bytes {
+/// First id of `custom_num_fmts`, behind the presets.
+const XLSX_FIRST_CUSTOM_FMT: u64 = 168
+
+@derive(Copy, Eq, Hash)
+priv struct XlsxFont {
+    bold: bool = false
+    italic: bool = false
+    underline: bool = false
+    strikethrough: bool = false
+    /// 0 = default
+    size: u8 = 0
+    rgb: Option<u32> = .None
+}
+
+/// Fonts, fills and borders in order, each once.
+priv struct XlsxStyleTable {
+    fonts: Vec<XlsxFont>
+    font_index: Map<XlsxFont, u64>
+    /// From index 2 on; the first two are fixed by the format
+    fills: Vec<u32>
+    fill_index: Map<u32, u64>
+    borders: Vec<CellBorders>
+    border_index: Map<CellBorders, u64>
+}
+
+priv fn xlsx_font_id(mut t: XlsxStyleTable, font: XlsxFont) -> u64 {
+    if t.font_index.lookup(font) is .Some(id) { return id }
+    let id = t.fonts.len()
+    t.font_index.insert(font, id)
+    t.fonts.push(font)
+    id
+}
+
+priv fn xlsx_fill_id(mut t: XlsxStyleTable, rgb: u32) -> u64 {
+    if t.fill_index.lookup(rgb) is .Some(id) { return id }
+    let id = t.fills.len() + 2
+    t.fill_index.insert(rgb, id)
+    t.fills.push(rgb)
+    id
+}
+
+priv fn xlsx_border_id(mut t: XlsxStyleTable, borders: CellBorders) -> u64 {
+    if t.border_index.lookup(borders) is .Some(id) { return id }
+    let id = t.borders.len()
+    t.border_index.insert(borders, id)
+    t.borders.push(borders)
+    id
+}
+
+/// A side without a line has no color either.
+priv fn xlsx_drawn_side(side: BorderSide) -> BorderSide {
+    if side.style == BorderStyle.None { BorderSide {} } else { side }
+}
+
+/// Table with the defaults and the palette, which every file gets.
+priv fn xlsx_style_table() -> XlsxStyleTable {
+    let t = XlsxStyleTable {
+        fonts: Vec.new(),
+        font_index: Map.new(),
+        fills: Vec.new(),
+        fill_index: Map.new(),
+        borders: Vec.new(),
+        border_index: Map.new(),
+    }
+    let _ = xlsx_font_id(mut t, XlsxFont {})
+    let _ = xlsx_font_id(mut t, XlsxFont { bold: true })
+    for i in 0..XLSX_TEXT_COLORS.len() {
+        let _ = xlsx_font_id(mut t, XlsxFont { rgb: .Some(XLSX_TEXT_COLORS[i]) })
+        let _ = xlsx_font_id(mut t, XlsxFont { bold: true, rgb: .Some(XLSX_TEXT_COLORS[i]) })
+    }
+    for i in 0..XLSX_FILLS.len() { let _ = xlsx_fill_id(mut t, XLSX_FILLS[i]) }
+    let _ = xlsx_border_id(mut t, CellBorders {})
+    t
+}
+
+/// Color a format names, in full or by palette index.
+priv fn xlsx_format_color(rgb: Option<u32>, idx: u8, palette: [u32]) -> Option<u32> {
+    if rgb.is_some() { return rgb }
+    let at = xlsx_palette_idx(idx)
+    if at == 0 { .None } else { .Some(palette[at - 1]) }
+}
+
+priv fn xlsx_styles_xml(wb: Workbook, formats: [CellFormat]) -> std.bytes.Bytes {
+    // Written first, as this fills the table
+    let table = xlsx_style_table()
+    let xfs = std.bytes.Bytes.new()
+    for i in 0..formats.len() { xlsx_push_xf(mut xfs, mut table, wb, formats[i]) }
+
     let out = std.bytes.Bytes.new()
     out.push_str(XLSX_XML_HEAD)
     out.push_str("<styleSheet xmlns=\"${XLSX_MAIN_NS}\">")
-    out.push_str(r#"<numFmts count="4"><numFmt numFmtId="164" formatCode="$#,##0.00"/>"#)
+    out.push_str("<numFmts count=\"${wb.custom_num_fmts.len() + 4}\">")
+    out.push_str(r#"<numFmt numFmtId="164" formatCode="$#,##0.00"/>"#)
     out.push_str(r#"<numFmt numFmtId="165" formatCode="yyyy-mm-dd"/><numFmt numFmtId="166" formatCode="mmm d, yyyy"/>"#)
-    out.push_str(r#"<numFmt numFmtId="167" formatCode="0.0%"/></numFmts>"#)
-
-    // Font = 2 * text color + bold
-    out.push_str("<fonts count=\"14\">")
-    for i in 0u64..14 {
-        out.push_str(if i % 2 == 1 { "<font><b/><sz val=\"11\"/>" } else { "<font><sz val=\"11\"/>" })
-        if i >= 2 {
-            out.push_str("<color")
-            xlsx_push_rgb(mut out, XLSX_TEXT_COLORS[i / 2 - 1])
-        }
-        out.push_str("<name val=\"Calibri\"/><family val=\"2\"/></font>")
+    out.push_str(r#"<numFmt numFmtId="167" formatCode="0.0%"/>"#)
+    for i in 0..wb.custom_num_fmts.len() {
+        out.push_str("<numFmt numFmtId=\"${XLSX_FIRST_CUSTOM_FMT + i}\" formatCode=\"")
+        xml.escape_attr(mut out, xlsx_clean_code(wb.custom_num_fmts[i]))
+        out.push_str("\"/>")
     }
-    // The first two fills are fixed by the format; the palette follows
-    out.push_str(r#"</fonts><fills count="8"><fill><patternFill patternType="none"/></fill>"#)
-    out.push_str(r#"<fill><patternFill patternType="gray125"/></fill>"#)
-    for i in 0u64..6 {
+    out.push_str("</numFmts><fonts count=\"${table.fonts.len()}\">")
+    for i in 0..table.fonts.len() { xlsx_push_font(mut out, table.fonts[i]) }
+    out.push_str("</fonts><fills count=\"${table.fills.len() + 2}\">")
+    out.push_str(r#"<fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>"#)
+    for i in 0..table.fills.len() {
         out.push_str("<fill><patternFill patternType=\"solid\"><fgColor")
-        xlsx_push_rgb(mut out, XLSX_FILLS[i])
+        xlsx_push_rgb(mut out, table.fills[i])
         out.push_str("<bgColor indexed=\"64\"/></patternFill></fill>")
     }
-    out.push_str(r#"</fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"#)
+    out.push_str("</fills><borders count=\"${table.borders.len()}\">")
+    for i in 0..table.borders.len() {
+        out.push_str("<border>")
+        xlsx_push_side(mut out, "left", table.borders[i].left)
+        xlsx_push_side(mut out, "right", table.borders[i].right)
+        xlsx_push_side(mut out, "top", table.borders[i].top)
+        xlsx_push_side(mut out, "bottom", table.borders[i].bottom)
+        out.push_str("<diagonal/></border>")
+    }
+    out.push_str("</borders>")
     out.push_str(r#"<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>"#)
 
     out.push_str("<cellXfs count=\"${formats.len()}\">")
-    for i in 0..formats.len() {
-        xlsx_push_xf(mut out, formats[i])
-    }
+    out.push_bytes(xfs.view_of())
     out.push_str(r#"</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#)
     out
 }
 
-priv fn xlsx_push_xf(mut out: std.bytes.Bytes, f: CellFormat) {
-    let num_fmt = xlsx_num_fmt_id(f.num_fmt)
-    let font = xlsx_palette_idx(f.text_color_idx) * 2 + (if f.bold { 1u64 } else { 0 })
-    let palette = xlsx_palette_idx(f.fill_idx)
-    let fill = if palette == 0 { 0u64 } else { palette + 1 }
-    out.push_str("<xf numFmtId=\"${num_fmt}\" fontId=\"${font}\" fillId=\"${fill}\" borderId=\"0\" xfId=\"0\"")
+/// A number format code without the control characters XML cannot hold.
+priv fn xlsx_clean_code(code: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(code.len())
+    for i in 0..code.len() {
+        if code.byte(i) >= 32 { out.push_byte(code.byte(i)) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Children in the order of the schema.
+priv fn xlsx_push_font(mut out: std.bytes.Bytes, f: XlsxFont) {
+    out.push_str("<font>")
+    if f.bold { out.push_str("<b/>") }
+    if f.italic { out.push_str("<i/>") }
+    if f.strikethrough { out.push_str("<strike/>") }
+    if f.underline { out.push_str("<u/>") }
+    out.push_str("<sz val=\"${if f.size == 0 { XLSX_FONT_SIZE } else { f.size }}\"/>")
+    if f.rgb is .Some(rgb) {
+        out.push_str("<color")
+        xlsx_push_rgb(mut out, rgb)
+    }
+    out.push_str("<name val=\"Calibri\"/><family val=\"2\"/></font>")
+}
+
+priv fn xlsx_push_side(mut out: std.bytes.Bytes, name: str, side: BorderSide) {
+    let style = match side.style {
+        BorderStyle.None => "",
+        BorderStyle.Thin => "thin",
+        BorderStyle.Medium => "medium",
+        BorderStyle.Thick => "thick",
+        BorderStyle.Dashed => "dashed",
+        BorderStyle.Dotted => "dotted",
+        BorderStyle.Double => "double",
+    }
+    if style.is_empty() {
+        out.push_str("<${name}/>")
+        return
+    }
+    out.push_str("<${name} style=\"${style}\"><color")
+    match side.rgb {
+        .Some(rgb) => xlsx_push_rgb(mut out, rgb),
+        .None => out.push_str(" auto=\"1\"/>"),
+    }
+    out.push_str("</${name}>")
+}
+
+priv fn xlsx_push_xf(mut out: std.bytes.Bytes, mut table: XlsxStyleTable, wb: Workbook, f: CellFormat) {
+    let custom = f.custom_num_fmt_id.to_u64()
+    let num_fmt = if custom > 0 && custom <= wb.custom_num_fmts.len() {
+        XLSX_FIRST_CUSTOM_FMT + (custom - 1)
+    } else {
+        xlsx_num_fmt_id(f.num_fmt)
+    }
+    let font = xlsx_font_id(mut table, XlsxFont {
+        bold: f.bold,
+        italic: f.italic,
+        underline: f.underline,
+        strikethrough: f.strikethrough,
+        size: if f.font_size == XLSX_FONT_SIZE { 0 } else { f.font_size },
+        rgb: xlsx_format_color(f.text_rgb, f.text_color_idx, XLSX_TEXT_COLORS),
+    })
+    let fill: u64 = match xlsx_format_color(f.fill_rgb, f.fill_idx, XLSX_FILLS) {
+        .Some(rgb) => xlsx_fill_id(mut table, rgb),
+        .None => 0,
+    }
+    let border = xlsx_border_id(mut table, CellBorders {
+        top: xlsx_drawn_side(f.borders.top),
+        right: xlsx_drawn_side(f.borders.right),
+        bottom: xlsx_drawn_side(f.borders.bottom),
+        left: xlsx_drawn_side(f.borders.left),
+    })
+    out.push_str("<xf numFmtId=\"${num_fmt}\" fontId=\"${font}\" fillId=\"${fill}\" borderId=\"${border}\" xfId=\"0\"")
     if num_fmt != 0 { out.push_str(" applyNumberFormat=\"1\"") }
     if font != 0 { out.push_str(" applyFont=\"1\"") }
     if fill != 0 { out.push_str(" applyFill=\"1\"") }
+    if border != 0 { out.push_str(" applyBorder=\"1\"") }
     let horizontal = match f.align {
         CellAlign.Auto => "",
         CellAlign.Left => "left",
         CellAlign.Center => "center",
         CellAlign.Right => "right",
     }
-    if horizontal.is_empty() {
-        out.push_str("/>")
-    } else {
-        out.push_str(" applyAlignment=\"1\"><alignment horizontal=\"${horizontal}\"/></xf>")
+    // The middle is the default here and stays unwritten: files cannot tell it from a cell that
+    // was never aligned
+    let vertical = match f.valign {
+        VerticalAlign.Top => "top",
+        VerticalAlign.Middle => "",
+        VerticalAlign.Bottom => "bottom",
     }
+    if horizontal.is_empty() && vertical.is_empty() && !f.wrap_text {
+        out.push_str("/>")
+        return
+    }
+    out.push_str(" applyAlignment=\"1\"><alignment")
+    if !horizontal.is_empty() { out.push_str(" horizontal=\"${horizontal}\"") }
+    if !vertical.is_empty() { out.push_str(" vertical=\"${vertical}\"") }
+    if f.wrap_text { out.push_str(" wrapText=\"1\"") }
+    out.push_str("/></xf>")
 }
 
 // ── Worksheets ──────────────────────────────────────────────────────────────
@@ -370,7 +539,20 @@ priv fn xlsx_styled_cols(s: Sheet) -> Vec<u32> {
     cols
 }
 
-priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, frozen: bool) -> std.bytes.Bytes fails { XlsxError } {
+/// The `<pane>` of frozen rows and columns, "" without any.
+priv fn xlsx_pane(frozen_rows: u32, frozen_cols: u32) -> str {
+    let rows = std.num.min(frozen_rows, XLSX_MAX_ROWS.to_u32() - 1)
+    let cols = std.num.min(frozen_cols, XLSX_MAX_COLS.to_u32() - 1)
+    if rows == 0 && cols == 0 { return "" }
+    let out = "<pane"
+    if cols > 0 { out.push(" xSplit=\"${cols}\"") }
+    if rows > 0 { out.push(" ySplit=\"${rows}\"") }
+    let active = if cols == 0 { "bottomLeft" } else if rows == 0 { "topRight" } else { "bottomRight" }
+    out.push(" topLeftCell=\"${col_index_to_letters(cols)}${rows + 1}\" activePane=\"${active}\" state=\"frozen\"/>")
+    out
+}
+
+priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, pane: str) -> std.bytes.Bytes fails { XlsxError } {
     let styles = xlsx_cell_styles(mut w, s)
     let cols = xlsx_styled_cols(s)
 
@@ -404,11 +586,13 @@ priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, f
     out.push_str("\"/><sheetViews><sheetView")
     if first { out.push_str(" tabSelected=\"1\"") }
     out.push_str(" workbookViewId=\"0\"")
-    out.push_str(if frozen {
-        r#"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView>"#
+    if pane.is_empty() {
+        out.push_str("/>")
     } else {
-        "/>"
-    })
+        out.push_str(">")
+        out.push_str(pane)
+        out.push_str("</sheetView>")
+    }
     out.push_str("</sheetViews><sheetFormatPr defaultRowHeight=\"21\"/>")
 
     if !cols.is_empty() {

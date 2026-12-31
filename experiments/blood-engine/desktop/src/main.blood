@@ -22,7 +22,8 @@ pub const ROW_EDGE_H: f32 = 5.0
 pub const FILL_HANDLE: f32 = 7.0
 /// The fill handle takes presses a little outside its square
 const FILL_HANDLE_REACH: f32 = 10.0
-const FREEZE_LINE_H: f32 = 2.0
+/// Line after the last frozen row or column, which takes this much of it
+const FREEZE_LINE: f32 = 2.0
 const THUMB_MIN: f32 = 28.0
 
 const PANEL_ROW_H: f32 = 24.0
@@ -38,16 +39,25 @@ const COL_WIDTH_STEP: f32 = 24.0
 /// Longest piece of a cell that is drawn. No column is wide enough for more.
 const CELL_DRAW_CHARS: u64 = 256
 const CELL_PAD: f32 = 6.0
+/// Above text at the top of a cell, and below text at the bottom
+const CELL_PAD_Y: f32 = 2.0
+/// Height of a line of Segoe UI text, and how far its baseline is above the end of that, in font sizes.
+/// The monospaced face has the same descent.
+const LINE_EM: f32 = 1.33
+const DESCENT_EM: f32 = 0.25
+/// Longest text that is broken into lines, in bytes.
+const WRAP_BYTES: u64 = 2048
 /// Sheet tabs drawn before the active one, so that it stays on screen.
 const TABS_BEFORE_ACTIVE: u64 = 4
 
-/// Registered in `run_window` for Segoe MDL2 Assets, which Windows 10 and 11 both have.
-const FACE_ICONS: u8 = ui.FACE_USER
+/// Of `FACE_ICONS`.
 const ICON_UNDO: str = "\u{E7A7}"
 const ICON_REDO: str = "\u{E7A6}"
 const ICON_ALIGN_LEFT: str = "\u{E8E4}"
 const ICON_ALIGN_CENTER: str = "\u{E8E3}"
 const ICON_ALIGN_RIGHT: str = "\u{E8E2}"
+const ICON_UNDERLINE: str = "\u{E8DC}"
+const ICON_STRIKETHROUGH: str = "\u{EDE0}"
 const ICON_CHECK: str = "\u{E73E}"
 const ICON_CLOSE: str = "\u{E711}"
 const ICON_ADD: str = "\u{E710}"
@@ -73,9 +83,10 @@ pub fn menu_panel_id() -> ui.Id { app_id().child("menu_layer").child("menu").chi
 pub fn context_panel_id() -> ui.Id { app_id().child("context_menu").child("frame").child("panel") }
 pub fn dialog_id() -> ui.Id { app_id().child("confirm").child("center").child("middle").child("card") }
 
-/// The row, drawn in the frozen banner or among the scrolling rows.
+/// The row, drawn among the frozen rows or the scrolling ones. It holds its cells of both the frozen
+/// and the scrolling columns.
 pub fn row_node_id(s: DesktopApp, row: u32) -> ui.Id {
-    let part = if s.frozen_row.is_some() && row == 0 { "frozen" } else { "rows" }
+    let part = if row.to_u64() < s.frozen_rows.len() { "frozen" } else { "rows" }
     grid_id().child(part).index(row.to_u64())
 }
 
@@ -107,11 +118,12 @@ priv fn focus_target_for(msg: AppMsg) -> FocusTarget {
 
 /// Whether the active cell is drawn, and with it the editor inside it.
 priv fn active_cell_drawn(s: DesktopApp) -> bool {
-    s.anchor_col >= s.scroll_col && s.anchor_col < grid_col_end(s) && row_drawn(s, s.anchor_row)
+    let col_drawn = s.anchor_col < app_pinned_cols(s) || (s.anchor_col >= s.scroll_col && s.anchor_col < grid_col_end(s))
+    col_drawn && row_drawn(s, s.anchor_row)
 }
 
 priv fn row_drawn(s: DesktopApp, row: u32) -> bool {
-    if row == 0 && s.frozen_row.is_some() { return true }
+    if row.to_u64() < s.frozen_rows.len() { return true }
     row >= s.scroll_row && row.to_u64() < s.scroll_row.to_u64() + s.rows.len()
 }
 
@@ -199,17 +211,23 @@ priv fn full_window_h(s: DesktopApp) -> f32 { if s.find_open { s.window_h + FIND
 
 /// Where the scrolling rows begin.
 priv fn grid_rows_top(s: DesktopApp) -> f32 {
-    match s.frozen_row {
-        .Some(r) => COL_HEADER_H + r.height.to_f32()
-        .None => COL_HEADER_H
-    }
+    let top = COL_HEADER_H
+    for r in s.frozen_rows { top = top + r.height.to_f32() }
+    top
+}
+
+/// Where the scrolling columns begin.
+priv fn grid_cols_left(s: DesktopApp) -> f32 {
+    let left = APP_GUTTER_W
+    for col in 0..app_pinned_cols(s) { left = left + app_col_width(s, col) }
+    left
 }
 
 /// A drawn row with its top and height.
 priv fn grid_row_at(s: DesktopApp, y: f32) -> Option<(u32, f32, f32)> {
     if y < COL_HEADER_H { return .None }
     let top = COL_HEADER_H
-    if s.frozen_row is .Some(r) {
+    for r in s.frozen_rows {
         let h = r.height.to_f32()
         if y < top + h { return .Some((r.row, top, h)) }
         top = top + h
@@ -226,6 +244,11 @@ priv fn grid_row_at(s: DesktopApp, y: f32) -> Option<(u32, f32, f32)> {
 priv fn grid_col_at(s: DesktopApp, x: f32) -> Option<(u32, f32, f32)> {
     if x < APP_GUTTER_W { return .None }
     let left = APP_GUTTER_W
+    for col in 0..app_pinned_cols(s) {
+        let w = app_col_width(s, col)
+        if x < left + w { return .Some((col, left, w)) }
+        left = left + w
+    }
     for col in s.scroll_col..grid_col_end(s) {
         let w = app_col_width(s, col)
         if x < left + w { return .Some((col, left, w)) }
@@ -258,11 +281,12 @@ pub fn grid_zone_at(s: DesktopApp, x: f32, y: f32) -> GridZone {
 }
 
 /// Where a drag puts the moving corner of a selection. Leaving the visible cells moves one past
-/// them, which scrolls. `from_frozen` is whether the drag began on the frozen row.
-pub fn grid_drag_cell(s: DesktopApp, x: f32, y: f32, from_frozen: bool) -> (u32, u32) {
-    let row = if y < COL_HEADER_H || (y < grid_rows_top(s) && !from_frozen) {
-        std.u32.saturating_sub(s.scroll_row, 1)
-    } else if y >= grid_h(s) {
+/// them, which scrolls. So does entering a frozen pane while cells next to it are scrolled away, unless
+/// the drag began in the frozen rows or columns.
+pub fn grid_drag_cell(s: DesktopApp, x: f32, y: f32, from_frozen_row: bool, from_frozen_col: bool = false) -> (u32, u32) {
+    let row = if y < grid_rows_top(s) && !from_frozen_row && s.scroll_row > s.freeze_rows {
+        s.scroll_row - 1
+    } else if y < COL_HEADER_H { 0 } else if y >= grid_h(s) {
         s.scroll_row + s.visible_rows
     } else {
         match grid_row_at(s, y) {
@@ -270,9 +294,9 @@ pub fn grid_drag_cell(s: DesktopApp, x: f32, y: f32, from_frozen: bool) -> (u32,
             .None => s.scroll_row + s.visible_rows
         }
     }
-    let col = if x < APP_GUTTER_W {
-        std.u32.saturating_sub(s.scroll_col, 1)
-    } else if x >= grid_w(s) {
+    let col = if x < grid_cols_left(s) && !from_frozen_col && s.scroll_col > s.freeze_cols {
+        s.scroll_col - 1
+    } else if x < APP_GUTTER_W { 0 } else if x >= grid_w(s) {
         grid_col_end(s)
     } else {
         match grid_col_at(s, x) {
@@ -299,9 +323,16 @@ priv fn grid_press(zone: GridZone, extend: bool) -> Option<AppMsg> {
 
 /// A drag keeps to what it began on: whole columns, whole rows, the fill handle, or cells.
 priv fn grid_drag_move(s: DesktopApp, start: GridZone, x: f32, y: f32) -> Option<AppMsg> {
-    let (row, col) = grid_drag_cell(s, x, y, start is .Cell { row: 0, .. })
+    let (r0, r1, _, c1) = app_selection(s)
+    let (from_row, from_col): (bool, bool) = match start {
+        .Cell { row, col } => (row < s.freeze_rows, col < s.freeze_cols)
+        .RowHeader { row } => (row < s.freeze_rows, false)
+        .ColHeader { col } => (false, col < s.freeze_cols)
+        .FillHandle => (r1 < s.freeze_rows, c1 < s.freeze_cols)
+        _ => (false, false)
+    }
+    let (row, col) = grid_drag_cell(s, x, y, from_row, from_col)
     if s.fill_drag_active {
-        let (r0, r1, _, _) = app_selection(s)
         let to = if row >= r0 && row <= r1 { r1 } else { row }
         return if to == s.fill_preview_end_row { .None } else { .Some(.UpdateFillDrag { row }) }
     }
@@ -666,6 +697,9 @@ priv fn draw_structure_items(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLook
     draw_item(mut v, l, Item { key: "col_del", name: "Delete $col_noun", enabled: cols < s.total_cols }, .DeleteCol)
 }
 
+const FORMAT_ITEMS: u32 = 27
+const FORMAT_RULES: u32 = 5
+
 priv fn draw_format_menu(mut v: ui.View<AppMsg>, l: PanelLooks, f: engine.CellFormat) {
     draw_num_item(mut v, l, f, "general", "Automatic", "1234.5", .General)
     draw_num_item(mut v, l, f, "integer", "Integer", "1,235", .Integer)
@@ -676,9 +710,23 @@ priv fn draw_format_menu(mut v: ui.View<AppMsg>, l: PanelLooks, f: engine.CellFo
     draw_num_item(mut v, l, f, "date_short", "Date, Short Month", "Jan 31, 2026", .DateShort)
     draw_rule(mut v, l, "rule_style")
     draw_item(mut v, l, Item { key: "bold", name: "Bold", hint: "Ctrl+B", checked: f.bold }, .ToggleBold)
+    draw_item(mut v, l, Item { key: "italic", name: "Italic", hint: "Ctrl+I", checked: f.italic }, .ToggleItalic)
+    draw_item(mut v, l, Item { key: "underline", name: "Underline", hint: "Ctrl+U", checked: f.underline }, .ToggleUnderline)
+    draw_item(mut v, l, Item { key: "strikethrough", name: "Strikethrough", checked: f.strikethrough }, .ToggleStrikethrough)
+    draw_item(mut v, l, Item { key: "wrap", name: "Wrap Text", checked: f.wrap_text }, .ToggleWrapText)
+    draw_rule(mut v, l, "rule_align")
     draw_item(mut v, l, Item { key: "left", name: "Align Left", checked: f.align == .Left }, .SetAlign { align: .Left })
     draw_item(mut v, l, Item { key: "center", name: "Align Center", checked: f.align == .Center }, .SetAlign { align: .Center })
     draw_item(mut v, l, Item { key: "right", name: "Align Right", checked: f.align == .Right }, .SetAlign { align: .Right })
+    draw_item(mut v, l, Item { key: "valign_top", name: "Align Top", checked: f.valign == .Top }, .SetVerticalAlign { valign: .Top })
+    draw_item(mut v, l, Item { key: "valign_middle", name: "Align Middle", checked: f.valign == .Middle }, .SetVerticalAlign { valign: .Middle })
+    draw_item(mut v, l, Item { key: "valign_bottom", name: "Align Bottom", checked: f.valign == .Bottom }, .SetVerticalAlign { valign: .Bottom })
+    draw_rule(mut v, l, "rule_borders")
+    draw_item(mut v, l, Item { key: "border_all", name: "All Borders" }, .SetBorders { preset: "all" })
+    draw_item(mut v, l, Item { key: "border_outer", name: "Outer Box" }, .SetBorders { preset: "outer" })
+    draw_item(mut v, l, Item { key: "border_bottom", name: "Bottom Border" }, .SetBorders { preset: "bottom" })
+    draw_item(mut v, l, Item { key: "border_top", name: "Top Border" }, .SetBorders { preset: "top" })
+    draw_item(mut v, l, Item { key: "border_none", name: "Clear Borders" }, .SetBorders { preset: "none" })
     draw_rule(mut v, l, "rule_size")
     draw_item(mut v, l, Item { key: "row_h", name: "Tall Rows On / Off" }, .ToggleRowHeight)
     draw_item(mut v, l, Item { key: "wider", name: "Wider Columns" }, .AdjustColWidth { delta: COL_WIDTH_STEP })
@@ -687,8 +735,11 @@ priv fn draw_format_menu(mut v: ui.View<AppMsg>, l: PanelLooks, f: engine.CellFo
     draw_item(mut v, l, Item { key: "clear", name: "Clear Formatting" }, .ClearFormat)
 }
 
+/// A custom number format is none of the presets.
+priv fn has_num_fmt(f: engine.CellFormat, fmt: engine.NumberFormat) -> bool { f.num_fmt == fmt && f.custom_num_fmt_id == 0 }
+
 priv fn draw_num_item(mut v: ui.View<AppMsg>, l: PanelLooks, f: engine.CellFormat, key: str, name: str, hint: str, fmt: engine.NumberFormat) {
-    draw_item(mut v, l, Item { key: key.clone(), name: name.clone(), hint: hint.clone(), checked: f.num_fmt == fmt }, .ApplyNumFormat { fmt })
+    draw_item(mut v, l, Item { key: key.clone(), name: name.clone(), hint: hint.clone(), checked: has_num_fmt(f, fmt) }, .ApplyNumFormat { fmt })
 }
 
 priv fn draw_sort_items(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLooks) {
@@ -706,7 +757,10 @@ priv fn draw_open_menu(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     // Starts below the menu bar, whose other titles stay clickable
     v.col("menu_layer", ui.Box { h: .Fill }) { mut v =>
         v.spacer("bar", .Fill, .Fixed(MENU_H))
-        draw_panel(mut v, p, "menu", x, 0.0, MENU_W) { mut v, l =>
+        // Only the format menu can be taller than the window
+        let room = full_window_h(s) - MENU_H - PANEL_PAD
+        let max_h: Option<f32> = if s.open_menu == .Format && panel_h(FORMAT_ITEMS, FORMAT_RULES) > room { .Some(room) } else { .None }
+        draw_panel(mut v, p, "menu", x, 0.0, MENU_W, max_h) { mut v, l =>
             match s.open_menu {
                 .File => draw_file_menu(mut v, l)
                 .Edit => draw_edit_menu(s, mut v, l)
@@ -723,7 +777,13 @@ priv fn draw_open_menu(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
                 }
                 .View => {
                     draw_item(mut v, l, Item { key: "find", name: "Find Bar", hint: "Ctrl+F", checked: s.find_open }, .ToggleFind)
-                    draw_item(mut v, l, Item { key: "freeze", name: "Freeze Top Row", checked: s.freeze_top_row }, .ToggleFreezeRow)
+                    draw_rule(mut v, l, "rule_freeze")
+                    // Each leaves the other direction as it is, and pressed again takes its own back
+                    let (one_row, one_col) = (s.freeze_rows == 1, s.freeze_cols == 1)
+                    draw_item(mut v, l, Item { key: "freeze_row", name: "Freeze 1 Row", checked: one_row }, .SetFreeze { rows: if one_row { 0 } else { 1 }, cols: s.freeze_cols })
+                    draw_item(mut v, l, Item { key: "freeze_col", name: "Freeze 1 Column", checked: one_col }, .SetFreeze { rows: s.freeze_rows, cols: if one_col { 0 } else { 1 } })
+                    draw_item(mut v, l, Item { key: "freeze_cell", name: "Freeze Up to Active Cell", enabled: s.anchor_row > 0 || s.anchor_col > 0 }, .FreezeToActiveCell)
+                    draw_item(mut v, l, Item { key: "unfreeze", name: "Unfreeze Panes", enabled: s.freeze_rows > 0 || s.freeze_cols > 0 }, .SetFreeze { rows: 0, cols: 0 })
                     draw_rule(mut v, l, "rule_theme")
                     draw_item(mut v, l, Item { key: "dark", name: "Dark Theme", checked: s.theme == .Dark }, if s.theme == .Dark { .CloseOverlays } else { .ToggleTheme })
                     draw_item(mut v, l, Item { key: "light", name: "Light Theme", checked: s.theme == .Light }, if s.theme == .Light { .CloseOverlays } else { .ToggleTheme })
@@ -734,8 +794,9 @@ priv fn draw_open_menu(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     }
 }
 
-/// Floating list at a point of the open container. A press anywhere else closes it.
-priv fn draw_panel(mut v: ui.View<AppMsg>, p: Palette, key: str, x: f32, y: f32, w: f32, body: |mut ui.View<AppMsg>, PanelLooks| -> ()) {
+/// Floating list at a point of the open container. A press anywhere else closes it. With `max_h` it is
+/// that high and scrolls.
+priv fn draw_panel(mut v: ui.View<AppMsg>, p: Palette, key: str, x: f32, y: f32, w: f32, max_h: Option<f32>, body: |mut ui.View<AppMsg>, PanelLooks| -> ()) {
     let layer = v.style(ui.Style { overlay: true, blocks_input: true, snap_children: true })
     let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
     let panel = v.style(ui.Style {
@@ -751,7 +812,11 @@ priv fn draw_panel(mut v: ui.View<AppMsg>, p: Palette, key: str, x: f32, y: f32,
         v.on_right_click(.CloseOverlays)
         v.decorative()
         v.col("frame", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y } }) { mut v =>
-            v.col("panel", ui.Box { w: .Fixed(w), style: panel }) { mut v => body(mut v, looks) }
+            if max_h is .Some(h) {
+                v.scroll("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: panel }) { mut v => body(mut v, looks) }
+            } else {
+                v.col("panel", ui.Box { w: .Fixed(w), style: panel }) { mut v => body(mut v, looks) }
+            }
         }
     }
 }
@@ -759,9 +824,9 @@ priv fn draw_panel(mut v: ui.View<AppMsg>, p: Palette, key: str, x: f32, y: f32,
 const CONTEXT_ITEMS: u32 = 15
 const CONTEXT_RULES: u32 = 3
 
-priv fn context_menu_h() -> f32 {
-    CONTEXT_ITEMS.to_f32() * PANEL_ROW_H + CONTEXT_RULES.to_f32() * PANEL_RULE_H + 2.0 * PANEL_PAD
-}
+priv fn panel_h(items: u32, rules: u32) -> f32 { items.to_f32() * PANEL_ROW_H + rules.to_f32() * PANEL_RULE_H + 2.0 * PANEL_PAD }
+
+priv fn context_menu_h() -> f32 { panel_h(CONTEXT_ITEMS, CONTEXT_RULES) }
 
 /// Top left corner that keeps the whole menu inside the window.
 pub fn context_menu_origin(s: DesktopApp, cm: ContextMenuState) -> (f32, f32) {
@@ -773,7 +838,7 @@ pub fn context_menu_origin(s: DesktopApp, cm: ContextMenuState) -> (f32, f32) {
 priv fn draw_context_menu(s: DesktopApp, p: Palette, cm: ContextMenuState, mut v: ui.View<AppMsg>) {
     let (x, y) = context_menu_origin(s, cm)
     let f = active_format(s)
-    draw_panel(mut v, p, "context_menu", x, y, CONTEXT_W) { mut v, l =>
+    draw_panel(mut v, p, "context_menu", x, y, CONTEXT_W, .None) { mut v, l =>
         draw_clipboard_items(mut v, l)
         draw_rule(mut v, l, "rule_structure")
         draw_structure_items(s, mut v, l)
@@ -855,15 +920,23 @@ priv fn draw_ribbon(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
         draw_pill(mut v, "redo", ICON_REDO, "Redo", 28.0, if s.can_redo { l.plain } else { l.off }, icon, .Redo)
         draw_divider(mut v, p, "div_number")
         for (key, label, name, w, fmt) in formats {
-            draw_pill(mut v, key, label, name, w, l.of(f.num_fmt == fmt), text, .ApplyNumFormat { fmt })
+            draw_pill(mut v, key, label, name, w, l.of(has_num_fmt(f, fmt)), text, .ApplyNumFormat { fmt })
         }
         draw_divider(mut v, p, "div_style")
         draw_pill(mut v, "bold", "B", "Bold", 28.0, l.of(f.bold), font_bold(13.0), .ToggleBold)
+        draw_pill(mut v, "italic", "I", "Italic", 28.0, l.of(f.italic), ui.Font.sized(13.0, FACE_ITALIC), .ToggleItalic)
+        draw_pill(mut v, "underline", ICON_UNDERLINE, "Underline", 28.0, l.of(f.underline), icon, .ToggleUnderline)
+        draw_pill(mut v, "strikethrough", ICON_STRIKETHROUGH, "Strikethrough", 28.0, l.of(f.strikethrough), icon, .ToggleStrikethrough)
         draw_pill(mut v, "left", ICON_ALIGN_LEFT, "Align left", 28.0, l.of(f.align == .Left), icon, .SetAlign { align: toggled_align(f, .Left) })
         draw_pill(mut v, "center", ICON_ALIGN_CENTER, "Align center", 28.0, l.of(f.align == .Center), icon, .SetAlign { align: toggled_align(f, .Center) })
         draw_pill(mut v, "right", ICON_ALIGN_RIGHT, "Align right", 28.0, l.of(f.align == .Right), icon, .SetAlign { align: toggled_align(f, .Right) })
+        draw_pill(mut v, "wrap", "Wrap", "Wrap text", 42.0, l.of(f.wrap_text), text, .ToggleWrapText)
+        draw_divider(mut v, p, "div_borders")
+        draw_pill(mut v, "border_outer", "Box", "Border around the selection", 36.0, l.plain, text, .SetBorders { preset: "outer" })
+        draw_pill(mut v, "border_all", "Grid", "Borders around every cell", 38.0, l.plain, text, .SetBorders { preset: "all" })
+        draw_pill(mut v, "border_none", "No Lines", "Clear borders", 60.0, l.plain, text, .SetBorders { preset: "none" })
         draw_divider(mut v, p, "div_fill")
-        for i in 0..=APP_FILL_COLORS { draw_swatch(mut v, p, i, f.fill_idx == i) }
+        for i in 0..=APP_FILL_COLORS { draw_swatch(mut v, p, i, f.fill_idx == i && f.fill_rgb.is_none()) }
         draw_divider(mut v, p, "div_sheet")
         draw_pill(mut v, "freeze", "Freeze", "Freeze the top row", 52.0, l.of(s.freeze_top_row), text, .ToggleFreezeRow)
         draw_pill(mut v, "sort_up", "Sort ↑", "Sort ascending", 50.0, l.plain, text, .SortActiveCol { ascending: true })
@@ -947,8 +1020,9 @@ priv fn cell_line(move text: str) -> str {
 
 priv fn cell_color(p: Palette, c: engine.ViewportCell) -> ui.Color {
     if c.value is .Err { .. } { return p.error }
+    if c.fmt.text_rgb is .Some(value) { return ui.Color.from_rgb(value, 1.0) }
     if c.fmt.text_color_idx > 0 { return ref_color(p, c.fmt.text_color_idx - 1) }
-    if c.is_formula { p.formula } else { p.text }
+    if c.is_formula && c.fmt.fill_rgb.is_none() { p.formula } else { plain_ink(p, c.fmt) }
 }
 
 priv fn cell_text_align(c: engine.ViewportCell) -> ui.TextAlign {
@@ -979,11 +1053,78 @@ priv fn paint_sides(mut v: ui.View<AppMsg>, w: f32, h: f32, line: f32, color: ui
     if on.right { let _ = paint_block(mut v, w - line, 0.0, line, h, color) }
 }
 
-/// Background, highlights and outlines of a cell, from back to front.
-priv fn paint_cell(s: DesktopApp, p: Palette, row: u32, w: f32, h: f32, c: engine.ViewportCell, mut v: ui.View<AppMsg>) {
+// ── Draw: Borders ───────────────────────────────────────────────────────────
+
+/// Which of two lines on the same edge shows, as in Excel: the heavier one.
+priv fn border_rank(style: engine.BorderStyle) -> u8 {
+    match style {
+        .None => 0
+        .Dotted => 1
+        .Dashed => 2
+        .Thin => 3
+        .Medium => 4
+        .Double => 5
+        .Thick => 6
+    }
+}
+
+/// The borders that a cell of a pane draws itself. Each cell draws inside its own box, so where two
+/// neighbors both have a line on the edge between them, one leaves it to the other.
+priv fn drawn_borders(rows: Vec<engine.ViewportRow>, r: u64, c: u64) -> engine.CellBorders {
+    let own = rows[r].cells[c].fmt.borders
+    let hidden = engine.BorderSide {}
+    if c > 0 && border_rank(rows[r].cells[c - 1].fmt.borders.right.style) >= border_rank(own.left.style) { own.left = hidden }
+    if r > 0 && border_rank(rows[r - 1].cells[c].fmt.borders.bottom.style) >= border_rank(own.top.style) { own.top = hidden }
+    if c + 1 < rows[r].cells.len() && border_rank(rows[r].cells[c + 1].fmt.borders.left.style) > border_rank(own.right.style) { own.right = hidden }
+    if r + 1 < rows.len() && border_rank(rows[r + 1].cells[c].fmt.borders.top.style) > border_rank(own.bottom.style) { own.bottom = hidden }
+    own
+}
+
+@derive(Copy)
+priv enum Edge { Top, Right, Bottom, Left }
+
+/// Part of a line along an edge: `depth` in from the edge, `line` thick, and from `at` on `len` long.
+priv fn paint_stroke(mut v: ui.View<AppMsg>, w: f32, h: f32, edge: Edge, depth: f32, line: f32, at: f32, len: f32, color: ui.Color) {
+    let _ = match edge {
+        .Top => paint_block(mut v, at, depth, len, line, color)
+        .Bottom => paint_block(mut v, at, h - depth - line, len, line, color)
+        .Left => paint_block(mut v, depth, at, line, len, color)
+        .Right => paint_block(mut v, w - depth - line, at, line, len, color)
+    }
+}
+
+priv fn paint_border(mut v: ui.View<AppMsg>, w: f32, h: f32, edge: Edge, side: engine.BorderSide, plain: ui.Color) {
+    let color = if side.rgb is .Some(value) { ui.Color.from_rgb(value, 1.0) } else { plain }
+    let run = if edge is .Top | .Bottom { w } else { h }
+    match side.style {
+        .None => {}
+        .Thin => paint_stroke(mut v, w, h, edge, 0.0, 1.0, 0.0, run, color)
+        .Medium => paint_stroke(mut v, w, h, edge, 0.0, 2.0, 0.0, run, color)
+        .Thick => paint_stroke(mut v, w, h, edge, 0.0, 3.0, 0.0, run, color)
+        .Double => {
+            paint_stroke(mut v, w, h, edge, 0.0, 1.0, 0.0, run, color)
+            paint_stroke(mut v, w, h, edge, 2.0, 1.0, 0.0, run, color)
+        }
+        .Dashed => paint_dashes(mut v, w, h, edge, 4.0, 3.0, run, color)
+        .Dotted => paint_dashes(mut v, w, h, edge, 1.0, 2.0, run, color)
+    }
+}
+
+priv fn paint_dashes(mut v: ui.View<AppMsg>, w: f32, h: f32, edge: Edge, dash: f32, gap: f32, run: f32, color: ui.Color) {
+    let at: f32 = 0.0
+    while at < run {
+        paint_stroke(mut v, w, h, edge, 0.0, 1.0, at, std.num.min<f32>(dash, run - at), color)
+        at = at + dash + gap
+    }
+}
+
+// ── Draw: Cells ─────────────────────────────────────────────────────────────
+
+/// Background, borders, highlights and outlines of a cell, from back to front.
+priv fn paint_cell(s: DesktopApp, p: Palette, row: u32, w: f32, h: f32, c: engine.ViewportCell, lines: engine.CellBorders, mut v: ui.View<AppMsg>) {
     // The row behind shows through as the grid line
     let inner = ui.Rect { x: 0.0, y: 0.0, w: w - 1.0, h: h - 1.0 }
-    let fill = cell_fill(p, c.fmt.fill_idx)
+    let fill = format_fill(p, c.fmt)
     let selected = app_is_selected(s, row, c.col)
     let active = row == s.anchor_row && c.col == s.anchor_col
     let washed = selected && !active
@@ -1011,6 +1152,12 @@ priv fn paint_cell(s: DesktopApp, p: Palette, row: u32, w: f32, h: f32, c: engin
         }
     }
 
+    let line_ink = plain_ink(p, c.fmt)
+    paint_border(mut v, w, h, .Top, lines.top, line_ink)
+    paint_border(mut v, w, h, .Right, lines.right, line_ink)
+    paint_border(mut v, w, h, .Bottom, lines.bottom, line_ink)
+    paint_border(mut v, w, h, .Left, lines.left, line_ink)
+
     if active && s.editing {
         paint_sides(mut v, w, h, 2.0, p.formula, Sides {})
     } else if selected {
@@ -1019,7 +1166,7 @@ priv fn paint_cell(s: DesktopApp, p: Palette, row: u32, w: f32, h: f32, c: engin
     // `grid_drag` handles the presses on it
     if has_fill_handle(s, row, c.col) {
         let _ = v.paint_rect(ui.PaintRect {
-            at: ui.Rect { x: 0.0, y: 0.0, w: FILL_HANDLE, h: FILL_HANDLE }, fill: p.accent, pin_x: .End, pin_y: .End,
+            at: ui.Rect { x: w - FILL_HANDLE, y: h - FILL_HANDLE, w: FILL_HANDLE, h: FILL_HANDLE }, fill: p.accent,
             border_w: 1.0, border_color: p.canvas,
         })
     }
@@ -1055,25 +1202,53 @@ priv fn grid_looks(mut v: ui.View<AppMsg>, p: Palette) -> GridLooks {
     }
 }
 
-priv fn draw_cell(s: DesktopApp, p: Palette, l: GridLooks, row: u32, h: f32, c: engine.ViewportCell, mut v: ui.View<AppMsg>) {
-    let w = app_col_width(s, c.col)
+/// Whether the line of the frozen columns is at the right of this one, in its last points.
+priv fn ends_frozen_cols(s: DesktopApp, col: u32) -> bool { col + 1 == s.freeze_cols }
+
+priv fn paint_freeze_edge(p: Palette, w: f32, h: f32, mut v: ui.View<AppMsg>) {
+    let _ = paint_block(mut v, w - FREEZE_LINE, 0.0, FREEZE_LINE, h, p.freeze_line)
+}
+
+/// The `at`th cell of `rows[r]`.
+priv fn draw_cell(s: DesktopApp, p: Palette, l: GridLooks, rows: Vec<engine.ViewportRow>, r: u64, at: u64, h: f32, mut v: ui.View<AppMsg>) {
+    let (row, c) = (rows[r].row, rows[r].cells[at].clone())
+    let full_w = app_col_width(s, c.col)
+    let last_frozen = ends_frozen_cols(s, c.col)
+    let w = if last_frozen { full_w - FREEZE_LINE } else { full_w }
     let typing = s.editing && row == s.anchor_row && c.col == s.anchor_col
-    let b = ui.Box { w: .Fixed(w), h: .Fixed(h), style: if typing { l.editor } else { l.cell }, align: .Center, justify: .Center }
+    let pad = ui.Insets {
+        left: CELL_PAD, right: CELL_PAD + full_w - w, top: if c.fmt.valign == .Top { CELL_PAD_Y } else { 0.0 },
+        bottom: if c.fmt.valign == .Bottom { CELL_PAD_Y } else { 0.0 },
+    }
+    let b = if typing {
+        ui.Box { w: .Fixed(full_w), h: .Fixed(h), style: l.editor, align: .Center, justify: .Center }
+    } else {
+        ui.Box { w: .Fixed(full_w), h: .Fixed(h), style: l.cell, pad, align: cell_place(c.fmt.valign), justify: .Center }
+    }
     v.row_ix(c.col.to_u64(), b) { mut v =>
-        paint_cell(s, p, row, w, h, c, mut v)
+        paint_cell(s, p, row, w, h, c, drawn_borders(rows, r, at), mut v)
+        if last_frozen { paint_freeze_edge(p, full_w, h, mut v) }
         if typing {
-            draw_inline_editor(s, p, w, h, c.fmt.bold, mut v)
+            draw_inline_editor(s, p, w, h, c.fmt, mut v)
         } else if !(c.value is .Empty) {
-            draw_cell_text(p, w, c, mut v)
+            draw_cell_text(s, p, row, w, h, c, mut v)
         }
     }
 }
 
+priv fn cell_place(valign: engine.VerticalAlign) -> ui.Align {
+    match valign {
+        .Top => .Start
+        .Middle => .Center
+        .Bottom => .End
+    }
+}
+
 /// Edits the same text as the formula bar. Enter, Escape and Tab reach the window's shortcuts.
-priv fn draw_inline_editor(s: DesktopApp, p: Palette, w: f32, h: f32, bold: bool, mut v: ui.View<AppMsg>) {
+priv fn draw_inline_editor(s: DesktopApp, p: Palette, w: f32, h: f32, fmt: engine.CellFormat, mut v: ui.View<AppMsg>) {
     let style = v.style(ui.Style {
         bg: .Some(p.field), color: .Some(p.text), caret_ink: .Some(p.formula), border: .Some(p.formula), border_w: 0.0,
-        pad: ui.Insets.xy(CELL_PAD - 2.0, 0.0), font: cell_font(false, bold),
+        pad: ui.Insets.xy(CELL_PAD - 2.0, 0.0), font: cell_font(false, fmt),
     })
     let spec = ui.FieldSpec { w: .Fixed(w - 4.0), h: .Fixed(h - 4.0), style }
     v.field("inline_editor", "", s.formula_input, spec) { move text => .UpdateFormulaInput { text: move text } }
@@ -1081,7 +1256,51 @@ priv fn draw_inline_editor(s: DesktopApp, p: Palette, w: f32, h: f32, bold: bool
 
 /// Measuring is only worth it when the text may not fit.
 priv fn text_overflows(text: str, font: ui.Font, room: f32, mut v: ui.View<AppMsg>) -> bool {
-    text.len().to_f32() * 8.0 > room && v.measure_text(text, font) > room
+    text.len().to_f32() * font.effective_pt() * 0.64 > room && v.measure_text(text, font) > room
+}
+
+/// `text` broken at spaces, or within a word that is wider than `room` by itself. Line breaks in it stay.
+/// Stops after `max` lines, as the cell shows no more.
+priv fn wrap_lines(text: str, font: ui.Font, room: f32, max: u64, mut v: ui.View<AppMsg>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let all = text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), WRAP_BYTES))].clone().replace("\r\n", "\n").replace("\r", "\n")
+    for part in all.split("\n") {
+        let line: str = ""
+        let first = true
+        for word in part.split(" ") {
+            let longer = if first { word.clone() } else { "$line $word" }
+            first = false
+            if !text_overflows(longer, font, room, mut v) {
+                line = move longer
+                continue
+            }
+            if !line.is_empty() { out.push(move line) }
+            line = word.clone()
+            while out.len() < max && text_overflows(line, font, room, mut v) {
+                let cut = fitting_chars(line, font, room, mut v)
+                if cut >= line.len() { break }
+                out.push(line[0..cut].clone())
+                line = line[cut..line.len()].clone()
+            }
+            if out.len() >= max { return out }
+        }
+        out.push(move line)
+        if out.len() >= max { return out }
+    }
+    out
+}
+
+/// Length of the longest start of `text` that fits, but at least its first character.
+priv fn fitting_chars(text: str, font: ui.Font, room: f32, mut v: ui.View<AppMsg>) -> u64 {
+    let fits: u64 = 0
+    let end: u64 = 0
+    while end < text.len() {
+        end = end + 1
+        while end < text.len() && !std.text.is_char_boundary(text, end) { end = end + 1 }
+        if fits > 0 && v.measure_text(text[0..end], font) > room { break }
+        fits = end
+    }
+    fits
 }
 
 /// An unformatted number with four decimals, for a cell too narrow for all of them. Numbers that would
@@ -1092,13 +1311,30 @@ priv fn short_float(val: f64) -> str {
     engine.cell_value_to_display(engine.workbook_normalize_num(short))
 }
 
-priv fn draw_cell_text(p: Palette, w: f32, c: engine.ViewportCell, mut v: ui.View<AppMsg>) {
+priv fn draw_cell_text(s: DesktopApp, p: Palette, row: u32, w: f32, h: f32, c: engine.ViewportCell, mut v: ui.View<AppMsg>) {
     let room = w - 2.0 * CELL_PAD
     let numeric = c.value is .Int { .. } || c.value is .Float { .. }
-    let font = cell_font(numeric, c.fmt.bold)
-    let text = cell_line(engine.format_cell_value(c.value, c.fmt))
+    let font = cell_font(numeric, c.fmt)
+    let color = cell_color(p, c)
+    let shown = app_cell_text(s, row, c)
+    if c.fmt.wrap_text && !numeric {
+        let line_h = font.effective_pt() * LINE_EM
+        let lines = wrap_lines(shown, font, room, (h / line_h).to_u64() + 1, mut v)
+        let align = cell_text_align(c)
+        let ink = v.style(ui.Style { color: .Some(color), font, text_align: .Some(align) })
+        v.col("lines", ui.Box { w: .Fixed(room) }) { mut v =>
+            for i in 0..lines.len() {
+                v.row_ix(i, ui.Box { w: .Fixed(room) }) { mut v =>
+                    paint_text_lines(c.fmt, lines[i], font, room, align, color, mut v)
+                    v.text_box("value", lines[i], .Fixed(room), .Hug, ink)
+                }
+            }
+        }
+        return
+    }
+    let text = cell_line(move shown)
     let too_wide = text_overflows(text, font, room, mut v)
-    if too_wide && c.fmt.num_fmt == .General && c.value is .Float { val } {
+    if too_wide && has_num_fmt(c.fmt, .General) && c.value is .Float { val } {
         text = short_float(val)
         too_wide = text_overflows(text, font, room, mut v)
     }
@@ -1106,12 +1342,36 @@ priv fn draw_cell_text(p: Palette, w: f32, c: engine.ViewportCell, mut v: ui.Vie
     // Text that is cut off shows its beginning, in a box so wide that it never wraps
     let cut = too_wide && !numeric
     let align: ui.TextAlign = if cut { .Left } else { cell_text_align(c) }
-    let ink = v.style(ui.Style { color: .Some(cell_color(p, c)), font, text_align: .Some(align) })
-    if cut {
-        v.row("wide", ui.Box { w: .Fixed(room) }) { mut v => v.text_box("value", text, .Fixed(text.len().to_f32() * 14.0), .Hug, ink) }
+    let ink = v.style(ui.Style { color: .Some(color), font, text_align: .Some(align) })
+    if cut || c.fmt.underline || c.fmt.strikethrough {
+        let text_w = if cut { text.len().to_f32() * font.effective_pt() * 1.12 } else { room }
+        v.row("line", ui.Box { w: .Fixed(room) }) { mut v =>
+            paint_text_lines(c.fmt, text, font, room, align, color, mut v)
+            v.text_box("value", text, .Fixed(text_w), .Hug, ink)
+        }
     } else {
         v.text_box("value", text, .Fixed(room), .Hug, ink)
     }
+}
+
+/// Underline and strikethrough of one line of text, in the group that holds only that text.
+priv fn paint_text_lines(f: engine.CellFormat, text: str, font: ui.Font, room: f32, align: ui.TextAlign, color: ui.Color, mut v: ui.View<AppMsg>) {
+    if !f.underline && !f.strikethrough { return }
+    let w = std.num.min<f32>(v.measure_text(text, font), room)
+    let x = match align {
+        .Left => 0.0f32
+        .Center => (room - w) / 2.0
+        .Right => room - w
+    }
+    // Up from the end of the text's box, where the baseline is one descent away
+    let pt = font.effective_pt()
+    if f.underline { paint_text_line(x, std.f32.round(DESCENT_EM * pt) - 2.0, w, color, mut v) }
+    // Halfway up the small letters
+    if f.strikethrough { paint_text_line(x, std.f32.round((DESCENT_EM + 0.25) * pt) - 1.0, w, color, mut v) }
+}
+
+priv fn paint_text_line(x: f32, up: f32, w: f32, color: ui.Color, mut v: ui.View<AppMsg>) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: -up, w, h: 1.0 }, fill: color, pin_y: .End })
 }
 
 /// Hairlines at the right and bottom, and an accent line along the cells when selected.
@@ -1131,41 +1391,50 @@ priv fn draw_col_headers(s: DesktopApp, p: Palette, l: GridLooks, mut v: ui.View
             paint_header(p, APP_GUTTER_W, COL_HEADER_H, all, true, mut v)
             v.text("mark", "#", if all { l.letter_on } else { l.letter })
         }
-        for col in s.scroll_col..grid_col_end(s) {
-            let on = col >= c0 && col <= c1
-            let w = app_col_width(s, col)
-            v.row_ix(col.to_u64(), ui.Box { w: .Fixed(w), h: .Fixed(COL_HEADER_H), style: l.head }) { mut v =>
-                paint_header(p, w, COL_HEADER_H, on, true, mut v)
-                v.spacer("lead", .Fixed(COL_EDGE_W), .Fill)
-                v.row("name", ui.Box { w: .Fixed(w - 2.0 * COL_EDGE_W), h: .Fill, align: .Center, justify: .Center }) { mut v =>
-                    v.text("letter", engine.col_index_to_letters(col), if on { l.letter_on } else { l.letter })
-                }
-                v.rect("edge", ui.Box { w: .Fixed(COL_EDGE_W), h: .Fill, style: l.edge })
-                v.on_drag { e => col_edge_drag(col, e) }
-            }
-        }
+        for col in 0..app_pinned_cols(s) { draw_col_header(s, p, l, col, col >= c0 && col <= c1, mut v) }
+        for col in s.scroll_col..grid_col_end(s) { draw_col_header(s, p, l, col, col >= c0 && col <= c1, mut v) }
     }
 }
 
-priv fn draw_grid_row(s: DesktopApp, p: Palette, l: GridLooks, r: engine.ViewportRow, mut v: ui.View<AppMsg>) {
-    let (r0, r1, _, _) = app_selection(s)
-    let on = r.row >= r0 && r.row <= r1
-    let full_h = r.height.to_f32()
-    let frozen = s.freeze_top_row && r.row == 0
-    let h = if frozen { full_h - FREEZE_LINE_H } else { full_h }
-    v.row_ix(r.row.to_u64(), ui.Box { h: .Fixed(full_h), style: l.row }) { mut v =>
-        if frozen {
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: h, w: s.window_w, h: FREEZE_LINE_H }, fill: p.freeze_line })
+priv fn draw_col_header(s: DesktopApp, p: Palette, l: GridLooks, col: u32, on: bool, mut v: ui.View<AppMsg>) {
+    let w = app_col_width(s, col)
+    v.row_ix(col.to_u64(), ui.Box { w: .Fixed(w), h: .Fixed(COL_HEADER_H), style: l.head }) { mut v =>
+        paint_header(p, w, COL_HEADER_H, on, true, mut v)
+        if ends_frozen_cols(s, col) { paint_freeze_edge(p, w, COL_HEADER_H, mut v) }
+        v.spacer("lead", .Fixed(COL_EDGE_W), .Fill)
+        v.row("name", ui.Box { w: .Fixed(w - 2.0 * COL_EDGE_W), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("letter", engine.col_index_to_letters(col), if on { l.letter_on } else { l.letter })
         }
+        v.rect("edge", ui.Box { w: .Fixed(COL_EDGE_W), h: .Fill, style: l.edge })
+        v.on_drag { e => col_edge_drag(col, e) }
+    }
+}
+
+/// The `i`th row of a pane, after its cells in the pane of the frozen columns to the left.
+priv fn draw_grid_row(
+    s: DesktopApp, p: Palette, l: GridLooks, pinned: Vec<engine.ViewportRow>, rows: Vec<engine.ViewportRow>, i: u64, mut v: ui.View<AppMsg>,
+) {
+    let row = rows[i].row
+    let (r0, r1, _, _) = app_selection(s)
+    let on = row >= r0 && row <= r1
+    let full_h = rows[i].height.to_f32()
+    let last_frozen = row + 1 == s.freeze_rows
+    let h = if last_frozen { full_h - FREEZE_LINE } else { full_h }
+    v.row_ix(row.to_u64(), ui.Box { h: .Fixed(full_h), style: l.row }) { mut v =>
+        if last_frozen { let _ = paint_block(mut v, 0.0, h, s.window_w, FREEZE_LINE, p.freeze_line) }
         v.col("number", ui.Box { w: .Fixed(APP_GUTTER_W), h: .Fixed(h), style: l.head }) { mut v =>
             paint_header(p, APP_GUTTER_W, h, on, false, mut v)
             v.row("name", ui.Box { h: .Fixed(h - ROW_EDGE_H), align: .Center, justify: .Center, pad: ui.Insets { top: ROW_EDGE_H } }) { mut v =>
-                v.text("n", "${r.row + 1}", if on { l.number_on } else { l.number })
+                v.text("n", "${row + 1}", if on { l.number_on } else { l.number })
             }
             v.rect("edge", ui.Box { h: .Fixed(ROW_EDGE_H), style: l.edge })
-            v.on_drag { e => row_edge_drag(r.row, e) }
+            v.on_drag { e => row_edge_drag(row, e) }
         }
-        for c in r.cells { draw_cell(s, p, l, r.row, h, c, mut v) }
+        // Until the sheet scrolls sideways, `rows` has the frozen columns itself
+        if s.scroll_col > 0 && i < pinned.len() {
+            for c in 0..pinned[i].cells.len() { draw_cell(s, p, l, pinned, i, c, h, mut v) }
+        }
+        for c in 0..rows[i].cells.len() { draw_cell(s, p, l, rows, i, c, h, mut v) }
     }
 }
 
@@ -1175,9 +1444,13 @@ priv fn draw_grid(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     v.row("body", ui.Box { h: .Fill }) { mut v =>
         v.col("grid", ui.Box { h: .Fill, style: page }) { mut v =>
             draw_col_headers(s, p, l, mut v)
-            if s.frozen_row is .Some(r) { v.col("frozen", ui.Box {}) { mut v => draw_grid_row(s, p, l, r, mut v) } }
+            if !s.frozen_rows.is_empty() {
+                v.col("frozen", ui.Box {}) { mut v =>
+                    for i in 0..s.frozen_rows.len() { draw_grid_row(s, p, l, s.frozen_corner_rows, s.frozen_rows, i, mut v) }
+                }
+            }
             v.col("rows", ui.Box {}) { mut v =>
-                for r in s.rows { draw_grid_row(s, p, l, r, mut v) }
+                for i in 0..s.rows.len() { draw_grid_row(s, p, l, s.frozen_cols_rows, s.rows, i, mut v) }
             }
         }
         v.on_drag { e => grid_drag(s, e) }
@@ -1316,6 +1589,8 @@ priv fn draw_shortcuts(mut v: ui.View<AppMsg>) {
     v.key(.Char { ch: 'n' }, ctrl, .NewBlank)
     v.key(.Char { ch: 'a' }, ctrl, .SelectAll)
     v.key(.Char { ch: 'b' }, ctrl, .ToggleBold)
+    v.key(.Char { ch: 'i' }, ctrl, .ToggleItalic)
+    v.key(.Char { ch: 'u' }, ctrl, .ToggleUnderline)
 }
 
 pub fn draw(s: DesktopApp, mut v: ui.View<AppMsg>) {
@@ -1399,7 +1674,7 @@ pub fn run_file_effect(s: DesktopApp, effect: AppEffect) -> Option<AppMsg> needs
 }
 
 priv fn save_to(s: DesktopApp, path: str) -> AppMsg needs { std.sys.Fs } {
-    match save_workbook_file(s.wb, s.active_sheet, app_frozen_sheets(s).view_of(), path) {
+    match save_workbook_file(s.wb, s.active_sheet, path) {
         .Ok(msg) => .FileSaved { path: path.clone(), msg }
         .Err(msg) => .FileError { msg }
     }
@@ -1521,7 +1796,10 @@ priv fn run_window(move app: DesktopApp) -> u8
     let host = AppHost { app: move app, effects: [] }
     let runner = ui.app.Runner.open<ui.app.Main, AppMsg>()
     defer runner.close()
+    // Windows 10 and 11 have all of them. Those of one family that differ in style go by PostScript name.
     runner.font(FACE_ICONS, "Segoe MDL2 Assets")
+    runner.font(FACE_ITALIC, "SegoeUI-Italic")
+    runner.font(FACE_BOLD_ITALIC, "SegoeUI-BoldItalic")
     loop {
         let inbox = LiveInbox.open()
         let end: PumpEnd = if host.app.remote.live {

@@ -13,8 +13,6 @@ const MAX_SIZE: f64 = 4096.0
 pub struct PatchRun {
     pub dirty: Set<engine.StableCellKey>
     pub structural: bool = false
-    /// Something changed that the engine's revision does not count
-    pub touched: bool = false
     /// Errors shown before the patch. Column edits move the keys along.
     pub errors_before: Map<engine.StableCellKey, engine.CellError>
     /// Cell writes not made yet: consecutive ones recalculate together
@@ -97,7 +95,6 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
     let redo = std.mem.replace(mut d.wb.history.redo_stack, Vec.new())
     let max_entries = d.wb.history.max_entries
     d.wb.history.max_entries = std.u64.MAX
-    let frozen = d.frozen.clone()
     let active = d.active_sheet
     let revision = d.wb.revision
 
@@ -116,18 +113,17 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
         d.wb.history.undo_stack = move undo
         d.wb.history.redo_stack = move redo
         d.wb.history.max_entries = max_entries
-        d.frozen = move frozen
         d.active_sheet = active
         fail ApiError { status: e.status, code: e.code.clone(), message: e.message.clone() }
     }
 
-    let changed = whole || run.touched || d.wb.revision != revision
+    let changed = whole || d.wb.revision != revision
     let entries = std.mem.replace(mut d.wb.history.undo_stack, Vec.new())
     d.wb.history.redo_stack.clear()
     d.wb.history.max_entries = max_entries
     if whole {
         // Undo goes back to the copy, so the single steps are of no use
-        push_checkpoint(mut d.past, Checkpoint { snapshot: move snapshot, undo: move undo, redo: [], frozen: move frozen, active_sheet: active })
+        push_checkpoint(mut d.past, Checkpoint { snapshot: move snapshot, undo: move undo, redo: [], active_sheet: active })
         d.future.clear()
     } else if entries.is_empty() {
         d.wb.history.undo_stack = move undo
@@ -156,7 +152,6 @@ pub fn doc_copy(d: DocSession) -> DocSession fails { ApiError } {
         revision: d.revision,
         unsaved: d.unsaved,
         active_sheet: d.active_sheet,
-        frozen: d.frozen.clone(),
         last_actor: d.last_actor.clone(),
         last_summary: d.last_summary.clone(),
     }
@@ -354,7 +349,8 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         .SortCol { sheet, sheet_id, col, ascending, skip_frozen, header_rows } => {
             let sid = resolve_sheet(d, sheet, sheet_id)?
             check_cell(0, col.index)?
-            let first: u32 = header_rows ?? (if skip_frozen && d.frozen.contains(sid) { 1 } else { 0 })
+            let (frozen_rows, _) = engine.workbook_get_freeze(d.wb, sid)
+            let first: u32 = header_rows ?? (if skip_frozen { frozen_rows } else { 0 })
             let order = protocol.build_sort_row_order_from(d.wb, sid, col.index, ascending, first)
             let sorted = true
             for i in 0..order.len() {
@@ -383,26 +379,48 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
             let cs = engine.workbook_set_row_height(mut d.wb, sid, id, height)
             run.note(cs)
         }
-        .SetFormat { sheet, sheet_id, range, fmt, num_fmt, align, bold, fill_idx, text_color_idx, clear } => {
-            let change = FormatChange.new(fmt, num_fmt, align, bold, fill_idx, text_color_idx, clear)?
+        .SetFormat {
+            sheet, sheet_id, range,
+            fmt, num_fmt, custom_num_fmt, align, valign, wrap_text, bold, italic, underline, strikethrough,
+            font_size, fill_idx, text_color_idx, fill_rgb, text_rgb, borders, border_preset, border_style,
+            border_rgb, clear,
+        } => {
             let area = resolve_area(d, sheet, sheet_id, range)?
-            apply_format(mut d, area, change, mut run)?
+            let change = FormatChange.new(mut d.wb, FormatFields {
+                fmt: fmt.clone(), num_fmt: num_fmt.clone(), custom_num_fmt: custom_num_fmt.clone(),
+                align: align.clone(), valign: valign.clone(), wrap_text, bold, italic, underline, strikethrough,
+                font_size, fill_idx, text_color_idx, fill_rgb: fill_rgb.clone(), text_rgb: text_rgb.clone(),
+                borders: borders.clone(), border_preset: border_preset.clone(), border_style: border_style.clone(),
+                border_rgb: border_rgb.clone(), clear,
+            })?
+            if area.whole_cols { format_cols(mut d, area, change, true, mut run) } else { format_cells(mut d, area, change, mut run)? }
         }
-        .SetColFormat { sheet, sheet_id, col, fmt } => {
+        .SetColFormat {
+            sheet, sheet_id, col,
+            fmt, num_fmt, custom_num_fmt, align, valign, wrap_text, bold, italic, underline, strikethrough,
+            font_size, fill_idx, text_color_idx, fill_rgb, text_rgb, borders, border_preset, border_style,
+            border_rgb, clear,
+        } => {
             let sid = resolve_sheet(d, sheet, sheet_id)?
             check_cell(0, col.index)?
-            let cs = engine.workbook_set_col_format(mut d.wb, sid, col.index, checked_format(fmt)?)
-            run.note(cs)
+            let change = FormatChange.new(mut d.wb, FormatFields {
+                fmt: fmt.clone(), num_fmt: num_fmt.clone(), custom_num_fmt: custom_num_fmt.clone(),
+                align: align.clone(), valign: valign.clone(), wrap_text, bold, italic, underline, strikethrough,
+                font_size, fill_idx, text_color_idx, fill_rgb: fill_rgb.clone(), text_rgb: text_rgb.clone(),
+                borders: borders.clone(), border_preset: border_preset.clone(), border_style: border_style.clone(),
+                border_rgb: border_rgb.clone(), clear,
+            })?
+            let last = std.u32.saturating_sub(engine.workbook_sheet_row_count(d.wb, sid), 1)
+            format_cols(mut d, Area { sheet: sid, r0: 0, r1: last, c0: col.index, c1: col.index, whole_cols: true }, change, false, mut run)
         }
-        .SetFreeze { sheet, sheet_id, frozen_top_row } => {
+        .SetFreeze { sheet, sheet_id, rows, cols, frozen_top_row } => {
             let sid = resolve_sheet(d, sheet, sheet_id)?
-            if d.frozen.contains(sid) == frozen_top_row { return }
-            let kept: Vec<engine.SheetId> = Vec.new()
-            for id in d.frozen { if id != sid { kept.push(id) } }
-            if frozen_top_row { kept.push(sid) }
-            d.frozen = move kept
-            run.touched = true
-            run.structural = true
+            let (old_rows, old_cols) = engine.workbook_get_freeze(d.wb, sid)
+            let new_rows: u32 = rows ?? (if frozen_top_row { 1 } else if cols.is_some() { old_rows } else { 0 })
+            let new_cols: u32 = cols ?? (if rows.is_some() { old_cols } else { 0 })
+            if new_rows >= MAX_ROWS || new_cols >= MAX_COLS { fail bad_request("at most ${MAX_ROWS - 1} rows and ${MAX_COLS - 1} columns can be frozen") }
+            let cs = engine.workbook_set_freeze(mut d.wb, sid, new_rows, new_cols)
+            run.note(cs)
         }
         .AddSheet { name, rows, cols } => {
             let title = match name {
@@ -431,9 +449,6 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
             if d.wb.sheets.len() < 2 { fail bad_request("a workbook keeps at least one sheet") }
             let cs = engine.workbook_delete_sheet(mut d.wb, sid)
             run.note(cs)
-            let kept: Vec<engine.SheetId> = Vec.new()
-            for id in d.frozen { if id != sid { kept.push(id) } }
-            d.frozen = move kept
             doc_fix_active(mut d)
         }
         .SetName { name, scope, formula } => {
@@ -646,56 +661,169 @@ priv fn copy_formats(mut d: DocSession, from: Area, to: Area, right: bool, mut r
 
 // ── Formats ─────────────────────────────────────────────────────────────────
 
+/// The format fields of a `set_format` or `set_col_format`, as sent.
+priv struct FormatFields {
+    fmt: Option<protocol.CellFormatDto>
+    num_fmt: Option<str>
+    custom_num_fmt: Option<str>
+    align: Option<str>
+    valign: Option<str>
+    wrap_text: Option<bool>
+    bold: Option<bool>
+    italic: Option<bool>
+    underline: Option<bool>
+    strikethrough: Option<bool>
+    font_size: Option<u8>
+    fill_idx: Option<u8>
+    text_color_idx: Option<u8>
+    fill_rgb: Option<str>
+    text_rgb: Option<str>
+    borders: Option<protocol.CellBordersDto>
+    border_preset: Option<str>
+    border_style: Option<str>
+    border_rgb: Option<str>
+    clear: bool
+}
+
+priv fn FormatFields.is_empty(f: FormatFields) -> bool {
+    !f.clear && f.fmt.is_none() && f.num_fmt.is_none() && f.custom_num_fmt.is_none() && f.align.is_none() && f.valign.is_none()
+        && f.wrap_text.is_none() && f.bold.is_none() && f.italic.is_none() && f.underline.is_none() && f.strikethrough.is_none()
+        && f.font_size.is_none() && f.fill_idx.is_none() && f.text_color_idx.is_none() && f.fill_rgb.is_none() && f.text_rgb.is_none()
+        && f.borders.is_none() && f.border_preset.is_none()
+}
+
+/// Which lines a border preset draws.
+@derive(Copy, Eq)
+priv enum BorderPreset { All, Outer, Top, Bottom }
+
+/// Edges of the formatted range that a cell lies on.
+@derive(Copy)
+priv struct CellEdges { top: bool, right: bool, bottom: bool, left: bool }
+
+priv fn edges_of(a: Area, row: u32, col: u32) -> CellEdges {
+    CellEdges { top: row == a.r0, right: col == a.c1, bottom: row == a.r1, left: col == a.c0 }
+}
+
 /// What a `set_format` changes; the parts left out stay as they are.
 priv struct FormatChange {
     whole: Option<engine.CellFormat>
-    num_fmt: Option<engine.NumberFormat>
-    align: Option<engine.CellAlign>
-    bold: Option<bool>
-    fill_idx: Option<u8>
-    text_color_idx: Option<u8>
+    /// Values of the parts below that are marked as given
+    parts: engine.CellFormat
+    num_fmt: bool
+    custom_num_fmt: bool
+    align: bool
+    valign: bool
+    wrap_text: bool
+    bold: bool
+    italic: bool
+    underline: bool
+    strikethrough: bool
+    font_size: bool
+    fill_idx: bool
+    text_color_idx: bool
+    fill_rgb: bool
+    text_rgb: bool
+    borders: bool
+    preset: Option<BorderPreset>
+    line: engine.BorderSide
 }
 
-pub fn checked_format(dto: protocol.CellFormatDto) -> engine.CellFormat fails { ApiError } {
-    match protocol.cell_format_from_dto(dto) {
-        .Ok(fmt) => fmt
+priv fn checked<T>(move result: Result<T, str>) -> T fails { ApiError } {
+    match move result {
+        .Ok(value) => value
         .Err(reason) => { fail bad_request(reason) }
     }
 }
 
-priv fn FormatChange.new(
-    fmt: Option<protocol.CellFormatDto>, num_fmt: Option<str>, align: Option<str>, bold: Option<bool>,
-    fill_idx: Option<u8>, text_color_idx: Option<u8>, clear: bool,
-) -> FormatChange fails { ApiError } {
-    if !clear && fmt.is_none() && num_fmt.is_none() && align.is_none() && bold.is_none() && fill_idx.is_none() && text_color_idx.is_none() {
-        fail bad_request("nothing to change: give fmt, clear, num_fmt, align, bold, fill_idx or text_color_idx")
+priv fn FormatChange.new(mut wb: engine.Workbook, f: FormatFields) -> FormatChange fails { ApiError } {
+    if f.preset_missing() { fail bad_request("border_style and border_rgb need a border_preset: all, outer, top or bottom") }
+    if f.is_empty() {
+        fail bad_request("nothing to change: give fmt, clear, num_fmt, custom_num_fmt, align, valign, wrap_text, bold, italic, underline, strikethrough, font_size, fill_idx, fill_rgb, text_color_idx, text_rgb, borders or border_preset")
     }
+    let no_borders = f.border_preset == .Some("none")
+    let preset: Option<BorderPreset> = match f.border_preset {
+        .None => .None
+        .Some(name) => match name {
+            "none" => .None
+            "all" => .Some(.All)
+            "outer" => .Some(.Outer)
+            "top" => .Some(.Top)
+            "bottom" => .Some(.Bottom)
+            _ => { fail bad_request("unknown border_preset \"$name\": use all, outer, top, bottom or none") }
+        }
+    }
+    let line = checked(protocol.border_side_from_dto(protocol.BorderSideDto {
+        style: f.border_style.clone() ?? "thin", rgb: f.border_rgb.clone(),
+    }))?
     // Checks the names and the numbers at once
-    let parts = checked_format(protocol.CellFormatDto {
-        num_fmt: num_fmt.clone() ?? "general", align: align.clone() ?? "auto", bold: false,
-        fill_idx: fill_idx ?? 0, text_color_idx: text_color_idx ?? 0,
-    })?
-    let whole: Option<engine.CellFormat> = match fmt {
-        .Some(dto) => .Some(checked_format(dto)?)
-        .None => if clear { .Some(engine.cell_format_default()) } else { .None }
+    let parts = checked(protocol.cell_format_from_dto(protocol.CellFormatDto {
+        num_fmt: f.num_fmt.clone() ?? "general", align: f.align.clone() ?? "auto", valign: f.valign.clone() ?? "middle",
+        wrap_text: f.wrap_text ?? false, bold: f.bold ?? false, italic: f.italic ?? false, underline: f.underline ?? false,
+        strikethrough: f.strikethrough ?? false, font_size: f.font_size ?? 0,
+        fill_idx: f.fill_idx ?? 0, text_color_idx: f.text_color_idx ?? 0,
+        fill_rgb: f.fill_rgb.clone(), text_rgb: f.text_rgb.clone(),
+        borders: if no_borders { .None } else { f.borders.clone() },
+    }))?
+    let whole: Option<engine.CellFormat> = match f.fmt {
+        .Some(dto) => .Some(checked(protocol.cell_format_from_dto_in(mut wb, dto))?)
+        .None => if f.clear { .Some(engine.cell_format_default()) } else { .None }
+    }
+    // A code takes the place of the preset, which only `""` leaves alone
+    let coded = false
+    if f.custom_num_fmt is .Some(code) {
+        parts.custom_num_fmt_id = engine.workbook_intern_num_fmt(mut wb, code)
+        coded = !code.is_empty()
     }
     FormatChange {
-        whole,
-        num_fmt: if num_fmt.is_some() { .Some(parts.num_fmt) } else { .None },
-        align: if align.is_some() { .Some(parts.align) } else { .None },
-        bold, fill_idx, text_color_idx,
+        whole, parts, preset, line,
+        num_fmt: f.num_fmt.is_some() || coded,
+        // A preset or a color of the palette takes the place of the code or RGB color
+        custom_num_fmt: f.num_fmt.is_some() || f.custom_num_fmt.is_some(),
+        align: f.align.is_some(), valign: f.valign.is_some(), wrap_text: f.wrap_text.is_some(),
+        bold: f.bold.is_some(), italic: f.italic.is_some(), underline: f.underline.is_some(),
+        strikethrough: f.strikethrough.is_some(), font_size: f.font_size.is_some(),
+        fill_idx: f.fill_idx.is_some(), text_color_idx: f.text_color_idx.is_some(),
+        fill_rgb: f.fill_idx.is_some() || f.fill_rgb.is_some(),
+        text_rgb: f.text_color_idx.is_some() || f.text_rgb.is_some(),
+        borders: no_borders || f.borders.is_some(),
     }
 }
 
-priv fn FormatChange.apply(f: FormatChange, old: engine.CellFormat) -> engine.CellFormat {
-    let base = f.whole ?? old
-    engine.CellFormat {
-        num_fmt: f.num_fmt ?? base.num_fmt,
-        align: f.align ?? base.align,
-        bold: f.bold ?? base.bold,
-        fill_idx: f.fill_idx ?? base.fill_idx,
-        text_color_idx: f.text_color_idx ?? base.text_color_idx,
-    }
+priv fn FormatFields.preset_missing(f: FormatFields) -> bool {
+    f.border_preset.is_none() && (f.border_style.is_some() || f.border_rgb.is_some())
+}
+
+priv fn FormatChange.apply(f: FormatChange, old: engine.CellFormat, at: CellEdges) -> engine.CellFormat {
+    let out = f.whole ?? old
+    if f.num_fmt { out.num_fmt = f.parts.num_fmt }
+    if f.custom_num_fmt { out.custom_num_fmt_id = f.parts.custom_num_fmt_id }
+    if f.align { out.align = f.parts.align }
+    if f.valign { out.valign = f.parts.valign }
+    if f.wrap_text { out.wrap_text = f.parts.wrap_text }
+    if f.bold { out.bold = f.parts.bold }
+    if f.italic { out.italic = f.parts.italic }
+    if f.underline { out.underline = f.parts.underline }
+    if f.strikethrough { out.strikethrough = f.parts.strikethrough }
+    if f.font_size { out.font_size = f.parts.font_size }
+    if f.fill_idx { out.fill_idx = f.parts.fill_idx }
+    if f.text_color_idx { out.text_color_idx = f.parts.text_color_idx }
+    if f.fill_rgb { out.fill_rgb = f.parts.fill_rgb }
+    if f.text_rgb { out.text_rgb = f.parts.text_rgb }
+    if f.borders { out.borders = f.parts.borders }
+    f.draw(out, at)
+}
+
+/// Only the lines of the border preset.
+priv fn FormatChange.draw(f: FormatChange, old: engine.CellFormat, at: CellEdges) -> engine.CellFormat {
+    let .Some(preset) = f.preset else { return old }
+    let out = old
+    let all = preset == .All
+    let outer = preset == .Outer
+    if all || (at.top && (outer || preset == .Top)) { out.borders.top = f.line }
+    if all || (at.bottom && (outer || preset == .Bottom)) { out.borders.bottom = f.line }
+    if all || (at.left && outer) { out.borders.left = f.line }
+    if all || (at.right && outer) { out.borders.right = f.line }
+    out
 }
 
 /// Queue the edit that makes a cell look like `want`, if it does not yet.
@@ -715,33 +843,53 @@ priv fn own_format(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u3
     engine.CellFormat { align: if numeric { .Right } else { .Left }, ..want }
 }
 
-/// Whole columns change their column format, and the cells in them that have a format of their own;
-/// any other range changes cell by cell.
-priv fn apply_format(mut d: DocSession, area: Area, change: FormatChange, mut run: PatchRun) fails { ApiError } {
+/// Change the formats of whole columns, and with `own_cells` also of the cells in them that have a
+/// format of their own. Lines at the top and bottom of the columns go to the cells there.
+priv fn format_cols(mut d: DocSession, area: Area, change: FormatChange, own_cells: bool, mut run: PatchRun) {
     let sheet = area.sheet
+    for col in area.c0..=area.c1 {
+        let at = CellEdges { top: false, bottom: false, ..edges_of(area, 0, col) }
+        let cs = engine.workbook_set_col_format(mut d.wb, sheet, col, change.apply(engine.workbook_get_col_format(d.wb, sheet, col), at))
+        run.note(cs)
+    }
     let edits: Vec<engine.CellFormatEdit> = Vec.new()
-    if area.whole_cols {
-        for col in area.c0..=area.c1 {
-            let cs = engine.workbook_set_col_format(mut d.wb, sheet, col, change.apply(engine.workbook_get_col_format(d.wb, sheet, col)))
-            run.note(cs)
-        }
+    let ends = change.preset is .Some(.Outer | .Top | .Bottom)
+    if own_cells {
         let at = d.wb.sheet_index_by_id.lookup(sheet) ?? 0
         for key in d.wb.sheets[at].cell_formats.keys_view() {
             if key.col < area.c0 || key.col > area.c1 { continue }
             let .Some(row) = engine.workbook_get_physical_row(d.wb, sheet, key.row_id) else { continue }
+            if ends && (row == area.r0 || row == area.r1) { continue }
             let .Some(old) = d.wb.sheets[at].cell_formats.lookup(key) else { continue }
-            edits.push(engine.CellFormatEdit { row, col: key.col, fmt: own_format(d.wb, sheet, row, key.col, change.apply(old)) })
+            edits.push(engine.CellFormatEdit { row, col: key.col, fmt: own_format(d.wb, sheet, row, key.col, change.apply(old, edges_of(area, row, key.col))) })
         }
-    } else {
-        // Formatting never adds rows, but columns to the right may be formatted
-        let rows = engine.workbook_sheet_row_count(d.wb, sheet)
-        if area.r0 >= rows { fail bad_request("the sheet has only $rows rows") }
-        let last = std.num.min<u32>(area.r1, rows - 1)
-        check_size(area_cells(Area { r1: last, ..area }))?
-        for row in area.r0..=last {
+    }
+    if ends {
+        let rows: Vec<u32> = if area.r0 == area.r1 { [area.r0] } else { [area.r0, area.r1] }
+        for row in rows {
             for col in area.c0..=area.c1 {
-                push_format(d.wb, sheet, row, col, change.apply(engine.workbook_get_cell_format(d.wb, sheet, row, col)), mut edits)
+                let old = engine.workbook_get_cell_format(d.wb, sheet, row, col)
+                let at = edges_of(area, row, col)
+                push_format(d.wb, sheet, row, col, if own_cells { change.apply(old, at) } else { change.draw(old, at) }, mut edits)
             }
+        }
+    }
+    let cs = engine.workbook_set_cell_formats(mut d.wb, sheet, move edits)
+    run.note(cs)
+}
+
+/// Change the formats of a range cell by cell. Formatting never adds rows, but columns to the right
+/// may be formatted.
+priv fn format_cells(mut d: DocSession, area: Area, change: FormatChange, mut run: PatchRun) fails { ApiError } {
+    let sheet = area.sheet
+    let rows = engine.workbook_sheet_row_count(d.wb, sheet)
+    if area.r0 >= rows { fail bad_request("the sheet has only $rows rows") }
+    let a = Area { r1: std.num.min<u32>(area.r1, rows - 1), ..area }
+    check_size(area_cells(a))?
+    let edits: Vec<engine.CellFormatEdit> = Vec.new()
+    for row in a.r0..=a.r1 {
+        for col in a.c0..=a.c1 {
+            push_format(d.wb, sheet, row, col, change.apply(engine.workbook_get_cell_format(d.wb, sheet, row, col), edges_of(a, row, col)), mut edits)
         }
     }
     let cs = engine.workbook_set_cell_formats(mut d.wb, sheet, move edits)

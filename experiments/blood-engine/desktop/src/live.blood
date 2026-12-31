@@ -37,6 +37,8 @@ pub struct RemoteDoc {
     /// What the active cell held when it was last read while not being edited.
     pub cell_text: str
     pub cell_fmt: engine.CellFormat
+    /// Text of the visible cells that are not empty, as the server formats it, by `remote_cell_key`.
+    pub displays: Map<u64, str>
     /// Status line about someone else's change, drawn in the accent color while it is there.
     pub agent_status: str
     pub last_summary: str
@@ -50,7 +52,7 @@ pub struct RemoteDoc {
 pub fn RemoteDoc.none() -> RemoteDoc {
     RemoteDoc {
         live: false, client: protocol.Client.new("", ""), doc_id: "", created_here: false, discard: false, lost: .None,
-        sheets: Vec.new(), cell_text: "", cell_fmt: engine.cell_format_default(), agent_status: "", last_summary: "",
+        sheets: Vec.new(), cell_text: "", cell_fmt: engine.cell_format_default(), displays: Map.new(), agent_status: "", last_summary: "",
         own_save: 0, row_heights: Map.new(), heights_sheet: engine.SheetId { raw: 0 },
     }
 }
@@ -135,14 +137,14 @@ priv fn remote_sheet_name(s: DesktopApp, sheet: engine.SheetId) -> str {
     }
 }
 
-/// Size, widths and frozen row of the active sheet, from the last `remote_pull`.
+/// Size, widths and frozen panes of the active sheet, from the last `remote_pull`.
 priv fn remote_sync_sheet(mut s: DesktopApp) {
     let at: u64 = remote_sheet_at(s, s.active_sheet) ?? 0
     if at >= s.remote.sheets.len() { return }
     s.active_sheet = engine.SheetId { raw: s.remote.sheets[at].id }
     s.total_rows = s.remote.sheets[at].rows
     s.total_cols = s.remote.sheets[at].cols
-    s.freeze_top_row = s.remote.sheets[at].frozen_top_row
+    app_note_freeze(mut s, s.remote.sheets[at].freeze_rows, s.remote.sheets[at].freeze_cols)
     let widths: Map<u32, f32> = Map.new()
     for w in s.remote.sheets[at].col_widths { widths.insert(w.col, w.width.to_f32()) }
     s.col_widths = move widths
@@ -152,9 +154,12 @@ priv fn remote_sync_sheet(mut s: DesktopApp) {
     }
 }
 
-priv fn remote_format(dto: protocol.CellFormatDto) -> engine.CellFormat {
-    protocol.cell_format_from_dto(dto).ok() ?? engine.cell_format_default()
+/// Codes of custom number formats are entered into the otherwise empty `wb`.
+priv fn remote_format(mut s: DesktopApp, dto: protocol.CellFormatDto) -> engine.CellFormat {
+    protocol.cell_format_from_dto_in(mut s.wb, dto).ok() ?? engine.cell_format_default()
 }
+
+priv fn remote_cell_key(row: u32, col: u32) -> u64 { row.to_u64() * 0x100000000 + col.to_u64() }
 
 priv fn remote_error(code: str) -> engine.CellError {
     let known: [engine.CellError; 10] = [.Ref, .Cycle, .DivZero, .Value, .Name, .Na, .Parse, .Num, .Spill, .Calc]
@@ -179,13 +184,24 @@ priv fn remote_value(c: protocol.ViewportCellDto) -> engine.CellValue {
     }
 }
 
-priv fn remote_row(r: protocol.ViewportRowDto) -> engine.ViewportRow {
-    engine.ViewportRow {
-        row: r.row, row_id: engine.RowId { raw: r.row_id }, top: r.top, height: r.height,
-        cells: [engine.ViewportCell {
-            col: r.cells[i].col, value: remote_value(r.cells[i]), is_formula: r.cells[i].is_formula, fmt: remote_format(r.cells[i].fmt),
-        } for i in 0..r.cells.len()],
+/// The first `max_rows` rows of a pane, with their first `max_cols` cells.
+priv fn remote_rows(mut s: DesktopApp, pane: Vec<protocol.ViewportRowDto>, max_rows: u32, max_cols: u32) -> Vec<engine.ViewportRow> {
+    let out: Vec<engine.ViewportRow> = Vec.new()
+    for i in 0..std.num.min<u64>(pane.len(), max_rows.to_u64()) {
+        let row = pane[i].row
+        let count = std.num.min<u64>(pane[i].cells.len(), max_cols.to_u64())
+        let cells: Vec<engine.ViewportCell> = Vec.with_capacity(count)
+        for j in 0..count {
+            let col = pane[i].cells[j].col
+            if pane[i].cells[j].kind != "empty" { s.remote.displays.insert(remote_cell_key(row, col), pane[i].cells[j].display.clone()) }
+            let fmt = remote_format(mut s, pane[i].cells[j].fmt)
+            cells.push(engine.ViewportCell { col, value: remote_value(pane[i].cells[j]), is_formula: pane[i].cells[j].is_formula, fmt })
+        }
+        out.push(engine.ViewportRow {
+            row, row_id: engine.RowId { raw: pane[i].row_id }, top: pane[i].top, height: pane[i].height, cells: move cells,
+        })
     }
+    out
 }
 
 // ── Row Heights ─────────────────────────────────────────────────────────────
@@ -229,10 +245,9 @@ priv fn app_need_heights(mut s: DesktopApp, row: u32, up: bool) needs { protocol
 /// visible may be different now, so the caller lays out again. `last` takes the cells anyway.
 priv fn remote_read_view(mut s: DesktopApp, last: bool) -> bool needs { protocol.Transport } {
     if s.remote.lost.is_some() { return true }
-    let frozen = s.freeze_top_row && s.scroll_row > 0
     let req = protocol.ViewportReq {
         sheet: s.active_sheet.raw, start_row: s.scroll_row, row_count: std.num.min<u32>(s.visible_rows, MAX_VIEW_ROWS),
-        start_col: s.scroll_col, col_count: s.visible_cols, include_frozen_row: frozen,
+        start_col: s.scroll_col, col_count: s.visible_cols, include_frozen_panes: true,
     }
     match s.remote.client.viewport(s.remote.doc_id, req) {
         .Err(reason) => {
@@ -251,9 +266,15 @@ priv fn remote_read_view(mut s: DesktopApp, last: bool) -> bool needs { protocol
                 app_sync_sheet(mut s)
                 return false
             }
-            s.rows = app_preview_heights(s, [remote_row(view.rows[i]) for i in 0..view.rows.len()])
-            s.frozen_row = .None
-            if frozen { if view.frozen_row is .Some(top) { s.frozen_row = .Some(remote_row(top)) } }
+            s.remote.displays.clear()
+            let (top, _) = app_fit_frozen_rows(s)
+            let (left, _) = app_fit_frozen_cols(s)
+            let (rows, cols) = (s.visible_rows, s.visible_cols)
+            let main = remote_rows(mut s, view.rows, rows, cols)
+            let above = remote_rows(mut s, view.frozen_rows, top, cols)
+            let beside = remote_rows(mut s, view.frozen_cols_rows, rows, left)
+            let corner = remote_rows(mut s, view.frozen_corner_rows, top, left)
+            app_take_panes(mut s, move main, move above, move beside, move corner)
             true
         }
     }
@@ -272,7 +293,7 @@ priv fn remote_refresh_selection(mut s: DesktopApp) needs { protocol.Transport }
     }
     let at = protocol.CellInputReq { sheet, row: s.anchor_row, col: s.anchor_col }
     if s.remote.client.cell_input(s.remote.doc_id, at) is .Ok(cell) {
-        s.remote.cell_fmt = remote_format(cell.fmt)
+        s.remote.cell_fmt = remote_format(mut s, cell.fmt)
         // Someone else may change the cell while it is edited here. The old text still tells whether
         // the user has changed anything.
         if !s.editing {
@@ -468,14 +489,41 @@ priv fn remote_fill(mut s: DesktopApp, range: str, source: str) -> bool needs { 
     remote_edit(mut s, [move op], "Filled $range", "$range is filled already")
 }
 
+priv fn remote_hex(rgb: Option<u32>) -> Option<str> {
+    match rgb {
+        .Some(value) => .Some(protocol.format_hex_rgb(value))
+        .None => .None
+    }
+}
+
+/// The name that `border_preset_from_name` reads.
+priv fn remote_border_preset(preset: BorderPreset) -> str {
+    match preset {
+        .All => "all"
+        .Outer => "outer"
+        .Top => "top"
+        .Bottom => "bottom"
+        .None => "none"
+    }
+}
+
 priv fn remote_format_selection(mut s: DesktopApp, patch: FormatPatch) needs { protocol.Transport } {
     let sheet_id = remote_sheet_id(s)
     let range = remote_format_range(s)
     let op: protocol.PatchOp = match patch {
         .Num { fmt } => .SetFormat { sheet_id, range, num_fmt: .Some(protocol.num_fmt_name(fmt)) }
         .Bold { on } => .SetFormat { sheet_id, range, bold: .Some(on) }
+        .Italic { on } => .SetFormat { sheet_id, range, italic: .Some(on) }
+        .Underline { on } => .SetFormat { sheet_id, range, underline: .Some(on) }
+        .Strikethrough { on } => .SetFormat { sheet_id, range, strikethrough: .Some(on) }
+        .Wrap { on } => .SetFormat { sheet_id, range, wrap_text: .Some(on) }
         .Align { align } => .SetFormat { sheet_id, range, align: .Some(protocol.align_name(align)) }
+        .VAlign { valign } => .SetFormat { sheet_id, range, valign: .Some(protocol.valign_name(valign)) }
+        // The server also takes the RGB color away for these, unless the edit gives one
         .Fill { fill_idx } => .SetFormat { sheet_id, range, fill_idx: .Some(fill_idx) }
+        .FillRgb { rgb } => .SetFormat { sheet_id, range, fill_idx: .Some(0), fill_rgb: remote_hex(rgb) }
+        .TextRgb { rgb } => .SetFormat { sheet_id, range, text_color_idx: .Some(0), text_rgb: remote_hex(rgb) }
+        .Borders { preset } => .SetFormat { sheet_id, range, border_preset: .Some(remote_border_preset(preset)) }
         .Clear => .SetFormat { sheet_id, range, clear: true }
     }
     let label = app_selection_label(s)
@@ -510,9 +558,9 @@ priv fn remote_structure(mut s: DesktopApp, move op: protocol.PatchOp, move done
     let _ = remote_edit(mut s, [move op], done.clone(), done)
 }
 
-priv fn remote_freeze(mut s: DesktopApp, on: bool) needs { protocol.Transport } {
-    let done = if on { "Top row frozen" } else { "Top row unfrozen" }
-    let _ = remote_edit(mut s, [.SetFreeze { sheet_id: remote_sheet_id(s), frozen_top_row: on }], done.clone(), done)
+priv fn remote_freeze(mut s: DesktopApp, rows: u32, cols: u32, move done: str) needs { protocol.Transport } {
+    let op = protocol.PatchOp.SetFreeze { sheet_id: remote_sheet_id(s), rows: .Some(rows), cols: .Some(cols), frozen_top_row: rows > 0 }
+    let _ = remote_edit(mut s, [move op], done.clone(), done)
 }
 
 /// `undo` reverts the last change of the document, also one that an agent made.

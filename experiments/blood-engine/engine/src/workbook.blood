@@ -35,6 +35,11 @@ pub struct Workbook {
     pub defined_names: Vec<DefinedName>
     /// Parsed form of `defined_names`, in the same order.
     priv name_records: Vec<NameRecord>
+    /// Codes of custom number formats, which `CellFormat.custom_num_fmt_id` counts from 1. Entries
+    /// stay for good: add them with `workbook_intern_num_fmt`.
+    pub custom_num_fmts: Vec<str>
+    /// Id by code
+    priv num_fmt_ids: Map<str, u32>
     /// Formulas with INDIRECT, ROW() or COLUMN(), and those the next recalculation must include.
     priv live_formulas: Set<StableCellKey>
     priv live_pending: Vec<StableCellKey>
@@ -58,6 +63,8 @@ pub fn workbook_new() -> Workbook {
         range_agg_cache: range_agg_cache_new(),
         defined_names: Vec.new(),
         name_records: Vec.new(),
+        custom_num_fmts: Vec.new(),
+        num_fmt_ids: Map.new(),
         live_formulas: Set.new(),
         live_pending: Vec.new(),
         spills: spill_table_new(),
@@ -1917,7 +1924,70 @@ pub fn workbook_get_col_format(wb: Workbook, sheet: SheetId, col: u32) -> CellFo
 
 /// Text a cell shows: its value under the format in effect.
 pub fn workbook_format_value(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> str {
-    format_cell_value(workbook_get_value(wb, sheet, row, col), workbook_get_cell_format(wb, sheet, row, col))
+    workbook_format_cell_value(wb, workbook_get_value(wb, sheet, row, col), workbook_get_cell_format(wb, sheet, row, col))
+}
+
+/// Text of any value under a format of this workbook, custom number formats included.
+pub fn workbook_format_cell_value(wb: Workbook, v: CellValue, fmt: CellFormat) -> str {
+    if fmt.custom_num_fmt_id == 0 { return format_cell_value(v, fmt) }
+    format_cell_value_with_code(v, fmt, workbook_get_num_fmt_code(wb, fmt.custom_num_fmt_id))
+}
+
+// ── Custom Number Formats ───────────────────────────────────────────────────
+
+/// Id of a number format code for `CellFormat.custom_num_fmt_id`, entering it if it is new. The
+/// empty code and `General` are no custom format and give 0.
+pub fn workbook_intern_num_fmt(mut wb: Workbook, code: str) -> u32 {
+    if code.is_empty() || std.text.eq_ignore_ascii_case(code.trim(), "General") { return 0 }
+    if wb.num_fmt_ids.lookup_str(code) is .Some(id) { return id }
+    add_num_fmt(mut wb, code.clone())
+}
+
+/// Enter a code that may be there already, giving it an id of its own.
+priv fn add_num_fmt(mut wb: Workbook, move code: str) -> u32 {
+    let id = wb.custom_num_fmts.len().to_u32() + 1
+    if !wb.num_fmt_ids.contains(code) { wb.num_fmt_ids.insert(code.clone(), id) }
+    wb.custom_num_fmts.push(move code)
+    id
+}
+
+/// Code of a custom number format; `.None` for 0 and ids that do not exist.
+pub fn workbook_get_num_fmt_code(wb: Workbook, id: u32) -> Option<str> {
+    if id == 0 || id.to_u64() > wb.custom_num_fmts.len() { return .None }
+    .Some(wb.custom_num_fmts[id.to_u64() - 1].clone())
+}
+
+// ── Frozen Rows & Columns ───────────────────────────────────────────────────
+
+/// Rows at the top and columns at the left that stay in view, `(0, 0)` for an unknown sheet.
+pub fn workbook_get_freeze(wb: Workbook, sheet: SheetId) -> (u32, u32) {
+    match wb.sheet_index_by_id.lookup(sheet) {
+        .Some(sidx) => (wb.sheets[sidx].freeze_rows, wb.sheets[sidx].freeze_cols),
+        .None => (0, 0),
+    }
+}
+
+/// Freeze the first `rows` rows and `cols` columns, as one undo step; 0 freezes none. If nothing
+/// changes, neither the revision nor the history does.
+pub fn workbook_set_freeze(mut wb: Workbook, sheet: SheetId, rows: u32, cols: u32) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else {
+        return empty_change_set(wb.revision)
+    }
+    let old_rows = wb.sheets[sidx].freeze_rows
+    let old_cols = wb.sheets[sidx].freeze_cols
+    if old_rows == rows && old_cols == cols { return empty_change_set(wb.revision) }
+    apply_freeze(mut wb, sheet, rows, cols)
+    wb.revision = wb.revision + 1
+    let cs = empty_change_set(wb.revision)
+    cs.structural_changed = true
+    history_push(mut wb.history, HistoryEntry.Freeze { sheet, old_rows, old_cols, new_rows: rows, new_cols: cols })
+    cs
+}
+
+priv fn apply_freeze(mut wb: Workbook, sheet: SheetId, rows: u32, cols: u32) {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    wb.sheets[sidx].freeze_rows = rows
+    wb.sheets[sidx].freeze_cols = cols
 }
 
 /// Give cells a format of their own, as one undo step. The default format takes it away again, so
@@ -2171,6 +2241,7 @@ priv fn history_entry_moves_cells(entry: HistoryEntry) -> Option<SheetId> {
         HistoryEntry.ColWidth { .. } => .None,
         HistoryEntry.FormatBatch { .. } => .None,
         HistoryEntry.ColFormat { .. } => .None,
+        HistoryEntry.Freeze { .. } => .None,
         HistoryEntry.RenameSheet { .. } => .None,
         HistoryEntry.DefinedNames { .. } => .None,
     }
@@ -2336,6 +2407,10 @@ priv fn revert_history_entry(
                 let _ = sheet_set_col_format(mut wb.sheets[sidx], col, old_fmt)
             }
         },
+        HistoryEntry.Freeze { sheet, old_rows, old_cols, new_rows: _, new_cols: _ } => {
+            structural_changed = true
+            apply_freeze(mut wb, sheet, old_rows, old_cols)
+        },
         HistoryEntry.ColWidth { sheet, col, old_width, new_width: _ } => {
             structural_changed = true
             if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
@@ -2497,6 +2572,10 @@ priv fn replay_history_entry(
             if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
                 let _ = sheet_set_col_format(mut wb.sheets[sidx], col, new_fmt)
             }
+        },
+        HistoryEntry.Freeze { sheet, old_rows: _, old_cols: _, new_rows, new_cols } => {
+            structural_changed = true
+            apply_freeze(mut wb, sheet, new_rows, new_cols)
         },
         HistoryEntry.ColWidth { sheet, col, old_width: _, new_width } => {
             structural_changed = true

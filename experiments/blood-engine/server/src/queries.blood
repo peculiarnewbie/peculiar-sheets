@@ -39,9 +39,11 @@ pub fn doc_state(d: DocSession) -> protocol.DocStateResp {
             name: s.name.clone(),
             rows: engine.sheet_row_count(s),
             cols: s.col_count,
-            frozen_top_row: d.frozen.contains(s.id),
+            frozen_top_row: s.freeze_rows > 0,
+            freeze_rows: s.freeze_rows,
+            freeze_cols: s.freeze_cols,
             col_widths: [protocol.ColWidthDto { col, width: s.col_widths.lookup(col) ?? s.default_col_width } for col in s.col_widths.keys_view()],
-            col_formats: [protocol.ColFormatDto { col, fmt: protocol.cell_format_to_dto(engine.sheet_get_col_format(s, col)) } for col in s.col_formats.keys_view()],
+            col_formats: [protocol.ColFormatDto { col, fmt: protocol.cell_format_to_dto_in(d.wb, engine.sheet_get_col_format(s, col)) } for col in s.col_formats.keys_view()],
         })
     }
     protocol.DocStateResp {
@@ -70,42 +72,61 @@ pub fn doc_viewport(mut d: DocSession, req: protocol.ViewportReq) -> protocol.Vi
     let start_col = std.num.min<u32>(req.start_col, MAX_COLS)
     let cols = std.num.min<u32>(std.num.min<u32>(req.col_count, MAX_VIEW_COLS), MAX_COLS - start_col)
     let start_row = std.num.min<u32>(req.start_row, MAX_ROWS)
-    let main = read_view(mut d.wb, sheet, start_row, std.num.min<u32>(req.row_count, MAX_VIEW_ROWS), start_col, cols)?
-    let frozen: Option<protocol.ViewportRowDto> = .None
-    if req.include_frozen_row && d.frozen.contains(sheet) {
-        let top = read_view(mut d.wb, sheet, 0, 1, start_col, cols)?
-        if !top.rows.is_empty() { frozen = .Some(view_row(top.rows[0])) }
-    }
-    protocol.ViewportResp {
+    let rows = std.num.min<u32>(req.row_count, MAX_VIEW_ROWS)
+    let main = read_view(mut d.wb, sheet, start_row, rows, start_col, cols)?
+    let (freeze_rows, freeze_cols) = engine.workbook_get_freeze(d.wb, sheet)
+    let top = std.num.min<u32>(freeze_rows, MAX_VIEW_ROWS)
+    let left = std.num.min<u32>(freeze_cols, MAX_VIEW_COLS)
+    let panes = req.include_frozen_panes
+    let resp = protocol.ViewportResp {
         revision: d.revision,
         total_rows: main.total_rows,
         total_cols: main.total_cols,
         total_height: main.total_height,
-        rows: [view_row(main.rows[i]) for i in 0..main.rows.len()],
-        frozen_row: move frozen,
+        rows: view_rows(d.wb, main),
+        freeze_rows,
+        freeze_cols,
     }
+    if top > 0 && (panes || req.include_frozen_row) {
+        let slice = read_view(mut d.wb, sheet, 0, top, start_col, cols)?
+        resp.frozen_rows = view_rows(d.wb, slice)
+        if start_row > 0 && !resp.frozen_rows.is_empty() { resp.frozen_row = .Some(resp.frozen_rows[0].clone()) }
+    }
+    if panes && left > 0 && start_col > 0 {
+        let slice = read_view(mut d.wb, sheet, start_row, rows, 0, left)?
+        resp.frozen_cols_rows = view_rows(d.wb, slice)
+    }
+    if panes && top > 0 && left > 0 && (start_row > 0 || start_col > 0) {
+        let slice = read_view(mut d.wb, sheet, 0, top, 0, left)?
+        resp.frozen_corner_rows = view_rows(d.wb, slice)
+    }
+    resp
 }
 
 priv fn read_view(mut wb: engine.Workbook, sheet: engine.SheetId, row: u32, rows: u32, col: u32, cols: u32) -> engine.ViewportSlice fails { ApiError } {
     engine.workbook_read_viewport(mut wb, sheet, row, rows, col, cols) ?? fail not_found("there is no sheet with id ${sheet.raw}")
 }
 
-priv fn view_row(row: engine.ViewportRow) -> protocol.ViewportRowDto {
+priv fn view_rows(wb: engine.Workbook, slice: engine.ViewportSlice) -> Vec<protocol.ViewportRowDto> {
+    [view_row(wb, slice.rows[i]) for i in 0..slice.rows.len()]
+}
+
+priv fn view_row(wb: engine.Workbook, row: engine.ViewportRow) -> protocol.ViewportRowDto {
     protocol.ViewportRowDto {
         row: row.row, row_id: row.row_id.raw, top: row.top, height: row.height,
-        cells: [view_cell(row.cells[i]) for i in 0..row.cells.len()],
+        cells: [view_cell(wb, row.cells[i]) for i in 0..row.cells.len()],
     }
 }
 
-priv fn view_cell(c: engine.ViewportCell) -> protocol.ViewportCellDto {
+priv fn view_cell(wb: engine.Workbook, c: engine.ViewportCell) -> protocol.ViewportCellDto {
     protocol.ViewportCellDto {
         col: c.col,
         kind: value_kind(c.value),
-        display: engine.format_cell_value(c.value, c.fmt),
+        display: engine.workbook_format_cell_value(wb, c.value, c.fmt),
         raw: engine.cell_value_to_display(c.value),
         is_formula: c.is_formula,
         is_error: c.value is .Err { .. },
-        fmt: protocol.cell_format_to_dto(c.fmt),
+        fmt: protocol.cell_format_to_dto_in(wb, c.fmt),
     }
 }
 
@@ -115,7 +136,7 @@ pub fn doc_cell_input(d: DocSession, req: protocol.CellInputReq) -> protocol.Cel
         text: protocol.clip_cell_text(d.wb, sheet, req.row, req.col),
         display: engine.workbook_format_value(d.wb, sheet, req.row, req.col),
         is_formula: engine.workbook_is_formula(d.wb, sheet, req.row, req.col),
-        fmt: protocol.cell_format_to_dto(engine.workbook_get_cell_format(d.wb, sheet, req.row, req.col)),
+        fmt: protocol.cell_format_to_dto_in(d.wb, engine.workbook_get_cell_format(d.wb, sheet, req.row, req.col)),
     }
 }
 
@@ -173,6 +194,7 @@ pub fn doc_inspect(d: DocSession) -> protocol.InspectResp {
 
 priv fn inspect_sheet(d: DocSession, sheet: engine.SheetId) -> protocol.InspectSheetDto {
     let (rows, cols) = used_size(d.wb, sheet)
+    let (freeze_rows, freeze_cols) = engine.workbook_get_freeze(d.wb, sheet)
     let shown = std.num.min<u32>(cols, INSPECT_COLS)
     let counts: Vec<u64> = Vec.filled(shown.to_u64(), 0)
     let first: Vec<u32> = Vec.filled(shown.to_u64(), std.u32.MAX)
@@ -219,7 +241,9 @@ priv fn inspect_sheet(d: DocSession, sheet: engine.SheetId) -> protocol.InspectS
         total_cols: engine.workbook_sheet_col_count(d.wb, sheet),
         used_rows: rows,
         used_cols: cols,
-        frozen_top_row: d.frozen.contains(sheet),
+        frozen_top_row: freeze_rows > 0,
+        freeze_rows,
+        freeze_cols,
         formula_count: formulas,
         error_count: errors,
         columns: move columns,
@@ -351,10 +375,10 @@ priv fn read_cell(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32
         row,
         col,
         kind: value_kind(value),
-        display: engine.format_cell_value(value, fmt),
+        display: engine.workbook_format_cell_value(wb, value, fmt),
         raw: engine.cell_value_to_display(value),
         formula: if formulas { engine.workbook_get_formula_text(wb, sheet, row, col) } else { .None },
-        fmt: protocol.cell_format_to_dto(fmt),
+        fmt: protocol.cell_format_to_dto_in(wb, fmt),
     }
 }
 
