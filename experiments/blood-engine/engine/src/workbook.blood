@@ -1622,6 +1622,120 @@ pub fn workbook_set_col_width(mut wb: Workbook, sheet: SheetId, col: u32, width:
     cs
 }
 
+// ── Cell & Column Formats ───────────────────────────────────────────────────
+
+/// Format in effect for a cell: its own, else its column's, else the default.
+pub fn workbook_get_cell_format(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> CellFormat {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return cell_format_default() }
+    match sheet_get_row_id(wb.sheets[sidx], row) {
+        .Some(rid) => sheet_get_cell_format(wb.sheets[sidx], rid, col),
+        .None => sheet_get_col_format(wb.sheets[sidx], col),
+    }
+}
+
+pub fn workbook_get_col_format(wb: Workbook, sheet: SheetId, col: u32) -> CellFormat {
+    match wb.sheet_index_by_id.lookup(sheet) {
+        .Some(sidx) => sheet_get_col_format(wb.sheets[sidx], col),
+        .None => cell_format_default(),
+    }
+}
+
+/// Text a cell shows: its value under the format in effect.
+pub fn workbook_format_value(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> str {
+    format_cell_value(workbook_get_value(wb, sheet, row, col), workbook_get_cell_format(wb, sheet, row, col))
+}
+
+/// Give cells a format of their own, as one undo step. The default format takes it away again, so
+/// the cell then follows its column. Edits outside the sheet's rows or the addressable columns are
+/// skipped: unlike writing a value, formatting never grows the sheet. If nothing changes, neither
+/// the revision nor the history does.
+pub fn workbook_set_cell_formats(mut wb: Workbook, sheet: SheetId, move edits: Vec<CellFormatEdit>) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else {
+        return empty_change_set(wb.revision)
+    }
+    let cs = empty_change_set(wb.revision + 1)
+    let seen_cells: Set<DirtyCell> = Set.new()
+    let seen_rows: Set<DirtyRow> = Set.new()
+    let items: Vec<CellFormatUndoItem> = Vec.with_capacity(edits.len())
+    for i in 0..edits.len() {
+        let e = edits[i]
+        if e.col.to_u64() >= MAX_REF_COLS { continue }
+        let .Some(row_id) = sheet_get_row_id(wb.sheets[sidx], e.row) else { continue }
+        let old_fmt = sheet_set_cell_format(mut wb.sheets[sidx], row_id, e.col, e.fmt)
+        if old_fmt == e.fmt { continue }
+        items.push(CellFormatUndoItem { row_id, col: e.col, old_fmt, new_fmt: e.fmt })
+        record_dirty(sheet, e.row, row_id, e.col, mut seen_cells, mut seen_rows, mut cs)
+    }
+    if items.is_empty() {
+        return empty_change_set(wb.revision)
+    }
+    wb.revision = cs.revision
+    history_push(mut wb.history, HistoryEntry.FormatBatch { sheet, items: move items })
+    cs
+}
+
+/// Set the format of a whole column; cells with a format of their own keep it. Reported like a
+/// column width, as a structural change rather than cell by cell.
+pub fn workbook_set_col_format(mut wb: Workbook, sheet: SheetId, col: u32, fmt: CellFormat) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else {
+        return empty_change_set(wb.revision)
+    }
+    if col.to_u64() >= MAX_REF_COLS || sheet_get_col_format(wb.sheets[sidx], col) == fmt {
+        return empty_change_set(wb.revision)
+    }
+    let old_fmt = sheet_set_col_format(mut wb.sheets[sidx], col, fmt)
+    wb.revision = wb.revision + 1
+    let cs = empty_change_set(wb.revision)
+    cs.structural_changed = true
+    history_push(mut wb.history, HistoryEntry.ColFormat { sheet, col, old_fmt, new_fmt: fmt })
+    cs
+}
+
+// ── Formula Reference Highlights ────────────────────────────────────────────
+
+/// Cells and ranges on `owner_sheet` that a formula reads, in source order and without repeats, for
+/// highlighting while it is edited. Also works on unfinished formulas such as `=A1+B2+`.
+pub fn workbook_extract_formula_highlights(
+    wb: Workbook,
+    owner_sheet: SheetId,
+    formula_text: str,
+) -> Vec<FormulaRefHighlight> {
+    let out: Vec<FormulaRefHighlight> = Vec.new()
+    if !formula_text.starts_with("=") || !wb.sheet_index_by_id.contains(owner_sheet) {
+        return out
+    }
+    let (parsed_ast, parsed) = parse_formula_checked(formula_text, wb.sheet_id_by_lower_name)
+    let ast = if parsed { move parsed_ast } else { scan_formula_refs(formula_text, wb.sheet_id_by_lower_name) }
+    for i in 0..ast.nodes.len() {
+        match ast.nodes[i] {
+            ExprNode.CellRef { r } => {
+                if resolve_ref_sheet(r.sheet_name, r.target_sheet, owner_sheet, wb) == .Some(owner_sheet) {
+                    push_highlight(mut out, r.row, r.row, r.col, r.col)
+                }
+            },
+            ExprNode.RangeRef { r } => {
+                if resolve_ref_sheet(r.sheet_name, r.target_sheet, owner_sheet, wb) == .Some(owner_sheet) {
+                    let rect = range_rect(wb, owner_sheet, r)
+                    if !rect.empty {
+                        push_highlight(mut out, rect.start_row, rect.end_row, rect.start_col, rect.end_col)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn push_highlight(mut out: Vec<FormulaRefHighlight>, start_row: u32, end_row: u32, start_col: u32, end_col: u32) {
+    let color_idx = (out.len() % FORMULA_HIGHLIGHT_COLORS).to_u8()
+    let next = FormulaRefHighlight { start_row, end_row, start_col, end_col, color_idx }
+    for i in 0..out.len() {
+        if (FormulaRefHighlight { color_idx: out[i].color_idx, ..next }) == out[i] { return }
+    }
+    out.push(next)
+}
+
 // ── Unified Transactional Undo / Redo ───────────────────────────────────────
 
 pub fn workbook_can_undo(wb: Workbook) -> bool {
@@ -1756,6 +1870,8 @@ priv fn history_entry_moves_cells(entry: HistoryEntry) -> Option<SheetId> {
         HistoryEntry.Compound { .. } => .None,
         HistoryEntry.RowHeight { .. } => .None,
         HistoryEntry.ColWidth { .. } => .None,
+        HistoryEntry.FormatBatch { .. } => .None,
+        HistoryEntry.ColFormat { .. } => .None,
         HistoryEntry.RenameSheet { .. } => .None,
     }
 }
@@ -1890,6 +2006,24 @@ priv fn revert_history_entry(
             structural_changed = true
             if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
                 let _ = row_metrics_set_height(mut wb.sheets[sidx].metrics, row_id, old_height)
+            }
+        },
+        HistoryEntry.FormatBatch { sheet, items } => {
+            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
+                // In reverse, so that a cell edited twice gets its first format back
+                let i = items.len()
+                while i > 0 {
+                    i = i - 1
+                    let it = items[i]
+                    let _ = sheet_set_cell_format(mut wb.sheets[sidx], it.row_id, it.col, it.old_fmt)
+                    dirty_keys.push(StableCellKey { sheet, row_id: it.row_id, col: it.col })
+                }
+            }
+        },
+        HistoryEntry.ColFormat { sheet, col, old_fmt, new_fmt: _ } => {
+            structural_changed = true
+            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
+                let _ = sheet_set_col_format(mut wb.sheets[sidx], col, old_fmt)
             }
         },
         HistoryEntry.ColWidth { sheet, col, old_width, new_width: _ } => {
@@ -2036,6 +2170,21 @@ priv fn replay_history_entry(
                 let _ = row_metrics_set_height(mut wb.sheets[sidx].metrics, row_id, new_height)
             }
         },
+        HistoryEntry.FormatBatch { sheet, items } => {
+            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
+                for i in 0..items.len() {
+                    let it = items[i]
+                    let _ = sheet_set_cell_format(mut wb.sheets[sidx], it.row_id, it.col, it.new_fmt)
+                    dirty_keys.push(StableCellKey { sheet, row_id: it.row_id, col: it.col })
+                }
+            }
+        },
+        HistoryEntry.ColFormat { sheet, col, old_fmt: _, new_fmt } => {
+            structural_changed = true
+            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
+                let _ = sheet_set_col_format(mut wb.sheets[sidx], col, new_fmt)
+            }
+        },
         HistoryEntry.ColWidth { sheet, col, old_width: _, new_width } => {
             structural_changed = true
             if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
@@ -2171,6 +2320,7 @@ pub fn workbook_read_viewport(
                     col: c,
                     value: move val,
                     is_formula: is_f,
+                    fmt: sheet_get_cell_format(wb.sheets[sidx], rid, c),
                 })
             }
             rows_out.push(ViewportRow {

@@ -175,15 +175,18 @@ priv fn is_decimal_number(text: str) -> bool {
 //
 //   "PSWB", version u32, sheet count u32, next sheet id u32, then per sheet:
 //   id u32, name str, col count u32, next row id u64, row count u32, row ids u64..., rows...,
-//   row heights list(row id u64, f64), column widths list(col u32, f64)
+//   row heights list(row id u64, f64), column widths list(col u32, f64),
+//   column formats list(col u32, format), cell formats list(row id u64, col u32, format)
 //
 //   row:  0 empty | 1 list(i64) | 2 list(cell)
 //   cell: 0 empty | 1 i64 | 2 f64 | 3 bool u8 | 4 text str | 5 formula str
+//   format: number format u8, alignment u8, bold u8, fill u8, text color u8
 //
+// Version 1 lacks both format lists and still loads.
 // Cached formula values and the undo history are not stored.
 
 const SNAPSHOT_MAGIC: str = "PSWB"
-const SNAPSHOT_VERSION: u32 = 1
+const SNAPSHOT_VERSION: u32 = 2
 
 /// Widest sheet a snapshot may declare; far beyond `ZZZ`, but keeps a corrupt count from turning
 /// into an endless scan.
@@ -250,6 +253,26 @@ priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
         out.push_u32_le(col)
         put_f64(mut out, s.col_widths.lookup(col) ?? DEFAULT_COL_WIDTH)
     }
+
+    out.push_u32_le(s.col_formats.len().to_u32())
+    for col in s.col_formats.keys_view() {
+        out.push_u32_le(col)
+        put_format(mut out, sheet_get_col_format(s, col))
+    }
+    out.push_u32_le(s.cell_formats.len().to_u32())
+    for key in s.cell_formats.keys_view() {
+        out.push_u64_le(key.row_id.raw)
+        out.push_u32_le(key.col)
+        put_format(mut out, s.cell_formats.lookup(key) ?? cell_format_default())
+    }
+}
+
+priv fn put_format(mut out: std.bytes.Bytes, f: CellFormat) {
+    out.push_byte(number_format_code(f.num_fmt))
+    out.push_byte(cell_align_code(f.align))
+    out.push_byte(if f.bold { 1 } else { 0 })
+    out.push_byte(f.fill_idx)
+    out.push_byte(f.text_color_idx)
 }
 
 priv fn save_cell(mut out: std.bytes.Bytes, wb: Workbook, cell: RawCell, addr: CellAddr) {
@@ -335,14 +358,14 @@ priv fn load_workbook(data: [u8]) -> Workbook fails { SnapshotError } {
         if take_u8(mut r)? != magic[i] { fail bad_snapshot("not a workbook") }
     }
     let version = take_u32(mut r)?
-    if version != SNAPSHOT_VERSION { fail bad_snapshot("unsupported version ${version}") }
+    if version != 1 && version != SNAPSHOT_VERSION { fail bad_snapshot("unsupported version ${version}") }
 
     let wb = workbook_new()
     let formulas: Vec<SavedFormula> = Vec.new()
     let sheet_count = take_u32(mut r)?
     wb.next_sheet_id = take_u32(mut r)?
     for _ in 0..sheet_count {
-        let s = load_sheet(mut r, mut formulas)?
+        let s = load_sheet(mut r, version, mut formulas)?
         if s.id.raw >= wb.next_sheet_id || wb.sheet_index_by_id.contains(s.id) { fail bad_snapshot("bad sheet id") }
         wb.sheet_index_by_id.insert(s.id, wb.sheets.len())
         wb.sheet_id_by_lower_name.insert(std.text.ascii_lower_str(s.name), s.id)
@@ -351,7 +374,12 @@ priv fn load_workbook(data: [u8]) -> Workbook fails { SnapshotError } {
     }
     if !r.is_empty() { fail bad_snapshot("unexpected data at the end") }
 
-    // Only now does every sheet a formula may name exist
+    install_saved_formulas(mut wb, move formulas)
+    wb
+}
+
+/// Install and evaluate the formulas of a loaded workbook, once every sheet they may name exists.
+priv fn install_saved_formulas(mut wb: Workbook, move formulas: Vec<SavedFormula>) {
     let keys: Vec<StableCellKey> = Vec.with_capacity(formulas.len())
     for f in move formulas {
         let key = f.key
@@ -361,10 +389,9 @@ priv fn load_workbook(data: [u8]) -> Workbook fails { SnapshotError } {
         keys.push(key)
     }
     recalc_formulas(mut wb, keys.view_of())
-    wb
 }
 
-priv fn load_sheet(mut r: std.bytes.Reader, mut formulas: Vec<SavedFormula>) -> Sheet fails { SnapshotError } {
+priv fn load_sheet(mut r: std.bytes.Reader, version: u32, mut formulas: Vec<SavedFormula>) -> Sheet fails { SnapshotError } {
     let id = SheetId { raw: take_u32(mut r)? }
     let name = take_str(mut r)?
     let col_count = take_u32(mut r)?
@@ -397,7 +424,42 @@ priv fn load_sheet(mut r: std.bytes.Reader, mut formulas: Vec<SavedFormula>) -> 
         let col = take_u32(mut r)?
         s.col_widths.insert(col, std.f64.from_bits(take_u64(mut r)?))
     }
+    if version >= 2 { load_formats(mut r, mut s)? }
     s
+}
+
+priv fn load_formats(mut r: std.bytes.Reader, mut s: Sheet) fails { SnapshotError } {
+    for _ in 0..take_count(mut r, 9)? {
+        let col = take_format_col(mut r)?
+        let _ = sheet_set_col_format(mut s, col, take_format(mut r)?)
+    }
+    for _ in 0..take_count(mut r, 17)? {
+        let row_id = RowId { raw: take_u64(mut r)? }
+        if !s.row_index_by_id.contains(row_id) { fail bad_snapshot("format of an unknown row") }
+        let col = take_format_col(mut r)?
+        let _ = sheet_set_cell_format(mut s, row_id, col, take_format(mut r)?)
+    }
+}
+
+/// Formats may lie right of the last used column, but not so far that shifting them overflows.
+priv fn take_format_col(mut r: std.bytes.Reader) -> u32 fails { SnapshotError } {
+    let col = take_u32(mut r)?
+    if col >= SNAPSHOT_MAX_COLS { fail bad_snapshot("format of a column out of range") }
+    col
+}
+
+priv fn take_format(mut r: std.bytes.Reader) -> CellFormat fails { SnapshotError } {
+    CellFormat {
+        num_fmt: number_format_from_code(take_u8(mut r)?) ?? fail bad_snapshot("bad number format"),
+        align: cell_align_from_code(take_u8(mut r)?) ?? fail bad_snapshot("bad alignment"),
+        bold: match take_u8(mut r)? {
+            0 => false,
+            1 => true,
+            _ => fail bad_snapshot("bad boolean"),
+        },
+        fill_idx: take_u8(mut r)?,
+        text_color_idx: take_u8(mut r)?,
+    }
 }
 
 priv fn load_row(

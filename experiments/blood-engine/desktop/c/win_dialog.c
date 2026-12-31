@@ -158,14 +158,28 @@ static int32_t run_dialog(int save, const uint16_t *filter, const uint16_t *defa
 // Both return the byte length of the chosen path, 0 when the user cancelled, or a negative error.
 
 int32_t bs_win_open_file(const uint8_t *title, size_t title_len, uint8_t *out_path, size_t out_cap) {
-    static const uint16_t filter[] = u"Spreadsheets (*.pswb;*.csv)\0*.pswb;*.csv\0All Files (*.*)\0*.*\0";
+    static const uint16_t filter[] =
+        u"Spreadsheets (*.xlsx;*.pswb;*.csv)\0*.xlsx;*.pswb;*.csv\0"
+        u"Excel Workbook (*.xlsx)\0*.xlsx\0"
+        u"Blood Snapshot (*.pswb)\0*.pswb\0"
+        u"CSV (*.csv)\0*.csv\0"
+        u"All Files (*.*)\0*.*\0";
     return run_dialog(0, filter, NULL, title, title_len, NULL, 0, OFN_FILEMUSTEXIST, out_path, out_cap);
 }
 
+// `kind`: 0 = Excel workbook, 1 = snapshot, 2 = CSV.
 int32_t bs_win_save_file(const uint8_t *title, size_t title_len, const uint8_t *default_name, size_t name_len,
-                         int32_t is_csv, uint8_t *out_path, size_t out_cap) {
+                         int32_t kind, uint8_t *out_path, size_t out_cap) {
+    static const uint16_t book_filter[] =
+        u"Excel Workbook (*.xlsx)\0*.xlsx\0"
+        u"Blood Snapshot (*.pswb)\0*.pswb\0"
+        u"CSV (*.csv)\0*.csv\0";
+    static const uint16_t snapshot_filter[] =
+        u"Blood Snapshot (*.pswb)\0*.pswb\0"
+        u"Excel Workbook (*.xlsx)\0*.xlsx\0";
     static const uint16_t csv_filter[] = u"CSV (*.csv)\0*.csv\0";
-    static const uint16_t book_filter[] = u"Blood Sheets Workbook (*.pswb)\0*.pswb\0";
-    return run_dialog(1, is_csv ? csv_filter : book_filter, is_csv ? u"csv" : u"pswb", title, title_len,
-                      default_name, name_len, OFN_OVERWRITEPROMPT, out_path, out_cap);
+    const uint16_t *filter = kind == 2 ? csv_filter : kind == 1 ? snapshot_filter : book_filter;
+    const uint16_t *default_ext = kind == 2 ? u"csv" : kind == 1 ? u"pswb" : u"xlsx";
+    return run_dialog(1, filter, default_ext, title, title_len, default_name, name_len, OFN_OVERWRITEPROMPT,
+                      out_path, out_cap);
 }

@@ -115,6 +115,12 @@ priv fn sn_book() -> Workbook {
     let _ = workbook_set_row_height(mut wb, data, rid, .Some(44.5))
     let _ = workbook_set_row_height(mut wb, data, RowId { raw: 12345 }, .Some(9.0))
     let _ = workbook_set_col_width(mut wb, sum, 2, .Some(77.25))
+    let _ = workbook_set_col_format(mut wb, data, 1, CellFormat { num_fmt: NumberFormat.Currency, fill_idx: 6 })
+    let _ = workbook_set_cell_formats(mut wb, sum, [
+        CellFormatEdit { row: 0, col: 0, fmt: CellFormat { num_fmt: NumberFormat.Percent, align: CellAlign.Center } },
+        // Right of the last used column
+        CellFormatEdit { row: 4, col: 9, fmt: CellFormat { bold: true, text_color_idx: 3 } },
+    ])
     wb
 }
 
@@ -178,12 +184,108 @@ test "snapshot_rejects_bad_data" {
     magic[0] = 81
     assert sn_error(magic.view_of()) == "invalid snapshot: not a workbook"
     let version = saved.clone()
-    version[4] = 2
-    assert sn_error(version.view_of()) == "invalid snapshot: unsupported version 2"
+    version[4] = 3
+    assert sn_error(version.view_of()) == "invalid snapshot: unsupported version 3"
     // No single damaged byte may trap
     for i in 0..saved.len() {
         let broken = saved.clone()
         broken[i] = 255
         let _ = workbook_load_snapshot(broken.view_of())
+    }
+}
+
+test "snapshot_v2_keeps_formats" {
+    let wb = sn_book()
+    let data = SheetId { raw: 1 }
+    let sum = SheetId { raw: 2 }
+    let every = [
+        CellFormat { num_fmt: NumberFormat.Integer, align: CellAlign.Left },
+        CellFormat { num_fmt: NumberFormat.Decimal2, align: CellAlign.Center },
+        CellFormat { num_fmt: NumberFormat.Currency, align: CellAlign.Right },
+        CellFormat { num_fmt: NumberFormat.Percent, bold: true },
+        CellFormat { num_fmt: NumberFormat.DateIso, fill_idx: 6 },
+        CellFormat { num_fmt: NumberFormat.DateShort, text_color_idx: 6 },
+    ]
+    let edits: Vec<CellFormatEdit> = Vec.new()
+    for i in 0..every.len() { edits.push(CellFormatEdit { row: 3, col: i.to_u32(), fmt: every[i] }) }
+    let _ = workbook_set_cell_formats(mut wb, data, move edits)
+
+    let saved = workbook_save_snapshot(wb)
+    assert saved[4] == 2
+    let .Ok(loaded) = workbook_load_snapshot(saved.view_of()) else {
+        assert false
+        return
+    }
+    for i in 0..every.len() { assert workbook_get_cell_format(loaded, data, 3, i.to_u32()) == every[i] }
+    assert workbook_get_col_format(loaded, data, 1) == CellFormat { num_fmt: NumberFormat.Currency, fill_idx: 6 }
+    assert workbook_format_value(loaded, data, 0, 1) == "$2.00"
+    assert workbook_format_value(loaded, sum, 0, 0) == "10.0%"
+    assert workbook_get_cell_format(loaded, sum, 4, 9) == CellFormat { bold: true, text_color_idx: 3 }
+    assert loaded.sheets[0].cell_formats.len() == every.len()
+    assert loaded.sheets[1].cell_formats.len() == 2
+    assert workbook_save_snapshot(loaded) == saved
+}
+
+/// Written by the version 1 code: sheet "Old" with 46023, "v1" and =A1+1, a row height and a
+/// column width.
+priv fn sn_v1_file() -> Vec<u8> {
+    [
+        80, 83, 87, 66, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 79, 108, 100, 3, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 2,
+        0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 199, 179, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 4, 2, 0,
+        0, 0, 118, 49, 5, 5, 0, 0, 0, 61, 65, 49, 43, 49, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 62, 64, 1, 0, 0, 0, 1, 0,
+        0, 0, 0, 0, 0, 0, 0, 128, 86, 64,
+    ]
+}
+
+test "snapshot_v1_still_loads" {
+    let old = sn_v1_file()
+    assert old.len() == 130
+    let s = SheetId { raw: 0 }
+    let .Ok(wb) = workbook_load_snapshot(old.view_of()) else {
+        assert false
+        return
+    }
+    assert workbook_find_sheet_id(wb, "old") == .Some(s)
+    assert cell_value_to_display(workbook_get_value(wb, s, 0, 0)) == "46023"
+    assert cell_value_to_display(workbook_get_value(wb, s, 1, 0)) == "v1"
+    assert cell_value_to_display(workbook_get_value(wb, s, 1, 1)) == "46024"
+    assert row_metrics_get_override(wb.sheets[0].metrics, RowId { raw: 2 }) == .Some(30.0)
+    assert wb.sheets[0].col_widths.lookup(1) == .Some(90.0)
+    assert wb.sheets[0].cell_formats.is_empty() && wb.sheets[0].col_formats.is_empty()
+
+    // Saved again it is version 2 and can hold formats
+    let _ = workbook_set_col_format(mut wb, s, 0, CellFormat { num_fmt: NumberFormat.DateIso })
+    let upgraded = workbook_save_snapshot(wb)
+    assert upgraded[4] == 2
+    let .Ok(again) = workbook_load_snapshot(upgraded.view_of()) else {
+        assert false
+        return
+    }
+    assert workbook_format_value(again, s, 0, 0) == "2026-01-01"
+
+    for cut in 0..old.len() { assert sn_error(old.view_of()[0..cut]) == "invalid snapshot: truncated" }
+    // The same bytes are no complete version 2 file
+    old[4] = 2
+    assert sn_error(old.view_of()) == "invalid snapshot: truncated"
+}
+
+test "snapshot_rejects_bad_formats" {
+    let wb = sn_sheet(1, 1)
+    let s = SheetId { raw: 0 }
+    let _ = workbook_set_cell_formats(mut wb, s, [CellFormatEdit { row: 0, col: 0, fmt: CellFormat { bold: true } }])
+    let saved = workbook_save_snapshot(wb)
+    // The file ends with: row id u64, col u32, number format, alignment, bold, fill, text color
+    let end = saved.len()
+    let cases: Vec<(u64, u8, str)> = [
+        (17, 9, "format of an unknown row"),
+        (6, 9, "format of a column out of range"),
+        (5, 7, "bad number format"),
+        (4, 4, "bad alignment"),
+        (3, 2, "bad boolean"),
+    ]
+    for i in 0..cases.len() {
+        let broken = saved.clone()
+        broken[end - cases[i].0] = cases[i].1
+        assert sn_error(broken.view_of()) == "invalid snapshot: ${cases[i].2}"
     }
 }

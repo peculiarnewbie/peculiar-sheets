@@ -1,0 +1,236 @@
+namespace engine
+
+// Cell and column formatting: how a value is shown, never what it is.
+
+@derive(Copy, Eq, Hash)
+pub enum NumberFormat {
+    General
+    /// 1,250,025,000
+    Integer
+    /// 1,234.56
+    Decimal2
+    /// $1,234.56 or -$1,234.56
+    Currency
+    /// 12.5%
+    Percent
+    /// 2026-01-01
+    DateIso
+    /// Jan 1, 2026
+    DateShort
+}
+
+@derive(Copy, Eq, Hash)
+pub enum CellAlign {
+    Auto
+    Left
+    Center
+    Right
+}
+
+@derive(Copy, Eq, Hash)
+pub struct CellFormat {
+    pub num_fmt: NumberFormat = NumberFormat.General
+    pub align: CellAlign = CellAlign.Auto
+    pub bold: bool = false
+    /// 0 = none, 1..6 = palette swatches
+    pub fill_idx: u8 = 0
+    /// 0 = auto, 1..6 = palette accents
+    pub text_color_idx: u8 = 0
+}
+
+/// One cell of a `workbook_set_cell_formats` batch.
+@derive(Copy, Eq, Hash)
+pub struct CellFormatEdit {
+    pub row: u32
+    pub col: u32
+    pub fmt: CellFormat
+}
+
+pub fn cell_format_default() -> CellFormat {
+    CellFormat {}
+}
+
+pub fn cell_format_is_default(f: CellFormat) -> bool {
+    f == cell_format_default()
+}
+
+// ── Display ─────────────────────────────────────────────────────────────────
+
+/// Text of a value under a format. Number formats only affect numbers.
+pub fn format_cell_value(v: CellValue, fmt: CellFormat) -> str {
+    match v {
+        CellValue.Int { .. } => format_number(v, fmt.num_fmt),
+        CellValue.Float { val } => {
+            if std.f64.is_finite(val) { format_number(v, fmt.num_fmt) } else { cell_value_to_display(v) }
+        },
+        _ => cell_value_to_display(v),
+    }
+}
+
+priv fn format_number(v: CellValue, num_fmt: NumberFormat) -> str {
+    match num_fmt {
+        NumberFormat.General => cell_value_to_display(v),
+        NumberFormat.Integer => format_fixed(v, 0, 0, true, "", ""),
+        NumberFormat.Decimal2 => format_fixed(v, 0, 2, true, "", ""),
+        NumberFormat.Currency => format_fixed(v, 0, 2, true, "$", ""),
+        NumberFormat.Percent => format_fixed(v, 2, 1, false, "", "%"),
+        NumberFormat.DateIso => format_date(v, false),
+        NumberFormat.DateShort => format_date(v, true),
+    }
+}
+
+/// `v * 10^shift` with a fixed number of decimals. Rounds the shortest decimal text of the number,
+/// halves away from zero, so that 1.005 gives 1.01 although its binary value lies just below.
+priv fn format_fixed(v: CellValue, shift: i64, decimals: u64, grouped: bool, prefix: str, suffix: str) -> str {
+    let shown = cell_value_to_display(v)
+    let digits = rounded_digits(shown, shift, decimals)
+    let int_len = digits.len() - decimals
+    let nonzero = false
+    for i in 0..digits.len() {
+        if digits[i] != 0 { nonzero = true }
+    }
+
+    let out = std.bytes.Bytes.new()
+    // What rounds to zero loses its sign
+    if nonzero && shown.starts_with("-") { out.push_byte(45) }
+    out.push_str(prefix)
+    for i in 0..digits.len() {
+        if i == int_len {
+            out.push_byte(46) // .
+        } else if grouped && i > 0 && i < int_len && (int_len - i) % 3 == 0 {
+            out.push_byte(44) // ,
+        }
+        out.push_byte(48 + digits[i])
+    }
+    out.push_str(suffix)
+    out.to_str() ?? ""
+}
+
+/// Digits of a finite number's text (`-12.5`, `1.5e-7`), times `10^shift` and rounded: at least one
+/// integer digit followed by exactly `decimals` decimals.
+priv fn rounded_digits(shown: str, shift: i64, decimals: u64) -> Vec<u8> {
+    let digits: Vec<u8> = Vec.new()
+    let point: i64 = 0
+    let in_fraction = false
+    let exponent: i64 = 0
+    for i in 0..shown.len() {
+        let b = shown.byte(i)
+        if is_digit(b) {
+            digits.push(b - 48)
+            if !in_fraction { point = point + 1 }
+        } else if b == 46 {
+            in_fraction = true
+        } else if b == 69 || b == 101 {
+            let parsed: Option<i64> = try std.num.parse_i64(shown[i + 1..shown.len()])
+            exponent = parsed ?? 0
+            break
+        }
+    }
+
+    // How many of the digits stay; the rest is rounded away
+    let wanted = point + exponent + shift + decimals.to_i64()
+    let kept: Vec<u8> = Vec.new()
+    if wanted >= 0 {
+        let keep = wanted.to_u64()
+        for i in 0..keep {
+            kept.push(if i < digits.len() { digits[i] } else { 0 })
+        }
+        if keep < digits.len() && digits[keep] >= 5 {
+            let i = keep
+            let carry = true
+            while carry && i > 0 {
+                i = i - 1
+                carry = kept[i] == 9
+                kept[i] = if carry { 0 } else { kept[i] + 1 }
+            }
+            if carry {
+                let longer: Vec<u8> = [1]
+                for k in 0..kept.len() { longer.push(kept[k]) }
+                kept = move longer
+            }
+        }
+    }
+
+    let first: u64 = 0
+    while first < kept.len() && kept[first] == 0 { first = first + 1 }
+    let out: Vec<u8> = Vec.new()
+    let significant = kept.len() - first
+    while out.len() + significant < decimals + 1 { out.push(0) }
+    for i in first..kept.len() { out.push(kept[i]) }
+    out
+}
+
+/// Date of a serial, whose time of day is dropped. Numbers that are no date show as they are.
+priv fn format_date(v: CellValue, short: bool) -> str {
+    let n = cell_value_as_f64(v) ?? 0.0
+    if n < 1.0 || n >= MAX_DATE_SERIAL.to_f64() + 1.0 { return cell_value_to_display(v) }
+    let d = date_from_serial(std.f64.floor(n).to_i64())
+    if short { return "${month_abbreviation(d.month)} ${d.day}, ${d.year}" }
+    let month_pad = if d.month < 10 { "0" } else { "" }
+    let day_pad = if d.day < 10 { "0" } else { "" }
+    "${d.year}-${month_pad}${d.month}-${day_pad}${d.day}"
+}
+
+priv fn month_abbreviation(month: i64) -> str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    }
+}
+
+// ── Snapshot Codes ──────────────────────────────────────────────────────────
+// Stored in files: never renumber.
+
+priv fn number_format_code(f: NumberFormat) -> u8 {
+    match f {
+        NumberFormat.General => 0,
+        NumberFormat.Integer => 1,
+        NumberFormat.Decimal2 => 2,
+        NumberFormat.Currency => 3,
+        NumberFormat.Percent => 4,
+        NumberFormat.DateIso => 5,
+        NumberFormat.DateShort => 6,
+    }
+}
+
+priv fn number_format_from_code(code: u8) -> Option<NumberFormat> {
+    match code {
+        0 => .Some(NumberFormat.General),
+        1 => .Some(NumberFormat.Integer),
+        2 => .Some(NumberFormat.Decimal2),
+        3 => .Some(NumberFormat.Currency),
+        4 => .Some(NumberFormat.Percent),
+        5 => .Some(NumberFormat.DateIso),
+        6 => .Some(NumberFormat.DateShort),
+        _ => .None,
+    }
+}
+
+priv fn cell_align_code(a: CellAlign) -> u8 {
+    match a {
+        CellAlign.Auto => 0,
+        CellAlign.Left => 1,
+        CellAlign.Center => 2,
+        CellAlign.Right => 3,
+    }
+}
+
+priv fn cell_align_from_code(code: u8) -> Option<CellAlign> {
+    match code {
+        0 => .Some(CellAlign.Auto),
+        1 => .Some(CellAlign.Left),
+        2 => .Some(CellAlign.Center),
+        3 => .Some(CellAlign.Right),
+        _ => .None,
+    }
+}

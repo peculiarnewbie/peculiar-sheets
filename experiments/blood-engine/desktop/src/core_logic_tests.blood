@@ -21,6 +21,10 @@ priv fn core_value(s: DesktopApp, row: u32, col: u32) -> str {
     engine.cell_value_to_display(engine.workbook_get_value(s.wb, s.active_sheet, row, col))
 }
 
+priv fn core_num(s: DesktopApp, row: u32, col: u32) -> f64 {
+    engine.cell_value_as_f64(engine.workbook_get_value(s.wb, s.active_sheet, row, col)) ?? -1.0
+}
+
 /// Column A of the first `n` rows, joined with commas.
 priv fn core_col_a(s: DesktopApp, n: u32) -> str {
     let parts = [core_value(s, r, 0) for r in 0..n]
@@ -53,6 +57,12 @@ test "core: addresses" {
     assert parse_goto_address("hello") is .None
     assert parse_goto_address("A0") is .None
     assert parse_goto_address("") is .None
+    assert parse_goto_range("A25000") == .Some((24999, 0, 24999, 0))
+    assert parse_goto_range(" a1:d10 ") == .Some((0, 0, 9, 3))
+    assert parse_goto_range("D1:a10") == .Some((0, 0, 9, 3))
+    assert parse_goto_range("A1:") is .None
+    assert parse_goto_range("A1:B2:C3") is .None
+    assert parse_goto_range("") is .None
 }
 
 test "core: TSV rows" {
@@ -163,7 +173,7 @@ test "core: a workbook file keeps sheets, formulas and column widths" {
         core_do(mut s, .AdjustColWidth { delta: 32.0 })
         core_do(mut s, .AddSheet)
         core_type(mut s, 0, 0, "=Sheet1!B1+1")
-        assert save_workbook_file(s.wb, s.active_sheet, "/budget.PSWB") is .Ok(_)
+        assert save_workbook_file(s.wb, s.active_sheet, [], "/budget.PSWB") is .Ok(_)
 
         let .Ok(loaded) = move load_workbook_file("/budget.PSWB") else { assert false; return }
         core_do(mut s, .FileLoaded { loaded: move loaded })
@@ -177,6 +187,64 @@ test "core: a workbook file keeps sheets, formulas and column widths" {
     }
 }
 
+test "core: an .xlsx file gets blank rows below its content, and references stay" {
+    provide { std.sys.MemFs } {
+        let wb = engine.workbook_new()
+        let one = engine.workbook_create_sheet(mut wb, "One", 5, 3)
+        let two = engine.workbook_create_sheet(mut wb, "Two", 2, 2)
+        let _ = engine.workbook_set_cell(mut wb, one, 0, 0, .Int { val: 7 })
+        let _ = engine.workbook_set_cell_str(mut wb, one, 4, 0, "last")
+        // References to rows that the loaded sheets do not have yet
+        let _ = engine.workbook_set_cell_str(mut wb, one, 1, 1, "=A1+A10")
+        let _ = engine.workbook_set_cell_str(mut wb, one, 2, 1, "=SUM(A1:A100)")
+        let _ = engine.workbook_set_cell_str(mut wb, one, 3, 1, "=SUM(A:A)")
+        let _ = engine.workbook_set_cell_str(mut wb, two, 0, 0, "=One!A20")
+        let .Ok(data) = move engine.workbook_save_xlsx(wb) else { assert false; return }
+        let .Ok(raw) = move engine.workbook_load_xlsx(data.view_of()) else { assert false; return }
+        assert engine.workbook_sheet_row_count(raw.wb, raw.wb.sheets[0].id) == 5
+        std.sys.Fs.write("/small.xlsx", data)?
+
+        let .Ok(loaded) = move load_workbook_file("/small.xlsx") else { assert false; return }
+        assert loaded.summary == "Opened small.xlsx (2 sheets)"
+        assert loaded.frozen_sheets.is_empty()
+        let s = desktop_app_from_loaded(move loaded)
+        for i in 0..2u64 { assert engine.workbook_sheet_row_count(s.wb, s.tabs[i].id) == NEW_SHEET_ROWS }
+        assert s.total_rows == NEW_SHEET_ROWS
+        assert !s.can_undo
+        assert !s.unsaved
+        assert app_apply_msg(mut s, .Undo) == .None
+        assert core_value(s, 0, 0) == "7"
+        assert core_value(s, 4, 0) == "last"
+        assert core_text(s, 1, 1) == "=A1+A10"
+        assert core_text(s, 2, 1) == "=SUM(A1:A100)"
+        assert core_text(s, 3, 1) == "=SUM(A:A)"
+        // The new rows take part in the calculation
+        core_type(mut s, 9, 0, "3")
+        assert core_value(s, 1, 1) == "10"
+        assert core_value(s, 2, 1) == "10"
+        assert core_value(s, 3, 1) == "10"
+        core_do(mut s, .SwitchSheet { sheet: s.tabs[1].id })
+        assert core_text(s, 0, 0) == "=One!A20"
+    }
+}
+
+test "core: frozen sheets are listed in tab order, without deleted ones" {
+    let s = desktop_app_new_blank()
+    assert app_frozen_sheets(s).is_empty()
+    core_do(mut s, .ToggleFreezeRow)
+    core_do(mut s, .AddSheet)
+    core_do(mut s, .AddSheet)
+    core_do(mut s, .ToggleFreezeRow)
+    let (first, third) = (s.tabs[0].id, s.tabs[2].id)
+    assert app_frozen_sheets(s) == [first, third]
+    core_do(mut s, .SwitchSheet { sheet: first })
+    core_do(mut s, .ToggleFreezeRow)
+    assert app_frozen_sheets(s) == [third]
+    core_do(mut s, .SwitchSheet { sheet: third })
+    core_do(mut s, .DeleteActiveSheet)
+    assert app_frozen_sheets(s).is_empty()
+}
+
 test "core: CSV and TSV import, CSV export" {
     provide { std.sys.MemFs } {
         std.sys.write_text("/Sales 2026.csv", "name,qty\r\n\"a, b\",3\r\n=B2*2,TRUE\r\n")?
@@ -187,7 +255,7 @@ test "core: CSV and TSV import, CSV export" {
         assert core_value(s, 2, 0) == "6"
         assert !s.can_undo
         assert !s.unsaved
-        assert save_workbook_file(s.wb, s.active_sheet, "/out.csv") is .Ok(_)
+        assert save_workbook_file(s.wb, s.active_sheet, [], "/out.csv") is .Ok(_)
         assert std.sys.Fs.read_text("/out.csv")? == "name,qty\r\n\"a, b\",3\r\n6,TRUE\r\n"
 
         std.sys.write_text("/t.tsv", "a,b\t1\nsay \"hi\"\t2\n")?
@@ -205,6 +273,13 @@ test "core: file errors are reported" {
         assert missing == "Cannot open nope.csv: file not found"
         std.sys.write_text("/bad.pswb", "not a workbook")?
         assert load_workbook_file("/bad.pswb") is .Err(_)
+        std.sys.write_text("/bad.xlsx", "not a workbook")?
+        let .Err(bad) = move load_workbook_file("/bad.xlsx") else { assert false; return }
+        assert bad.starts_with("Cannot open bad.xlsx: ")
+        let empty = engine.workbook_new()
+        let .Err(unsaved) = save_workbook_file(empty, engine.SheetId { raw: 0 }, [], "/none.xlsx") else { assert false; return }
+        assert unsaved.starts_with("Cannot save none.xlsx: ")
+        assert load_workbook_file("/none.xlsx") is .Err("Cannot open none.xlsx: file not found")
         std.sys.Fs.write("/bad.csv", [0xFFu8, 0xFEu8])?
         assert load_workbook_file("/bad.csv") is .Err(_)
         std.sys.write_text("/.csv", "1")?
@@ -217,10 +292,12 @@ test "core: dialogs ask for the right files" {
     provide { FileDialogHost.Memory } {
         FileDialogCtrl.push_reply(.Ok(.Some("C:\\a.pswb")))
         FileDialogCtrl.push_reply(.Ok(.None))
+        FileDialogCtrl.push_reply(.Ok(.Some("C:\\b.xlsx")))
         FileDialogCtrl.push_reply(.Ok(.Some("C:\\b.pswb")))
         assert pick_open_file()? == .Some("C:\\a.pswb")
         assert pick_open_file()? is .None
-        assert pick_save_workbook_file("b.pswb")? == .Some("C:\\b.pswb")
+        assert pick_save_workbook_file("b.xlsx")? == .Some("C:\\b.xlsx")
+        assert pick_save_snapshot_file("b.pswb")? == .Some("C:\\b.pswb")
         assert pick_export_csv_file("b.csv")? is .None
         FileDialogCtrl.push_reply(.Err(.Native { code: 2 }))
         let refused = try pick_open_file()
@@ -228,7 +305,8 @@ test "core: dialogs ask for the right files" {
         assert FileDialogCtrl.calls() == [
             .Open { title: "Open Spreadsheet" },
             .Open { title: "Open Spreadsheet" },
-            .Save { title: "Save Workbook", suggested: "b.pswb", kind: .Workbook },
+            .Save { title: "Save Workbook", suggested: "b.xlsx", kind: .Workbook },
+            .Save { title: "Save Snapshot", suggested: "b.pswb", kind: .Snapshot },
             .Save { title: "Export Sheet as CSV", suggested: "b.csv", kind: .Csv },
             .Open { title: "Open Spreadsheet" },
         ]
@@ -354,7 +432,8 @@ test "core: scrolling and resizing keep the view inside the sheet" {
     let s = desktop_app_new_blank()
     core_do(mut s, .JumpTo { row: 4000000000, col: 4000000000 })
     assert s.rows[s.rows.len() - 1].row == 999
-    assert s.scroll_col + s.visible_cols == 26
+    // Column Z is in full view, and a blank column fills what is left of the window
+    assert s.scroll_col + s.visible_cols == 27
     assert s.anchor_row == 0
     core_do(mut s, .ScrollRows { delta: -2147483648 })
     core_do(mut s, .ScrollCols { delta: -2147483648 })
@@ -573,11 +652,12 @@ test "core: save, save as and export" {
     core_do(mut s, .FileSaved { path: "C:\\x\\copy.csv", msg: "Saved copy.csv" })
     assert s.unsaved
     assert s.file_path is .None
-    core_do(mut s, .FileSaved { path: "C:\\x\\book.pswb", msg: "Saved book.pswb" })
+    assert app_apply_msg(mut s, .TriggerSaveSnapshot) == .RequestSaveSnapshotDialog
+    core_do(mut s, .FileSaved { path: "C:\\x\\book.xlsx", msg: "Saved book.xlsx" })
     assert !s.unsaved
-    assert app_window_title(s) == "Blood Sheets — book.pswb"
+    assert app_window_title(s) == "Blood Sheets — book.xlsx"
     assert app_suggested_file_name(s, ".csv") == "book.csv"
-    assert app_apply_msg(mut s, .TriggerSave) == .SaveToCurrentPath { path: "C:\\x\\book.pswb" }
+    assert app_apply_msg(mut s, .TriggerSave) == .SaveToCurrentPath { path: "C:\\x\\book.xlsx" }
     assert app_apply_msg(mut s, .TriggerSaveAs) == .RequestSaveDialog
     assert app_apply_msg(mut s, .TriggerOpen) == .RequestOpenDialog
     core_do(mut s, .FileError { msg: "Disk full" })
@@ -605,24 +685,545 @@ test "core: the 50k sample calculates and stays quick to select" {
     let s = desktop_app_new_sample_50k()
     assert s.tabs.len() == 2
     assert s.total_rows == 50000
-    assert s.total_cols == 8
+    assert s.total_cols == 12
+    assert s.display_col_count == 26
     assert !s.can_undo
-    assert core_value(s, 24, 4) == "75"
-    assert core_value(s, 24, 6) == "Low"
-    assert core_value(s, 1, 5) == std.text.show(engine.date_serial(2026, 1, 2))
+    assert !s.unsaved
+    assert s.freeze_top_row
+    assert s.frozen_row is .None
+    let headers: Vec<str> = ["ID", "Units", "Unit Price", "Unit Cost", "Revenue", "Order Date", "Margin", "Tier", "Region"]
+    for c in 0..headers.len() { assert core_value(s, 0, c.to_u32()) == headers[c] }
+    assert s.rows[0].cells[0].fmt.bold
+    assert s.rows[0].cells[0].fmt.fill_idx == 1
+    assert core_shown(s, 1, 5) == "2026-01-01"
+    assert core_shown(s, 24, 4) == "$$7,476.00"
+    assert core_shown(s, 24, 6) == "42.9%"
+    assert core_text(s, 24, 4) == "=B25*C25"
+    assert core_value(s, 24, 7) == "Enterprise"
+    assert app_col_width(s, 4) == 124.0
+
+    // Calculated and plain rows follow the same rules
+    let (units, price, top, revenue, enterprise, north) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0i64, 0.0f64)
+    for r in 1..50000u32 {
+        let (u, p, cost, total) = (core_num(s, r, 1), core_num(s, r, 2), core_num(s, r, 3), core_num(s, r, 4))
+        assert u >= 1.0 && u <= 100.0 && p >= 15.0 && p <= 95.0 && cost >= 8.0 && cost <= 55.0
+        assert total == u * p
+        assert core_num(s, r, 6) == (p - cost) / p
+        let big = core_value(s, r, 7) == "Enterprise"
+        assert big == (total > 2500.0)
+        units = units + u
+        price = price + p
+        top = std.num.max(top, p)
+        if r <= 1000 { revenue = revenue + total }
+        if big { enterprise = enterprise + 1 }
+        if core_value(s, r, 8) == "North" { north = north + u }
+    }
     core_select(mut s, 0, 0, 49999, 7)
     assert s.sel_stats.capped
 
     core_do(mut s, .SwitchSheet { sheet: s.tabs[1].id })
-    assert core_value(s, 0, 1) == "1250025000"
-    assert core_value(s, 1, 1) == "25000.5"
-    assert core_value(s, 2, 1) == "1"
-    assert core_value(s, 3, 1) == "50000"
-    assert core_value(s, 4, 1) == "601500"
-    // Rows 51-100 of every hundred: ids sum to 262,750 + quantities 37,750 * 2
-    assert core_value(s, 5, 1) == "338250"
-    assert core_value(s, 6, 1) == "75"
+    assert !s.freeze_top_row
+    let labels: Vec<str> = ["Total Units", "Avg Unit Price", "Max Unit Price", "Sample Revenue (1k)", "Enterprise Orders", "North Region Units"]
+    let want: Vec<f64> = [units, price / 49999.0, top, revenue, enterprise.to_f64(), north]
+    for i in 0..labels.len() {
+        let row = i.to_u32() + 1
+        assert core_value(s, row, 0) == labels[i]
+        assert engine.workbook_get_cell_format(s.wb, s.active_sheet, row, 0).bold
+        let got = core_num(s, row, 1)
+        assert std.f64.abs(got - want[i]) < 0.000001
+    }
+    assert core_shown(s, 3, 1) == "$$95.00"
+    core_do(mut s, .SwitchSheet { sheet: s.tabs[0].id })
+    assert s.freeze_top_row
     core_do(mut s, .NewBlank)
     assert s.tabs.len() == 1
     assert s.total_rows == 1000
+    assert !s.freeze_top_row
+}
+
+// ── Autofill ────────────────────────────────────────────────────────────────
+
+/// What a cell shows under its format.
+priv fn core_shown(s: DesktopApp, row: u32, col: u32) -> str { engine.workbook_format_value(s.wb, s.active_sheet, row, col) }
+
+priv fn core_fill(mut s: DesktopApp, to: u32) {
+    core_do(mut s, .StartFillDrag)
+    core_do(mut s, .UpdateFillDrag { row: to })
+    core_do(mut s, .EndFillDrag)
+}
+
+test "core: the fill handle continues number series both ways" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 5, 0, "10")
+    core_type(mut s, 6, 0, "15")
+    core_type(mut s, 5, 1, "0.1")
+    core_type(mut s, 6, 1, "0.2")
+    core_type(mut s, 5, 2, "7")
+    core_type(mut s, 6, 2, "x")
+    core_type(mut s, 5, 3, "9007199254740993")
+    core_type(mut s, 6, 3, "9007199254740994")
+    core_select(mut s, 5, 0, 6, 3)
+    let depth = s.wb.history.undo_stack.len()
+    core_do(mut s, .StartFillDrag)
+    assert s.fill_drag_active
+    assert s.fill_preview_end_row == 6
+    core_do(mut s, .UpdateFillDrag { row: 9 })
+    assert s.fill_preview_end_row == 9
+    assert core_value(s, 7, 0) == ""
+    core_do(mut s, .EndFillDrag)
+    assert !s.fill_drag_active
+    assert [core_value(s, r, 0) for r in 7..10u32] == ["20", "25", "30"]
+    assert [core_value(s, r, 1) for r in 7..10u32] == ["0.3", "0.4", "0.5"]
+    assert [core_value(s, r, 2) for r in 7..10u32] == ["7", "x", "7"]
+    assert core_value(s, 9, 3) == "9007199254740997"
+    assert app_selection_label(s) == "A6:D10"
+    assert s.wb.history.undo_stack.len() == depth + 1
+    core_do(mut s, .Undo)
+    assert core_value(s, 7, 0) == ""
+
+    core_select(mut s, 5, 0, 6, 2)
+    core_fill(mut s, 2)
+    assert [core_value(s, r, 0) for r in 2..5u32] == ["-5", "0", "5"]
+    assert [core_value(s, r, 1) for r in 2..5u32] == ["-0.2", "-0.1", "0"]
+    assert [core_value(s, r, 2) for r in 2..5u32] == ["x", "7", "x"]
+    assert app_selection_label(s) == "A3:C7"
+}
+
+test "core: series that are not even, too few or too large repeat or turn into floats" {
+    let s = desktop_app_new_blank()
+    for r in 0..3u32 { core_type(mut s, r, 0, ["1", "2", "4"][r.to_u64()]) }
+    core_select(mut s, 0, 0, 2, 0)
+    core_fill(mut s, 6)
+    assert core_col_a(s, 8) == "1,2,4,1,2,4,1,"
+    core_type(mut s, 0, 1, "5")
+    core_fill(mut s, 2)
+    assert core_value(s, 2, 1) == "5"
+    core_type(mut s, 0, 2, "0")
+    core_type(mut s, 1, 2, "4000000000000000000")
+    core_select(mut s, 0, 2, 1, 2)
+    core_fill(mut s, 3)
+    assert engine.workbook_get_value(s.wb, s.active_sheet, 3, 2) is .Float { .. }
+}
+
+test "core: the fill handle repeats formulas, moving references by the exact distance" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 4, 1, "=A5+$$A$$1")
+    core_type(mut s, 5, 1, "=A6*2")
+    core_select(mut s, 4, 1, 5, 1)
+    core_fill(mut s, 8)
+    assert [core_text(s, r, 1) for r in 6..9u32] == ["=A7+$$A$$1", "=A8*2", "=A9+$$A$$1"]
+    core_select(mut s, 4, 1, 5, 1)
+    core_fill(mut s, 1)
+    assert [core_text(s, r, 1) for r in 1..4u32] == ["=A2*2", "=A3+$$A$$1", "=A4*2"]
+
+    // Nothing to fill inside the selection, and Escape gives up the drag
+    let revision = s.revision
+    core_fill(mut s, 3)
+    core_do(mut s, .StartFillDrag)
+    core_do(mut s, .UpdateFillDrag { row: 20 })
+    core_do(mut s, .CancelEdit)
+    core_do(mut s, .EndFillDrag)
+    assert s.revision == revision
+    // A drag past the end stops at the last row
+    core_do(mut s, .StartFillDrag)
+    core_do(mut s, .UpdateFillDrag { row: 4000000000 })
+    assert s.fill_preview_end_row == 999
+    assert s.rows[s.rows.len() - 1].row == 999
+}
+
+test "core: filling copies formats in the same undo step" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 0, "1")
+    core_do(mut s, .ApplyNumFormat { fmt: .Currency })
+    core_fill(mut s, 2)
+    assert core_shown(s, 2, 0) == "$$1.00"
+    core_do(mut s, .Undo)
+    assert core_shown(s, 2, 0) == ""
+    assert engine.workbook_get_cell_format(s.wb, s.active_sheet, 2, 0) == engine.cell_format_default()
+    assert core_shown(s, 0, 0) == "$$1.00"
+}
+
+// ── Formatting ──────────────────────────────────────────────────────────────
+
+test "core: status bar numbers" {
+    assert format_stat_num(1250025000.0) == "1,250,025,000"
+    assert format_stat_num(-1234.5) == "-1,234.50"
+    assert format_stat_num(0.0) == "0"
+    assert format_stat_num(0.001) == "0.001"
+}
+
+test "core: formatting a selection is one undo step and marks the document" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 0, "1234.5")
+    core_type(mut s, 1, 0, "2")
+    s.unsaved = false
+    let depth = s.wb.history.undo_stack.len()
+    core_select(mut s, 0, 0, 1, 0)
+    core_do(mut s, .ApplyNumFormat { fmt: .Currency })
+    assert core_shown(s, 0, 0) == "$$1,234.50"
+    assert core_shown(s, 1, 0) == "$$2.00"
+    assert s.rows[1].cells[0].fmt.num_fmt == .Currency
+    assert s.unsaved
+    assert s.wb.history.undo_stack.len() == depth + 1
+    // The formula bar keeps the plain number
+    assert s.formula_input == "1234.5"
+
+    core_do(mut s, .ToggleBold)
+    core_do(mut s, .SetAlign { align: .Center })
+    core_do(mut s, .SetFill { fill_idx: 3 })
+    core_do(mut s, .SetFill { fill_idx: 200 })
+    assert engine.workbook_get_cell_format(s.wb, s.active_sheet, 1, 0)
+        == (engine.CellFormat { num_fmt: .Currency, bold: true, align: .Center, fill_idx: 3 })
+    // The active cell decides which way bold goes
+    core_do(mut s, .SelectCell { row: 1, col: 0, extend: false })
+    core_do(mut s, .ToggleBold)
+    core_select(mut s, 0, 0, 1, 0)
+    core_do(mut s, .ToggleBold)
+    assert !engine.workbook_get_cell_format(s.wb, s.active_sheet, 0, 0).bold
+    assert !engine.workbook_get_cell_format(s.wb, s.active_sheet, 1, 0).bold
+
+    core_do(mut s, .ClearFormat)
+    assert core_shown(s, 0, 0) == "1234.5"
+    let revision = s.revision
+    core_do(mut s, .ClearFormat)
+    assert s.revision == revision
+    core_do(mut s, .Undo)
+    assert core_shown(s, 0, 0) == "$$1,234.50"
+}
+
+test "core: whole columns get a column format, and their cells can still differ" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 1, "5")
+    core_type(mut s, 1, 1, "6")
+    core_do(mut s, .SelectCell { row: 0, col: 1, extend: false })
+    core_do(mut s, .ToggleBold)
+    let depth = s.wb.history.undo_stack.len()
+    core_do(mut s, .SelectCol { col: 1, extend: false })
+    core_do(mut s, .SelectCol { col: 2, extend: true })
+    core_do(mut s, .ApplyNumFormat { fmt: .Currency })
+    assert s.wb.history.undo_stack.len() == depth + 1
+    assert engine.workbook_get_col_format(s.wb, s.active_sheet, 2).num_fmt == .Currency
+    // The bold cell has a format of its own and changes too
+    assert core_shown(s, 0, 1) == "$$5.00"
+    assert engine.workbook_get_cell_format(s.wb, s.active_sheet, 0, 1).bold
+    assert core_shown(s, 1, 1) == "$$6.00"
+
+    core_do(mut s, .SelectCell { row: 1, col: 1, extend: false })
+    core_do(mut s, .ApplyNumFormat { fmt: .General })
+    assert core_shown(s, 1, 1) == "6"
+    core_do(mut s, .Undo)
+    core_do(mut s, .ClearFormat)
+    assert core_shown(s, 1, 1) == "6"
+    core_do(mut s, .Undo)
+    core_do(mut s, .Undo)
+    assert core_shown(s, 0, 1) == "5"
+    assert core_shown(s, 1, 1) == "6"
+}
+
+// ── View ────────────────────────────────────────────────────────────────────
+
+test "core: the theme stays with the window" {
+    let s = desktop_app_new_blank()
+    assert s.theme == .Dark
+    core_do(mut s, .ToggleTheme)
+    assert !s.unsaved
+    core_do(mut s, .LoadSample50k)
+    assert s.theme == .Light
+    core_do(mut s, .ToggleTheme)
+    assert s.theme == .Dark
+}
+
+test "core: a frozen row is kept apart once the sheet scrolls" {
+    let s = desktop_app_new_sample_50k()
+    let rows = s.visible_rows
+    core_do(mut s, .JumpTo { row: 30000, col: 1 })
+    let .Some(top) = s.frozen_row else { assert false; return }
+    assert top.row == 0
+    assert top.cells.len() == s.visible_cols.to_u64()
+    assert top.cells[0].col == 1
+    assert s.rows[0].row == 30000
+    assert s.visible_rows < rows
+
+    // The last row still comes into full view under the frozen one
+    core_do(mut s, .End { ctrl: true })
+    let used = 28.0
+    for r in s.rows { used = used + r.height }
+    assert s.rows[s.rows.len() - 1].row == 49999
+    assert used <= (s.window_h - APP_CHROME_H).to_f64()
+    // Row 1 is in view already
+    core_do(mut s, .SelectCell { row: 0, col: 2, extend: false })
+    assert s.scroll_row > 49000
+    core_do(mut s, .Home { ctrl: true })
+    assert s.scroll_row == 0
+    assert s.frozen_row is .None
+
+    core_do(mut s, .JumpTo { row: 100, col: 0 })
+    core_do(mut s, .ToggleFreezeRow)
+    assert s.frozen_row is .None
+    assert !s.can_undo
+}
+
+test "core: sorting keeps a frozen header in place" {
+    let s = desktop_app_new_blank()
+    for r in 0..4u32 { core_type(mut s, r, 0, ["Name", "b", "", "a"][r.to_u64()]) }
+    core_do(mut s, .ToggleFreezeRow)
+    core_do(mut s, .SortActiveCol { ascending: true })
+    assert core_col_a(s, 4) == "Name,a,b,"
+    core_do(mut s, .SortActiveCol { ascending: false })
+    assert core_col_a(s, 4) == "Name,b,a,"
+    core_do(mut s, .ToggleFreezeRow)
+    core_do(mut s, .SortActiveCol { ascending: true })
+    assert core_col_a(s, 4) == "a,b,Name,"
+}
+
+test "core: columns fill any window, and the blank ones can be used" {
+    let s = desktop_app_new_blank()
+    for w in [500.0f32, 1280.0, 1900.0, 5000.0] {
+        for col in [0u32, 25] {
+            core_do(mut s, .Resized { w, h: 800.0 })
+            core_do(mut s, .JumpTo { row: 0, col })
+            let used = APP_GUTTER_W
+            for c in s.scroll_col..s.scroll_col + s.visible_cols { used = used + app_col_width(s, c) }
+            assert used >= w
+            assert s.rows[0].cells.len() == s.visible_cols.to_u64()
+        }
+    }
+    assert s.scroll_col == 0
+    core_do(mut s, .SelectCell { row: 0, col: 30, extend: false })
+    assert app_selection_label(s) == "AE1"
+    core_do(mut s, .MoveCursor { drow: 0, dcol: 1, extend: false })
+    assert app_selection_label(s) == "AE1"
+    core_do(mut s, .ClearSelection)
+    core_do(mut s, .Copy)
+    assert s.total_cols == 26
+    assert !s.unsaved
+    core_do(mut s, .UpdateFormulaInput { text: "x" })
+    core_do(mut s, .CommitEdit { move_row: 0, move_col: 0 })
+    assert core_value(s, 0, 30) == "x"
+    assert s.total_cols == 31
+    assert s.display_col_count == 31
+}
+
+// ── Header selection and the name box ───────────────────────────────────────
+
+test "core: whole columns, rows and everything are selected without scrolling away" {
+    let s = desktop_app_new_blank()
+    core_do(mut s, .JumpTo { row: 500, col: 0 })
+    core_do(mut s, .SelectCol { col: 2, extend: false })
+    assert app_selection_label(s) == "C1:C1000"
+    assert app_selects_whole_cols(s)
+    assert !app_selects_whole_rows(s)
+    core_do(mut s, .SelectCol { col: 1, extend: true })
+    assert app_selection_label(s) == "B1:C1000"
+    assert s.scroll_row == 500
+    core_do(mut s, .SelectRow { row: 502, extend: false })
+    core_do(mut s, .SelectRow { row: 504, extend: true })
+    assert app_selection_label(s) == "A503:Z505"
+    assert app_selects_whole_rows(s)
+    core_do(mut s, .SelectAll)
+    assert app_selection_label(s) == "A1:Z1000"
+    assert s.scroll_row == 500
+}
+
+test "core: the name box follows the selection and goes to addresses" {
+    let s = desktop_app_new_blank()
+    assert s.name_box_input == "A1"
+    core_select(mut s, 1, 1, 2, 2)
+    assert s.name_box_input == "B2:C3"
+    core_do(mut s, .UpdateNameBox { text: "d700:b600" })
+    core_do(mut s, .ScrollRows { delta: 1 })
+    assert s.name_box_editing
+    assert s.name_box_input == "d700:b600"
+    core_do(mut s, .CommitNameBox)
+    assert !s.name_box_editing
+    assert s.name_box_input == "B600:D700"
+    assert s.anchor_row == 599
+    assert s.scroll_row <= 599 && s.scroll_row + s.visible_rows > 599
+
+    core_do(mut s, .UpdateNameBox { text: "A5000" })
+    core_do(mut s, .CommitNameBox)
+    assert s.status_msg == "A5000 is not a cell or range of this sheet"
+    assert s.name_box_input == "B600:D700"
+    core_do(mut s, .UpdateNameBox { text: "A1:A5000" })
+    core_do(mut s, .CommitNameBox)
+    assert s.name_box_input == "A1:A1000"
+    core_do(mut s, .UpdateNameBox { text: "C3" })
+    core_do(mut s, .CancelNameBox)
+    core_do(mut s, .CommitNameBox)
+    assert s.name_box_input == "A1:A1000"
+}
+
+test "core: references are highlighted only while a formula is typed" {
+    let s = desktop_app_new_blank()
+    core_do(mut s, .UpdateFormulaInput { text: "=B2+SUM(C1:C3)+" })
+    assert s.formula_refs.len() == 2
+    assert s.formula_refs[0].start_row == 1
+    assert s.formula_refs[1].end_row == 2
+    assert s.formula_refs[1].color_idx == 1
+    core_do(mut s, .UpdateFormulaInput { text: "B2" })
+    assert s.formula_refs.is_empty()
+    core_do(mut s, .UpdateFormulaInput { text: "=B2" })
+    assert s.formula_refs.len() == 1
+    core_do(mut s, .CommitEdit { move_row: 0, move_col: 0 })
+    assert s.formula_input == "=B2"
+    assert s.formula_refs.is_empty()
+}
+
+// ── Resizing by dragging ────────────────────────────────────────────────────
+
+test "core: dragging a column edge previews, then writes one undo step" {
+    let s = desktop_app_new_blank()
+    core_do(mut s, .StartColResize { col: 1, x: 300.0 })
+    core_do(mut s, .UpdateColResize { x: 350.0 })
+    assert s.resizing_col == .Some(1)
+    assert s.resize_col_preview_w == 178.0
+    assert app_col_width(s, 1) == 178.0
+    assert !s.can_undo
+    core_do(mut s, .UpdateColResize { x: -900.0 })
+    assert app_col_width(s, 1) == APP_MIN_COL_W
+    core_do(mut s, .UpdateColResize { x: 340.0 })
+    core_do(mut s, .EndColResize)
+    assert s.resizing_col is .None
+    assert app_col_width(s, 1) == 168.0
+    assert s.unsaved
+    core_do(mut s, .Undo)
+    assert app_col_width(s, 1) == APP_DEFAULT_COL_W
+    assert !s.can_undo
+
+    // Not moved, or given up
+    core_do(mut s, .StartColResize { col: 1, x: 300.0 })
+    core_do(mut s, .EndColResize)
+    core_do(mut s, .StartColResize { col: 1, x: 300.0 })
+    core_do(mut s, .UpdateColResize { x: 400.0 })
+    core_do(mut s, .CancelEdit)
+    core_do(mut s, .EndColResize)
+    assert app_col_width(s, 1) == APP_DEFAULT_COL_W
+    assert !s.can_undo
+
+    // A selected group of columns changes together
+    core_do(mut s, .SelectCol { col: 0, extend: false })
+    core_do(mut s, .SelectCol { col: 2, extend: true })
+    core_do(mut s, .StartColResize { col: 1, x: 0.0 })
+    core_do(mut s, .UpdateColResize { x: 12.0 })
+    core_do(mut s, .EndColResize)
+    assert [app_col_width(s, c) for c in 0..4u32] == [140.0f32, 140.0, 140.0, 128.0]
+}
+
+test "core: dragging a row edge previews, then writes one undo step" {
+    let s = desktop_app_new_blank()
+    let next = s.rows[3].top
+    core_do(mut s, .StartRowResize { row: 2, y: 100.0 })
+    core_do(mut s, .UpdateRowResize { y: 130.0 })
+    assert s.rows[2].height == 58.0
+    assert s.rows[3].top == next + 30.0
+    assert !s.can_undo
+    core_do(mut s, .UpdateRowResize { y: -500.0 })
+    assert s.rows[2].height == APP_MIN_ROW_H.to_f64()
+    core_do(mut s, .UpdateRowResize { y: 112.0 })
+    core_do(mut s, .EndRowResize)
+    assert s.resizing_row is .None
+    assert s.rows[2].height == 40.0
+    assert s.rows[3].top == next + 12.0
+    core_do(mut s, .Undo)
+    assert s.rows[2].height == 28.0
+
+    core_do(mut s, .SelectRow { row: 4, extend: false })
+    core_do(mut s, .SelectRow { row: 5, extend: true })
+    core_do(mut s, .StartRowResize { row: 5, y: 0.0 })
+    core_do(mut s, .UpdateRowResize { y: 10.0 })
+    core_do(mut s, .EndRowResize)
+    assert [s.rows[i].height for i in 3..7u64] == [28.0, 38.0, 38.0, 28.0]
+}
+
+// ── Menus and unsaved changes ───────────────────────────────────────────────
+
+test "core: menus open one at a time and close on anything else" {
+    let s = desktop_app_new_blank()
+    core_do(mut s, .ToggleMenu { menu: .File })
+    core_do(mut s, .Resized { w: 1000.0, h: 700.0 })
+    assert s.open_menu == .File
+    core_do(mut s, .ToggleMenu { menu: .Edit })
+    assert s.open_menu == .Edit
+    core_do(mut s, .ToggleMenu { menu: .Edit })
+    assert s.open_menu == .None
+    core_do(mut s, .ToggleMenu { menu: .View })
+    core_do(mut s, .ToggleTheme)
+    assert s.open_menu == .None
+
+    core_select(mut s, 0, 0, 2, 2)
+    core_do(mut s, .ToggleMenu { menu: .Data })
+    core_do(mut s, .OpenContextMenu { x: 10.0, y: 20.0, row: 1, col: 1 })
+    assert s.open_menu == .None
+    assert s.context_menu == .Some(ContextMenuState { x: 10.0, y: 20.0, row: 1, col: 1 })
+    assert app_selection_label(s) == "A1:C3"
+    core_do(mut s, .OpenContextMenu { x: 10.0, y: 20.0, row: 7, col: 3 })
+    assert app_selection_label(s) == "D8"
+    core_do(mut s, .CloseOverlays)
+    assert s.context_menu is .None
+}
+
+test "core: a clean document is left without asking" {
+    let s = desktop_app_new_blank()
+    assert app_apply_msg(mut s, .RequestCloseWindow) == .QuitApp
+    assert app_apply_msg(mut s, .TriggerOpen) == .RequestOpenDialog
+    assert app_apply_msg(mut s, .ConfirmDiscardAndContinue) == .None
+    assert app_apply_msg(mut s, .ConfirmSaveAndContinue) == .None
+    assert s.pending_confirm is .None
+}
+
+test "core: unsaved changes are kept until discarded" {
+    let s = desktop_app_new_blank()
+    // Half-typed text counts as a change
+    core_do(mut s, .UpdateFormulaInput { text: "1" })
+    core_do(mut s, .NewBlank)
+    assert s.pending_confirm == .Some(.NewBlank)
+    assert core_value(s, 0, 0) == "1"
+    core_do(mut s, .CancelConfirm)
+    assert s.pending_confirm is .None
+    assert app_apply_msg(mut s, .RequestCloseWindow) == .None
+    assert s.pending_confirm == .Some(.CloseWindow)
+    assert app_apply_msg(mut s, .ConfirmDiscardAndContinue) == .QuitApp
+    assert app_apply_msg(mut s, .TriggerOpen) == .None
+    assert app_apply_msg(mut s, .ConfirmDiscardAndContinue) == .RequestOpenDialog
+    // The dialog may still be cancelled
+    assert core_value(s, 0, 0) == "1"
+    core_do(mut s, .LoadSample50k)
+    assert s.total_rows == 1000
+    core_do(mut s, .ConfirmDiscardAndContinue)
+    assert s.total_rows == 50000
+    assert !s.unsaved
+    assert s.pending_confirm is .None
+}
+
+test "core: saving first, then going on" {
+    let s = desktop_app_new_blank()
+    core_type(mut s, 0, 0, "1")
+    core_do(mut s, .RequestCloseWindow)
+    assert app_apply_msg(mut s, .ConfirmSaveAndContinue) == .RequestSaveDialog
+    assert s.after_save_action == .Some(.CloseWindow)
+    core_do(mut s, .Resized { w: 900.0, h: 600.0 })
+    assert app_apply_msg(mut s, .FileSaved { path: "/a.pswb", msg: "Saved" }) == .QuitApp
+
+    // The dialog was cancelled: a later save is only a save
+    core_type(mut s, 0, 0, "2")
+    core_do(mut s, .RequestCloseWindow)
+    core_do(mut s, .ConfirmSaveAndContinue)
+    assert app_apply_msg(mut s, .TriggerSave) == .SaveToCurrentPath { path: "/a.pswb" }
+    assert app_apply_msg(mut s, .FileSaved { path: "/a.pswb", msg: "Saved" }) == .None
+
+    // The save failed
+    core_type(mut s, 0, 0, "3")
+    core_do(mut s, .NewBlank)
+    core_do(mut s, .ConfirmSaveAndContinue)
+    core_do(mut s, .FileError { msg: "Disk full" })
+    assert s.unsaved
+    assert s.after_save_action is .None
+    assert core_value(s, 0, 0) == "3"
+
+    core_do(mut s, .NewBlank)
+    core_do(mut s, .ConfirmSaveAndContinue)
+    core_do(mut s, .FileSaved { path: "/a.pswb", msg: "Saved" })
+    assert core_value(s, 0, 0) == ""
+    assert s.file_path is .None
+    assert !s.unsaved
 }

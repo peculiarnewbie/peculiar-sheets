@@ -1,0 +1,169 @@
+namespace engine
+
+// Walking the XML of a package part. The scanner of `xml` only yields tokens; this checks that tags
+// match and finds elements by their place in the tree, so that look-alikes elsewhere (extensions,
+// custom views) are never taken for the real thing.
+
+priv struct XlsxXml {
+    part: str
+    scanner: xml.Scanner
+    /// Name spans of the open elements. They stay valid because the part is fed in one piece.
+    open: Vec<(u64, u64)>
+}
+
+/// An element, or with `depth` 0 the document around the root element.
+@derive(Copy)
+priv struct XlsxNode {
+    tag: xml.Token
+    depth: u64
+    empty: bool
+}
+
+priv fn xlsx_xml(part: str, data: [u8]) -> XlsxXml {
+    let scanner = xml.Scanner.new()
+    scanner.push(data)
+    scanner.finish()
+    XlsxXml { part: part.clone(), scanner: move scanner, open: Vec.new() }
+}
+
+priv fn xlsx_bad_part(x: XlsxXml, reason: str) -> XlsxError {
+    bad_xlsx("${x.part}: ${reason}")
+}
+
+priv fn xlsx_token(mut x: XlsxXml) -> Option<xml.Token> fails { XlsxError } {
+    let step = x.scanner.next() catch { err => fail xlsx_bad_part(x, "${err}") }
+    let .Token { token } = step else {
+        if !x.open.is_empty() { fail xlsx_bad_part(x, "unclosed element") }
+        return .None
+    }
+    if token.kind is .StartTag {
+        x.open.push((token.name_start, token.name_end))
+    } else if token.kind is .EndTag {
+        if x.open.is_empty() { fail xlsx_bad_part(x, "unexpected end tag") }
+        let last = x.open.len() - 1
+        let (from, to) = x.open[last]
+        let buf = x.scanner.buffer()
+        if !std.bytes.eq(buf[from..to], token.qualified(buf)) { fail xlsx_bad_part(x, "mismatched end tag") }
+        x.open.truncate(last)
+    }
+    .Some(token)
+}
+
+/// Root element of the part, which must have this local name.
+priv fn xlsx_root(mut x: XlsxXml, name: str) -> XlsxNode fails { XlsxError } {
+    loop {
+        let tag = xlsx_token(mut x)? ?? fail xlsx_bad_part(x, "no content")
+        if tag.kind is .StartTag | .EmptyTag {
+            if !tag.named(x.scanner.buffer(), name) { fail xlsx_bad_part(x, "no <${name}>") }
+            break XlsxNode { tag, depth: x.open.len(), empty: tag.kind is .EmptyTag }
+        }
+    }
+}
+
+/// Read on to the end of the part, checking what is left of it.
+priv fn xlsx_finish(mut x: XlsxXml) fails { XlsxError } {
+    while xlsx_token(mut x)? is .Some(tag) {
+        if x.open.len() <= 1 && tag.kind is .StartTag | .EmptyTag {
+            if x.open.is_empty() || tag.kind is .StartTag { fail xlsx_bad_part(x, "more than one root element") }
+        }
+    }
+}
+
+/// Next child element of `parent`, passing over whatever is left inside the previous one. After
+/// `.None` the parent is closed and must not be asked again.
+priv fn xlsx_child(mut x: XlsxXml, parent: XlsxNode) -> Option<XlsxNode> fails { XlsxError } {
+    if parent.empty { return .None }
+    while xlsx_token(mut x)? is .Some(tag) {
+        let depth = x.open.len()
+        match tag.kind {
+            .StartTag => {
+                if depth == parent.depth + 1 { return .Some(XlsxNode { tag, depth, empty: false }) }
+            },
+            .EmptyTag => {
+                if depth == parent.depth { return .Some(XlsxNode { tag, depth, empty: true }) }
+            },
+            .EndTag => {
+                if depth < parent.depth { return .None }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// Append the text directly inside an element, and close it.
+priv fn xlsx_text(mut x: XlsxXml, node: XlsxNode, mut out: std.bytes.Bytes) fails { XlsxError } {
+    if node.empty { return }
+    while xlsx_token(mut x)? is .Some(tag) {
+        let depth = x.open.len()
+        if depth < node.depth { return }
+        if depth > node.depth { continue }
+        let raw = tag.content(x.scanner.buffer())
+        if tag.kind is .Text {
+            if std.bytes.find_byte(raw, 0, raw.len(), 13) == raw.len() {
+                xml.decode_into(raw, mut out)
+            } else {
+                xml.decode_into(xlsx_line_ends(raw).view_of(), mut out)
+            }
+        } else if tag.kind is .Cdata {
+            out.push_bytes(xlsx_line_ends(raw).view_of())
+        }
+    }
+}
+
+/// XML reads CRLF and CR as LF. A real CR is written `&#13;`.
+priv fn xlsx_line_ends(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        if raw[i] == 13 {
+            out.push_byte(10)
+        } else if !(raw[i] == 10 && i > 0 && raw[i - 1] == 13) {
+            out.push_byte(raw[i])
+        }
+    }
+    out
+}
+
+priv fn xlsx_named(x: XlsxXml, node: XlsxNode, name: str) -> bool {
+    node.tag.named(x.scanner.buffer(), name)
+}
+
+/// Attribute by local name.
+priv fn xlsx_attr(x: XlsxXml, node: XlsxNode, name: str) -> Option<str> {
+    let buf = x.scanner.buffer()
+    match node.tag.attr(buf, name) {
+        .Some(attr) => .Some(attr.value(buf)),
+        .None => .None,
+    }
+}
+
+priv fn xlsx_attr_u64(x: XlsxXml, node: XlsxNode, name: str) -> Option<u64> {
+    xlsx_u64((xlsx_attr(x, node, name) ?? "").trim())
+}
+
+/// A finite number.
+priv fn xlsx_attr_f64(x: XlsxXml, node: XlsxNode, name: str) -> Option<f64> {
+    let parsed: Option<f64> = try std.num.parse_f64((xlsx_attr(x, node, name) ?? "").trim())
+    let value = parsed?
+    if std.f64.is_finite(value) { .Some(value) } else { .None }
+}
+
+/// A boolean attribute, given the value it has when it is missing.
+priv fn xlsx_attr_bool(x: XlsxXml, node: XlsxNode, name: str, missing: bool) -> bool {
+    match xlsx_attr(x, node, name) {
+        .Some(text) => xlsx_is_true(text),
+        .None => missing,
+    }
+}
+
+priv fn xlsx_is_true(text: str) -> bool {
+    match text.trim() {
+        "1" | "true" | "TRUE" | "on" => true,
+        _ => false,
+    }
+}
+
+priv fn xlsx_u64(text: str) -> Option<u64> {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    parsed
+}

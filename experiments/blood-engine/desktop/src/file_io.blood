@@ -6,6 +6,8 @@ pub struct LoadedWorkbook {
     pub path: str
     /// One line for the status bar.
     pub summary: str
+    /// Sheets whose top row is frozen. Only `.xlsx` files keep this.
+    pub frozen_sheets: Vec<engine.SheetId> = []
 }
 
 /// Size of a new sheet. An imported file gets at least this much room.
@@ -51,10 +53,25 @@ priv fn io_error_text(kind: std.sys.IoKind) -> str {
 
 // ── Load & Save ─────────────────────────────────────────────────────────────
 
-/// Open a `.pswb` workbook, or import any other file as delimited text. The result has no undo
-/// history, so the first Undo cannot empty it.
+/// Open an `.xlsx` or `.pswb` workbook, or import any other file as delimited text. The result has
+/// no undo history, so the first Undo cannot empty it.
 pub fn load_workbook_file(path: str) -> Result<LoadedWorkbook, str> needs { std.sys.Fs } {
     let name = path_file_name(path)
+    if path_has_ext(path, ".xlsx") {
+        let bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind, .. } => { return .Err("Cannot open $name: ${io_error_text(kind)}") }
+        }
+        return match move engine.workbook_load_xlsx(bytes.view_of()) {
+            .Ok(loaded) => {
+                let engine.LoadedXlsx { wb, frozen_sheets } = move loaded
+                pad_sheets(mut wb)
+                engine.history_clear(mut wb.history)
+                let summary = "Opened $name (${wb.sheets.len()} sheets)"
+                .Ok(LoadedWorkbook { wb: move wb, path: path.clone(), summary: move summary, frozen_sheets: move frozen_sheets })
+            }
+            .Err(reason) => .Err("Cannot open $name: $reason")
+        }
+    }
     if path_has_ext(path, ".pswb") {
         let bytes = try { std.sys.Fs.read(path)? } catch {
             std.sys.IoError { kind, .. } => { return .Err("Cannot open $name: ${io_error_text(kind)}") }
@@ -82,6 +99,19 @@ pub fn load_workbook_file(path: str) -> Result<LoadedWorkbook, str> needs { std.
     .Ok(LoadedWorkbook { wb: move wb, path: path.clone(), summary: "Imported $name" })
 }
 
+/// Give every sheet at least `NEW_SHEET_ROWS` rows; an `.xlsx` file only has its used range. Writing
+/// nothing into the last row grows the sheet. Inserting rows would instead move references to cells
+/// below the used range: `=A10` in a sheet of 5 rows would become `=A1005`.
+priv fn pad_sheets(mut wb: engine.Workbook) {
+    let writes: Vec<engine.CellWriteOp> = Vec.new()
+    for i in 0..wb.sheets.len() {
+        if engine.sheet_row_count(wb.sheets[i]) < NEW_SHEET_ROWS {
+            writes.push(engine.CellWriteOp { sheet: wb.sheets[i].id, row: NEW_SHEET_ROWS - 1, col: 0, input: .Empty })
+        }
+    }
+    let _ = engine.workbook_set_cells(mut wb, move writes)
+}
+
 /// The CSV importer splits on commas only.
 priv fn tsv_to_csv(tsv: str) -> str {
     let start: u64 = if tsv.starts_with("\u{FEFF}") { 3 } else { 0 }
@@ -98,15 +128,22 @@ priv fn tsv_to_csv(tsv: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Write `active_sheet` as CSV values to a `.csv` path, or the whole workbook to any other path.
-/// Gives a status line.
-pub fn save_workbook_file(wb: engine.Workbook, active_sheet: engine.SheetId, path: str) -> Result<str, str> needs { std.sys.Fs } {
+/// Write `active_sheet` as CSV values to a `.csv` path, or the whole workbook: as a snapshot to a
+/// `.pswb` path, as `.xlsx` to any other. Only `.xlsx` keeps `frozen_sheets`. Gives a status line.
+pub fn save_workbook_file(
+    wb: engine.Workbook, active_sheet: engine.SheetId, frozen_sheets: [engine.SheetId], path: str,
+) -> Result<str, str> needs { std.sys.Fs } {
     let name = path_file_name(path)
     try {
         if path_has_ext(path, ".csv") {
             std.sys.write_text(path, engine.workbook_export_csv(wb, active_sheet))?
-        } else {
+        } else if path_has_ext(path, ".pswb") {
             std.sys.Fs.write(path, engine.workbook_save_snapshot(wb))?
+        } else {
+            match move engine.workbook_save_xlsx_with_frozen(wb, frozen_sheets) {
+                .Ok(data) => std.sys.Fs.write(path, data)?
+                .Err(reason) => { return .Err("Cannot save $name: $reason") }
+            }
         }
     } catch {
         std.sys.IoError { kind, .. } => { return .Err("Cannot save $name: ${io_error_text(kind)}") }
@@ -136,13 +173,16 @@ pub fn FileDialogError.message(e: FileDialogError) -> str {
 
 @derive(Copy, Eq, Show)
 pub enum SaveKind {
+    /// Excel workbook, the default
     Workbook
+    Snapshot
     Csv
 }
 
 pub fn SaveKind.ext(kind: SaveKind) -> str {
     match kind {
-        .Workbook => ".pswb"
+        .Workbook => ".xlsx"
+        .Snapshot => ".pswb"
         .Csv => ".csv"
     }
 }
@@ -161,6 +201,10 @@ pub fn pick_save_workbook_file(suggested: str) -> Option<str> needs { FileDialog
     FileDialogHost.save_file("Save Workbook", suggested, .Workbook)?
 }
 
+pub fn pick_save_snapshot_file(suggested: str) -> Option<str> needs { FileDialogHost } fails { FileDialogError } {
+    FileDialogHost.save_file("Save Snapshot", suggested, .Snapshot)?
+}
+
 pub fn pick_export_csv_file(suggested: str) -> Option<str> needs { FileDialogHost } fails { FileDialogError } {
     FileDialogHost.save_file("Export Sheet as CSV", suggested, .Csv)?
 }
@@ -170,7 +214,8 @@ pub fn pick_export_csv_file(suggested: str) -> Option<str> needs { FileDialogHos
 /// `c/win_dialog.c`. Both give the length of the path, 0 for cancelled, or a negative error.
 pub extern service WinFileDialogs {
     fn open_file(title: [u8], mut out_path: [u8]) -> i32 = "bs_win_open_file"
-    fn save_file(title: [u8], default_name: [u8], is_csv: i32, mut out_path: [u8]) -> i32 = "bs_win_save_file"
+    /// `kind` is 0 for `.xlsx`, 1 for `.pswb`, 2 for `.csv`.
+    fn save_file(title: [u8], default_name: [u8], kind: i32, mut out_path: [u8]) -> i32 = "bs_win_save_file"
 }
 
 /// The longest Windows path is 32,767 UTF-16 units, each at most 3 bytes of UTF-8.
@@ -198,8 +243,12 @@ pub layer FileDialogHost.Live: FileDialogHost needs { WinFileDialogs } {
 
     fn save_file(title: str, suggested: str, kind: SaveKind) -> Option<str> fails { FileDialogError } {
         let path = dialog_buffer()
-        let is_csv: i32 = if kind is .Csv { 1 } else { 0 }
-        let status = WinFileDialogs.save_file(std.bytes.of_str(title).view_of(), std.bytes.of_str(suggested).view_of(), is_csv, mut path)
+        let native_kind: i32 = match kind {
+            .Workbook => 0
+            .Snapshot => 1
+            .Csv => 2
+        }
+        let status = WinFileDialogs.save_file(std.bytes.of_str(title).view_of(), std.bytes.of_str(suggested).view_of(), native_kind, mut path)
         dialog_answer(status, path)?
     }
 }

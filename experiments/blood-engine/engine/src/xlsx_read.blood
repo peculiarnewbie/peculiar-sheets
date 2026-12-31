@@ -1,0 +1,861 @@
+namespace engine
+
+// Reading `.xlsx`, from this engine as well as from Excel, LibreOffice and Google Sheets. The input
+// is untrusted: everything a small file could blow up is charged to a budget.
+
+/// Most bytes one part may inflate to, and all parts read together.
+const XLSX_MAX_PART_BYTES: u64 = 134217728
+const XLSX_MAX_TOTAL_BYTES: u64 = 268435456
+
+/// Memory a file may take beyond what its own size accounts for: rows and blanks in front of far
+/// away cells, and texts used many times.
+const XLSX_EXTRA_BYTES: u64 = 1073741824
+const XLSX_ROW_BYTES: u64 = 64
+const XLSX_BLANK_BYTES: u64 = 32
+
+/// Columns one `<col>` may style. Excel lets the last one run on to column XFD.
+const XLSX_MAX_COL_SPAN: u64 = 1024
+
+/// Days from the epoch of old Macintosh workbooks to ours.
+const XLSX_1904_DAYS: i64 = 1462
+
+/// Nesting and operators up to which a formula surely fits the stack. Excel stops at 64 levels.
+const XLSX_MAX_FORMULA_DEPTH: u64 = 100
+const XLSX_MAX_FORMULA_OPS: u64 = 1000
+
+priv struct XlsxPackage {
+    archive: zip.Archive
+    bytes_left: u64
+}
+
+priv struct XlsxRel {
+    id: str
+    kind: str
+    target: str
+}
+
+/// A `<sheet>` of the workbook and the path of its part.
+priv struct XlsxSheetEntry {
+    name: str
+    path: str
+}
+
+priv struct XlsxLoad {
+    wb: Workbook
+    frozen_sheets: Vec<SheetId>
+    formulas: Vec<SavedFormula>
+    strings: Vec<str>
+    /// `cellXfs` in order
+    formats: Vec<CellFormat>
+    date1904: bool
+    extra_left: u64
+}
+
+priv fn xlsx_charge(mut ld: XlsxLoad, bytes: u64) fails { XlsxError } {
+    if bytes > ld.extra_left { fail bad_xlsx("content takes too much memory") }
+    ld.extra_left = ld.extra_left - bytes
+}
+
+priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
+    let opts = zip.Options {
+        max_entry_bytes: XLSX_MAX_PART_BYTES,
+        max_inflate_bytes: XLSX_MAX_PART_BYTES,
+        // Includes pictures and other parts that are never inflated
+        max_inflated_bytes: 1073741824,
+    }
+    let archive = zip.Archive.from_bytes_with(data, opts) catch { err => fail bad_xlsx("${err}") }
+    let pkg = XlsxPackage { archive: move archive, bytes_left: XLSX_MAX_TOTAL_BYTES }
+
+    let book_path = "xl/workbook.xml"
+    if xlsx_find_part(pkg, "_rels/.rels") is .Some(part) {
+        let rels = xlsx_read_rels(mut pkg, part)?
+        if xlsx_rel_of_kind(rels.view_of(), "/officeDocument") is .Some(target) {
+            book_path = xlsx_resolve("", target)
+        }
+    }
+    let book_part = xlsx_find_part(pkg, book_path) ?? fail bad_xlsx("no ${book_path}")
+    let slash = xlsx_dir_len(book_path)
+    let dir = book_path[0..slash].clone()
+    let rels: Vec<XlsxRel> = Vec.new()
+    if xlsx_find_part(pkg, "${dir}_rels/${book_path[slash..book_path.len()]}.rels") is .Some(part) {
+        rels = xlsx_read_rels(mut pkg, part)?
+    }
+
+    let ld = XlsxLoad {
+        wb: workbook_new(),
+        frozen_sheets: Vec.new(),
+        formulas: Vec.new(),
+        strings: Vec.new(),
+        formats: Vec.new(),
+        date1904: false,
+        extra_left: XLSX_EXTRA_BYTES,
+    }
+    let sheets = xlsx_read_book(mut pkg, book_part, dir, rels.view_of(), mut ld.date1904)?
+    if sheets.is_empty() { fail bad_xlsx("no worksheets") }
+    if xlsx_find_related(pkg, rels.view_of(), dir, "/sharedStrings", "sharedStrings.xml") is .Some(part) {
+        ld.strings = xlsx_read_strings(mut pkg, part)?
+    }
+    if xlsx_find_related(pkg, rels.view_of(), dir, "/styles", "styles.xml") is .Some(part) {
+        ld.formats = xlsx_read_styles(mut pkg, part)?
+    }
+
+    // Shared formulas are rewritten while reading, which takes the names of all sheets
+    for i in 0..sheets.len() {
+        if workbook_find_sheet_id(ld.wb, sheets[i].name).is_some() {
+            fail bad_xlsx("two sheets are named \"${sheets[i].name}\"")
+        }
+        let _ = workbook_create_sheet(mut ld.wb, sheets[i].name.clone(), 0, 0)
+    }
+    for i in 0..sheets.len() {
+        let part = xlsx_find_part(pkg, sheets[i].path) ?? fail bad_xlsx("no ${sheets[i].path}")
+        let content = xlsx_part_bytes(mut pkg, part)?
+        xlsx_read_sheet(mut ld, i, sheets[i].path, content.view_of())?
+    }
+
+    let XlsxLoad { wb, frozen_sheets, formulas, .. } = move ld
+    install_saved_formulas(mut wb, move formulas)
+    history_clear(mut wb.history)
+    LoadedXlsx { wb: move wb, frozen_sheets: move frozen_sheets }
+}
+
+// ── Package ─────────────────────────────────────────────────────────────────
+
+/// Part by path. Names differ in case, and in some files in the kind of slash.
+priv fn xlsx_find_part(pkg: XlsxPackage, path: str) -> Option<u64> {
+    if pkg.archive.find(path) is .Some(index) { return .Some(index) }
+    let entries = pkg.archive.entries()
+    for i in 0..entries.len() {
+        if entries[i].path.len() != path.len() { continue }
+        if std.text.eq_ignore_ascii_case(std.text.replace_ascii_byte(entries[i].path, 92, 47), path) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn xlsx_part_bytes(mut pkg: XlsxPackage, part: u64) -> Vec<u8> fails { XlsxError } {
+    let opts = zip.Options { max_entry_bytes: XLSX_MAX_PART_BYTES, max_inflate_bytes: XLSX_MAX_PART_BYTES }
+    // Checked before inflating; one part can be asked for many times
+    let size = pkg.archive.entries()[part].uncompressed_size
+    if size > pkg.bytes_left { fail bad_xlsx("too much content") }
+    pkg.bytes_left = pkg.bytes_left - size
+    pkg.archive.bytes_at(part, opts) catch {
+        err => fail bad_xlsx("${pkg.archive.entries()[part].path}: ${err}"),
+    }
+}
+
+priv fn xlsx_open_part(mut pkg: XlsxPackage, part: u64) -> XlsxXml fails { XlsxError } {
+    let data = xlsx_part_bytes(mut pkg, part)?
+    xlsx_xml(pkg.archive.entries()[part].path, data.view_of())
+}
+
+priv fn xlsx_read_rels(mut pkg: XlsxPackage, part: u64) -> Vec<XlsxRel> fails { XlsxError } {
+    let x = xlsx_open_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "Relationships")?
+    let rels: Vec<XlsxRel> = Vec.new()
+    while xlsx_child(mut x, root)? is .Some(node) {
+        rels.push(XlsxRel {
+            id: xlsx_attr(x, node, "Id") ?? "",
+            kind: xlsx_attr(x, node, "Type") ?? "",
+            target: xlsx_attr(x, node, "Target") ?? "",
+        })
+    }
+    xlsx_finish(mut x)?
+    rels
+}
+
+/// Target of the first relationship whose type ends like this; what comes before depends on the
+/// edition of the standard.
+priv fn xlsx_rel_of_kind(rels: [XlsxRel], kind: str) -> Option<str> {
+    for i in 0..rels.len() {
+        if rels[i].kind.ends_with(kind) { return .Some(rels[i].target.clone()) }
+    }
+    .None
+}
+
+priv fn xlsx_find_related(pkg: XlsxPackage, rels: [XlsxRel], dir: str, kind: str, usual: str) -> Option<u64> {
+    let target = xlsx_rel_of_kind(rels, kind) ?? usual.clone()
+    xlsx_find_part(pkg, xlsx_target_path(pkg, dir, target))
+}
+
+/// Path of a relationship target. Some files give paths from the root without the leading slash.
+priv fn xlsx_target_path(pkg: XlsxPackage, dir: str, target: str) -> str {
+    let path = xlsx_resolve(dir, target)
+    if xlsx_find_part(pkg, path).is_none() {
+        let from_root = xlsx_resolve("", target)
+        if xlsx_find_part(pkg, from_root).is_some() { return from_root }
+    }
+    path
+}
+
+/// Length of a path's folder, with the slash.
+priv fn xlsx_dir_len(path: str) -> u64 {
+    let len = path.len()
+    while len > 0 && path.byte(len - 1) != 47 { len = len - 1 }
+    len
+}
+
+/// Resolve a relationship target against the folder `dir`, giving a path without leading slash.
+priv fn xlsx_resolve(dir: str, target: str) -> str {
+    let full = std.text.replace_ascii_byte(target, 92, 47)
+    if !full.starts_with("/") { full = "${dir}${full}" }
+    let out = ""
+    let at: u64 = 0
+    while at < full.len() {
+        let start = at
+        while at < full.len() && full.byte(at) != 47 { at = at + 1 }
+        let segment = full[start..at]
+        at = at + 1
+        if segment.is_empty() || segment == "." { continue }
+        if segment == ".." {
+            // Drop the last segment, then its slash
+            let keep = xlsx_dir_len(out)
+            out = if keep > 0 { out[0..keep - 1].clone() } else { "" }
+            continue
+        }
+        if !out.is_empty() { out.push("/") }
+        out.push(segment)
+    }
+    out
+}
+
+/// Worksheets in order. Chart sheets and the like have no cells and are left out.
+priv fn xlsx_read_book(
+    mut pkg: XlsxPackage,
+    part: u64,
+    dir: str,
+    rels: [XlsxRel],
+    mut date1904: bool,
+) -> Vec<XlsxSheetEntry> fails { XlsxError } {
+    let x = xlsx_open_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "workbook")?
+    let sheets: Vec<XlsxSheetEntry> = Vec.new()
+    while xlsx_child(mut x, root)? is .Some(node) {
+        if xlsx_named(x, node, "workbookPr") {
+            date1904 = xlsx_attr_bool(x, node, "date1904", false)
+        } else if xlsx_named(x, node, "sheets") {
+            while xlsx_child(mut x, node)? is .Some(sheet) {
+                let name = xlsx_attr(x, sheet, "name") ?? ""
+                if name.is_empty() { fail xlsx_bad_part(x, "sheet without a name") }
+                let id = xlsx_attr(x, sheet, "id") ?? ""
+                let rel: Option<u64> = .None
+                for i in 0..rels.len() {
+                    if rels[i].id == id { rel = .Some(i) }
+                }
+                let .Some(at) = rel else { fail xlsx_bad_part(x, "sheet \"${name}\" has no part") }
+                if !rels[at].kind.ends_with("/worksheet") { continue }
+                sheets.push(XlsxSheetEntry { name: move name, path: xlsx_target_path(pkg, dir, rels[at].target) })
+            }
+        }
+    }
+    xlsx_finish(mut x)?
+    sheets
+}
+
+/// Text of an `<si>` or `<is>`: its own `<t>` or those of its rich text runs, but not the phonetic
+/// guides in `<rPh>`.
+priv fn xlsx_rich_text(mut x: XlsxXml, node: XlsxNode, mut buf: std.bytes.Bytes) -> str fails { XlsxError } {
+    buf.clear()
+    while xlsx_child(mut x, node)? is .Some(child) {
+        if xlsx_named(x, child, "t") {
+            xlsx_text(mut x, child, mut buf)?
+        } else if xlsx_named(x, child, "r") {
+            while xlsx_child(mut x, child)? is .Some(run) {
+                if xlsx_named(x, run, "t") { xlsx_text(mut x, run, mut buf)? }
+            }
+        }
+    }
+    xlsx_unescape(buf.view_of())
+}
+
+priv fn xlsx_read_strings(mut pkg: XlsxPackage, part: u64) -> Vec<str> fails { XlsxError } {
+    let x = xlsx_open_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "sst")?
+    let strings: Vec<str> = Vec.new()
+    let buf = std.bytes.Bytes.new()
+    while xlsx_child(mut x, root)? is .Some(node) {
+        if xlsx_named(x, node, "si") { strings.push(xlsx_rich_text(mut x, node, mut buf)?) }
+    }
+    xlsx_finish(mut x)?
+    strings
+}
+
+// ── Styles ──────────────────────────────────────────────────────────────────
+
+/// What the engine keeps of a font.
+@derive(Copy)
+priv struct XlsxFont {
+    bold: bool
+    color_idx: u8
+}
+
+priv fn xlsx_read_styles(mut pkg: XlsxPackage, part: u64) -> Vec<CellFormat> fails { XlsxError } {
+    let x = xlsx_open_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "styleSheet")?
+    let num_fmts: Map<u64, NumberFormat> = Map.new()
+    let fonts: Vec<XlsxFont> = Vec.new()
+    let fills: Vec<u8> = Vec.new()
+    let formats: Vec<CellFormat> = Vec.new()
+    while xlsx_child(mut x, root)? is .Some(list) {
+        if xlsx_named(x, list, "numFmts") {
+            while xlsx_child(mut x, list)? is .Some(node) {
+                let .Some(id) = xlsx_attr_u64(x, node, "numFmtId") else { continue }
+                num_fmts.insert(id, xlsx_number_format(xlsx_attr(x, node, "formatCode") ?? ""))
+            }
+        } else if xlsx_named(x, list, "fonts") {
+            while xlsx_child(mut x, list)? is .Some(node) { fonts.push(xlsx_read_font(mut x, node)?) }
+        } else if xlsx_named(x, list, "fills") {
+            while xlsx_child(mut x, list)? is .Some(node) { fills.push(xlsx_read_fill(mut x, node)?) }
+        } else if xlsx_named(x, list, "cellXfs") {
+            while xlsx_child(mut x, list)? is .Some(node) {
+                let num_fmt = xlsx_attr_u64(x, node, "numFmtId") ?? 0
+                let font = xlsx_attr_u64(x, node, "fontId") ?? 0
+                let fill = xlsx_attr_u64(x, node, "fillId") ?? 0
+                let fmt = CellFormat { num_fmt: num_fmts.lookup(num_fmt) ?? xlsx_builtin_format(num_fmt) }
+                // The schema fixes the order of the lists, so fonts and fills are known by now
+                if font < fonts.len() {
+                    fmt.bold = fonts[font].bold
+                    fmt.text_color_idx = fonts[font].color_idx
+                }
+                if fill < fills.len() { fmt.fill_idx = fills[fill] }
+                while xlsx_child(mut x, node)? is .Some(child) {
+                    if !xlsx_named(x, child, "alignment") { continue }
+                    fmt.align = match xlsx_attr(x, child, "horizontal") ?? "" {
+                        "left" => CellAlign.Left,
+                        "center" => CellAlign.Center,
+                        "right" => CellAlign.Right,
+                        _ => CellAlign.Auto,
+                    }
+                }
+                formats.push(fmt)
+            }
+        }
+    }
+    xlsx_finish(mut x)?
+    formats
+}
+
+priv fn xlsx_read_font(mut x: XlsxXml, node: XlsxNode) -> XlsxFont fails { XlsxError } {
+    let font = XlsxFont { bold: false, color_idx: 0 }
+    while xlsx_child(mut x, node)? is .Some(child) {
+        if xlsx_named(x, child, "b") {
+            font.bold = xlsx_attr_bool(x, child, "val", true)
+        } else if xlsx_named(x, child, "color") {
+            if xlsx_rgb(x, child) is .Some(rgb) { font.color_idx = xlsx_exact_color(rgb, XLSX_TEXT_COLORS) }
+        }
+    }
+    font
+}
+
+priv fn xlsx_read_fill(mut x: XlsxXml, node: XlsxNode) -> u8 fails { XlsxError } {
+    let fill: u8 = 0
+    while xlsx_child(mut x, node)? is .Some(pattern) {
+        if !xlsx_named(x, pattern, "patternFill") { continue }
+        let solid = (xlsx_attr(x, pattern, "patternType") ?? "") == "solid"
+        while xlsx_child(mut x, pattern)? is .Some(color) {
+            if !solid || !xlsx_named(x, color, "fgColor") { continue }
+            if xlsx_rgb(x, color) is .Some(rgb) { fill = xlsx_fill_idx(rgb) }
+        }
+    }
+    fill
+}
+
+/// The `rgb` attribute, `AARRGGBB` or `RRGGBB`. Alpha means nothing here: many writers leave it 0.
+priv fn xlsx_rgb(x: XlsxXml, node: XlsxNode) -> Option<u32> {
+    let text = xlsx_attr(x, node, "rgb")?
+    if text.len() != 6 && text.len() != 8 { return .None }
+    let rgb: u32 = 0
+    for i in text.len() - 6..text.len() {
+        let digit = xlsx_hex_digit(text.byte(i))?
+        rgb = rgb * 16 + digit
+    }
+    .Some(rgb)
+}
+
+/// Palette index of a color, 0 if it is not in the palette.
+priv fn xlsx_exact_color(rgb: u32, palette: [u32]) -> u8 {
+    for i in 0..palette.len() {
+        if palette[i] == rgb { return i.to_u8() + 1 }
+    }
+    0
+}
+
+/// Palette fill for any color: the same one, else the one of nearest hue. Greys have no hue and
+/// give no fill.
+priv fn xlsx_fill_idx(rgb: u32) -> u8 {
+    let exact = xlsx_exact_color(rgb, XLSX_FILLS)
+    if exact != 0 { return exact }
+    let hue = xlsx_hue(rgb) ?? return 0
+    let best: u8 = 0
+    let best_distance = 360.0
+    for i in 0..XLSX_FILLS.len() {
+        let apart = std.f64.abs(hue - (xlsx_hue(XLSX_FILLS[i]) ?? 0.0))
+        let distance = std.f64.min(apart, 360.0 - apart)
+        if distance < best_distance {
+            best = i.to_u8() + 1
+            best_distance = distance
+        }
+    }
+    best
+}
+
+/// Hue in degrees, unless the color is close to grey.
+priv fn xlsx_hue(rgb: u32) -> Option<f64> {
+    let r = ((rgb / 65536) % 256).to_f64()
+    let g = ((rgb / 256) % 256).to_f64()
+    let b = (rgb % 256).to_f64()
+    let high = std.f64.max(r, std.f64.max(g, b))
+    let chroma = high - std.f64.min(r, std.f64.min(g, b))
+    if chroma < 12.0 { return .None }
+    let sector = if high == r {
+        (g - b) / chroma
+    } else if high == g {
+        (b - r) / chroma + 2.0
+    } else {
+        (r - g) / chroma + 4.0
+    }
+    .Some(if sector < 0.0 { sector * 60.0 + 360.0 } else { sector * 60.0 })
+}
+
+/// Number formats every application knows by id.
+priv fn xlsx_builtin_format(id: u64) -> NumberFormat {
+    match id {
+        1 | 3 | 37 | 38 | 41 => NumberFormat.Integer,
+        2 | 4 | 39 | 40 | 43 => NumberFormat.Decimal2,
+        5 | 6 | 7 | 8 | 42 | 44 => NumberFormat.Currency,
+        9 | 10 => NumberFormat.Percent,
+        14 | 22 => NumberFormat.DateIso,
+        15 | 16 | 17 => NumberFormat.DateShort,
+        // Dates of East Asian editions
+        27 | 28 | 29 | 30 | 31 | 36 | 50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 => NumberFormat.DateIso,
+        _ => NumberFormat.General,
+    }
+}
+
+/// Nearest of our number formats to a format code. Only its first section counts, the one for
+/// positive numbers. What nothing resembles, such as times and fractions, is General.
+priv fn xlsx_number_format(code: str) -> NumberFormat {
+    let text = std.text.ascii_lower_str(code)
+    if text.trim() == "general" { return NumberFormat.General }
+    let currency = false
+    let percent = false
+    let day_or_year = false
+    let time = false
+    let other = false
+    let digits = false
+    let point = false
+    let decimals = false
+    let months: u64 = 0
+    let longest_month: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        at = at + 1
+        if b == 109 { months = months + 1 } else { months = 0 } // m
+        longest_month = std.num.max(longest_month, months)
+        match b {
+            34 => {
+                // "literal", where Excel puts currency symbols
+                let start = at
+                while at < text.len() && text.byte(at) != 34 { at = at + 1 }
+                if xlsx_has_currency(text[start..at]) { currency = true }
+                at = at + 1
+            },
+            91 => {
+                // [Red], [h], or [$€-407]: a symbol and a locale, either of which can be missing
+                let start = at
+                while at < text.len() && text.byte(at) != 93 { at = at + 1 }
+                let inner = text[start..at]
+                if inner.starts_with("$$") && inner.len() > 1 && inner.byte(1) != 45 { currency = true }
+                if inner == "h" || inner == "hh" || inner == "m" || inner == "mm" || inner == "s" || inner == "ss" { time = true }
+                at = at + 1
+            },
+            92 | 95 | 42 => {
+                // \c literal, _c space as wide as c, *c filler
+                if b == 92 && at < text.len() && text.byte(at) == 36 { currency = true }
+                at = at + 1
+            },
+            59 => break,
+            36 => { currency = true },
+            37 => { percent = true },
+            100 | 121 => { day_or_year = true },
+            104 | 115 => { time = true },
+            101 | 47 | 63 | 64 => { other = true }, // e / ? @
+            46 => { point = true },
+            48 | 35 => {
+                digits = true
+                if point { decimals = true }
+            },
+            _ => {},
+        }
+    }
+    if percent { return NumberFormat.Percent }
+    if day_or_year || (longest_month > 0 && !time && !digits) {
+        return if longest_month >= 3 { NumberFormat.DateShort } else { NumberFormat.DateIso }
+    }
+    if time || (other && !currency) { return NumberFormat.General }
+    if currency || xlsx_has_currency(code) { return NumberFormat.Currency }
+    if !digits { return NumberFormat.General }
+    if decimals { NumberFormat.Decimal2 } else { NumberFormat.Integer }
+}
+
+priv fn xlsx_has_currency(text: str) -> bool {
+    std.text.contains(text, "$$") || std.text.contains(text, "€") || std.text.contains(text, "£") || std.text.contains(text, "¥")
+}
+
+// ── Worksheets ──────────────────────────────────────────────────────────────
+
+/// First cell of a shared formula; the others only name its index.
+priv struct XlsxSharedFormula {
+    source: str
+    row: u64
+    col: u64
+}
+
+/// Zero-based (row, column) of an A1 reference inside the format's grid.
+priv fn xlsx_cell_ref(text: str) -> Option<(u64, u64)> {
+    let r = parse_a1_ref(text)?
+    let row = r.row.to_u64()
+    let col = r.col.to_u64()
+    if row >= XLSX_MAX_ROWS || col >= XLSX_MAX_COLS { return .None }
+    .Some((row, col))
+}
+
+priv fn xlsx_read_sheet(mut ld: XlsxLoad, sidx: u64, path: str, data: [u8]) fails { XlsxError } {
+    let x = xlsx_xml(path, data)
+    let root = xlsx_root(mut x, "worksheet")?
+    let shared: Map<u64, XlsxSharedFormula> = Map.new()
+    let buf = std.bytes.Bytes.new()
+    while xlsx_child(mut x, root)? is .Some(node) {
+        if xlsx_named(x, node, "dimension") {
+            xlsx_presize(mut ld, sidx, xlsx_attr(x, node, "ref") ?? "")
+        } else if xlsx_named(x, node, "sheetViews") {
+            while xlsx_child(mut x, node)? is .Some(view_node) {
+                while xlsx_child(mut x, view_node)? is .Some(pane) {
+                    if !xlsx_named(x, pane, "pane") || (xlsx_attr_f64(x, pane, "ySplit") ?? 0.0) < 1.0 { continue }
+                    let state = xlsx_attr(x, pane, "state") ?? ""
+                    let id = ld.wb.sheets[sidx].id
+                    if (state == "frozen" || state == "frozenSplit") && !xlsx_has_sheet(ld.frozen_sheets.view_of(), id) {
+                        ld.frozen_sheets.push(id)
+                    }
+                }
+            }
+        } else if xlsx_named(x, node, "cols") {
+            while xlsx_child(mut x, node)? is .Some(col) { xlsx_read_col(mut ld, sidx, x, col) }
+        } else if xlsx_named(x, node, "sheetData") {
+            let next_row: u64 = 0
+            while xlsx_child(mut x, node)? is .Some(row) {
+                if xlsx_named(x, row, "row") {
+                    next_row = xlsx_read_row(mut ld, sidx, mut x, row, next_row, mut shared, mut buf)? + 1
+                }
+            }
+        }
+    }
+    xlsx_finish(mut x)?
+}
+
+priv fn xlsx_has_sheet(ids: [SheetId], id: SheetId) -> bool {
+    for other in ids {
+        if other == id { return true }
+    }
+    false
+}
+
+/// Size a sheet by its `<dimension>`, which is only a hint: rows are added as they turn up.
+priv fn xlsx_presize(mut ld: XlsxLoad, sidx: u64, range: str) {
+    let start: u64 = 0
+    for i in 0..range.len() {
+        if range.byte(i) == 58 { start = i + 1 }
+    }
+    let .Some((row, col)) = xlsx_cell_ref(range[start..range.len()]) else { return }
+    // A file short of budget may still do without
+    let _ = try xlsx_ensure_rows(mut ld, sidx, row + 1)
+    ld.wb.sheets[sidx].col_count = std.num.max(ld.wb.sheets[sidx].col_count, col.to_u32() + 1)
+}
+
+priv fn xlsx_ensure_rows(mut ld: XlsxLoad, sidx: u64, rows: u64) fails { XlsxError } {
+    let have = ld.wb.sheets[sidx].row_ids.len()
+    if rows <= have { return }
+    xlsx_charge(mut ld, (rows - have) * XLSX_ROW_BYTES)?
+    for _ in have..rows {
+        let _ = sheet_append_empty_row(mut ld.wb.sheets[sidx])
+    }
+}
+
+priv fn xlsx_format(ld: XlsxLoad, style: u64) -> CellFormat {
+    if style < ld.formats.len() { ld.formats[style] } else { cell_format_default() }
+}
+
+priv fn xlsx_read_col(mut ld: XlsxLoad, sidx: u64, x: XlsxXml, node: XlsxNode) {
+    let first = xlsx_attr_u64(x, node, "min") ?? 0
+    if first == 0 || first > XLSX_MAX_COLS { return }
+    let last = std.num.min(xlsx_attr_u64(x, node, "max") ?? first, XLSX_MAX_COLS)
+    last = std.num.min(last, first + XLSX_MAX_COL_SPAN - 1)
+
+    let width: Option<f64> = .None
+    if xlsx_attr_bool(x, node, "customWidth", false) && !xlsx_attr_bool(x, node, "hidden", false) {
+        if xlsx_attr_f64(x, node, "width") is .Some(w) {
+            let px = xlsx_width_to_px(w)
+            if px != DEFAULT_COL_WIDTH { width = .Some(px) }
+        }
+    }
+    let fmt = xlsx_format(ld, xlsx_attr_u64(x, node, "style") ?? 0)
+    if width.is_none() && cell_format_is_default(fmt) { return }
+    for c in first..last + 1 {
+        let col = (c - 1).to_u32()
+        if width is .Some(px) { ld.wb.sheets[sidx].col_widths.insert(col, px) }
+        let _ = sheet_set_col_format(mut ld.wb.sheets[sidx], col, fmt)
+    }
+}
+
+/// Read a `<row>` and return its index. Rows and cells without a position follow the one before.
+priv fn xlsx_read_row(
+    mut ld: XlsxLoad,
+    sidx: u64,
+    mut x: XlsxXml,
+    node: XlsxNode,
+    next_row: u64,
+    mut shared: Map<u64, XlsxSharedFormula>,
+    mut buf: std.bytes.Bytes,
+) -> u64 fails { XlsxError } {
+    let row = next_row
+    let row_known = false
+    if xlsx_attr(x, node, "r") is .Some(text) {
+        let number = xlsx_u64(text.trim()) ?? 0
+        if number == 0 { fail xlsx_bad_part(x, "bad row number") }
+        row = number - 1
+        row_known = true
+    }
+    let height: Option<f64> = .None
+    if xlsx_attr_bool(x, node, "customHeight", false) && !xlsx_attr_bool(x, node, "hidden", false) {
+        if xlsx_attr_f64(x, node, "ht") is .Some(ht) { height = .Some(xlsx_height_to_px(ht)) }
+    }
+
+    let cells: Vec<RawCell> = Vec.new()
+    let formulas: Vec<(u32, str)> = Vec.new()
+    let formats: Vec<(u32, CellFormat)> = Vec.new()
+    let next_col: u64 = 0
+    let width: u64 = 0
+    while xlsx_child(mut x, node)? is .Some(c) {
+        if !xlsx_named(x, c, "c") { continue }
+        let col = next_col
+        let style: u64 = 0
+        let kind = "n"
+        let buffer = x.scanner.buffer()
+        let attrs = c.tag.attrs(buffer)
+        while attrs.next(buffer) is .Some(attr) {
+            if attr.named(buffer, "r") {
+                let at = xlsx_cell_ref(attr.value(buffer)) ?? fail xlsx_bad_part(x, "bad cell reference")
+                if !row_known {
+                    row = at.0
+                    row_known = true
+                }
+                if at.0 != row { fail xlsx_bad_part(x, "cell outside its row") }
+                col = at.1
+            } else if attr.named(buffer, "s") {
+                style = xlsx_u64(attr.value(buffer)) ?? 0
+            } else if attr.named(buffer, "t") {
+                kind = attr.value(buffer)
+            }
+        }
+        row_known = true
+        if row >= XLSX_MAX_ROWS || col >= XLSX_MAX_COLS { fail xlsx_bad_part(x, "cell outside the grid") }
+        next_col = col + 1
+        width = std.num.max(width, next_col)
+
+        let fmt = xlsx_format(ld, style)
+        let formula: Option<str> = .None
+        let cell = RawCell.Empty
+        while xlsx_child(mut x, c)? is .Some(child) {
+            if xlsx_named(x, child, "f") {
+                formula = xlsx_read_formula(mut ld, mut x, child, row, col, mut shared, mut buf)?
+            } else if xlsx_named(x, child, "is") {
+                if kind == "inlineStr" { cell = RawCell.Text { val: xlsx_rich_text(mut x, child, mut buf)? } }
+            } else if xlsx_named(x, child, "v") {
+                buf.clear()
+                xlsx_text(mut x, child, mut buf)?
+                // The value of a formula is computed anew
+                if formula.is_none() { cell = xlsx_cell_value(mut ld, x, kind, buf.view_of(), fmt, mut formula)? }
+            }
+        }
+
+        if formula is .Some(source) {
+            if xlsx_formula_fits(source) {
+                formulas.push((col.to_u32(), source.clone()))
+                cell = RawCell.Formula
+            } else {
+                cell = RawCell.Text { val: source.clone() }
+            }
+        }
+        if !(cell is RawCell.Empty) {
+            if col > cells.len() { xlsx_charge(mut ld, (col - cells.len()) * XLSX_BLANK_BYTES)? }
+            while cells.len() <= col { cells.push(RawCell.Empty) }
+            if !(cells[col] is RawCell.Empty) { fail xlsx_bad_part(x, "cell given twice") }
+            cells[col] = move cell
+        }
+        // Stored only where it differs from the column's
+        if fmt != sheet_get_col_format(ld.wb.sheets[sidx], col.to_u32()) { formats.push((col.to_u32(), fmt)) }
+    }
+    if row >= XLSX_MAX_ROWS { fail xlsx_bad_part(x, "row outside the grid") }
+    if width == 0 && height.is_none() { return row }
+
+    xlsx_ensure_rows(mut ld, sidx, row + 1)?
+    let sheet = ld.wb.sheets[sidx].id
+    let row_id = ld.wb.sheets[sidx].row_ids[row]
+    let slot = ld.wb.sheets[sidx].phys_to_slot[row].to_u64()
+    if !cells.is_empty() {
+        if !(ld.wb.sheets[sidx].row_slots[slot] is RowCells.Empty) { fail xlsx_bad_part(x, "row given twice") }
+        ld.wb.sheets[sidx].row_slots[slot] = row_cells_from_mixed(move cells)
+    }
+    ld.wb.sheets[sidx].col_count = std.num.max(ld.wb.sheets[sidx].col_count, width.to_u32())
+    if height.is_some() { let _ = row_metrics_set_height(mut ld.wb.sheets[sidx].metrics, row_id, height) }
+    for i in 0..formats.len() {
+        let (col, fmt) = formats[i]
+        let _ = sheet_set_cell_format(mut ld.wb.sheets[sidx], row_id, col, fmt)
+    }
+    for f in move formulas {
+        let (col, source) = move f
+        ld.formulas.push(SavedFormula { key: StableCellKey { sheet, row_id, col }, source: move source })
+    }
+    row
+}
+
+/// Formula text of an `<f>` with its `=`. `.None` where only the cell's value is of use: data
+/// tables, and shared formulas whose first cell is missing.
+priv fn xlsx_read_formula(
+    mut ld: XlsxLoad,
+    mut x: XlsxXml,
+    node: XlsxNode,
+    row: u64,
+    col: u64,
+    mut shared: Map<u64, XlsxSharedFormula>,
+    mut buf: std.bytes.Bytes,
+) -> Option<str> fails { XlsxError } {
+    let index: Option<u64> = .None
+    if (xlsx_attr(x, node, "t") ?? "") == "shared" { index = xlsx_attr_u64(x, node, "si") }
+    buf.clear()
+    xlsx_text(mut x, node, mut buf)?
+    let text = buf.to_str() ?? ""
+    if !text.trim().is_empty() {
+        let source = xlsx_prefix_functions(if text.starts_with("=") { text } else { "=${text}" }, false)
+        if index is .Some(si) {
+            shared.insert(si, XlsxSharedFormula { source: source.clone(), row, col })
+        }
+        return .Some(move source)
+    }
+    let si = index?
+    match shared.get_view(si) {
+        .Some(first) => {
+            xlsx_charge(mut ld, first.source.len())?
+            // Too deep to parse; the caller keeps the text
+            if !xlsx_formula_fits(first.source) { return .Some(first.source.clone()) }
+            let down = row.to_i64() - first.row.to_i64()
+            let right = col.to_i64() - first.col.to_i64()
+            .Some(workbook_shift_formula_text(ld.wb, first.source, down, right))
+        },
+        .None => .None,
+    }
+}
+
+/// Whether a formula is simple enough for the recursive parser and evaluator.
+priv fn xlsx_formula_fits(source: str) -> bool {
+    let depth: u64 = 0
+    let ops: u64 = 0
+    let quote: u8 = 0
+    for i in 0..source.len() {
+        let b = source.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+            continue
+        }
+        match b {
+            34 | 39 => { quote = b },
+            40 => {
+                depth = depth + 1
+                if depth > XLSX_MAX_FORMULA_DEPTH { return false }
+            },
+            41 => { if depth > 0 { depth = depth - 1 } },
+            // + - * / ^ & = < >
+            43 | 45 | 42 | 47 | 94 | 38 | 61 | 60 | 62 => { ops = ops + 1 },
+            _ => {},
+        }
+    }
+    ops <= XLSX_MAX_FORMULA_OPS
+}
+
+/// Content of a cell from its `<v>`. Error values have no literal in the engine and become formulas
+/// such as `=#N/A`.
+priv fn xlsx_cell_value(
+    mut ld: XlsxLoad,
+    x: XlsxXml,
+    kind: str,
+    raw: [u8],
+    fmt: CellFormat,
+    mut formula: Option<str>,
+) -> RawCell fails { XlsxError } {
+    match kind {
+        "s" => {
+            let index = xlsx_u64(std.text.from_utf8_lossy(raw).trim()) ?? std.u64.MAX
+            if index >= ld.strings.len() { fail xlsx_bad_part(x, "unknown shared string") }
+            xlsx_charge(mut ld, ld.strings[index].len())?
+            RawCell.Text { val: ld.strings[index].clone() }
+        },
+        "str" | "inlineStr" => RawCell.Text { val: xlsx_unescape(raw) },
+        "b" => RawCell.Bool { val: xlsx_is_true(std.text.from_utf8_lossy(raw)) },
+        "e" => {
+            let err = parse_cell_error(std.text.from_utf8_lossy(raw).trim()) ?? CellError.Value
+            formula = .Some("=${cell_error_code(err)}")
+            RawCell.Empty
+        },
+        "d" => {
+            let text = std.text.from_utf8_lossy(raw)
+            match xlsx_iso_serial(text.trim()) {
+                .Some(serial) => xlsx_number(serial),
+                .None => RawCell.Text { val: move text },
+            }
+        },
+        _ => {
+            let text = std.text.from_utf8_lossy(raw)
+            let trimmed = text.trim()
+            if trimmed.is_empty() { return RawCell.Empty }
+            let is_date = fmt.num_fmt == NumberFormat.DateIso || fmt.num_fmt == NumberFormat.DateShort
+            let days = if ld.date1904 && is_date { XLSX_1904_DAYS } else { 0 }
+            let whole: Option<i64> = try std.num.parse_i64(trimmed)
+            if whole is .Some(val) {
+                return RawCell.Int { val: std.i64.saturating_add(val, days) }
+            }
+            let parsed: Option<f64> = try std.num.parse_f64(trimmed)
+            match parsed {
+                .Some(val) => {
+                    if !std.f64.is_finite(val) {
+                        formula = .Some("=#NUM!")
+                        return RawCell.Empty
+                    }
+                    xlsx_number(val + days.to_f64())
+                },
+                // No valid number; shown as it is rather than lost
+                .None => RawCell.Text { val: text.clone() },
+            }
+        },
+    }
+}
+
+/// A finite number, whole ones as integers.
+priv fn xlsx_number(val: f64) -> RawCell {
+    match workbook_normalize_num(val) {
+        CellValue.Int { val: whole } => RawCell.Int { val: whole },
+        _ => RawCell.Float { val },
+    }
+}
+
+/// Serial of an ISO 8601 date with an optional time, `2026-01-31T12:30:00`.
+priv fn xlsx_iso_serial(text: str) -> Option<f64> {
+    if !std.bytes.is_ascii(text) || text.len() < 10 { return .None }
+    let day = date_parse_text(text[0..10])?
+    let seconds = 0.0
+    if text.len() >= 19 {
+        let h: Option<f64> = try std.num.parse_f64(text[11..13])
+        let m: Option<f64> = try std.num.parse_f64(text[14..16])
+        let s: Option<f64> = try std.num.parse_f64(text[17..19])
+        seconds = (h ?? 0.0) * 3600.0 + (m ?? 0.0) * 60.0 + (s ?? 0.0)
+    }
+    .Some(day.to_f64() + seconds / 86400.0)
+}

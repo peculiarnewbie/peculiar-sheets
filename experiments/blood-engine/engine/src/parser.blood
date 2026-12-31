@@ -58,17 +58,32 @@ priv fn is_ident_cont(b: u8) -> bool {
 
 priv fn tokenize_formula(source: str) -> Result<Vec<Token>, CellError> {
     let tokens: Vec<Token> = Vec.with_capacity(16)
+    let pos = formula_body_start(source)
+    if tokenize_from(source, mut pos, mut tokens) is .Some(err) {
+        return .Err(err)
+    }
+    tokens.push(Token { kind: TokenKind.Eof })
+    .Ok(move tokens)
+}
+
+/// Position after leading whitespace and '='.
+priv fn formula_body_start(source: str) -> u64 {
     let len = source.len()
     let pos: u64 = 0
 
-    // Skip leading whitespace and '='
     while pos < len && (source.byte(pos) == 32 || source.byte(pos) == 9) {
         pos = pos + 1
     }
     if pos < len && source.byte(pos) == 61 {
         pos = pos + 1
     }
+    pos
+}
 
+/// Append the tokens from `pos` on. Stops at the first text that is no token and returns the
+/// error, with `pos` behind that text.
+priv fn tokenize_from(source: str, mut pos: u64, mut tokens: Vec<Token>) -> Option<CellError> {
+    let len = source.len()
     while pos < len {
         let b = source.byte(pos)
 
@@ -109,7 +124,7 @@ priv fn tokenize_formula(source: str) -> Result<Vec<Token>, CellError> {
             let parsed = try std.num.parse_f64(slice)
             match parsed {
                 .Ok(v) => tokens.push(Token { kind: TokenKind.Number { val: v, digits } }),
-                .Err(_) => return .Err(CellError.Parse),
+                .Err(_) => return .Some(CellError.Parse),
             }
             continue
         }
@@ -136,7 +151,7 @@ priv fn tokenize_formula(source: str) -> Result<Vec<Token>, CellError> {
                 }
             }
             if !closed {
-                return .Err(CellError.Parse)
+                return .Some(CellError.Parse)
             }
             let s = buf.to_str() ?? ""
             tokens.push(Token { kind: TokenKind.Str { val: move s } })
@@ -165,7 +180,7 @@ priv fn tokenize_formula(source: str) -> Result<Vec<Token>, CellError> {
                 }
             }
             if !closed {
-                return .Err(CellError.Parse)
+                return .Some(CellError.Parse)
             }
             let s = buf.to_str() ?? ""
             tokens.push(Token { kind: TokenKind.QuotedIdent { text: move s } })
@@ -190,7 +205,7 @@ priv fn tokenize_formula(source: str) -> Result<Vec<Token>, CellError> {
             let lit = source[start..pos]
             match parse_cell_error(lit) {
                 .Some(err) => tokens.push(Token { kind: TokenKind.ErrorLit { err } }),
-                .None => return .Err(CellError.Parse),
+                .None => return .Some(CellError.Parse),
             }
             continue
         }
@@ -246,11 +261,10 @@ priv fn tokenize_formula(source: str) -> Result<Vec<Token>, CellError> {
         if b == 58 { tokens.push(Token { kind: TokenKind.Colon }); pos = pos + 1; continue }
         if b == 33 { tokens.push(Token { kind: TokenKind.Bang }); pos = pos + 1; continue }
 
-        return .Err(CellError.Parse)
+        pos = pos + 1
+        return .Some(CellError.Parse)
     }
-
-    tokens.push(Token { kind: TokenKind.Eof })
-    .Ok(move tokens)
+    .None
 }
 
 // ── A1 Reference Parsing ────────────────────────────────────────────────────
@@ -808,6 +822,60 @@ pub fn parse_formula_checked(source: str, sheet_ids_by_lower: Map<str, SheetId>)
             (move err_arena, false)
         },
     }
+}
+
+/// References in a formula too unfinished to parse, in source order: one arena node each, without
+/// a meaningful root. Text that is no reference is skipped.
+priv fn scan_formula_refs(source: str, sheet_ids_by_lower: Map<str, SheetId>) -> ExprArena {
+    let tokens: Vec<Token> = Vec.new()
+    let at = formula_body_start(source)
+    while tokenize_from(source, mut at, mut tokens).is_some() {}
+    let count = tokens.len()
+    let p = ParserState {
+        tokens: move tokens,
+        pos: 0,
+        arena: expr_arena_new(),
+        sheet_ids_by_lower: sheet_ids_by_lower.clone(),
+    }
+    while p.pos < count {
+        let sheet_name: Option<str> = .None
+        let target_sheet: Option<SheetId> = .None
+        if peek_at(p, 1) is TokenKind.Bang {
+            let name: Option<str> = match peek_at(p, 0) {
+                TokenKind.Ident { text } => .Some(move text),
+                TokenKind.QuotedIdent { text } => .Some(move text),
+                _ => .None,
+            }
+            if name is .Some(text) {
+                target_sheet = p.sheet_ids_by_lower.lookup_str(std.text.ascii_lower_str(text))
+                sheet_name = .Some(text.clone())
+                p.pos = p.pos + 2
+            }
+        }
+        if parse_whole_range(mut p, sheet_name, target_sheet).is_some() { continue }
+        let kind = peek_at(p, 0)
+        p.pos = p.pos + 1
+        let TokenKind.Ident { text } = kind else { continue }
+        // A name before a parenthesis is a function, even one like LOG10
+        if peek_at(p, 0) is TokenKind.LParen { continue }
+        let after_first = p.pos
+        if parse_ref_after_optional_sheet(mut p, clone_opt_str(sheet_name), target_sheet, text).is_ok() { continue }
+        // A range without its second corner yet: `A1:`
+        p.pos = after_first
+        if parse_a1_ref(text) is .Some(a1) {
+            let _ = expr_arena_push(mut p.arena, ExprNode.CellRef {
+                r: CellRefNode {
+                    sheet_name: move sheet_name,
+                    target_sheet,
+                    col: a1.col,
+                    row: a1.row,
+                    col_abs: a1.col_abs,
+                    row_abs: a1.row_abs,
+                },
+            })
+        }
+    }
+    move p.arena
 }
 
 test "parser_and_ast_shift_roundtrip" {

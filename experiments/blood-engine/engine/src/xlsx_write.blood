@@ -1,0 +1,585 @@
+namespace engine
+
+// Writing `.xlsx`. Styles and shared strings are collected while the sheets are written.
+
+const XLSX_XML_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+const XLSX_MAIN_NS: str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+const XLSX_REL_NS: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+const XLSX_PKG_REL_NS: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+const XLSX_CONTENT_TYPE: str = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+
+/// Longest sheet name Excel accepts, in UTF-16 units.
+const XLSX_MAX_SHEET_NAME: u64 = 31
+
+priv struct XlsxWriter {
+    /// Sheet names as written
+    names: Map<SheetId, str>
+    /// Index into `cellXfs` by format; `formats` has them in order
+    xf_by_format: Map<CellFormat, u32>
+    formats: Vec<CellFormat>
+    string_index: Map<str, u64>
+    /// The `<si>` elements so far
+    strings: std.bytes.Bytes
+    string_uses: u64
+}
+
+priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { XlsxError } {
+    if wb.sheets.is_empty() { fail XlsxError { reason: "a workbook without sheets cannot be saved as xlsx" } }
+    let w = XlsxWriter {
+        names: xlsx_sheet_names(wb),
+        xf_by_format: Map.new(),
+        formats: Vec.new(),
+        string_index: Map.new(),
+        strings: std.bytes.Bytes.new(),
+        string_uses: 0,
+    }
+    let _ = xlsx_xf(mut w, cell_format_default())
+
+    let count = wb.sheets.len()
+    let archive = zip.Archive.new()
+    xlsx_put(mut archive, "[Content_Types].xml", xlsx_content_types(count))?
+    xlsx_put(mut archive, "_rels/.rels", xlsx_root_rels())?
+    xlsx_put(mut archive, "xl/workbook.xml", xlsx_workbook_xml(wb, w.names))?
+    xlsx_put(mut archive, "xl/_rels/workbook.xml.rels", xlsx_workbook_rels(count))?
+    for i in 0..count {
+        let frozen = false
+        for id in frozen_sheets {
+            if id == wb.sheets[i].id { frozen = true }
+        }
+        xlsx_put(mut archive, "xl/worksheets/sheet${i + 1}.xml", xlsx_sheet_xml(mut w, wb, wb.sheets[i], i == 0, frozen)?)?
+    }
+    xlsx_put(mut archive, "xl/styles.xml", xlsx_styles_xml(w.formats.view_of()))?
+    xlsx_put(mut archive, "xl/sharedStrings.xml", xlsx_strings_xml(w))?
+    zip.Archive.to_bytes(archive)
+}
+
+priv fn xlsx_put(mut archive: zip.Archive, path: str, part: std.bytes.Bytes) fails { XlsxError } {
+    archive.put(path, part.view_of(), .Deflated) catch {
+        err => fail XlsxError { reason: "cannot store ${path}: ${err}" },
+    }
+}
+
+// ── Sheet Names ─────────────────────────────────────────────────────────────
+
+/// Names Excel accepts. Sheets that have such a name already keep it.
+priv fn xlsx_sheet_names(wb: Workbook) -> Map<SheetId, str> {
+    let names: Map<SheetId, str> = Map.new()
+    let used: Set<str> = Set.new()
+    for i in 0..wb.sheets.len() {
+        let name = wb.sheets[i].name.clone()
+        if xlsx_clean_sheet_name(name) == name && used.insert(std.text.lower(name)) {
+            names.insert(wb.sheets[i].id, move name)
+        }
+    }
+    for i in 0..wb.sheets.len() {
+        if names.contains(wb.sheets[i].id) { continue }
+        let clean = xlsx_clean_sheet_name(wb.sheets[i].name)
+        let name = clean.clone()
+        let n: u64 = 2
+        while !used.insert(std.text.lower(name)) {
+            let suffix = " (${n})"
+            name = xlsx_truncate_name(clean, XLSX_MAX_SHEET_NAME - suffix.len())
+            name.push(suffix)
+            n = n + 1
+        }
+        names.insert(wb.sheets[i].id, move name)
+    }
+    names
+}
+
+priv fn xlsx_clean_sheet_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        // : \ / ? * [ ] anywhere, ' at either end
+        let bad = b < 32 || b == 58 || b == 92 || b == 47 || b == 63 || b == 42 || b == 91 || b == 93
+            || (b == 39 && (i == 0 || i + 1 == name.len()))
+        out.push_byte(if bad { 95 } else { b })
+    }
+    let clean = xlsx_truncate_name(out.to_str() ?? "", XLSX_MAX_SHEET_NAME)
+    if clean.ends_with("'") {
+        clean = xlsx_truncate_name(clean, XLSX_MAX_SHEET_NAME - 1)
+    }
+    if clean.trim().is_empty() { return "Sheet" }
+    // Excel keeps this name for itself
+    if std.text.eq_ignore_ascii_case(clean, "History") { clean.push("_") }
+    clean
+}
+
+/// Start of a name that is at most `max` UTF-16 units long.
+priv fn xlsx_truncate_name(name: str, max: u64) -> str {
+    let units: u64 = 0
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        // Bytes that start a character; those of four bytes take two units
+        if b < 128 || b >= 192 {
+            let size: u64 = if b >= 240 { 2 } else { 1 }
+            if units + size > max { return name[0..i].clone() }
+            units = units + size
+        }
+    }
+    name.clone()
+}
+
+// ── Package Parts ───────────────────────────────────────────────────────────
+
+priv fn xlsx_content_types(sheets: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#)
+    out.push_str(r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#)
+    out.push_str(r#"<Default Extension="xml" ContentType="application/xml"/>"#)
+    xlsx_push_override(mut out, "workbook.xml", "sheet.main")
+    xlsx_push_override(mut out, "styles.xml", "styles")
+    xlsx_push_override(mut out, "sharedStrings.xml", "sharedStrings")
+    for i in 0..sheets {
+        xlsx_push_override(mut out, "worksheets/sheet${i + 1}.xml", "worksheet")
+    }
+    out.push_str("</Types>")
+    out
+}
+
+priv fn xlsx_push_override(mut out: std.bytes.Bytes, part: str, kind: str) {
+    out.push_str("<Override PartName=\"/xl/${part}\" ContentType=\"${XLSX_CONTENT_TYPE}.${kind}+xml\"/>")
+}
+
+priv fn xlsx_root_rels() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<Relationships xmlns=\"${XLSX_PKG_REL_NS}\">")
+    xlsx_push_rel(mut out, 1, "officeDocument", "xl/workbook.xml")
+    out.push_str("</Relationships>")
+    out
+}
+
+priv fn xlsx_workbook_rels(sheets: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<Relationships xmlns=\"${XLSX_PKG_REL_NS}\">")
+    for i in 0..sheets {
+        xlsx_push_rel(mut out, i + 1, "worksheet", "worksheets/sheet${i + 1}.xml")
+    }
+    xlsx_push_rel(mut out, sheets + 1, "styles", "styles.xml")
+    xlsx_push_rel(mut out, sheets + 2, "sharedStrings", "sharedStrings.xml")
+    out.push_str("</Relationships>")
+    out
+}
+
+priv fn xlsx_push_rel(mut out: std.bytes.Bytes, id: u64, kind: str, target: str) {
+    out.push_str("<Relationship Id=\"rId${id}\" Type=\"${XLSX_REL_NS}/${kind}\" Target=\"${target}\"/>")
+}
+
+priv fn xlsx_workbook_xml(wb: Workbook, names: Map<SheetId, str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<workbook xmlns=\"${XLSX_MAIN_NS}\" xmlns:r=\"${XLSX_REL_NS}\">")
+    out.push_str("<bookViews><workbookView/></bookViews><sheets>")
+    for i in 0..wb.sheets.len() {
+        out.push_str("<sheet name=\"")
+        xml.escape_attr(mut out, names.lookup(wb.sheets[i].id) ?? "")
+        out.push_str("\" sheetId=\"${i + 1}\" r:id=\"rId${i + 1}\"/>")
+    }
+    // The cached values are ours; have the application compute its own
+    out.push_str("</sheets><calcPr fullCalcOnLoad=\"1\"/></workbook>")
+    out
+}
+
+priv fn xlsx_strings_xml(w: XlsxWriter) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(w.strings.len() + 256)
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<sst xmlns=\"${XLSX_MAIN_NS}\" count=\"${w.string_uses}\" uniqueCount=\"${w.string_index.len()}\">")
+    out.push_bytes(w.strings.view_of())
+    out.push_str("</sst>")
+    out
+}
+
+/// Index of a text in the shared strings.
+priv fn xlsx_string(mut w: XlsxWriter, text: str) -> u64 {
+    w.string_uses = w.string_uses + 1
+    if w.string_index.lookup_str(text) is .Some(index) { return index }
+    let index = w.string_index.len()
+    w.string_index.insert(text.clone(), index)
+    w.strings.push_str(if xlsx_keeps_space(text) { "<si><t xml:space=\"preserve\">" } else { "<si><t>" })
+    xlsx_push_text(mut w.strings, text)
+    w.strings.push_str("</t></si>")
+    index
+}
+
+/// Whether a text has whitespace that XML applications may drop.
+priv fn xlsx_keeps_space(text: str) -> bool {
+    if text.is_empty() { return false }
+    if std.bytes.is_space(text.byte(0)) || std.bytes.is_space(text.byte(text.len() - 1)) { return true }
+    for i in 0..text.len() {
+        if text.byte(i) == 10 || text.byte(i) == 13 { return true }
+    }
+    false
+}
+
+// ── Styles ──────────────────────────────────────────────────────────────────
+
+/// Index of a format in `cellXfs`.
+priv fn xlsx_xf(mut w: XlsxWriter, fmt: CellFormat) -> u32 {
+    if w.xf_by_format.lookup(fmt) is .Some(index) { return index }
+    let index = w.formats.len().to_u32()
+    w.xf_by_format.insert(fmt, index)
+    w.formats.push(fmt)
+    index
+}
+
+priv fn xlsx_num_fmt_id(f: NumberFormat) -> u64 {
+    match f {
+        NumberFormat.General => 0,
+        NumberFormat.Integer => 3,
+        NumberFormat.Decimal2 => 4,
+        NumberFormat.Currency => 164,
+        NumberFormat.DateIso => 165,
+        NumberFormat.DateShort => 166,
+        NumberFormat.Percent => 167,
+    }
+}
+
+/// Palette index as stored, where anything outside the palette is no color.
+priv fn xlsx_palette_idx(idx: u8) -> u64 {
+    if idx <= 6 { idx.to_u64() } else { 0 }
+}
+
+priv fn xlsx_push_rgb(mut out: std.bytes.Bytes, rgb: u32) {
+    out.push_str(" rgb=\"FF")
+    out.push_hex(rgb.to_u64(), 6, .Upper)
+    out.push_str("\"/>")
+}
+
+priv fn xlsx_styles_xml(formats: [CellFormat]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<styleSheet xmlns=\"${XLSX_MAIN_NS}\">")
+    out.push_str(r#"<numFmts count="4"><numFmt numFmtId="164" formatCode="$#,##0.00"/>"#)
+    out.push_str(r#"<numFmt numFmtId="165" formatCode="yyyy-mm-dd"/><numFmt numFmtId="166" formatCode="mmm d, yyyy"/>"#)
+    out.push_str(r#"<numFmt numFmtId="167" formatCode="0.0%"/></numFmts>"#)
+
+    // Font = 2 * text color + bold
+    out.push_str("<fonts count=\"14\">")
+    for i in 0u64..14 {
+        out.push_str(if i % 2 == 1 { "<font><b/><sz val=\"11\"/>" } else { "<font><sz val=\"11\"/>" })
+        if i >= 2 {
+            out.push_str("<color")
+            xlsx_push_rgb(mut out, XLSX_TEXT_COLORS[i / 2 - 1])
+        }
+        out.push_str("<name val=\"Calibri\"/><family val=\"2\"/></font>")
+    }
+    // The first two fills are fixed by the format; the palette follows
+    out.push_str(r#"</fonts><fills count="8"><fill><patternFill patternType="none"/></fill>"#)
+    out.push_str(r#"<fill><patternFill patternType="gray125"/></fill>"#)
+    for i in 0u64..6 {
+        out.push_str("<fill><patternFill patternType=\"solid\"><fgColor")
+        xlsx_push_rgb(mut out, XLSX_FILLS[i])
+        out.push_str("<bgColor indexed=\"64\"/></patternFill></fill>")
+    }
+    out.push_str(r#"</fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>"#)
+    out.push_str(r#"<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>"#)
+
+    out.push_str("<cellXfs count=\"${formats.len()}\">")
+    for i in 0..formats.len() {
+        xlsx_push_xf(mut out, formats[i])
+    }
+    out.push_str(r#"</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#)
+    out
+}
+
+priv fn xlsx_push_xf(mut out: std.bytes.Bytes, f: CellFormat) {
+    let num_fmt = xlsx_num_fmt_id(f.num_fmt)
+    let font = xlsx_palette_idx(f.text_color_idx) * 2 + (if f.bold { 1u64 } else { 0 })
+    let palette = xlsx_palette_idx(f.fill_idx)
+    let fill = if palette == 0 { 0u64 } else { palette + 1 }
+    out.push_str("<xf numFmtId=\"${num_fmt}\" fontId=\"${font}\" fillId=\"${fill}\" borderId=\"0\" xfId=\"0\"")
+    if num_fmt != 0 { out.push_str(" applyNumberFormat=\"1\"") }
+    if font != 0 { out.push_str(" applyFont=\"1\"") }
+    if fill != 0 { out.push_str(" applyFill=\"1\"") }
+    let horizontal = match f.align {
+        CellAlign.Auto => "",
+        CellAlign.Left => "left",
+        CellAlign.Center => "center",
+        CellAlign.Right => "right",
+    }
+    if horizontal.is_empty() {
+        out.push_str("/>")
+    } else {
+        out.push_str(" applyAlignment=\"1\"><alignment horizontal=\"${horizontal}\"/></xf>")
+    }
+}
+
+// ── Worksheets ──────────────────────────────────────────────────────────────
+
+/// A cell with a format of its own.
+@derive(Copy)
+priv struct XlsxCellStyle {
+    row: u32
+    col: u32
+    xf: u32
+}
+
+/// Own formats of a sheet's cells in row-major order.
+priv fn xlsx_cell_styles(mut w: XlsxWriter, s: Sheet) -> Vec<XlsxCellStyle> {
+    let styles: Vec<XlsxCellStyle> = Vec.with_capacity(s.cell_formats.len())
+    for key in s.cell_formats.keys_view() {
+        let .Some(row) = s.row_index_by_id.lookup(key.row_id) else { continue }
+        let .Some(fmt) = s.cell_formats.lookup(key) else { continue }
+        styles.push(XlsxCellStyle { row, col: key.col, xf: xlsx_xf(mut w, fmt) })
+    }
+    styles.sort_by { a, b =>
+        if a.row < b.row || (a.row == b.row && a.col < b.col) {
+            Ordering.Less
+        } else if a.row == b.row && a.col == b.col {
+            Ordering.Equal
+        } else {
+            Ordering.Greater
+        }
+    }
+    styles
+}
+
+/// Columns with a width or a format of their own, ascending.
+priv fn xlsx_styled_cols(s: Sheet) -> Vec<u32> {
+    let cols: Vec<u32> = Vec.new()
+    for col in s.col_widths.keys_view() { cols.push(col) }
+    for col in s.col_formats.keys_view() {
+        if !s.col_widths.contains(col) { cols.push(col) }
+    }
+    cols.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    cols
+}
+
+priv fn xlsx_sheet_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, first: bool, frozen: bool) -> std.bytes.Bytes fails { XlsxError } {
+    let styles = xlsx_cell_styles(mut w, s)
+    let cols = xlsx_styled_cols(s)
+
+    let rows: u64 = 0
+    let width: u64 = 0
+    for row in 0..sheet_row_count(s) {
+        let used = used_width(s, row).to_u64()
+        if used > 0 { rows = row.to_u64() + 1 }
+        width = std.num.max(width, used)
+    }
+    for i in 0..styles.len() {
+        rows = std.num.max(rows, styles[i].row.to_u64() + 1)
+        width = std.num.max(width, styles[i].col.to_u64() + 1)
+    }
+    let last_col = if cols.is_empty() { width } else { std.num.max(width, cols[cols.len() - 1].to_u64() + 1) }
+    if rows > XLSX_MAX_ROWS || last_col > XLSX_MAX_COLS {
+        fail XlsxError { reason: "sheet \"${s.name}\" is too large for xlsx, which ends at XFD1048576" }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(std.num.min(1024 + rows * (32 + width * 24), 67108864))
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<worksheet xmlns=\"${XLSX_MAIN_NS}\"><dimension ref=\"A1")
+    if rows > 1 || width > 1 {
+        out.push_str(":${col_index_to_letters(std.num.max(width, 1).to_u32() - 1)}${std.num.max(rows, 1)}")
+    }
+    out.push_str("\"/><sheetViews><sheetView")
+    if first { out.push_str(" tabSelected=\"1\"") }
+    out.push_str(" workbookViewId=\"0\"")
+    out.push_str(if frozen {
+        r#"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView>"#
+    } else {
+        "/>"
+    })
+    out.push_str("</sheetViews><sheetFormatPr defaultRowHeight=\"21\"/>")
+
+    if !cols.is_empty() {
+        out.push_str("<cols>")
+        for i in 0..cols.len() {
+            let col = cols[i]
+            out.push_str("<col min=\"${col + 1}\" max=\"${col + 1}\"")
+            match s.col_widths.lookup(col) {
+                .Some(px) => out.push_str(" width=\"${xlsx_width_from_px(px)}\" customWidth=\"1\""),
+                .None => out.push_str(" width=\"17.57\""),
+            }
+            let xf = xlsx_xf(mut w, sheet_get_col_format(s, col))
+            if xf != 0 { out.push_str(" style=\"${xf}\"") }
+            out.push_str("/>")
+        }
+        out.push_str("</cols>")
+    }
+
+    let letters: Vec<str> = Vec.with_capacity(width)
+    let col_xfs: Vec<u32> = Vec.with_capacity(width)
+    for col in 0..width.to_u32() {
+        letters.push(col_index_to_letters(col))
+        col_xfs.push(xlsx_xf(mut w, sheet_get_col_format(s, col)))
+    }
+    out.push_str("<sheetData>")
+    let next_style: u64 = 0
+    // Only a height can be left beyond the last row of the format
+    for row in 0..std.num.min(sheet_row_count(s), XLSX_MAX_ROWS.to_u32()) {
+        let height = row_metrics_get_override(s.metrics, s.row_ids[row.to_u64()])
+        let row_end = used_width(s, row)
+        let styled = next_style < styles.len() && styles[next_style].row == row
+        if row_end == 0 && height.is_none() && !styled { continue }
+        out.push_str("<row r=\"")
+        out.push_u64(row.to_u64() + 1)
+        if height is .Some(px) { out.push_str("\" ht=\"${xlsx_height_from_px(px)}\" customHeight=\"1") }
+        out.push_str("\">")
+        for col in 0..row_end {
+            let c = col.to_u64()
+            let xf = col_xfs[c]
+            let own = next_style < styles.len() && styles[next_style].row == row && styles[next_style].col == col
+            if own {
+                xf = styles[next_style].xf
+                next_style = next_style + 1
+            }
+            xlsx_push_cell(mut out, mut w, wb, s, CellAddr { sheet: s.id, row, col }, letters[c], xf, own)
+        }
+        // Formatted blanks after the last value
+        while next_style < styles.len() && styles[next_style].row == row {
+            xlsx_push_cell_start(mut out, letters[styles[next_style].col.to_u64()], row, styles[next_style].xf)
+            out.push_str("/>")
+            next_style = next_style + 1
+        }
+        out.push_str("</row>")
+    }
+    out.push_str("</sheetData></worksheet>")
+    out
+}
+
+/// `<c r="A1" s="1"`, left open for more attributes.
+priv fn xlsx_push_cell_start(mut out: std.bytes.Bytes, letters: str, row: u32, xf: u32) {
+    out.push_str("<c r=\"")
+    out.push_str(letters)
+    out.push_u64(row.to_u64() + 1)
+    out.push_byte(34)
+    if xf != 0 {
+        out.push_str(" s=\"")
+        out.push_u64(xf.to_u64())
+        out.push_byte(34)
+    }
+}
+
+priv fn xlsx_push_cell(
+    mut out: std.bytes.Bytes,
+    mut w: XlsxWriter,
+    wb: Workbook,
+    s: Sheet,
+    addr: CellAddr,
+    letters: str,
+    xf: u32,
+    own_format: bool,
+) {
+    let slot = s.phys_to_slot[addr.row.to_u64()].to_u64()
+    match s.row_slots[slot] {
+        RowCells.Empty => {},
+        RowCells.PackedI64 { values } => {
+            xlsx_push_cell_start(mut out, letters, addr.row, xf)
+            out.push_str("><v>")
+            out.push_i64(values[addr.col.to_u64()])
+            out.push_str("</v></c>")
+        },
+        RowCells.Mixed { values } => match values[addr.col.to_u64()] {
+            RawCell.Empty => {
+                if own_format {
+                    xlsx_push_cell_start(mut out, letters, addr.row, xf)
+                    out.push_str("/>")
+                }
+            },
+            RawCell.Int { val } => {
+                xlsx_push_cell_start(mut out, letters, addr.row, xf)
+                out.push_str("><v>")
+                out.push_i64(val)
+                out.push_str("</v></c>")
+            },
+            RawCell.Float { val } => {
+                xlsx_push_cell_start(mut out, letters, addr.row, xf)
+                xlsx_push_value(mut out, CellValue.Float { val })
+                out.push_str("</c>")
+            },
+            RawCell.Bool { val } => {
+                xlsx_push_cell_start(mut out, letters, addr.row, xf)
+                out.push_str(if val { " t=\"b\"><v>1</v></c>" } else { " t=\"b\"><v>0</v></c>" })
+            },
+            RawCell.Text { val } => {
+                xlsx_push_cell_start(mut out, letters, addr.row, xf)
+                xlsx_push_shared(mut out, mut w, val)
+            },
+            RawCell.Formula => {
+                xlsx_push_cell_start(mut out, letters, addr.row, xf)
+                xlsx_push_formula(mut out, mut w, wb, StableCellKey {
+                    sheet: addr.sheet,
+                    row_id: s.row_ids[addr.row.to_u64()],
+                    col: addr.col,
+                })
+            },
+        },
+    }
+}
+
+priv fn xlsx_push_shared(mut out: std.bytes.Bytes, mut w: XlsxWriter, text: str) {
+    out.push_str(" t=\"s\"><v>")
+    out.push_u64(xlsx_string(mut w, text))
+    out.push_str("</v></c>")
+}
+
+priv fn xlsx_push_formula(mut out: std.bytes.Bytes, mut w: XlsxWriter, wb: Workbook, key: StableCellKey) {
+    let .Some(rec) = wb.formulas.get_view(key) else {
+        out.push_str("/>")
+        return
+    }
+    let source = match rec.raw_source {
+        .Some(text) => text.clone(),
+        .None => format_formula(rec.ast, w.names),
+    }
+    let body = if source.starts_with("=") { source[1..source.len()].clone() } else { source.clone() }
+    if body.trim().is_empty() {
+        // An empty `<f>` would be no formula at all
+        xlsx_push_shared(mut out, mut w, source)
+        return
+    }
+    let formula = xlsx_prefix_functions(body, true)
+    xlsx_push_value_type(mut out, rec.cached)
+    out.push_str("<f>")
+    xml.escape_text(mut out, formula)
+    out.push_str("</f>")
+    xlsx_push_value_body(mut out, rec.cached)
+    out.push_str("</c>")
+}
+
+priv fn xlsx_push_value(mut out: std.bytes.Bytes, v: CellValue) {
+    xlsx_push_value_type(mut out, v)
+    xlsx_push_value_body(mut out, v)
+}
+
+/// Error literal of a value that Excel knows. The engine's own errors have none.
+priv fn xlsx_error_text(err: CellError) -> Option<str> {
+    match err {
+        CellError.Cycle | CellError.Parse => .None,
+        _ => .Some(cell_error_code(err)),
+    }
+}
+
+/// Close the start tag of a cell, with the type of its value.
+priv fn xlsx_push_value_type(mut out: std.bytes.Bytes, v: CellValue) {
+    out.push_str(match v {
+        CellValue.Empty | CellValue.Int { .. } => ">",
+        CellValue.Float { val } => if std.f64.is_finite(val) { ">" } else { " t=\"e\">" },
+        CellValue.Bool { .. } => " t=\"b\">",
+        CellValue.Text { .. } => " t=\"str\">",
+        CellValue.Err { err } => if xlsx_error_text(err).is_some() { " t=\"e\">" } else { ">" },
+    })
+}
+
+priv fn xlsx_push_value_body(mut out: std.bytes.Bytes, v: CellValue) {
+    if v is CellValue.Empty { return }
+    if v is CellValue.Err { err } {
+        if xlsx_error_text(err).is_none() { return }
+    }
+    out.push_str("<v>")
+    match v {
+        CellValue.Empty => {},
+        CellValue.Int { val } => out.push_i64(val),
+        CellValue.Float { val } => out.push_str(if std.f64.is_finite(val) { cell_value_to_display(v) } else { "#NUM!" }),
+        CellValue.Bool { val } => out.push_byte(if val { 49 } else { 48 }),
+        CellValue.Text { val } => xlsx_push_text(mut out, val),
+        CellValue.Err { err } => out.push_str(cell_error_code(err)),
+    }
+    out.push_str("</v>")
+}

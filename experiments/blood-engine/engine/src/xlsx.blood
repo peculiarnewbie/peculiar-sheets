@@ -1,0 +1,190 @@
+namespace engine
+
+// OOXML `.xlsx` files (ECMA-376 SpreadsheetML): what the writer and the reader share.
+
+pub struct LoadedXlsx {
+    pub wb: Workbook
+    /// Sheets whose top row is frozen (`<pane ySplit="1" ... state="frozen"/>`).
+    pub frozen_sheets: Vec<SheetId>
+}
+
+/// Workbook as an `.xlsx` file. Undo history is not stored.
+pub fn workbook_save_xlsx(wb: Workbook) -> Result<Vec<u8>, str> {
+    let none: Vec<SheetId> = Vec.new()
+    workbook_save_xlsx_with_frozen(wb, none.view_of())
+}
+
+/// Like `workbook_save_xlsx`, freezing the top row of some sheets. Fails when the workbook does not
+/// fit the format: no sheets, or content beyond row 1048576 or column XFD. Sheet names that Excel
+/// refuses are changed to similar ones, in the sheet list and in formulas alike.
+pub fn workbook_save_xlsx_with_frozen(wb: Workbook, frozen_sheets: [SheetId]) -> Result<Vec<u8>, str> {
+    match move try xlsx_write(wb, frozen_sheets) {
+        .Ok(data) => .Ok(move data),
+        .Err(err) => .Err(err.reason.clone()),
+    }
+}
+
+/// Read an `.xlsx` file and evaluate its formulas. The sheets are as large as their used range, and
+/// there is nothing to undo. Data that is no valid workbook gives `.Err` with the reason.
+pub fn workbook_load_xlsx(data: [u8]) -> Result<LoadedXlsx, str> {
+    match move try xlsx_read(data) {
+        .Ok(loaded) => .Ok(move loaded),
+        .Err(err) => .Err(err.reason.clone()),
+    }
+}
+
+priv struct XlsxError {
+    reason: str
+}
+
+priv fn bad_xlsx(reason: str) -> XlsxError {
+    XlsxError { reason: "invalid xlsx: ${reason}" }
+}
+
+/// Grid of the file format, smaller than what the engine can address.
+const XLSX_MAX_ROWS: u64 = 1048576
+const XLSX_MAX_COLS: u64 = 16384
+
+// ── Palette ─────────────────────────────────────────────────────────────────
+
+/// Colors of `fill_idx` and `text_color_idx` 1..6, as RGB.
+const XLSX_FILLS: [u32; 6] = [0xDBE8FE, 0xECE4FD, 0xD6F4E5, 0xFEF0CD, 0xFEE0E4, 0xD3F2F9]
+const XLSX_TEXT_COLORS: [u32; 6] = [0x2563EB, 0x7E3ADE, 0x058C62, 0xCA7604, 0xDB2758, 0x088AA8]
+
+// ── Units ───────────────────────────────────────────────────────────────────
+// Row heights are points, 3/4 of a pixel. Column widths count digits of the default font, 7 pixels
+// each, plus 5 pixels of padding.
+
+priv fn xlsx_width_from_px(px: f64) -> f64 {
+    std.f64.clamp((px - 5.0) / 7.0, 1.0, 255.0)
+}
+
+priv fn xlsx_width_to_px(width: f64) -> f64 {
+    std.f64.clamp(xlsx_snap_px(width * 7.0 + 5.0), 20.0, 800.0)
+}
+
+priv fn xlsx_height_from_px(px: f64) -> f64 {
+    std.f64.clamp(px * 0.75, 0.0, 409.5)
+}
+
+priv fn xlsx_height_to_px(height: f64) -> f64 {
+    std.f64.clamp(xlsx_snap_px(height / 0.75), 14.0, 400.0)
+}
+
+/// Excel stores widths in steps of 1/256 digit, so whole pixels come back slightly off.
+priv fn xlsx_snap_px(px: f64) -> f64 {
+    let whole = std.f64.round(px)
+    if std.f64.abs(px - whole) < 0.05 { whole } else { px }
+}
+
+// ── Function Names ──────────────────────────────────────────────────────────
+
+/// Functions newer than the file format carry this prefix in files; without it Excel shows `#NAME?`.
+const XLSX_FN_PREFIX: str = "_xlfn."
+
+priv fn xlsx_is_newer_function(name: str) -> bool {
+    match ascii_upper_str(name) {
+        "IFNA" | "IFS" | "XOR" | "XLOOKUP" | "XMATCH" | "CONCAT" | "TEXTJOIN" | "MAXIFS" | "MINIFS" => true,
+        "SWITCH" | "DAYS" | "NUMBERVALUE" | "UNICHAR" | "UNICODE" => true,
+        _ => false,
+    }
+}
+
+/// Add the prefix of newer functions to a formula, or take it away.
+priv fn xlsx_prefix_functions(source: str, add: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(source.len() + 16)
+    let at: u64 = 0
+    while at < source.len() {
+        let start = at
+        let b = source.byte(at)
+        at = at + 1
+        if b == 34 || b == 39 {
+            // Text or a quoted sheet name; a doubled quote just starts the next piece
+            while at < source.len() && source.byte(at) != b { at = at + 1 }
+            if at < source.len() { at = at + 1 }
+        } else if is_ident_cont(b) {
+            while at < source.len() && is_ident_cont(source.byte(at)) { at = at + 1 }
+            if at < source.len() && source.byte(at) == 40 {
+                let name = source[start..at]
+                if add {
+                    if xlsx_is_newer_function(name) { out.push_str(XLSX_FN_PREFIX) }
+                } else if name.starts_with(XLSX_FN_PREFIX) && xlsx_is_newer_function(name[XLSX_FN_PREFIX.len()..name.len()]) {
+                    start = start + XLSX_FN_PREFIX.len()
+                }
+            }
+        }
+        out.push_str_range(source, start, at - start)
+    }
+    out.to_str() ?? source.clone()
+}
+
+// ── Escaped Characters ──────────────────────────────────────────────────────
+// XML cannot hold control characters. Cell text has them as `_x001F_`, and a text that looks like
+// such an escape has its underscore escaped.
+
+/// Character of the escape starting at `at`, if there is one.
+priv fn xlsx_escape_at(text: [u8], at: u64) -> Option<u32> {
+    if at + 7 > text.len() || text[at] != 95 || text[at + 1] != 120 || text[at + 6] != 95 { return .None }
+    let code: u32 = 0
+    for i in at + 2..at + 6 {
+        let digit = xlsx_hex_digit(text[i])?
+        code = code * 16 + digit
+    }
+    .Some(code)
+}
+
+priv fn xlsx_hex_digit(b: u8) -> Option<u32> {
+    if is_digit(b) { return .Some((b - 48).to_u32()) }
+    if b >= 65 && b <= 70 { return .Some((b - 55).to_u32()) }
+    if b >= 97 && b <= 102 { return .Some((b - 87).to_u32()) }
+    .None
+}
+
+priv fn xlsx_push_text(mut out: std.bytes.Bytes, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let plain = true
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if xlsx_is_control(b) || (b == 95 && xlsx_escape_at(bytes, i).is_some()) { plain = false }
+    }
+    if plain {
+        xml.escape_text(mut out, text)
+        return
+    }
+    let escaped = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if xlsx_is_control(b) || (b == 95 && xlsx_escape_at(bytes, i).is_some()) {
+            escaped.push_str("_x00")
+            escaped.push_hex(b.to_u64(), 2, .Upper)
+            escaped.push_byte(95)
+        } else {
+            escaped.push_byte(b)
+        }
+    }
+    xml.escape_text(mut out, escaped.to_str() ?? "")
+}
+
+priv fn xlsx_is_control(b: u8) -> bool {
+    b < 32 && b != 9 && b != 10 && b != 13
+}
+
+/// Undo `_x001F_` escapes. Those that name no character stay.
+priv fn xlsx_unescape(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        if text[at] == 95 {
+            if xlsx_escape_at(text, at) is .Some(code) {
+                if code < 0xD800 || code > 0xDFFF {
+                    let _ = out.push_scalar(code)
+                    at = at + 7
+                    continue
+                }
+            }
+        }
+        out.push_byte(text[at])
+        at = at + 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
