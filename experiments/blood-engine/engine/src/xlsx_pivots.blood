@@ -1,0 +1,614 @@
+namespace engine
+
+// Pivot tables in `.xlsx`. Each has a part for its layout and, in a cache of its own, one for the fields
+// and one for the records of its source. Applications that know pivot tables are told to work them out
+// again on loading; others show the cells, which are written like any others.
+//
+// Where the format cannot say what a pivot table here does, or the other way round, its cells stay and
+// the pivot table is left out, rather than one that gives other numbers.
+
+/// Most cells of a source that are stored as records. Of larger ones only the groups are.
+const XLSX_MAX_RECORD_CELLS: u64 = 1000000
+
+/// Ids of caches up to this are taken over as ids of pivot tables.
+const XLSX_MAX_PIVOT_ID: u64 = 1000000
+
+const XLSX_X14_NS: str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"
+
+priv fn xlsx_subtotal(agg: PivotAgg) -> str {
+    match agg {
+        PivotAgg.Sum => "sum",
+        PivotAgg.Count => "count",
+        PivotAgg.Average => "average",
+        PivotAgg.Min => "min",
+        PivotAgg.Max => "max",
+    }
+}
+
+priv fn xlsx_subtotal_named(name: str) -> Option<PivotAgg> {
+    match name {
+        "sum" => .Some(PivotAgg.Sum),
+        "count" => .Some(PivotAgg.Count),
+        "average" => .Some(PivotAgg.Average),
+        "min" => .Some(PivotAgg.Min),
+        "max" => .Some(PivotAgg.Max),
+        _ => .None,
+    }
+}
+
+// ── Writing ─────────────────────────────────────────────────────────────────
+
+/// A pivot table to be written. Its place in `XlsxWriter.pivots` numbers the parts.
+priv struct XlsxPivotPlan {
+    sidx: u64
+    /// Index into `Sheet.pivots`
+    at: u64
+    name: str
+    /// Its own id, which is different for each
+    cache_id: u32
+    /// Columns of the fields, from that of the source
+    rows: Vec<u64>
+    cols: Vec<u64>
+    values: Vec<u64>
+}
+
+/// The pivot tables that the format can hold.
+priv fn xlsx_pivot_plans(wb: Workbook) -> Vec<XlsxPivotPlan> {
+    let plans: Vec<XlsxPivotPlan> = Vec.new()
+    for sidx in 0..wb.sheets.len() {
+        let names: Set<str> = Set.new()
+        for at in 0..wb.sheets[sidx].pivots.len() {
+            let p = wb.sheets[sidx].pivots[at]
+            if !wb.sheet_index_by_id.contains(p.source_sheet) { continue }
+            let own = pivot_area(p)
+            if !xlsx_cell_fits(p.source_r0, p.source_c1) || !xlsx_cell_fits(own.r1, own.c1) { continue }
+            let (.Ok(rows), .Ok(cols), .Ok(values)) = (
+                pivot_fields(wb, p, p.row_fields),
+                pivot_fields(wb, p, p.col_fields),
+                pivot_fields(wb, p, [f.col_name.clone() for f in p.value_fields]),
+            ) else { continue }
+            // A field can group only once
+            let groups: Set<u32> = Set.new()
+            for col in rows { let _ = groups.insert(col) }
+            for col in cols { let _ = groups.insert(col) }
+            if groups.len() != rows.len() + cols.len() || values.is_empty() { continue }
+            let name = p.name.clone()
+            let n: u64 = 2
+            while !names.insert(std.text.lower(name)) {
+                name = "${p.name} ${n}"
+                n = n + 1
+            }
+            plans.push(XlsxPivotPlan {
+                sidx,
+                at,
+                name: move name,
+                cache_id: p.id,
+                rows: [(c - p.source_c0).to_u64() for c in rows],
+                cols: [(c - p.source_c0).to_u64() for c in cols],
+                values: [(c - p.source_c0).to_u64() for c in values],
+            })
+        }
+    }
+    plans
+}
+
+/// What a column of the source has in it.
+priv struct XlsxCacheField {
+    name: str
+    /// Whether its different values are listed, which grouping takes
+    listed: bool
+    index: Map<str, u64>
+    items: Vec<CellValue>
+    texts: bool = false
+    long_text: bool = false
+    blanks: bool = false
+    numbers: bool = false
+    whole: bool = true
+    low: f64 = 0.0
+    high: f64 = 0.0
+}
+
+/// Names of the fields. Files need one for each, and no two alike.
+priv fn xlsx_cache_fields(wb: Workbook, p: PivotTableSpec, plan: XlsxPivotPlan) -> Vec<XlsxCacheField> {
+    let fields: Vec<XlsxCacheField> = Vec.new()
+    let used: Set<str> = Set.new()
+    for col in p.source_c0..=p.source_c1 {
+        let at = (col - p.source_c0).to_u64()
+        let header = workbook_format_value(wb, p.source_sheet, p.source_r0, col)
+        if header.trim().is_empty() { header = "Column${at + 1}" }
+        let name = header.clone()
+        let n: u64 = 2
+        while !used.insert(std.text.lower(name)) {
+            name = "${header}${n}"
+            n = n + 1
+        }
+        fields.push(XlsxCacheField {
+            name: move name,
+            listed: plan.rows.contains(at) || plan.cols.contains(at),
+            index: Map.new(),
+            items: Vec.new(),
+        })
+    }
+    fields
+}
+
+/// A value in the records or among the items of a field.
+priv fn xlsx_push_cache_value(mut out: std.bytes.Bytes, v: CellValue) {
+    match v {
+        CellValue.Empty => out.push_str("<m/>"),
+        CellValue.Int { val } => out.push_str("<n v=\"${val}\"/>"),
+        CellValue.Float { val } => {
+            out.push_str(if std.f64.is_finite(val) { "<n v=\"${cell_value_to_display(v)}\"/>" } else { "<e v=\"#NUM!\"/>" })
+        },
+        CellValue.Bool { val } => out.push_str(if val { "<b v=\"1\"/>" } else { "<b v=\"0\"/>" }),
+        CellValue.Text { val } => {
+            out.push_str("<s v=\"")
+            xlsx_push_attr(mut out, val)
+            out.push_str("\"/>")
+        },
+        CellValue.Err { err } => out.push_str("<e v=\"${xlsx_error_text(err) ?? "#VALUE!"}\"/>"),
+    }
+}
+
+/// Count a value in, and give its place among the items if they are listed.
+priv fn xlsx_cache_add(mut f: XlsxCacheField, v: CellValue) -> u64 {
+    match v {
+        CellValue.Empty => { f.blanks = true },
+        CellValue.Int { .. } | CellValue.Float { .. } => {
+            let x = cell_value_as_f64(v) ?? 0.0
+            if std.f64.is_finite(x) {
+                if !f.numbers || x < f.low { f.low = x }
+                if !f.numbers || x > f.high { f.high = x }
+                f.numbers = true
+                if std.f64.floor(x) != x { f.whole = false }
+            } else {
+                f.texts = true
+            }
+        },
+        CellValue.Text { val } => {
+            f.texts = true
+            if val.len() > 255 { f.long_text = true }
+        },
+        _ => { f.texts = true },
+    }
+    if !f.listed { return 0 }
+    let key = "${pivot_value_rank(v)}:${std.text.lower(cell_value_to_display(v))}"
+    if f.index.lookup_str(key) is .Some(at) { return at }
+    let at = f.items.len()
+    f.index.insert(move key, at)
+    f.items.push(cell_value_clone(v))
+    at
+}
+
+/// The `<sharedItems>` of a field, whose attributes have to agree with its values.
+priv fn xlsx_push_shared_items(mut out: std.bytes.Bytes, f: XlsxCacheField) {
+    out.push_str("<sharedItems")
+    if !f.texts && !f.numbers && f.blanks { out.push_str(" containsNonDate=\"0\"") }
+    if !f.texts && !f.blanks && f.numbers { out.push_str(" containsSemiMixedTypes=\"0\"") }
+    if !f.texts && (f.blanks || f.numbers) { out.push_str(" containsString=\"0\"") }
+    if f.blanks { out.push_str(" containsBlank=\"1\"") }
+    if f.texts && f.numbers { out.push_str(" containsMixedTypes=\"1\"") }
+    if f.numbers {
+        out.push_str(" containsNumber=\"1\"")
+        if f.whole { out.push_str(" containsInteger=\"1\"") }
+        let low = cell_value_to_display(CellValue.Float { val: f.low })
+        out.push_str(" minValue=\"${low}\" maxValue=\"${cell_value_to_display(CellValue.Float { val: f.high })}\"")
+    }
+    if f.listed { out.push_str(" count=\"${f.items.len()}\"") }
+    if f.long_text { out.push_str(" longText=\"1\"") }
+    if f.items.is_empty() {
+        out.push_str("/>")
+        return
+    }
+    out.push_str(">")
+    for i in 0..f.items.len() { xlsx_push_cache_value(mut out, f.items[i]) }
+    out.push_str("</sharedItems>")
+}
+
+/// Places of a field's items in the order they are shown.
+priv fn xlsx_item_order(f: XlsxCacheField) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..f.items.len()]
+    order.sort_by { a, b =>
+        let x = pivot_value_rank(f.items[a])
+        let y = pivot_value_rank(f.items[b])
+        let by_value: i32 = if x == y && x != 4 { workbook_compare_values(f.items[a], f.items[b]) } else { 0 }
+        if x < y || by_value < 0 { Ordering.Less } else if x > y || by_value > 0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    order
+}
+
+priv fn xlsx_put_pivots(mut archive: zip.Archive, w: XlsxWriter, wb: Workbook) fails { XlsxError } {
+    for i in 0..w.pivots.len() {
+        let plan = w.pivots[i]
+        let p = wb.sheets[plan.sidx].pivots[plan.at]
+        let n = i + 1
+        let fields = xlsx_cache_fields(wb, p, plan)
+        let records = std.bytes.Bytes.new()
+        let count = xlsx_cache_records(wb, p, mut fields, mut records)
+        xlsx_put(mut archive, "xl/pivotCache/pivotCacheRecords${n}.xml", records)?
+        xlsx_put(mut archive, "xl/pivotCache/pivotCacheDefinition${n}.xml", xlsx_cache_xml(w, p, fields, count))?
+        xlsx_put(mut archive, "xl/pivotTables/pivotTable${n}.xml", xlsx_pivot_xml(wb, p, plan, fields))?
+        let to_records = std.bytes.Bytes.new()
+        xlsx_push_rel(mut to_records, 1, "pivotCacheRecords", "pivotCacheRecords${n}.xml")
+        xlsx_put(mut archive, "xl/pivotCache/_rels/pivotCacheDefinition${n}.xml.rels", xlsx_rels_xml(to_records))?
+        let to_cache = std.bytes.Bytes.new()
+        xlsx_push_rel(mut to_cache, 1, "pivotCacheDefinition", "../pivotCache/pivotCacheDefinition${n}.xml")
+        xlsx_put(mut archive, "xl/pivotTables/_rels/pivotTable${n}.xml.rels", xlsx_rels_xml(to_cache))?
+    }
+}
+
+/// The records of a source, while filling in its fields. Gives their number.
+priv fn xlsx_cache_records(wb: Workbook, p: PivotTableSpec, mut fields: Vec<XlsxCacheField>, mut out: std.bytes.Bytes) -> u64 {
+    let sidx = wb.sheet_index_by_id.lookup(p.source_sheet) ?? return 0
+    let end = std.num.max(std.num.min(p.source_r1 + 1, sheet_row_count(wb.sheets[sidx])), p.source_r0 + 1)
+    let stored = (end - p.source_r0).to_u64() * fields.len() <= XLSX_MAX_RECORD_CELLS
+    let body = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for row in p.source_r0 + 1..end {
+        let blank = true
+        for col in p.source_c0..=p.source_c1 {
+            if blank && !value_is_blank(workbook_get_value(wb, p.source_sheet, row, col)) { blank = false }
+        }
+        if blank { continue }
+        count = count + 1
+        if stored { body.push_str("<r>") }
+        for at in 0..fields.len() {
+            let v = workbook_get_value(wb, p.source_sheet, row, p.source_c0 + at.to_u32())
+            if value_is_blank(v) { v = CellValue.Empty }
+            let item = xlsx_cache_add(mut fields[at], v)
+            if !stored { continue }
+            if fields[at].listed { body.push_str("<x v=\"${item}\"/>") } else { xlsx_push_cache_value(mut body, v) }
+        }
+        if stored { body.push_str("</r>") }
+    }
+    if !stored { count = 0 }
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<pivotCacheRecords xmlns=\"${XLSX_MAIN_NS}\" count=\"${count}\">")
+    out.push_bytes(body.view_of())
+    out.push_str("</pivotCacheRecords>")
+    count
+}
+
+priv fn xlsx_cache_xml(w: XlsxWriter, p: PivotTableSpec, fields: Vec<XlsxCacheField>, count: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<pivotCacheDefinition xmlns=\"${XLSX_MAIN_NS}\" xmlns:r=\"${XLSX_REL_NS}\" r:id=\"rId1\" refreshOnLoad=\"1\"")
+    out.push_str(" createdVersion=\"6\" refreshedVersion=\"6\" minRefreshableVersion=\"3\" recordCount=\"${count}\">")
+    out.push_str("<cacheSource type=\"worksheet\"><worksheetSource ref=\"${xlsx_area_text(pivot_source_area(p)) ?? ""}\" sheet=\"")
+    xml.escape_attr(mut out, w.names.lookup(p.source_sheet) ?? "")
+    out.push_str("\"/></cacheSource><cacheFields count=\"${fields.len()}\">")
+    for i in 0..fields.len() {
+        out.push_str("<cacheField name=\"")
+        xlsx_push_column_name(mut out, fields[i].name)
+        out.push_str("\" numFmtId=\"0\">")
+        xlsx_push_shared_items(mut out, fields[i])
+        out.push_str("</cacheField>")
+    }
+    out.push_str("</cacheFields></pivotCacheDefinition>")
+    out
+}
+
+/// Names of the value fields in a file, where they must differ from each other and from all columns.
+/// Spaces at the end make them so, as is the custom in Excel.
+priv fn xlsx_value_names(p: PivotTableSpec, fields: Vec<XlsxCacheField>) -> Vec<str> {
+    let used: Set<str> = Set.new()
+    for i in 0..fields.len() { let _ = used.insert(std.text.lower(fields[i].name)) }
+    let names: Vec<str> = Vec.new()
+    for i in 0..p.value_fields.len() {
+        let name = pivot_label(p.value_fields[i])
+        while !used.insert(std.text.lower(name)) { name.push(" ") }
+        names.push(move name)
+    }
+    names
+}
+
+/// Number format id of the first number in a column of the source, which the results are shown in.
+priv fn xlsx_value_format(wb: Workbook, p: PivotTableSpec, at: u64) -> u64 {
+    let col = p.source_c0 + at.to_u32()
+    let sidx = wb.sheet_index_by_id.lookup(p.source_sheet) ?? return 0
+    for row in p.source_r0 + 1..std.num.max(std.num.min(p.source_r1 + 1, sheet_row_count(wb.sheets[sidx])), p.source_r0 + 1) {
+        if number_in(workbook_get_value(wb, p.source_sheet, row, col)).is_none() { continue }
+        let f = workbook_get_cell_format(wb, p.source_sheet, row, col)
+        let custom = f.custom_num_fmt_id.to_u64()
+        return if custom > 0 && custom <= wb.custom_num_fmts.len() { XLSX_FIRST_CUSTOM_FMT + (custom - 1) } else { xlsx_num_fmt_id(f.num_fmt) }
+    }
+    0
+}
+
+priv fn xlsx_pivot_xml(wb: Workbook, p: PivotTableSpec, plan: XlsxPivotPlan, fields: Vec<XlsxCacheField>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str(XLSX_XML_HEAD)
+    out.push_str("<pivotTableDefinition xmlns=\"${XLSX_MAIN_NS}\" name=\"")
+    xlsx_push_attr(mut out, plan.name)
+    out.push_str("\" cacheId=\"${plan.cache_id}\" applyNumberFormats=\"0\" applyBorderFormats=\"0\" applyFontFormats=\"0\"")
+    out.push_str(" applyPatternFormats=\"0\" applyAlignmentFormats=\"0\" applyWidthHeightFormats=\"1\" dataCaption=\"Values\"")
+    out.push_str(" updatedVersion=\"6\" minRefreshableVersion=\"3\" createdVersion=\"6\" useAutoFormatting=\"1\"")
+    out.push_str(" rowGrandTotals=\"${if p.show_row_totals { "1" } else { "0" }}\" colGrandTotals=\"${if p.show_col_totals { "1" } else { "0" }}\"")
+    // One column per row field, as here
+    out.push_str(" itemPrintTitles=\"1\" indent=\"0\" compact=\"0\" compactData=\"0\" multipleFieldFilters=\"0\">")
+    out.push_str("<location ref=\"${xlsx_area_text(pivot_area(p)) ?? ""}\" firstHeaderRow=\"1\" firstDataRow=\"1\"")
+    out.push_str(" firstDataCol=\"${std.num.max(plan.rows.len(), 1)}\"/><pivotFields count=\"${fields.len()}\">")
+    for at in 0..fields.len() {
+        let row: Option<u64> = try plan.rows.index_of(at)
+        let col: Option<u64> = try plan.cols.index_of(at)
+        out.push_str("<pivotField")
+        // A name spelled unlike the column
+        let spelled = if row is .Some(k) { p.row_fields[k].clone() } else if col is .Some(k) { p.col_fields[k].clone() } else { "" }
+        if !spelled.is_empty() && spelled != fields[at].name {
+            out.push_str(" name=\"")
+            xlsx_push_column_name(mut out, spelled)
+            out.push_str("\"")
+        }
+        if row.is_some() { out.push_str(" axis=\"axisRow\"") }
+        if col.is_some() { out.push_str(" axis=\"axisCol\"") }
+        if plan.values.contains(at) { out.push_str(" dataField=\"1\"") }
+        out.push_str(" compact=\"0\" outline=\"0\" showAll=\"0\" defaultSubtotal=\"0\"")
+        // Labels repeat on every row, for which there is an extension
+        let repeats = row is .Some(k) && k + 1 < plan.rows.len()
+        if fields[at].items.is_empty() && !repeats {
+            out.push_str("/>")
+            continue
+        }
+        out.push_str(">")
+        if !fields[at].items.is_empty() {
+            out.push_str("<items count=\"${fields[at].items.len()}\">")
+            for item in xlsx_item_order(fields[at]) { out.push_str("<item x=\"${item}\"/>") }
+            out.push_str("</items>")
+        }
+        if repeats {
+            out.push_str("<extLst><ext uri=\"{2946ED86-A175-432a-8AC1-64E0C546D7DE}\" xmlns:x14=\"${XLSX_X14_NS}\">")
+            out.push_str("<x14:pivotField fillDownLabels=\"1\"/></ext></extLst>")
+        }
+        out.push_str("</pivotField>")
+    }
+    out.push_str("</pivotFields>")
+    if !plan.rows.is_empty() {
+        out.push_str("<rowFields count=\"${plan.rows.len()}\">")
+        for at in plan.rows { out.push_str("<field x=\"${at}\"/>") }
+        out.push_str("</rowFields>")
+    }
+    // Several values stand side by side, which counts as a field
+    let side: u64 = if plan.values.len() > 1 { 1 } else { 0 }
+    if plan.cols.len() + side > 0 {
+        out.push_str("<colFields count=\"${plan.cols.len() + side}\">")
+        for at in plan.cols { out.push_str("<field x=\"${at}\"/>") }
+        if side > 0 { out.push_str("<field x=\"-2\"/>") }
+        out.push_str("</colFields>")
+    }
+    out.push_str("<dataFields count=\"${plan.values.len()}\">")
+    let names = xlsx_value_names(p, fields)
+    for i in 0..plan.values.len() {
+        out.push_str("<dataField name=\"")
+        xlsx_push_attr(mut out, names[i])
+        out.push_str("\" fld=\"${plan.values[i]}\" subtotal=\"${xlsx_subtotal(p.value_fields[i].agg)}\" baseField=\"0\" baseItem=\"0\"")
+        let format = if p.value_fields[i].agg == PivotAgg.Count { 0 } else { xlsx_value_format(wb, p, plan.values[i]) }
+        if format != 0 { out.push_str(" numFmtId=\"${format}\"") }
+        out.push_str("/>")
+    }
+    out.push_str("</dataFields><pivotTableStyleInfo name=\"PivotStyleLight16\" showRowHeaders=\"1\" showColHeaders=\"1\"")
+    out.push_str(" showRowStripes=\"0\" showColStripes=\"0\" showLastColumn=\"1\"/></pivotTableDefinition>")
+    out
+}
+
+// ── Reading ─────────────────────────────────────────────────────────────────
+
+/// A pivot table of a file, until all cells are there.
+priv struct XlsxPivot {
+    sidx: u64
+    cache_id: u64
+    name: str
+    place: RuleArea
+    /// Sheet and cells of the source, or else the name of a table
+    source_sheet: str = ""
+    source: Option<RuleArea> = .None
+    source_name: str = ""
+    /// Columns in the source, and another name if they have one
+    rows: Vec<(u64, str)>
+    cols: Vec<(u64, str)>
+    values: Vec<(u64, PivotAgg, str)>
+    row_totals: bool
+    col_totals: bool
+}
+
+/// Read the pivot table at `path` with its cache. False if it does something that is not possible here.
+priv fn xlsx_read_pivot(mut ld: XlsxLoad, mut pkg: XlsxPackage, sidx: u64, path: str) -> bool fails { XlsxError } {
+    let part = xlsx_find_part(pkg, path) ?? return false
+    let slash = xlsx_dir_len(path)
+    let dir = path[0..slash].clone()
+    let rels_part = xlsx_find_part(pkg, "${dir}_rels/${path[slash..path.len()]}.rels") ?? return false
+    let rels = xlsx_read_rels(mut pkg, rels_part)?
+    let target = xlsx_rel_of_kind(rels.view_of(), "/pivotCacheDefinition") ?? return false
+    let cache_part = xlsx_find_part(pkg, xlsx_target_path(pkg, dir, target)) ?? return false
+
+    let x = xlsx_open_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "pivotTableDefinition")?
+    let p = XlsxPivot {
+        sidx,
+        cache_id: xlsx_attr_u64(x, root, "cacheId") ?? 0,
+        name: xlsx_unescape(std.bytes.of_str(xlsx_attr(x, root, "name") ?? "")),
+        place: RuleArea { r0: 0, c0: 0, r1: 0, c1: 0 },
+        rows: Vec.new(),
+        cols: Vec.new(),
+        values: Vec.new(),
+        row_totals: xlsx_attr_bool(x, root, "rowGrandTotals", true),
+        col_totals: xlsx_attr_bool(x, root, "colGrandTotals", true),
+    }
+    let located = false
+    let filtered = false
+    let captions: Vec<str> = Vec.new()
+    while xlsx_child(mut x, root)? is .Some(node) {
+        if xlsx_named(x, node, "location") {
+            if xlsx_one_area((xlsx_attr(x, node, "ref") ?? "").trim()) is .Some(a) {
+                p.place = a
+                located = true
+            }
+        } else if xlsx_named(x, node, "pivotFields") {
+            while xlsx_child(mut x, node)? is .Some(field) {
+                if captions.len() >= XLSX_MAX_COLS { return false }
+                captions.push(xlsx_unescape(std.bytes.of_str(xlsx_attr(x, field, "name") ?? "")))
+                let grouped = xlsx_attr(x, field, "axis").is_some()
+                while xlsx_child(mut x, field)? is .Some(items) {
+                    if !grouped || !xlsx_named(x, items, "items") { continue }
+                    while xlsx_child(mut x, items)? is .Some(item) {
+                        // Groups left out by hand
+                        if xlsx_attr_bool(x, item, "h", false) { return false }
+                    }
+                }
+            }
+        } else if xlsx_named(x, node, "rowFields") || xlsx_named(x, node, "colFields") {
+            let by_row = xlsx_named(x, node, "rowFields")
+            while xlsx_child(mut x, node)? is .Some(field) {
+                // -2 stands for the values
+                let at = xlsx_attr_u64(x, field, "x") ?? continue
+                let caption = if at < captions.len() { captions[at].clone() } else { return false }
+                if by_row { p.rows.push((at, move caption)) } else { p.cols.push((at, move caption)) }
+            }
+        } else if xlsx_named(x, node, "pageFields") {
+            while xlsx_child(mut x, node)? is .Some(field) {
+                if xlsx_attr(x, field, "item").is_some() { return false }
+                filtered = true
+            }
+        } else if xlsx_named(x, node, "dataFields") {
+            while xlsx_child(mut x, node)? is .Some(field) {
+                let agg = xlsx_subtotal_named(xlsx_attr(x, field, "subtotal") ?? "sum") ?? return false
+                if (xlsx_attr(x, field, "showDataAs") ?? "normal") != "normal" { return false }
+                let at = xlsx_attr_u64(x, field, "fld") ?? return false
+                p.values.push((at, agg, xlsx_unescape(std.bytes.of_str(xlsx_attr(x, field, "name") ?? ""))))
+            }
+        } else if xlsx_named(x, node, "filters") {
+            if xlsx_child(mut x, node)?.is_some() { return false }
+        }
+    }
+    xlsx_finish(mut x)?
+    if !located || p.values.is_empty() { return false }
+    let (height, width) = (p.place.r1 - p.place.r0 + 1, p.place.c1 - p.place.c0 + 1)
+    if height.to_u64() * width.to_u64() > MAX_PIVOT_CELLS { return false }
+    if !xlsx_read_cache(mut pkg, cache_part, mut p)? { return false }
+    if filtered { xlsx_lose(mut ld.keep, XLSX_LOST_PIVOT_FILTER) }
+    ld.pivots.push(move p)
+    true
+}
+
+/// Read where the source of a pivot table is. False if it is no range of this workbook, or its fields are
+/// not simply the columns there.
+priv fn xlsx_read_cache(mut pkg: XlsxPackage, part: u64, mut p: XlsxPivot) -> bool fails { XlsxError } {
+    let x = xlsx_open_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "pivotCacheDefinition")?
+    let found = false
+    let count: u64 = 0
+    while xlsx_child(mut x, root)? is .Some(node) {
+        if xlsx_named(x, node, "cacheSource") {
+            while xlsx_child(mut x, node)? is .Some(source) {
+                if !xlsx_named(x, source, "worksheetSource") || xlsx_attr(x, source, "id").is_some() { return false }
+                p.source_sheet = xlsx_attr(x, source, "sheet") ?? ""
+                p.source_name = xlsx_attr(x, source, "name") ?? ""
+                p.source = xlsx_one_area((xlsx_attr(x, source, "ref") ?? "").trim())
+                found = p.source.is_some() || !p.source_name.is_empty()
+            }
+        } else if xlsx_named(x, node, "cacheFields") {
+            while xlsx_child(mut x, node)? is .Some(field) {
+                let used = false
+                for i in 0..p.rows.len() { used = used || p.rows[i].0 == count }
+                for i in 0..p.cols.len() { used = used || p.cols[i].0 == count }
+                for i in 0..p.values.len() { used = used || p.values[i].0 == count }
+                count = count + 1
+                let computed = xlsx_attr(x, field, "formula").is_some() || !xlsx_attr_bool(x, field, "databaseField", true)
+                if used && computed { return false }
+                while xlsx_child(mut x, field)? is .Some(child) {
+                    if used && xlsx_named(x, child, "fieldGroup") { return false }
+                }
+            }
+        }
+    }
+    xlsx_finish(mut x)?
+    found
+}
+
+/// Put the pivot tables read on their sheets, whose cells stay as the file has them. Gives the
+/// `XLSX_LOST_*`.
+priv fn xlsx_place_pivots(mut wb: Workbook, move pivots: Vec<XlsxPivot>) -> u32 {
+    let lost: u32 = 0
+    for p in pivots {
+        if !xlsx_place_pivot(mut wb, p) { lost = XLSX_LOST_PIVOT }
+    }
+    lost
+}
+
+priv fn xlsx_place_pivot(mut wb: Workbook, p: XlsxPivot) -> bool {
+    let sheet = wb.sheets[p.sidx].id
+    let source = p.source
+    if !p.source_sheet.is_empty() {
+        sheet = workbook_find_sheet_id(wb, p.source_sheet) ?? return false
+    } else if source.is_none() {
+        let (owner, t) = workbook_find_table(wb, p.source_name) ?? return false
+        if !t.header_row { return false }
+        let (_, end) = table_data_rows(t)
+        sheet = owner
+        source = .Some(RuleArea { r0: t.r0, c0: t.c0, r1: end - 1, c1: t.c1 })
+    }
+    let from = source ?? return false
+    let spec = PivotTableSpec {
+        id: 0,
+        name: p.name.clone(),
+        source_sheet: sheet,
+        source_r0: from.r0,
+        source_c0: from.c0,
+        source_r1: from.r1,
+        source_c1: from.c1,
+        dest_r0: p.place.r0,
+        dest_c0: p.place.c0,
+        last_rows: p.place.r1 - p.place.r0 + 1,
+        last_cols: p.place.c1 - p.place.c0 + 1,
+        row_fields: Vec.new(),
+        col_fields: Vec.new(),
+        value_fields: Vec.new(),
+        show_row_totals: p.row_totals,
+        show_col_totals: p.col_totals,
+    }
+    for i in 0..p.rows.len() { spec.row_fields.push(xlsx_field_name(wb, spec, p.rows[i].0, p.rows[i].1) ?? return false) }
+    for i in 0..p.cols.len() { spec.col_fields.push(xlsx_field_name(wb, spec, p.cols[i].0, p.cols[i].1) ?? return false) }
+    for i in 0..p.values.len() {
+        let (at, agg, name) = (p.values[i].0, p.values[i].1, p.values[i].2.clone())
+        let f = PivotValueField { col_name: xlsx_field_name(wb, spec, at, "") ?? return false, agg }
+        // Without the spaces that only keep it apart from others
+        let bare = std.text.trim_end(name).clone()
+        let taken = false
+        for col in from.c0..=from.c1 {
+            if std.text.lower(workbook_format_value(wb, sheet, from.r0, col)) == std.text.lower(bare) { taken = true }
+        }
+        for k in 0..i { if std.text.lower(pivot_label(spec.value_fields[k])) == std.text.lower(bare) { taken = true } }
+        if taken || bare == pivot_label(f) { name = move bare }
+        if name != pivot_label(f) { f.label = move name }
+        spec.value_fields.push(move f)
+    }
+    for i in 0..wb.sheets[p.sidx].tables.len() {
+        if rule_areas_overlap(p.place, table_area(wb.sheets[p.sidx].tables[i])) { return false }
+    }
+    for i in 0..wb.sheets[p.sidx].pivots.len() {
+        if rule_areas_overlap(p.place, pivot_area(wb.sheets[p.sidx].pivots[i])) { return false }
+    }
+
+    // Ours have their id for the cache
+    let free = p.cache_id > 0 && p.cache_id <= XLSX_MAX_PIVOT_ID
+    for s in 0..wb.sheets.len() { if free && pivot_index(wb.sheets[s].pivots, p.cache_id.to_u32()).is_some() { free = false } }
+    spec.id = if free { p.cache_id.to_u32() } else { wb.next_pivot_id }
+    wb.next_pivot_id = std.num.max(wb.next_pivot_id, spec.id + 1)
+    if spec.name.trim().is_empty() { spec.name = "PivotTable${spec.id}" }
+    wb.sheets[p.sidx].pivots.push(move spec)
+    true
+}
+
+/// Name by which a column of the source is found again: what its header says now, or the caption it has
+/// in the pivot table if that differs in spelling only.
+priv fn xlsx_field_name(wb: Workbook, p: PivotTableSpec, at: u64, caption: str) -> Option<str> {
+    if at > (p.source_c1 - p.source_c0).to_u64() { return .None }
+    let col = p.source_c0 + at.to_u32()
+    let name = workbook_format_value(wb, p.source_sheet, p.source_r0, col)
+    if std.text.lower(caption.trim()) == std.text.lower(name.trim()) { name = caption.clone() }
+    // Of columns with the same header only the first can be named
+    let wanted: Vec<str> = [name.clone()]
+    match pivot_fields(wb, p, wanted) {
+        .Ok(cols) => if cols[0] == col { .Some(move name) } else { .None },
+        .Err(_) => .None,
+    }
+}

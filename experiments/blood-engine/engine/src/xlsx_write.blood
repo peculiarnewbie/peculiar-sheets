@@ -30,6 +30,10 @@ priv struct XlsxWriter {
     /// Parts of tables and charts, numbered through the workbook
     tables: Vec<std.bytes.Bytes> = []
     charts: Vec<std.bytes.Bytes> = []
+    /// Pivot tables that fit the format
+    pivots: Vec<XlsxPivotPlan> = []
+    /// Drawings and charts are counted from after this
+    first_free: u64 = 0
 }
 
 priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { XlsxError } {
@@ -44,6 +48,8 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
         string_buf: std.bytes.Bytes.new(),
         dxf_index: Map.new(),
         dxfs: Vec.new(),
+        pivots: xlsx_pivot_plans(wb),
+        first_free: xlsx_first_free(wb),
     }
     let _ = xlsx_xf(mut w, cell_format_default())
 
@@ -58,10 +64,10 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
     }
     let noted = [!xlsx_notes(wb, wb.sheets[i].id).is_empty() for i in 0..count]
     let archive = zip.Archive.new()
-    xlsx_put(mut archive, "[Content_Types].xml", xlsx_content_types(wb, noted.view_of()))?
-    xlsx_put(mut archive, "_rels/.rels", xlsx_root_rels())?
-    xlsx_put(mut archive, "xl/workbook.xml", xlsx_workbook_xml(wb, w.names, active))?
-    xlsx_put(mut archive, "xl/_rels/workbook.xml.rels", xlsx_workbook_rels(count))?
+    xlsx_put(mut archive, "[Content_Types].xml", xlsx_content_types(w, wb, noted.view_of()))?
+    xlsx_put(mut archive, "_rels/.rels", xlsx_root_rels(wb))?
+    xlsx_put(mut archive, "xl/workbook.xml", xlsx_workbook_xml(w, wb, active))?
+    xlsx_put(mut archive, "xl/_rels/workbook.xml.rels", xlsx_workbook_rels(w, wb))?
     let shape_block: u64 = 1
     for i in 0..count {
         let (frozen_rows, frozen_cols) = workbook_get_freeze(wb, wb.sheets[i].id)
@@ -72,26 +78,30 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
         let rels = std.bytes.Bytes.new()
         let sheet = xlsx_sheet_xml(mut w, wb, i, i == active, pane, mut rels)?
         xlsx_put(mut archive, "xl/worksheets/sheet${i + 1}.xml", sheet)?
-        if !wb.sheets[i].charts.is_empty() {
+        let place = w.first_free + i + 1
+        if xlsx_has_drawing(wb, wb.sheets[i]) {
             // Charts are numbered as they are written, so this one's rels name the next ones
             let links = std.bytes.Bytes.new()
             let drawing = xlsx_drawing_xml(mut w, wb, wb.sheets[i], mut links)
-            xlsx_put(mut archive, "xl/drawings/drawing${i + 1}.xml", drawing)?
-            xlsx_put(mut archive, "xl/drawings/_rels/drawing${i + 1}.xml.rels", xlsx_rels_xml(links))?
+            xlsx_put(mut archive, "xl/drawings/drawing${place}.xml", drawing)?
+            if !links.is_empty() { xlsx_put(mut archive, "xl/drawings/_rels/drawing${place}.xml.rels", xlsx_rels_xml(links))? }
         }
         if !rels.is_empty() { xlsx_put(mut archive, "xl/worksheets/_rels/sheet${i + 1}.xml.rels", xlsx_rels_xml(rels))? }
         if noted[i] {
             let notes = xlsx_notes(wb, wb.sheets[i].id)
             xlsx_put(mut archive, "xl/comments${i + 1}.xml", xlsx_comments_xml(notes))?
-            xlsx_put(mut archive, "xl/drawings/vmlDrawing${i + 1}.vml", xlsx_notes_drawing(notes, mut shape_block))?
+            xlsx_put(mut archive, "xl/drawings/vmlDrawing${place}.vml", xlsx_notes_drawing(notes, mut shape_block))?
         }
     }
     // Only the texts themselves are needed from here on
     w.string_index = Map.new()
     w.string_starts = Vec.new()
+    xlsx_put_pivots(mut archive, w, wb)?
+    xlsx_put_kept(mut archive, wb)?
+    let first_free = w.first_free
     let XlsxWriter { tables, charts, .. } = w
     for i in 0..tables.len() { xlsx_put(mut archive, "xl/tables/table${i + 1}.xml", tables[i].clone())? }
-    for i in 0..charts.len() { xlsx_put(mut archive, "xl/charts/chart${i + 1}.xml", charts[i].clone())? }
+    for i in 0..charts.len() { xlsx_put(mut archive, "xl/charts/chart${first_free + i + 1}.xml", charts[i].clone())? }
     xlsx_put(mut archive, "xl/styles.xml", xlsx_styles_xml(wb, w.formats.view_of(), w.dxfs.view_of()))?
     w.strings.push_str("</sst>")
     xlsx_put(mut archive, "xl/sharedStrings.xml", w.strings)?
@@ -169,7 +179,7 @@ priv fn xlsx_truncate_name(name: str, max: u64) -> str {
 // ── Package Parts ───────────────────────────────────────────────────────────
 
 /// `noted` tells for each sheet whether it has notes.
-priv fn xlsx_content_types(wb: Workbook, noted: [bool]) -> std.bytes.Bytes {
+priv fn xlsx_content_types(w: XlsxWriter, wb: Workbook, noted: [bool]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str(XLSX_XML_HEAD)
     out.push_str(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#)
@@ -178,6 +188,10 @@ priv fn xlsx_content_types(wb: Workbook, noted: [bool]) -> std.bytes.Bytes {
     let any = false
     for has in noted { any = any || has }
     if any { out.push_str("<Default Extension=\"vml\" ContentType=\"${XLSX_VML_TYPE}\"/>") }
+    let extensions: Set<str> = Set.new()
+    for known in ["rels", "xml"] { let _ = extensions.insert(known.clone()) }
+    if any { let _ = extensions.insert("vml") }
+    xlsx_push_kept_types(mut out, wb, mut extensions)
     xlsx_push_override(mut out, "workbook.xml", "sheet.main")
     xlsx_push_override(mut out, "styles.xml", "styles")
     xlsx_push_override(mut out, "sharedStrings.xml", "sharedStrings")
@@ -190,13 +204,18 @@ priv fn xlsx_content_types(wb: Workbook, noted: [bool]) -> std.bytes.Bytes {
     for i in 0..wb.sheets.len() {
         tables = tables + xlsx_table_count(wb.sheets[i])
         charts = charts + wb.sheets[i].charts.len()
-        if !wb.sheets[i].charts.is_empty() {
-            out.push_str("<Override PartName=\"/xl/drawings/drawing${i + 1}.xml\" ContentType=\"${XLSX_DRAWING_TYPE}.drawing+xml\"/>")
+        if xlsx_has_drawing(wb, wb.sheets[i]) {
+            out.push_str("<Override PartName=\"/xl/drawings/drawing${w.first_free + i + 1}.xml\" ContentType=\"${XLSX_DRAWING_TYPE}.drawing+xml\"/>")
         }
     }
     for i in 0..tables { xlsx_push_override(mut out, "tables/table${i + 1}.xml", "table") }
     for i in 0..charts {
-        out.push_str("<Override PartName=\"/xl/charts/chart${i + 1}.xml\" ContentType=\"${XLSX_DRAWING_TYPE}.drawingml.chart+xml\"/>")
+        out.push_str("<Override PartName=\"/xl/charts/chart${w.first_free + i + 1}.xml\" ContentType=\"${XLSX_DRAWING_TYPE}.drawingml.chart+xml\"/>")
+    }
+    for i in 1..w.pivots.len() + 1 {
+        xlsx_push_override(mut out, "pivotTables/pivotTable${i}.xml", "pivotTable")
+        xlsx_push_override(mut out, "pivotCache/pivotCacheDefinition${i}.xml", "pivotCacheDefinition")
+        xlsx_push_override(mut out, "pivotCache/pivotCacheRecords${i}.xml", "pivotCacheRecords")
     }
     out.push_str("</Types>")
     out
@@ -216,16 +235,18 @@ priv fn xlsx_rels_xml(entries: std.bytes.Bytes) -> std.bytes.Bytes {
     out
 }
 
-priv fn xlsx_root_rels() -> std.bytes.Bytes {
+priv fn xlsx_root_rels(wb: Workbook) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str(XLSX_XML_HEAD)
     out.push_str("<Relationships xmlns=\"${XLSX_PKG_REL_NS}\">")
     xlsx_push_rel(mut out, 1, "officeDocument", "xl/workbook.xml")
+    if wb.xlsx_passthrough is .Some(k) { xlsx_push_kept_rels(mut out, k.root_rels, 1, "") }
     out.push_str("</Relationships>")
     out
 }
 
-priv fn xlsx_workbook_rels(sheets: u64) -> std.bytes.Bytes {
+priv fn xlsx_workbook_rels(w: XlsxWriter, wb: Workbook) -> std.bytes.Bytes {
+    let sheets = wb.sheets.len()
     let out = std.bytes.Bytes.new()
     out.push_str(XLSX_XML_HEAD)
     out.push_str("<Relationships xmlns=\"${XLSX_PKG_REL_NS}\">")
@@ -234,6 +255,10 @@ priv fn xlsx_workbook_rels(sheets: u64) -> std.bytes.Bytes {
     }
     xlsx_push_rel(mut out, sheets + 1, "styles", "styles.xml")
     xlsx_push_rel(mut out, sheets + 2, "sharedStrings", "sharedStrings.xml")
+    for i in 0..w.pivots.len() {
+        xlsx_push_rel(mut out, sheets + 3 + i, "pivotCacheDefinition", "pivotCache/pivotCacheDefinition${i + 1}.xml")
+    }
+    if wb.xlsx_passthrough is .Some(k) { xlsx_push_kept_rels(mut out, k.book_rels, sheets + 2 + w.pivots.len(), "xl/") }
     out.push_str("</Relationships>")
     out
 }
@@ -242,31 +267,48 @@ priv fn xlsx_push_rel(mut out: std.bytes.Bytes, id: u64, kind: str, target: str)
     out.push_str("<Relationship Id=\"rId${id}\" Type=\"${XLSX_REL_NS}/${kind}\" Target=\"${target}\"/>")
 }
 
-priv fn xlsx_workbook_xml(wb: Workbook, names: Map<SheetId, str>, active: u64) -> std.bytes.Bytes {
+priv fn xlsx_workbook_xml(w: XlsxWriter, wb: Workbook, active: u64) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str(XLSX_XML_HEAD)
     out.push_str("<workbook xmlns=\"${XLSX_MAIN_NS}\" xmlns:r=\"${XLSX_REL_NS}\">")
+    if wb.xlsx_passthrough is .Some(k) { out.push_str(k.protection) }
     out.push_str("<bookViews><workbookView")
     if active > 0 { out.push_str(" firstSheet=\"${active}\" activeTab=\"${active}\"") }
     out.push_str("/></bookViews><sheets>")
     for i in 0..wb.sheets.len() {
         out.push_str("<sheet name=\"")
-        xml.escape_attr(mut out, names.lookup(wb.sheets[i].id) ?? "")
+        xml.escape_attr(mut out, w.names.lookup(wb.sheets[i].id) ?? "")
         out.push_str("\" sheetId=\"${i + 1}\"")
-        if wb.sheets[i].hidden { out.push_str(" state=\"hidden\"") }
+        if wb.sheets[i].hidden {
+            let deep = false
+            if wb.xlsx_passthrough is .Some(k) && xlsx_kept_index(k, wb.sheets[i].id) is .Some(at) { deep = k.sheets[at].very_hidden }
+            out.push_str(if deep { " state=\"veryHidden\"" } else { " state=\"hidden\"" })
+        }
         out.push_str(" r:id=\"rId${i + 1}\"/>")
     }
     out.push_str("</sheets>")
+    if wb.xlsx_passthrough is .Some(k) && !k.external_refs.is_empty() {
+        out.push_str("<externalReferences>")
+        // Numbered as in `xlsx_workbook_rels`
+        for at in k.external_refs { out.push_str("<externalReference r:id=\"rId${wb.sheets.len() + 3 + w.pivots.len() + at}\"/>") }
+        out.push_str("</externalReferences>")
+    }
     let filters = std.bytes.Bytes.new()
-    xlsx_push_filter_names(mut filters, wb, names)
+    xlsx_push_filter_names(mut filters, wb, w.names)
     if !wb.name_records.is_empty() || !filters.is_empty() {
         out.push_str("<definedNames>")
         out.push_bytes(filters.view_of())
-        for i in 0..wb.name_records.len() { xlsx_push_name(mut out, wb, wb.name_records[i], names) }
+        for i in 0..wb.name_records.len() { xlsx_push_name(mut out, wb, wb.name_records[i], w.names) }
         out.push_str("</definedNames>")
     }
     // The cached values are ours; have the application compute its own
-    out.push_str("<calcPr fullCalcOnLoad=\"1\"/></workbook>")
+    out.push_str("<calcPr fullCalcOnLoad=\"1\"/>")
+    if !w.pivots.is_empty() {
+        out.push_str("<pivotCaches>")
+        for i in 0..w.pivots.len() { out.push_str("<pivotCache cacheId=\"${w.pivots[i].cache_id}\" r:id=\"rId${wb.sheets.len() + 3 + i}\"/>") }
+        out.push_str("</pivotCaches>")
+    }
+    out.push_str("</workbook>")
     out
 }
 
@@ -695,13 +737,23 @@ priv fn xlsx_sheet_xml(
     let out = std.bytes.Bytes.with_capacity(std.num.min(1024 + rows * (32 + width * 24), 67108864))
     out.push_str(XLSX_XML_HEAD)
     out.push_str("<worksheet xmlns=\"${XLSX_MAIN_NS}\"")
+    let properties = ""
+    let view_attrs = ""
     let related = !s.hyperlinks.is_empty() || !s.comments.is_empty() || !s.tables.is_empty() || !s.charts.is_empty()
+    if wb.xlsx_passthrough is .Some(k) && xlsx_kept_index(k, s.id) is .Some(at) {
+        properties = k.sheets[at].properties.clone()
+        view_attrs = k.sheets[at].view_attrs.clone()
+        related = true
+    }
     if related { out.push_str(" xmlns:r=\"${XLSX_REL_NS}\"") }
-    out.push_str("><dimension ref=\"A1")
+    out.push_str(">")
+    if !properties.is_empty() { out.push_str("<sheetPr>${properties}</sheetPr>") }
+    out.push_str("<dimension ref=\"A1")
     if rows > 1 || width > 1 {
         out.push_str(":${col_index_to_letters(std.num.max(width, 1).to_u32() - 1)}${std.num.max(rows, 1)}")
     }
     out.push_str("\"/><sheetViews><sheetView")
+    out.push_str(view_attrs)
     if first { out.push_str(" tabSelected=\"1\"") }
     out.push_str(" workbookViewId=\"0\"")
     if pane.is_empty() {
@@ -806,6 +858,9 @@ priv fn xlsx_sheet_xml(
         out.push_str("</row>")
     }
     out.push_str("</sheetData>")
+    // Elements from here on are in the order of the schema, where most applications insist on it
+    let rel_count: u64 = 0
+    xlsx_push_kept(mut out, mut rels, mut rel_count, wb, s.id, ["sheetProtection", "protectedRanges"])
     if xlsx_sheet_filter(s) is .Some(f) { xlsx_push_filter(mut out, f) }
     // A table cannot have merged cells
     let merges = [m for m in s.merges if !xlsx_on_table(s, RuleArea { r0: m.r0, c0: m.c0, r1: m.r1, c1: m.c1 })]
@@ -818,19 +873,23 @@ priv fn xlsx_sheet_xml(
     }
     xlsx_push_cond_formats(mut out, mut w, wb, s)
     xlsx_push_validations(mut out, w, wb, s)
-    let rel_count: u64 = 0
     xlsx_push_links(mut out, mut rels, mut rel_count, wb, s.id)
-    if !s.charts.is_empty() {
+    xlsx_push_kept(mut out, mut rels, mut rel_count, wb, s.id, [
+        "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "ignoredErrors",
+    ])
+    if xlsx_has_drawing(wb, s) {
         rel_count = rel_count + 1
-        xlsx_push_rel(mut rels, rel_count, "drawing", "../drawings/drawing${sidx + 1}.xml")
+        xlsx_push_rel(mut rels, rel_count, "drawing", "../drawings/drawing${w.first_free + sidx + 1}.xml")
         out.push_str("<drawing r:id=\"rId${rel_count}\"/>")
     }
     if !xlsx_notes(wb, s.id).is_empty() {
         xlsx_push_rel(mut rels, rel_count + 1, "comments", "../comments${sidx + 1}.xml")
-        xlsx_push_rel(mut rels, rel_count + 2, "vmlDrawing", "../drawings/vmlDrawing${sidx + 1}.vml")
+        xlsx_push_rel(mut rels, rel_count + 2, "vmlDrawing", "../drawings/vmlDrawing${w.first_free + sidx + 1}.vml")
         out.push_str("<legacyDrawing r:id=\"rId${rel_count + 2}\"/>")
         rel_count = rel_count + 2
     }
+    // The first only without notes, which have that place
+    xlsx_push_kept(mut out, mut rels, mut rel_count, wb, s.id, ["legacyDrawing", "legacyDrawingHF", "picture"])
     if xlsx_table_count(s) > 0 {
         out.push_str("<tableParts count=\"${xlsx_table_count(s)}\">")
         for i in 0..s.tables.len() {
@@ -844,6 +903,12 @@ priv fn xlsx_sheet_xml(
         }
         out.push_str("</tableParts>")
     }
+    for i in 0..w.pivots.len() {
+        if w.pivots[i].sidx != sidx { continue }
+        rel_count = rel_count + 1
+        xlsx_push_rel(mut rels, rel_count, "pivotTable", "../pivotTables/pivotTable${i + 1}.xml")
+    }
+    xlsx_push_loose_rels(mut rels, mut rel_count, wb, s.id)
     out.push_str("</worksheet>")
     out
 }

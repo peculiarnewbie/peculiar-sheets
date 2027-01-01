@@ -1,8 +1,8 @@
 namespace engine
 
 // Charts in `.xlsx`: each sheet with charts has a drawing part, which places the chart parts on the
-// cells. Charts of other kinds, such as radar or stock charts, are left out when reading; those with
-// depth and rings become their plain relatives.
+// cells. Charts of other kinds, such as radar or stock charts, are not shown but kept for the file, like
+// pictures (`xlsx_passthrough.blood`); those with depth and rings become their plain relatives.
 
 const XLSX_DRAWING_TYPE: str = "application/vnd.openxmlformats-officedocument"
 const XLSX_CHART_NS: str = "http://schemas.openxmlformats.org/drawingml/2006/chart"
@@ -65,29 +65,47 @@ priv fn xlsx_emu(px: f64) -> u64 {
 priv fn xlsx_drawing_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, mut rels: std.bytes.Bytes) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_str(XLSX_XML_HEAD)
-    out.push_str("<xdr:wsDr xmlns:xdr=\"${XLSX_PLACE_NS}\" xmlns:a=\"${XLSX_ART_NS}\">")
+    // Kept anchors go first and bring the root element with their namespaces; ours then have their own
+    let spaces = " xmlns:xdr=\"${XLSX_PLACE_NS}\" xmlns:a=\"${XLSX_ART_NS}\""
+    let root = "xdr:wsDr"
+    let id_start = "rId"
+    let first_shape: u64 = 2
+    let kept = false
+    if wb.xlsx_passthrough is .Some(k) && xlsx_kept_index(k, s.id) is .Some(at) && k.sheets[at].drawing is .Some(d) {
+        out.push_str(d.head)
+        out.push_str(d.anchors)
+        for i in 0..d.rels.len() {
+            xlsx_push_kept_rel(mut rels, d.rels[i], d.rels[i].id, "xl/drawings/")
+            while d.rels[i].id.starts_with("${id_start}C") { id_start.push("C") }
+        }
+        id_start.push("C")
+        root = d.root.clone()
+        first_shape = 10001
+        kept = true
+    }
+    if !kept { out.push_str("<xdr:wsDr${spaces}>") }
     for i in 0..s.charts.len() {
         let c = s.charts[i]
         let part = xlsx_chart_xml(w, wb, s.id, c)
         w.charts.push(move part)
-        xlsx_push_rel(mut rels, i + 1, "chart", "../charts/chart${w.charts.len()}.xml")
+        rels.push_str("<Relationship Id=\"${id_start}${i + 1}\" Type=\"${XLSX_REL_NS}/chart\" Target=\"../charts/chart${w.first_free + w.charts.len()}.xml\"/>")
         let col = std.num.min(c.anchor_col, XLSX_MAX_COLS.to_u32() - 1)
         let row = std.num.min(c.anchor_row, XLSX_MAX_ROWS.to_u32() - 1)
         let (last_col, col_px) = xlsx_walk(s, true, true, col, c.width_px)
         let (last_row, row_px) = xlsx_walk(s, false, true, row, c.height_px)
-        out.push_str("<xdr:twoCellAnchor editAs=\"oneCell\">")
+        out.push_str("<xdr:twoCellAnchor${if kept { spaces.clone() } else { "" }} editAs=\"oneCell\">")
         out.push_str("<xdr:from><xdr:col>${col}</xdr:col><xdr:colOff>0</xdr:colOff>")
         out.push_str("<xdr:row>${row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>")
         out.push_str("<xdr:to><xdr:col>${last_col}</xdr:col><xdr:colOff>${xlsx_emu(col_px)}</xdr:colOff>")
         out.push_str("<xdr:row>${last_row}</xdr:row><xdr:rowOff>${xlsx_emu(row_px)}</xdr:rowOff></xdr:to>")
         out.push_str("<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr>")
-        out.push_str("<xdr:cNvPr id=\"${i + 2}\" name=\"Chart ${i + 1}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>")
+        out.push_str("<xdr:cNvPr id=\"${first_shape + i}\" name=\"Chart ${i + 1}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>")
         out.push_str("<xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"${xlsx_emu(c.width_px)}\" cy=\"${xlsx_emu(c.height_px)}\"/></xdr:xfrm>")
         out.push_str("<a:graphic><a:graphicData uri=\"${XLSX_CHART_NS}\">")
-        out.push_str("<c:chart xmlns:c=\"${XLSX_CHART_NS}\" xmlns:r=\"${XLSX_REL_NS}\" r:id=\"rId${i + 1}\"/>")
+        out.push_str("<c:chart xmlns:c=\"${XLSX_CHART_NS}\" xmlns:r=\"${XLSX_REL_NS}\" r:id=\"${id_start}${i + 1}\"/>")
         out.push_str("</a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>")
     }
-    out.push_str("</xdr:wsDr>")
+    out.push_str("</${root}>")
     out
 }
 
@@ -347,6 +365,8 @@ priv struct XlsxPlacedChart {
     from: XlsxCorner
     width: f64
     height: f64
+    /// The anchor as it is in the file
+    text: str = ""
 }
 
 priv fn xlsx_px(emu: Option<f64>) -> f64 {
@@ -390,31 +410,50 @@ priv fn xlsx_read_drawing(mut ld: XlsxLoad, mut pkg: XlsxPackage, sidx: u64, pat
     let part = xlsx_find_part(pkg, path) ?? return
     let slash = xlsx_dir_len(path)
     let dir = path[0..slash].clone()
-    let rels_part = xlsx_find_part(pkg, "${dir}_rels/${path[slash..path.len()]}.rels") ?? return
     let targets: Map<str, str> = Map.new()
-    let rels = xlsx_read_rels(mut pkg, rels_part)?
+    let rels: Vec<XlsxRel> = Vec.new()
+    if xlsx_find_part(pkg, "${dir}_rels/${path[slash..path.len()]}.rels") is .Some(rels_part) { rels = xlsx_read_rels(mut pkg, rels_part)? }
     for i in 0..rels.len() {
         if rels[i].kind.ends_with("/chart") { targets.insert(rels[i].id.clone(), rels[i].target.clone()) }
     }
     let x = xlsx_open_part(mut pkg, part)?
     let root = xlsx_root(mut x, "wsDr")?
+    // All of the part is in the buffer, so places in it stay valid
+    let head = std.text.from_utf8_lossy(x.scanner.buffer()[root.tag.start..root.tag.end])
+    let root_name = std.text.from_utf8_lossy(root.tag.qualified(x.scanner.buffer()))
     let placed: Vec<XlsxPlacedChart> = Vec.new()
+    // Anchors that no chart here stands for, as text
+    let others: Vec<str> = Vec.new()
     while xlsx_child(mut x, root)? is .Some(anchor) {
-        if xlsx_read_anchor(ld.wb.sheets[sidx], mut x, anchor)? is .Some(found) { placed.push(found) }
+        let found = xlsx_read_anchor(ld.wb.sheets[sidx], mut x, anchor)?
+        let text = std.text.from_utf8_lossy(x.scanner.buffer()[anchor.tag.start..x.scanner.offset()])
+        if move found is .Some(chart) {
+            chart.text = move text
+            placed.push(move chart)
+        } else {
+            others.push(move text)
+        }
     }
     xlsx_finish(mut x)?
 
     for i in 0..placed.len() {
         let target = targets.lookup_str(placed[i].rel) ?? continue
         let chart_part = xlsx_find_part(pkg, xlsx_target_path(pkg, dir, target)) ?? continue
-        let read: Option<Option<SheetChart>> = try xlsx_read_chart(ld.theme, mut pkg, chart_part)
-        let .Some(.Some(chart)) = move read else { continue }
+        let plain = true
+        let read: Option<Option<SheetChart>> = try xlsx_read_chart(ld.theme, mut pkg, chart_part, mut plain)
+        let .Some(.Some(chart)) = move read else {
+            // Not shown here, but still there for others
+            others.push(placed[i].text.clone())
+            continue
+        }
+        if !plain { xlsx_lose(mut ld.keep, XLSX_LOST_CHART_STYLE) }
         chart.anchor_row = placed[i].from.row
         chart.anchor_col = placed[i].from.col
         if placed[i].width >= 1.0 { chart.width_px = placed[i].width }
         if placed[i].height >= 1.0 { chart.height_px = placed[i].height }
         ld.charts.push((sidx, move chart))
     }
+    if !others.is_empty() { xlsx_keep_drawing(mut ld, mut pkg, sidx, dir, rels.view_of(), move head, move root_name, others.view_of()) }
 }
 
 /// Place of the chart in an anchor, if there is one in it.
@@ -481,8 +520,8 @@ priv fn xlsx_chart_kind(x: XlsxXml, node: XlsxNode) -> Option<ChartKind> {
 }
 
 /// A chart part. References are as in the file; `xlsx_place_charts` makes them ours. The kinds of a
-/// combined chart become the first one.
-priv fn xlsx_read_chart(theme: Vec<Option<u32>>, mut pkg: XlsxPackage, part: u64) -> Option<SheetChart> fails { XlsxError } {
+/// combined chart become the first one. `plain` turns false where depth or a ring is given up.
+priv fn xlsx_read_chart(theme: Vec<Option<u32>>, mut pkg: XlsxPackage, part: u64, mut plain: bool) -> Option<SheetChart> fails { XlsxError } {
     let x = xlsx_open_part(mut pkg, part)?
     let root = xlsx_root(mut x, "chartSpace")?
     let chart = SheetChart { id: 0, series: Vec.new(), show_legend: false }
@@ -500,6 +539,11 @@ priv fn xlsx_read_chart(theme: Vec<Option<u32>>, mut pkg: XlsxPackage, part: u64
             } else if xlsx_named(x, node, "plotArea") {
                 while xlsx_child(mut x, node)? is .Some(plot) {
                     let .Some(found) = xlsx_chart_kind(x, plot) else { continue }
+                    let simple = false
+                    for name in ["barChart", "lineChart", "areaChart", "pieChart", "scatterChart"] {
+                        if xlsx_named(x, plot, name) { simple = true }
+                    }
+                    if !simple { plain = false }
                     while xlsx_child(mut x, plot)? is .Some(child) {
                         if xlsx_named(x, child, "barDir") {
                             if (xlsx_attr(x, child, "val") ?? "col") == "bar" { found = ChartKind.Bar }
@@ -669,8 +713,9 @@ priv fn xlsx_plain_ref(wb: Workbook, sheet: SheetId, text: str) -> Option<str> {
 }
 
 /// Put the charts read on their sheets. Series whose values are no cells of this workbook are left
-/// out, and so are charts without any series.
-priv fn xlsx_place_charts(mut wb: Workbook, move charts: Vec<(u64, SheetChart)>) {
+/// out, and so are charts without any series. Gives the `XLSX_LOST_*`.
+priv fn xlsx_place_charts(mut wb: Workbook, move charts: Vec<(u64, SheetChart)>) -> u32 {
+    let lost: u32 = 0
     for (sidx, chart) in move charts {
         let sheet = wb.sheets[sidx].id
         let next = chart.clone()
@@ -682,9 +727,13 @@ priv fn xlsx_place_charts(mut wb: Workbook, move charts: Vec<(u64, SheetChart)>)
             if s.name.starts_with("=") { s.name = xlsx_plain_ref(wb, sheet, s.name[1..s.name.len()]) ?? "" }
             next.series.push(move s)
         }
-        if chart_problem(next).is_some() || wb.next_chart_id == std.u32.MAX { continue }
+        if chart_problem(next).is_some() || wb.next_chart_id == std.u32.MAX {
+            lost = XLSX_LOST_CHART
+            continue
+        }
         next.id = wb.next_chart_id
         wb.next_chart_id = wb.next_chart_id + 1
         wb.sheets[sidx].charts.push(move next)
     }
+    lost
 }

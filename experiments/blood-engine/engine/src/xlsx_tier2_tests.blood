@@ -1,0 +1,463 @@
+namespace engine
+
+// ── Pivot Tables ────────────────────────────────────────────────────────────
+
+/// Enter a number or a text on the first sheet.
+priv fn x2_type(mut wb: Workbook, row: u32, col: u32, text: str) {
+    let number: Option<f64> = try std.num.parse_f64(text)
+    let input = match number {
+        .Some(val) => pivot_input(workbook_normalize_num(val)),
+        .None => cell_input_from_str(text),
+    }
+    let _ = workbook_set_cell(mut wb, XT_A, row, col, move input)
+}
+
+/// A sheet `Data` with a source at B2:F8 and an empty sheet `It's a <pivot>`.
+priv fn x2_book() -> Workbook {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "Data", 20, 8)
+    let _ = workbook_create_sheet(mut wb, "It's a <pivot>", 30, 12)
+    let rows: Vec<[str; 5]> = [
+        ["Region", "Product", "Year", "Units", "Price & Tax"],
+        ["East", "Tea", "2024", "10", "1.5"],
+        ["West", "Tea", "2025", "20", "2.5"],
+        ["east", "Coffee", "2024", "30", "-3"],
+        ["North", "", "2025", "40", "4.25"],
+        ["West", "Coffee", "2024", "x", "5"],
+        ["West", "Tea", "2024", "60", ""],
+    ]
+    for r in 0..rows.len() {
+        for c in 0..5 { x2_type(mut wb, r.to_u32() + 1, c.to_u32() + 1, rows[r][c]) }
+    }
+    wb
+}
+
+priv fn x2_spec(rows: Vec<str>, cols: Vec<str>, values: Vec<PivotValueField>) -> PivotTableSpec {
+    PivotTableSpec {
+        id: 0, name: "Sales <1>", source_sheet: XT_A, source_r0: 1, source_c0: 1, source_r1: 7, source_c1: 5,
+        dest_r0: 2, dest_c0: 1, row_fields: rows.clone(), col_fields: cols.clone(), value_fields: values.clone(),
+    }
+}
+
+priv fn x2_sum() -> Vec<PivotValueField> { [PivotValueField { col_name: "Units" }] }
+
+priv fn x2_all() -> Vec<PivotValueField> {
+    [
+        PivotValueField { col_name: "Units" },
+        PivotValueField { col_name: "Units", agg: PivotAgg.Count },
+        PivotValueField { col_name: "Price & Tax", agg: PivotAgg.Average, label: "Mean" },
+        PivotValueField { col_name: "Price & Tax", agg: PivotAgg.Min, label: "Lowest & \"least\"" },
+        PivotValueField { col_name: "Units", agg: PivotAgg.Max, label: "Units" },
+    ]
+}
+
+/// Save, load, and check that the pivot tables are the same and do the same with another source.
+priv fn x2_pivot_survives(mut wb: Workbook, sheet: SheetId) -> bool {
+    let loaded = xt_load(xt_save(wb, []).view_of()).wb
+    if loaded.sheets.len() != wb.sheets.len() { return false }
+    if workbook_get_pivots(loaded, sheet) != workbook_get_pivots(wb, sheet) || loaded.next_pivot_id != wb.next_pivot_id { return false }
+    if !xt_same_cells(wb, loaded, sheet, 30, 12) { return false }
+    let edits: [(u32, u32, str); 4] = [(2, 4, "1000"), (3, 1, "South"), (4, 5, "7.75"), (5, 2, "Milk")]
+    for i in 0..edits.len() {
+        x2_type(mut wb, edits[i].0, edits[i].1, edits[i].2)
+        x2_type(mut loaded, edits[i].0, edits[i].1, edits[i].2)
+    }
+    for p in workbook_get_pivots(wb, sheet) {
+        if workbook_refresh_pivot(mut wb, sheet, p.id).is_err() || workbook_refresh_pivot(mut loaded, sheet, p.id).is_err() { return false }
+    }
+    workbook_get_pivots(loaded, sheet) == workbook_get_pivots(wb, sheet) && xt_same_cells(wb, loaded, sheet, 30, 12)
+}
+
+test "xlsx_keeps_a_pivot_table" {
+    let wb = x2_book()
+    let .Ok((id, _)) = move workbook_create_pivot(mut wb, XT_B, x2_spec(["Region"], [], x2_sum())) else { assert false; return }
+    let loaded = xt_load(xt_save(wb, []).view_of()).wb
+    let found = workbook_get_pivots(loaded, XT_B)
+    assert found.len() == 1
+    assert found == workbook_get_pivots(wb, XT_B)
+    assert found[0].last_rows == 5 && found[0].last_cols == 2
+    // East 40, North 40, West 80, total
+    assert xt_shown(loaded, XT_B, 3, 1) == "East" && xt_shown(loaded, XT_B, 3, 2) == "40"
+    assert xt_shown(loaded, XT_B, 6, 2) == "160"
+    let _ = workbook_set_cell(mut loaded, XT_A, 2, 4, CellInput.Int { val: 110 })
+    assert workbook_refresh_pivot(mut loaded, XT_B, id).is_ok()
+    assert xt_shown(loaded, XT_B, 3, 2) == "140" && xt_shown(loaded, XT_B, 6, 2) == "260"
+    // Ids go on from there
+    let more = x2_spec(["Product"], [], x2_sum())
+    more.dest_c0 = 8
+    let .Ok((next, _)) = move workbook_create_pivot(mut loaded, XT_B, more) else { assert false; return }
+    assert next == id + 1
+}
+
+test "xlsx_keeps_pivot_tables_of_every_shape" {
+    let down: Vec<Vec<str>> = [[], ["Region"], ["Region", "Product"]]
+    let across: Vec<Vec<str>> = [["Year"], [], ["Product", "Year"]]
+    for rows in down {
+        for cols in across {
+            if rows.len() == 2 && cols.len() == 2 { continue }
+            for totals in 0..4 {
+                for values in [x2_sum(), x2_all()] {
+                    let wb = x2_book()
+                    let spec = x2_spec(rows, cols, values)
+                    spec.show_row_totals = totals % 2 == 0
+                    spec.show_col_totals = totals < 2
+                    assert workbook_create_pivot(mut wb, XT_B, spec).is_ok()
+                    assert x2_pivot_survives(mut wb, XT_B)
+                }
+            }
+        }
+    }
+}
+
+test "xlsx_keeps_each_way_to_summarize" {
+    let codes: [(PivotAgg, str); 5] = [
+        (PivotAgg.Sum, "sum"), (PivotAgg.Count, "count"), (PivotAgg.Average, "average"), (PivotAgg.Min, "min"), (PivotAgg.Max, "max"),
+    ]
+    for (agg, name) in codes {
+        let wb = x2_book()
+        assert workbook_create_pivot(mut wb, XT_B, x2_spec(["Region"], ["Year"], [PivotValueField { col_name: "Units", agg }])).is_ok()
+        let part = xt_part(xt_save(wb, []).view_of(), "xl/pivotTables/pivotTable1.xml")
+        assert std.text.contains(part, "subtotal=\"${name}\"")
+        assert x2_pivot_survives(mut wb, XT_B)
+    }
+}
+
+test "xlsx_writes_the_parts_of_a_pivot_table" {
+    let wb = x2_book()
+    let spec = x2_spec(["Region", "Product"], ["Year"], x2_all())
+    spec.show_row_totals = false
+    assert workbook_create_pivot(mut wb, XT_B, spec).is_ok()
+    let data = xt_save(wb, [])
+    let cache = xt_part(data.view_of(), "xl/pivotCache/pivotCacheDefinition1.xml")
+    assert std.text.contains(cache, "<worksheetSource ref=\"B2:F8\" sheet=\"Data\"/>")
+    assert std.text.contains(cache, "refreshOnLoad=\"1\"") && std.text.contains(cache, "recordCount=\"6\"")
+    assert std.text.contains(cache, "<cacheField name=\"Region\" numFmtId=\"0\"><sharedItems count=\"3\"><s v=\"East\"/><s v=\"West\"/><s v=\"North\"/></sharedItems>")
+    assert std.text.contains(cache, "containsSemiMixedTypes=\"0\" containsString=\"0\" containsNumber=\"1\" containsInteger=\"1\" minValue=\"2024\" maxValue=\"2025\" count=\"2\"")
+    assert std.text.contains(cache, "<sharedItems containsMixedTypes=\"1\" containsNumber=\"1\" containsInteger=\"1\" minValue=\"10\" maxValue=\"60\"/>")
+    assert std.text.contains(cache, "<sharedItems containsString=\"0\" containsBlank=\"1\" containsNumber=\"1\" minValue=\"-3\" maxValue=\"5\"/>")
+    let records = xt_part(data.view_of(), "xl/pivotCache/pivotCacheRecords1.xml")
+    assert std.text.contains(records, "<r><x v=\"0\"/><x v=\"0\"/><x v=\"0\"/><n v=\"10\"/><n v=\"1.5\"/></r>")
+    assert std.text.contains(records, "<r><x v=\"1\"/><x v=\"1\"/><x v=\"0\"/><s v=\"x\"/><n v=\"5\"/></r>")
+    let table = xt_part(data.view_of(), "xl/pivotTables/pivotTable1.xml")
+    assert std.text.contains(table, "name=\"Sales &lt;1&gt;\" cacheId=\"1\"")
+    assert std.text.contains(table, "rowGrandTotals=\"0\" colGrandTotals=\"1\"")
+    assert std.text.contains(table, "<rowFields count=\"2\"><field x=\"0\"/><field x=\"1\"/></rowFields><colFields count=\"2\"><field x=\"2\"/><field x=\"-2\"/></colFields>")
+    // The blank product comes last
+    assert std.text.contains(table, "<items count=\"3\"><item x=\"1\"/><item x=\"0\"/><item x=\"2\"/></items>")
+    assert std.text.contains(table, "<dataField name=\"Units \" fld=\"3\" subtotal=\"max\"")
+    assert std.text.contains(xt_part(data.view_of(), "xl/workbook.xml"), "<pivotCaches><pivotCache cacheId=\"1\" r:id=\"rId5\"/></pivotCaches>")
+    assert std.text.contains(xt_part(data.view_of(), "xl/_rels/workbook.xml.rels"), "Id=\"rId5\"")
+    assert std.text.contains(xt_part(data.view_of(), "xl/worksheets/_rels/sheet2.xml.rels"), "../pivotTables/pivotTable1.xml")
+    assert std.text.contains(xt_part(data.view_of(), "[Content_Types].xml"), "/xl/pivotCache/pivotCacheRecords1.xml")
+}
+
+test "xlsx_keeps_several_pivot_tables_and_their_ids" {
+    let wb = x2_book()
+    let on_b = x2_spec(["Region"], [], x2_sum())
+    let on_a = x2_spec(["product "], ["YEAR"], x2_sum())
+    on_a.dest_r0 = 10
+    on_a.name = ""
+    let gone = x2_spec(["Year"], [], x2_sum())
+    gone.dest_r0 = 20
+    for (sheet, spec) in [(XT_B, on_b.clone()), (XT_B, gone), (XT_A, on_a)] { assert workbook_create_pivot(mut wb, sheet, spec).is_ok() }
+    let _ = workbook_remove_pivot(mut wb, XT_B, 2)
+    on_b.dest_r0 = 12
+    assert workbook_create_pivot(mut wb, XT_B, on_b).is_ok()
+    let loaded = xt_load(xt_save(wb, []).view_of()).wb
+    assert workbook_get_pivots(loaded, XT_A) == workbook_get_pivots(wb, XT_A)
+    assert workbook_get_pivots(loaded, XT_A)[0].id == 3
+    assert workbook_get_pivots(loaded, XT_A)[0].row_fields[0] == "product "
+    // Two of the same name on a sheet are told apart
+    let found = workbook_get_pivots(loaded, XT_B)
+    assert found.len() == 2 && found[0].id == 1 && found[1].id == 4
+    assert found[0].name == "Sales <1>" && found[1].name == "Sales <1> 2"
+    assert loaded.next_pivot_id == 5
+}
+
+test "xlsx_leaves_cells_where_a_pivot_table_does_not_fit" {
+    // The same field on both axes
+    let wb = x2_book()
+    assert workbook_create_pivot(mut wb, XT_B, x2_spec(["Region"], ["Region"], x2_sum())).is_ok()
+    let data = xt_save(wb, [])
+    assert xt_part(data.view_of(), "xl/pivotTables/pivotTable1.xml").is_empty()
+    let loaded = xt_load(data.view_of()).wb
+    assert workbook_get_pivots(loaded, XT_B).is_empty() && xt_same_cells(wb, loaded, XT_B, 30, 12)
+    // A header that is gone, and a source that is gone
+    let lost = x2_book()
+    assert workbook_create_pivot(mut lost, XT_B, x2_spec(["Region"], [], x2_sum())).is_ok()
+    let _ = workbook_set_cell_str(mut lost, XT_A, 1, 1, "Area")
+    assert xt_load(xt_save(lost, []).view_of()).wb.sheets.len() == 2
+    let _ = workbook_delete_sheet(mut lost, XT_A)
+    assert xt_load(xt_save(lost, []).view_of()).wb.sheets.len() == 1
+}
+
+/// The file with some parts replaced.
+priv fn x2_with(data: [u8], parts: [(str, str)]) -> Vec<u8> {
+    let archive = zip.Archive.from_bytes(data) ?? zip.Archive.new()
+    for i in 0..parts.len() { let _ = try archive.put(parts[i].0, std.bytes.of_str(parts[i].1), .Deflated) }
+    zip.Archive.to_bytes(archive)
+}
+
+test "xlsx_reports_pivot_tables_it_cannot_make" {
+    let wb = x2_book()
+    assert workbook_create_pivot(mut wb, XT_B, x2_spec(["Region"], [], x2_sum())).is_ok()
+    let data = xt_save(wb, [])
+    let path = "xl/pivotTables/pivotTable1.xml"
+    let cache_path = "xl/pivotCache/pivotCacheDefinition1.xml"
+    let table = xt_part(data.view_of(), path)
+    let cache = xt_part(data.view_of(), cache_path)
+    let changed: Vec<(str, str)> = [
+        (path.clone(), std.text.replace(table, "subtotal=\"sum\"", "subtotal=\"stdDev\"")),
+        (path.clone(), std.text.replace(table, "subtotal=\"sum\"", "showDataAs=\"percentOfTotal\"")),
+        (path.clone(), std.text.replace(table, "<item x=\"0\"/>", "<item h=\"1\" x=\"0\"/>")),
+        (path.clone(), std.text.replace(table, "<dataFields", "<pageFields count=\"1\"><pageField fld=\"1\" item=\"0\"/></pageFields><dataFields")),
+        (path.clone(), std.text.replace(table, "fld=\"3\"", "fld=\"33\"")),
+        (path.clone(), std.text.replace(table, "field x=\"0\"", "field x=\"99999999\"")),
+        (path.clone(), "<pivotTableDefinition/>"),
+        (path.clone(), "not xml"),
+        (path.clone(), std.text.replace(table, "ref=\"B3:C7\"", "ref=\"B3:XFD1048576\"")),
+        (cache_path.clone(), std.text.replace(cache, "sheet=\"Data\"", "sheet=\"Elsewhere\"")),
+        (cache_path.clone(), std.text.replace(cache, "sheet=\"Data\"", "sheet=\"Data\" r:id=\"rId9\"")),
+        (cache_path.clone(), std.text.replace(cache, "<cacheField name=\"Region\"", "<cacheField databaseField=\"0\" name=\"Region\"")),
+    ]
+    for (at, text) in changed {
+        assert text != table && text != cache
+        let loaded = xt_load(x2_with(data.view_of(), [(at.clone(), text.clone())]).view_of()).wb
+        assert workbook_get_pivots(loaded, XT_B).is_empty()
+        assert workbook_xlsx_passthrough_info(loaded).dropped_features.contains("unsupported pivot tables")
+        assert xt_same_cells(wb, loaded, XT_B, 30, 12)
+    }
+    // A filter that shows all only loses its button
+    let open = std.text.replace(table, "<dataFields", "<pageFields count=\"1\"><pageField fld=\"1\"/></pageFields><dataFields")
+    let loaded = xt_load(x2_with(data.view_of(), [(path, open)]).view_of()).wb
+    assert workbook_get_pivots(loaded, XT_B).len() == 1
+    assert workbook_xlsx_passthrough_info(loaded).dropped_features.contains("pivot table report filters")
+}
+
+test "xlsx_reads_a_pivot_table_over_a_table" {
+    let wb = x2_book()
+    let t = SheetTable { name: "Sales", r0: 1, c0: 1, r1: 7, c1: 5, columns: [] }
+    assert workbook_add_table(mut wb, XT_A, t).is_ok()
+    assert workbook_create_pivot(mut wb, XT_B, x2_spec(["Region"], [], x2_sum())).is_ok()
+    let data = xt_save(wb, [])
+    let path = "xl/pivotCache/pivotCacheDefinition1.xml"
+    let cache = std.text.replace(xt_part(data.view_of(), path), "ref=\"B2:F8\" sheet=\"Data\"", "name=\"Sales\"")
+    let loaded = xt_load(x2_with(data.view_of(), [(path, cache)]).view_of()).wb
+    assert workbook_get_pivots(loaded, XT_B) == workbook_get_pivots(wb, XT_B)
+}
+
+// ── What Files Have Beyond Us ───────────────────────────────────────────────
+
+const X2_PNG: str = "not really a picture"
+const X2_OFFICE_REL: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+priv fn x2_rels(entries: [(str, str, str)]) -> str {
+    let out = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    for i in 0..entries.len() {
+        let kind = if entries[i].1.starts_with("http") { entries[i].1.clone() } else { "${X2_OFFICE_REL}/${entries[i].1}" }
+        out.push("<Relationship Id=\"${entries[i].0}\" Type=\"${kind}\" Target=\"${entries[i].2}\"/>")
+    }
+    out.push("</Relationships>")
+    out
+}
+
+/// A file as from elsewhere, with two sheets.
+priv fn x2_foreign() -> Vec<u8> {
+    let core = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties"
+    xt_zip([
+        ("[Content_Types].xml", "<Types xmlns=\"t\"><Default Extension=\"rels\" ContentType=\"r\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Default Extension=\"PNG\" ContentType=\"image/png\"/><Default Extension=\"bin\" ContentType=\"printer\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"core\"/><Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"theme\"/><Override PartName=\"/xl/externalLinks/externalLink1.xml\" ContentType=\"link\"/></Types>"),
+        ("_rels/.rels", x2_rels([("rId1", "officeDocument", "xl/workbook.xml"), ("rId7", core, "docProps/core.xml")])),
+        ("docProps/core.xml", "<core><title>Budget</title></core>"),
+        ("xl/workbook.xml", "<workbook xmlns=\"m\" xmlns:r=\"r\"><workbookProtection lockStructure=\"1\"/><sheets><sheet name=\"One\" sheetId=\"1\" r:id=\"rId1\"/><sheet name=\"Two\" sheetId=\"2\" state=\"veryHidden\" r:id=\"rId2\"/></sheets><externalReferences><externalReference r:id=\"rId9\"/></externalReferences><definedNames><definedName name=\"_xlnm.Print_Area\" localSheetId=\"0\">One!$$A$$1</definedName></definedNames></workbook>"),
+        ("xl/_rels/workbook.xml.rels", x2_rels([
+            ("rId1", "worksheet", "worksheets/sheet1.xml"), ("rId2", "worksheet", "/xl/worksheets/sheet2.xml"),
+            ("rId3", "theme", "theme/theme1.xml"), ("rId4", "customXml", "../customXml/item1.xml"), ("rId5", "calcChain", "calcChain.xml"),
+            ("rId6", "vbaProject", "vbaProject.bin"), ("rId9", "externalLink", "externalLinks/externalLink1.xml"),
+        ])),
+        ("xl/theme/theme1.xml", "<a:theme xmlns:a=\"a\"><a:themeElements/></a:theme>"),
+        ("xl/calcChain.xml", "<calcChain/>"),
+        ("xl/vbaProject.bin", "macros"),
+        ("customXml/item1.xml", "<custom/>"),
+        ("customXml/_rels/item1.xml.rels", x2_rels([("rId1", "customXmlProps", "itemProps1.xml")])),
+        ("customXml/itemProps1.xml", "<props/>"),
+        ("xl/externalLinks/externalLink1.xml", "<externalLink/>"),
+        ("xl/worksheets/sheet1.xml", "<x:worksheet xmlns:x=\"m\" xmlns:r=\"r\" xmlns:xr=\"q\"><x:sheetPr codeName=\"S\"><x:tabColor theme=\"4\"/><x:pageSetUpPr fitToPage=\"1\"/></x:sheetPr><x:sheetViews><x:sheetView showGridLines=\"0\" tabSelected=\"1\" zoomScale=\"85\" workbookViewId=\"0\"/></x:sheetViews><x:sheetData><x:row r=\"1\"><x:c r=\"A1\"><x:v>1</x:v></x:c></x:row></x:sheetData><x:sheetProtection sheet=\"1\" objects=\"1\"/><x:conditionalFormatting sqref=\"A1\"><x:cfRule type=\"iconSet\" priority=\"1\"><x:iconSet/></x:cfRule></x:conditionalFormatting><x:printOptions horizontalCentered=\"1\"/><x:pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/><x:pageSetup orientation=\"landscape\" fitToHeight=\"0\" r:id=\"rId8\" xr:uid=\"5\"/><x:headerFooter><x:oddHeader>&amp;CA &lt;b&gt;</x:oddHeader></x:headerFooter><x:rowBreaks count=\"1\" manualBreakCount=\"1\"><x:brk id=\"5\" max=\"16383\" man=\"1\"/></x:rowBreaks><x:colBreaks count=\"1\"><x:brk id=\"2\"/></x:colBreaks><x:drawing r:id=\"rId2\"/></x:worksheet>"),
+        ("xl/worksheets/_rels/sheet1.xml.rels", x2_rels([("rId2", "drawing", "../drawings/drawing1.xml"), ("rId8", "printerSettings", "../printerSettings/printerSettings1.bin")])),
+        ("xl/printerSettings/printerSettings1.bin", "ink"),
+        ("xl/drawings/drawing1.xml", "<wsDr xmlns=\"d\" xmlns:r=\"r\"><oneCellAnchor><from><col>1</col><row>2</row></from><pic><blip r:embed=\"rId1\"/></pic></oneCellAnchor><oneCellAnchor><from><col>3</col></from><graphicFrame><graphic><graphicData><c:chart xmlns:c=\"c\" r:id=\"rId2\"/></graphicData></graphic></graphicFrame></oneCellAnchor></wsDr>"),
+        ("xl/drawings/_rels/drawing1.xml.rels", x2_rels([("rId1", "image", "../media/image1.PNG"), ("rId2", "chart", "../charts/chart7.xml")])),
+        ("xl/media/image1.PNG", X2_PNG),
+        ("xl/charts/chart7.xml", "<chartSpace><chart><plotArea><radarChart/></plotArea></chart></chartSpace>"),
+        ("xl/worksheets/sheet2.xml", "<worksheet xmlns=\"m\"><sheetData/><pageMargins left=\"1\" right=\"1\" top=\"1\" bottom=\"1\" header=\"1\" footer=\"1\"/></worksheet>"),
+    ])
+}
+
+/// Where `part` is in `text`, and then the others after it.
+priv fn x2_in_order(text: str, parts: [str]) -> bool {
+    let rest = text.clone()
+    for i in 0..parts.len() {
+        let at = rest.find(parts[i]) ?? return false
+        rest = rest[at + parts[i].len()..rest.len()].clone()
+    }
+    true
+}
+
+test "xlsx_passthrough_is_nothing_without_a_file" {
+    let wb = xt_book()
+    assert wb.xlsx_passthrough.is_none()
+    let info = workbook_xlsx_passthrough_info(wb)
+    assert !info.from_xlsx && info.preserved_parts.is_empty() && info.dropped_features.is_empty()
+    // A file of ours has nothing to keep, and is the same after another round
+    let data = xt_save(wb, [])
+    let loaded = xt_load(data.view_of()).wb
+    info = workbook_xlsx_passthrough_info(loaded)
+    assert info.from_xlsx && info.preserved_parts.is_empty() && info.dropped_features.is_empty()
+    let .Some(k) = loaded.xlsx_passthrough else { assert false; return }
+    assert k.parts.cap() == 0 && k.sheets.cap() == 0 && k.book_rels.cap() == 0 && k.root_rels.cap() == 0
+    assert xt_save(loaded, []) == xt_save(xt_load(xt_save(loaded, []).view_of()).wb, [])
+}
+
+test "xlsx_puts_back_what_it_does_not_know" {
+    // Twice, as the second time reads what we wrote
+    let data = x2_foreign()
+    for round in 0..3 {
+        let loaded = xt_load(data.view_of()).wb
+        assert loaded.sheets.len() == 2
+        let info = workbook_xlsx_passthrough_info(loaded)
+        for path in ["docProps/core.xml", "xl/theme/theme1.xml", "customXml/item1.xml", "customXml/itemProps1.xml", "xl/externalLinks/externalLink1.xml",
+            "xl/printerSettings/printerSettings1.bin", "xl/media/image1.PNG", "xl/charts/chart7.xml"] {
+            assert info.preserved_parts.contains(path)
+        }
+        assert info.preserved_parts.len() == 8
+        if round == 0 { assert info.dropped_features == ["icon sets", "macros (.xlsm)", "print areas and titles"] }
+
+        data = xt_save(loaded, [])
+        assert xt_part(data.view_of(), "docProps/core.xml") == "<core><title>Budget</title></core>"
+        assert xt_part(data.view_of(), "xl/media/image1.PNG") == X2_PNG
+        assert xt_part(data.view_of(), "xl/printerSettings/printerSettings1.bin") == "ink"
+        assert std.text.contains(xt_part(data.view_of(), "customXml/_rels/item1.xml.rels"), "itemProps1.xml")
+        assert xt_part(data.view_of(), "xl/calcChain.xml").is_empty() && xt_part(data.view_of(), "xl/vbaProject.bin").is_empty()
+
+        let types = xt_part(data.view_of(), "[Content_Types].xml")
+        for entry in ["Extension=\"png\" ContentType=\"image/png\"", "Extension=\"bin\" ContentType=\"printer\"",
+            "PartName=\"/docProps/core.xml\" ContentType=\"core\"", "PartName=\"/customXml/item1.xml\" ContentType=\"application/xml\""] {
+            assert std.text.contains(types, entry)
+        }
+        let book = xt_part(data.view_of(), "xl/workbook.xml")
+        assert x2_in_order(book, ["<workbookProtection lockStructure=\"1\"/>", "<bookViews>", "state=\"veryHidden\"", "</sheets>", "<externalReferences><externalReference r:id=\"rId7\"/>", "<calcPr"])
+        let links = xt_part(data.view_of(), "xl/_rels/workbook.xml.rels")
+        assert std.text.contains(links, "Id=\"rId7\" Type=\"${X2_OFFICE_REL}/externalLink\" Target=\"externalLinks/externalLink1.xml\"")
+        assert std.text.contains(links, "Target=\"../customXml/item1.xml\"") && std.text.contains(links, "Target=\"theme/theme1.xml\"")
+        assert std.text.contains(xt_part(data.view_of(), "_rels/.rels"), "Target=\"docProps/core.xml\"")
+
+        let sheet = xt_part(data.view_of(), "xl/worksheets/sheet1.xml")
+        assert x2_in_order(sheet, [
+            "<sheetPr><tabColor theme=\"4\"/><pageSetUpPr fitToPage=\"1\"/></sheetPr><dimension",
+            "<sheetView showGridLines=\"0\" zoomScale=\"85\" tabSelected=\"1\"", "</sheetData><sheetProtection sheet=\"1\" objects=\"1\"/>",
+            "<printOptions horizontalCentered=\"1\"/><pageMargins left=\"0.7\"", "<pageSetup orientation=\"landscape\" fitToHeight=\"0\" r:id=\"rId1\"/>",
+            "<headerFooter><oddHeader>&amp;CA &lt;b&gt;</oddHeader></headerFooter>", "<rowBreaks count=\"1\" manualBreakCount=\"1\"><brk id=\"5\" max=\"16383\" man=\"1\"/></rowBreaks>",
+            "<colBreaks count=\"1\"><brk id=\"2\"/></colBreaks><drawing r:id=\"rId2\"/></worksheet>",
+        ])
+        assert std.text.contains(xt_part(data.view_of(), "xl/worksheets/_rels/sheet1.xml.rels"), "Target=\"../printerSettings/printerSettings1.bin\"")
+    }
+}
+
+test "xlsx_keeps_pictures_beside_charts" {
+    let wb = xt_load(x2_foreign().view_of()).wb
+    for row in 1..4 { let _ = workbook_set_cell(mut wb, XT_A, row.to_u32(), 0, CellInput.Int { val: row.to_i64() }) }
+    let chart = SheetChart { id: 0, anchor_row: 9, series: [ChartSeries { name: "n", values_ref: "A1:A4" }] }
+    assert workbook_add_chart(mut wb, XT_A, chart).is_ok()
+    let data = xt_save(wb, [])
+    // The kept chart is number 7
+    let drawing = xt_part(data.view_of(), "xl/drawings/drawing8.xml")
+    assert x2_in_order(drawing, ["<wsDr xmlns=\"d\"", "r:embed=\"rId1\"", "r:id=\"rId2\"", "<xdr:twoCellAnchor xmlns:xdr=", "r:id=\"rIdC1\"", "</wsDr>"])
+    let links = xt_part(data.view_of(), "xl/drawings/_rels/drawing8.xml.rels")
+    assert std.text.contains(links, "Id=\"rId1\"") && std.text.contains(links, "../media/image1.PNG") && std.text.contains(links, "Id=\"rIdC1\"")
+    assert std.text.contains(xt_part(data.view_of(), "xl/charts/chart7.xml"), "radarChart")
+    assert std.text.contains(xt_part(data.view_of(), "xl/charts/chart8.xml"), "barChart")
+    let loaded = xt_load(data.view_of()).wb
+    assert workbook_get_charts(loaded, XT_A).len() == 1
+    assert workbook_xlsx_passthrough_info(loaded).preserved_parts.len() == 8
+}
+
+test "xlsx_kept_parts_go_with_their_sheet" {
+    let wb = xt_load(x2_foreign().view_of()).wb
+    let _ = workbook_create_sheet(mut wb, "Three", 1, 1)
+    let _ = workbook_delete_sheet(mut wb, XT_A)
+    let info = workbook_xlsx_passthrough_info(wb)
+    assert !info.preserved_parts.contains("xl/media/image1.PNG") && info.preserved_parts.contains("docProps/core.xml")
+    let data = xt_save(wb, [])
+    assert xt_part(data.view_of(), "xl/media/image1.PNG").is_empty() && !std.text.contains(xt_part(data.view_of(), "[Content_Types].xml"), "image")
+    assert std.text.contains(xt_part(data.view_of(), "xl/worksheets/sheet1.xml"), "<pageMargins left=\"1\"")
+    let .Some(k) = wb.xlsx_passthrough else { assert false; return }
+    for i in 0..k.parts.len() { assert k.parts[i].entry.raw_compressed.is_empty() == !xlsx_kept_in_use(wb)[i] }
+    let renamed = xt_load(x2_foreign().view_of()).wb
+    assert workbook_rename_sheet(mut renamed, XT_A, "Renamed")
+    assert std.text.contains(xt_part(xt_save(renamed, []).view_of(), "xl/worksheets/sheet1.xml"), "landscape")
+}
+
+test "xlsx_notes_take_the_place_of_a_kept_drawing" {
+    let sheet = "<worksheet xmlns:r=\"r\"><sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData><legacyDrawing r:id=\"rId1\"/></worksheet>"
+    let data = xt_zip([
+        ("xl/workbook.xml", XT_BOOK), ("xl/_rels/workbook.xml.rels", XT_RELS), ("xl/worksheets/sheet1.xml", sheet),
+        ("xl/worksheets/_rels/sheet1.xml.rels", x2_rels([("rId1", "vmlDrawing", "../drawings/vmlDrawing1.vml"), ("rId2", "threadedComment", "../threadedComments/threadedComment1.xml")])),
+        ("xl/drawings/vmlDrawing1.vml", "<xml>button</xml>"), ("xl/threadedComments/threadedComment1.xml", "<ThreadedComments/>"),
+    ])
+    let wb = xt_load(data.view_of()).wb
+    let saved = xt_save(wb, [])
+    assert xt_part(saved.view_of(), "xl/drawings/vmlDrawing1.vml") == "<xml>button</xml>"
+    assert std.text.contains(xt_part(saved.view_of(), "xl/worksheets/_rels/sheet1.xml.rels"), "threadedComment1.xml")
+    let _ = workbook_set_comment(mut wb, XT_A, 0, 0, .Some(CellComment { author: "me", text: "hi" }))
+    let noted = xt_save(wb, [])
+    assert xt_part(noted.view_of(), "xl/drawings/vmlDrawing1.vml").is_empty()
+    assert !xt_part(noted.view_of(), "xl/drawings/vmlDrawing2.vml").is_empty()
+    // The threads no longer go with the notes
+    assert xt_part(noted.view_of(), "xl/threadedComments/threadedComment1.xml").is_empty()
+    assert xt_load(noted.view_of()).wb.sheets.len() == 1
+}
+
+test "xlsx_reports_what_it_loses" {
+    let styles = "<styleSheet><fonts><font/><font><name val=\"Arial\"/></font></fonts><fills><fill/><fill><patternFill patternType=\"gray125\"/></fill><fill><gradientFill/></fill></fills><cellXfs><xf/><xf fillId=\"2\" fontId=\"1\"><alignment textRotation=\"45\"/><protection locked=\"0\"/></xf></cellXfs></styleSheet>"
+    let sheet = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><r><rPr><b/></rPr><t>x</t></r></is></c></row></sheetData><scenarios/><extLst><ext><x14:sparklineGroups/></ext></extLst></worksheet>"
+    let data = xt_zip([("xl/workbook.xml", XT_BOOK), ("xl/_rels/workbook.xml.rels", XT_RELS), ("xl/worksheets/sheet1.xml", sheet), ("xl/styles.xml", styles.clone())])
+    assert workbook_xlsx_passthrough_info(xt_load(data.view_of()).wb).dropped_features == [
+        "rich text formatting", "pattern/gradient fills", "sparklines", "scenarios", "font names", "text rotation and indent", "unlocked and hidden cells",
+    ]
+    // The hatching every file has in its list does not count
+    let plain = xt_zip([("xl/workbook.xml", XT_BOOK), ("xl/_rels/workbook.xml.rels", XT_RELS), ("xl/worksheets/sheet1.xml", "<worksheet/>"), ("xl/styles.xml", std.text.replace(styles, "<xf fillId=\"2\" fontId=\"1\"><alignment textRotation=\"45\"/><protection locked=\"0\"/></xf>", ""))])
+    assert workbook_xlsx_passthrough_info(xt_load(plain.view_of()).wb).dropped_features.is_empty()
+}
+
+test "xlsx_keeps_no_more_than_the_limit" {
+    let data = x2_foreign()
+    let keep = XlsxKeep { kept: XlsxPassthrough {}, bytes_left: 10 }
+    let pkg = XlsxPackage { archive: zip.Archive.from_bytes(data.view_of()) ?? zip.Archive.new(), bytes_left: XLSX_MAX_TOTAL_BYTES }
+    let rel = XlsxRel { id: "a", kind: "x/theme", target: "xl/theme/theme1.xml" }
+    assert xlsx_keep_rel(mut keep, mut pkg, "", rel).is_none()
+    assert keep.entries.is_empty() && keep.kept.dropped == XLSX_LOST_PARTS && keep.bytes_left == 10
+    // Nor does one that is asked for too often make it slow
+    let tired = XlsxKeep { kept: XlsxPassthrough {}, visits_left: 1 }
+    assert xlsx_keep_rel(mut tired, mut pkg, "", rel).is_some() && xlsx_keep_rel(mut tired, mut pkg, "", rel).is_none()
+    // Nor what leads to a part that is written anew
+    let other = XlsxKeep { kept: XlsxPassthrough {} }
+    assert xlsx_keep_rel(mut other, mut pkg, "", XlsxRel { id: "a", kind: "x/odd", target: "xl/worksheets/sheet1.xml" }).is_none()
+}
+
+test "xlsx_formulas_keep_other_workbooks" {
+    let data = x2_foreign()
+    let sheet = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f>[1]Prices!$$B$$2*2</f><v>4</v></c></row></sheetData></worksheet>"
+    let wb = xt_load(x2_with(data.view_of(), [("xl/worksheets/sheet1.xml", sheet)]).view_of()).wb
+    assert std.text.contains(xt_part(xt_save(wb, []).view_of(), "xl/worksheets/sheet1.xml"), "<f>[1]Prices!$$B$$2*2</f>")
+}
+
+test "xlsx_passthrough_survives_flipped_bytes" (seed: u64) {
+    let data = x2_foreign()
+    let r = std.hash.wyhash(std.bytes.of_str("${seed}"), 0)
+    for k in 0..8 {
+        let copy = data.clone()
+        let n = std.hash.wyhash(std.bytes.of_str("${seed}:${k}"), r)
+        copy[n % copy.len()] = (n / 65536 % 256).to_u8()
+        let loaded = xt_load(copy.view_of()).wb
+        if loaded.sheets.len() > 0 { assert xt_load(xt_save(loaded, []).view_of()).wb.sheets.len() == loaded.sheets.len() }
+    }
+}

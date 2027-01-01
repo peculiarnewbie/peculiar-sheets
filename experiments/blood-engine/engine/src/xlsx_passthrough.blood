@@ -1,0 +1,829 @@
+namespace engine
+
+// What an `.xlsx` file has beyond this engine: document properties, the theme, pictures, page setup and
+// the like. Loading keeps it beside the workbook and saving puts it back, so that other applications
+// find it again. Parts stay packed as they were. Nothing is kept for a workbook that was made here.
+//
+// A part is kept for the relationship that leads to it, together with all that it leads to in turn. What
+// belongs to a sheet goes with it.
+//
+// Kept content does not follow edits: page breaks and pictures stay at their row and column.
+
+/// Most bytes kept of one file, packed.
+const XLSX_MAX_KEPT_BYTES: u64 = 67108864
+
+/// Most relationships followed in one file. Many can lead to the same parts.
+const XLSX_MAX_KEPT_VISITS: u64 = 20000
+
+pub struct XlsxPassthrough {
+    priv parts: Vec<XlsxKeptPart> = []
+    /// Relationships of the package and of the workbook
+    priv root_rels: Vec<XlsxKeptRel> = []
+    priv book_rels: Vec<XlsxKeptRel> = []
+    /// Other workbooks that formulas name by number, as indexes into `book_rels`
+    priv external_refs: Vec<u64> = []
+    /// The `<workbookProtection>`
+    priv protection: str = ""
+    priv sheets: Vec<XlsxKeptSheet> = []
+    /// `XLSX_LOST_*`
+    priv dropped: u32 = 0
+}
+
+/// What saving as `.xlsx` carries over from the file a workbook was loaded from, and what it cannot.
+pub struct XlsxPassthroughInfo {
+    pub from_xlsx: bool
+    /// Paths of parts within the file
+    pub preserved_parts: Vec<str>
+    /// Features the file had that were not understood, in words
+    pub dropped_features: Vec<str>
+}
+
+pub fn workbook_xlsx_passthrough_info(wb: Workbook) -> XlsxPassthroughInfo {
+    let info = XlsxPassthroughInfo { from_xlsx: false, preserved_parts: Vec.new(), dropped_features: Vec.new() }
+    if wb.xlsx_passthrough is .Some(k) {
+        info.from_xlsx = true
+        let used = xlsx_kept_in_use(wb)
+        for i in 0..k.parts.len() {
+            if used[i] && !xlsx_is_rels(k.parts[i].entry.path) { info.preserved_parts.push(k.parts[i].entry.path.clone()) }
+        }
+        for i in 0..XLSX_LOST_NAMES.len() {
+            if k.dropped / (1u32 << i.to_u32()) % 2 == 1 { info.dropped_features.push(XLSX_LOST_NAMES[i].clone()) }
+        }
+    }
+    info
+}
+
+// ── Features That Get Lost ──────────────────────────────────────────────────
+
+const XLSX_LOST_ICONS: u32 = 1
+const XLSX_LOST_RICH_TEXT: u32 = 2
+const XLSX_LOST_FILLS: u32 = 4
+const XLSX_LOST_MACROS: u32 = 8
+const XLSX_LOST_CHART: u32 = 16
+const XLSX_LOST_CHART_SHEET: u32 = 32
+const XLSX_LOST_SPARKLINES: u32 = 64
+const XLSX_LOST_EXTENDED_RULES: u32 = 128
+const XLSX_LOST_SLICERS: u32 = 256
+const XLSX_LOST_CONTROLS: u32 = 512
+const XLSX_LOST_PRINT_AREA: u32 = 1024
+const XLSX_LOST_SCENARIOS: u32 = 2048
+const XLSX_LOST_SIGNATURE: u32 = 4096
+const XLSX_LOST_PIVOT: u32 = 8192
+const XLSX_LOST_PIVOT_FILTER: u32 = 16384
+const XLSX_LOST_PARTS: u32 = 32768
+const XLSX_LOST_FONTS: u32 = 65536
+const XLSX_LOST_ALIGNMENT: u32 = 131072
+const XLSX_LOST_UNLOCKED: u32 = 262144
+const XLSX_LOST_RICH_VALUES: u32 = 524288
+const XLSX_LOST_DATA_MODEL: u32 = 1048576
+const XLSX_LOST_CHART_STYLE: u32 = 2097152
+
+/// Names of the bits above, in order.
+const XLSX_LOST_NAMES: [str; 22] = [
+    "icon sets", "rich text formatting", "pattern/gradient fills", "macros (.xlsm)", "unsupported chart type",
+    "chart sheets", "sparklines", "extended conditional formats and validations", "slicers and timelines",
+    "form controls and embedded objects", "print areas and titles", "scenarios", "digital signature",
+    "unsupported pivot tables", "pivot table report filters", "parts that are damaged or too large", "font names",
+    "text rotation and indent", "unlocked and hidden cells", "linked data types and in-cell pictures",
+    "data model and queries", "3-D and ring chart styles",
+]
+
+// ── Kept Content ────────────────────────────────────────────────────────────
+
+priv struct XlsxKeptPart {
+    entry: zip.Entry
+    content_type: str = ""
+    /// Whether the file gives that type to all parts with the same extension
+    by_extension: bool = false
+}
+
+priv struct XlsxKeptRel {
+    id: str
+    kind: str
+    /// Path of a part, or an address outside of the file
+    target: str
+    external: bool
+    /// Indexes of all parts it leads to, directly or not
+    parts: Vec<u32>
+}
+
+/// An element of a sheet. Names are without namespace prefixes, as written here.
+priv struct XlsxKeptXml {
+    name: str
+    /// Attributes, each after a space
+    attrs: str
+    /// Content with the tags around its elements
+    body: str
+    /// Id of the relationship it names in the file, "" for none
+    rel_id: str
+    /// The same as an index into `XlsxKeptSheet.rels`
+    rel: Option<u64> = .None
+}
+
+/// Pictures, shapes and charts we do not know. Ours are added when saving.
+priv struct XlsxKeptDrawing {
+    /// Start tag of the root element, with the namespaces, and its name
+    head: str
+    root: str
+    /// One after the other as they were
+    anchors: str
+    rels: Vec<XlsxKeptRel>
+}
+
+priv struct XlsxKeptSheet {
+    sheet: SheetId
+    very_hidden: bool = false
+    /// Content of the `<sheetPr>`, and attributes of the `<sheetView>`
+    properties: str = ""
+    view_attrs: str = ""
+    elements: Vec<XlsxKeptXml> = []
+    rels: Vec<XlsxKeptRel> = []
+    drawing: Option<XlsxKeptDrawing> = .None
+    /// Notes that threaded comments go with: see `xlsx_notes_hash`
+    notes_hash: u64 = 0
+}
+
+/// What loading has collected so far.
+priv struct XlsxKeep {
+    kept: XlsxPassthrough
+    /// Of each part its entry in the archive
+    entries: Vec<u64> = []
+    bytes_left: u64 = XLSX_MAX_KEPT_BYTES
+    visits_left: u64 = XLSX_MAX_KEPT_VISITS
+    /// Files of the strict edition have namespaces of their own, which do not mix with ours
+    strict: bool = false
+}
+
+priv fn xlsx_kept_sheet(mut keep: XlsxKeep, sheet: SheetId) -> u64 {
+    let count = keep.kept.sheets.len()
+    // Sheets are read one after the other
+    if count > 0 && keep.kept.sheets[count - 1].sheet == sheet { return count - 1 }
+    for i in 0..count { if keep.kept.sheets[i].sheet == sheet { return i } }
+    keep.kept.sheets.push(XlsxKeptSheet { sheet })
+    count
+}
+
+priv fn xlsx_lose(mut keep: XlsxKeep, what: u32) { keep.kept.dropped = keep.kept.dropped | what }
+
+/// Take that many bytes of what may be kept.
+priv fn xlsx_keep_room(mut keep: XlsxKeep, bytes: u64) -> bool {
+    if bytes > keep.bytes_left {
+        xlsx_lose(mut keep, XLSX_LOST_PARTS)
+        return false
+    }
+    keep.bytes_left = keep.bytes_left - bytes
+    true
+}
+
+// ── Reading Parts ───────────────────────────────────────────────────────────
+
+priv fn xlsx_is_rels(path: str) -> bool { path.ends_with(".rels") }
+
+/// Whether saving writes this part anew, or it is of no use without one that is.
+priv fn xlsx_is_rebuilt(path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    for start in ["xl/worksheets/", "xl/chartsheets/", "xl/tables/", "xl/comments", "xl/pivottables/", "xl/pivotcache/", "xl/_rels/", "xl/vbaproject"] {
+        if p.starts_with(start) { return true }
+    }
+    match p {
+        "[content_types].xml" | "_rels/.rels" | "xl/workbook.xml" | "xl/styles.xml" | "xl/sharedstrings.xml" | "xl/calcchain.xml" => true,
+        _ => false,
+    }
+}
+
+/// Keep a relationship with the parts behind it, all of them or none.
+priv fn xlsx_keep_rel(mut keep: XlsxKeep, mut pkg: XlsxPackage, dir: str, rel: XlsxRel) -> Option<XlsxKeptRel> {
+    let out = XlsxKeptRel { id: rel.id.clone(), kind: rel.kind.clone(), target: rel.target.clone(), external: rel.external, parts: Vec.new() }
+    if rel.external { return .Some(move out) }
+    if keep.strict {
+        xlsx_lose(mut keep, XLSX_LOST_PARTS)
+        return .None
+    }
+    if keep.visits_left == 0 {
+        xlsx_lose(mut keep, XLSX_LOST_PARTS)
+        return .None
+    }
+    keep.visits_left = keep.visits_left - 1
+    let found: Vec<u64> = Vec.new()
+    let known: Set<u64> = Set.new()
+    let first = xlsx_find_part(pkg, xlsx_target_path(pkg, dir, rel.target))?
+    found.push(first)
+    let _ = known.insert(first)
+    let at: u64 = 0
+    let bytes: u64 = 0
+    while at < found.len() {
+        let entry = found[at]
+        at = at + 1
+        let path = std.text.replace_ascii_byte(pkg.archive.entries()[entry].path, 92, 47)
+        if xlsx_is_rebuilt(path) {
+            xlsx_lose(mut keep, XLSX_LOST_PARTS)
+            return .None
+        }
+        if !keep.entries.contains(entry) { bytes = bytes + pkg.archive.entries()[entry].raw_compressed.len() }
+        if bytes > keep.bytes_left {
+            xlsx_lose(mut keep, XLSX_LOST_PARTS)
+            return .None
+        }
+        if xlsx_is_rels(path) { continue }
+        let slash = xlsx_dir_len(path)
+        let own_dir = path[0..slash].clone()
+        let rels_part = xlsx_find_part(pkg, "${own_dir}_rels/${path[slash..path.len()]}.rels") ?? continue
+        if known.insert(rels_part) { found.push(rels_part) }
+        let read: Option<Vec<XlsxRel>> = try xlsx_read_rels(mut pkg, rels_part)
+        let .Some(next) = move read else {
+            xlsx_lose(mut keep, XLSX_LOST_PARTS)
+            return .None
+        }
+        if next.len() > keep.visits_left {
+            xlsx_lose(mut keep, XLSX_LOST_PARTS)
+            return .None
+        }
+        keep.visits_left = keep.visits_left - next.len()
+        for i in 0..next.len() {
+            if next[i].external { continue }
+            // Those leading nowhere did so before
+            let part = xlsx_find_part(pkg, xlsx_target_path(pkg, own_dir, next[i].target)) ?? continue
+            if known.insert(part) { found.push(part) }
+        }
+    }
+    keep.bytes_left = keep.bytes_left - bytes
+    for entry in found {
+        let index = keep.entries.index_of(entry) ?? {
+            keep.entries.push(entry)
+            keep.entries.len() - 1
+        }
+        out.parts.push(index.to_u32())
+    }
+    out.target = std.text.replace_ascii_byte(pkg.archive.entries()[first].path, 92, 47)
+    .Some(move out)
+}
+
+/// Keep what the package and the workbook lead to.
+priv fn xlsx_keep_book(mut keep: XlsxKeep, mut pkg: XlsxPackage, root_rels: [XlsxRel], dir: str, rels: [XlsxRel], external_refs: [str]) {
+    for i in 0..root_rels.len() {
+        let kind = root_rels[i].kind
+        if kind.ends_with("/officeDocument") { continue }
+        if std.text.contains(kind, "digital-signature") {
+            xlsx_lose(mut keep, XLSX_LOST_SIGNATURE)
+            continue
+        }
+        if xlsx_keep_rel(mut keep, mut pkg, "", root_rels[i]) is .Some(kept) { keep.kept.root_rels.push(xlsx_kept_rel_clone(kept)) }
+    }
+    for i in 0..rels.len() {
+        let slash = xlsx_dir_len(rels[i].kind)
+        match rels[i].kind[slash..rels[i].kind.len()] {
+            "worksheet" | "styles" | "sharedStrings" | "calcChain" | "pivotCacheDefinition" | "sheetMetadata"
+                | "volatileDependencies" | "revisionHeaders" | "usernames" | "attachedToolbars" => {},
+            // In their order, below
+            "externalLink" => {},
+            "chartsheet" | "dialogsheet" => xlsx_lose(mut keep, XLSX_LOST_CHART_SHEET),
+            "vbaProject" | "xlMacrosheet" | "xlIntlMacrosheet" => xlsx_lose(mut keep, XLSX_LOST_MACROS),
+            "powerPivotData" => xlsx_lose(mut keep, XLSX_LOST_DATA_MODEL),
+            "FeaturePropertyBag" => xlsx_lose(mut keep, XLSX_LOST_CONTROLS),
+            kind => {
+                if kind.starts_with("rd") || kind.starts_with("richValue") {
+                    xlsx_lose(mut keep, XLSX_LOST_RICH_VALUES)
+                    continue
+                }
+                if kind == "slicerCache" || kind == "timelineCache" { xlsx_lose(mut keep, XLSX_LOST_SLICERS) }
+                if xlsx_keep_rel(mut keep, mut pkg, dir, rels[i]) is .Some(kept) { keep.kept.book_rels.push(xlsx_kept_rel_clone(kept)) }
+            },
+        }
+    }
+    for id in external_refs {
+        let kept: Option<XlsxKeptRel> = .None
+        for i in 0..rels.len() { if kept.is_none() && rels[i].id == id { kept = xlsx_keep_rel(mut keep, mut pkg, dir, rels[i]) } }
+        // Formulas count them, so none can be left out from between
+        let .Some(link) = move kept else { break }
+        keep.kept.external_refs.push(keep.kept.book_rels.len())
+        keep.kept.book_rels.push(move link)
+    }
+}
+
+priv fn xlsx_kept_rel_clone(r: XlsxKeptRel) -> XlsxKeptRel {
+    XlsxKeptRel { id: r.id.clone(), kind: r.kind.clone(), target: r.target.clone(), external: r.external, parts: r.parts.clone() }
+}
+
+/// Keep what a sheet leads to, and read its pivot tables. Comes after its notes are read.
+priv fn xlsx_keep_related(mut ld: XlsxLoad, mut pkg: XlsxPackage, sidx: u64, path: str) {
+    let slash = xlsx_dir_len(path)
+    let dir = path[0..slash].clone()
+    let rels: Vec<XlsxRel> = Vec.new()
+    if xlsx_find_part(pkg, "${dir}_rels/${path[slash..path.len()]}.rels") is .Some(part) {
+        let read: Option<Vec<XlsxRel>> = try xlsx_read_rels(mut pkg, part)
+        rels = read ?? Vec.new()
+    }
+    let sheet = ld.wb.sheets[sidx].id
+    let noted = false
+    for i in 0..rels.len() {
+        let start = xlsx_dir_len(rels[i].kind)
+        match rels[i].kind[start..rels[i].kind.len()] {
+            "comments" => { noted = true },
+            "pivotTable" => {
+                let read: Option<bool> = try xlsx_read_pivot(mut ld, mut pkg, sidx, xlsx_target_path(pkg, dir, rels[i].target))
+                if !(read ?? false) { xlsx_lose(mut ld.keep, XLSX_LOST_PIVOT) }
+            },
+            "control" | "ctrlProp" | "oleObject" | "package" => xlsx_lose(mut ld.keep, XLSX_LOST_CONTROLS),
+            "queryTable" => xlsx_lose(mut ld.keep, XLSX_LOST_DATA_MODEL),
+            "threadedComment" | "slicer" | "timeline" => {
+                if !rels[i].kind.ends_with("/threadedComment") { xlsx_lose(mut ld.keep, XLSX_LOST_SLICERS) }
+                let .Some(kept) = move xlsx_keep_rel(mut ld.keep, mut pkg, dir, rels[i]) else { continue }
+                let at = xlsx_kept_sheet(mut ld.keep, sheet)
+                ld.keep.kept.sheets[at].rels.push(move kept)
+                ld.keep.kept.sheets[at].notes_hash = xlsx_notes_hash(ld.wb, sheet)
+            },
+            _ => {},
+        }
+    }
+
+    // Elements that name a relationship
+    let any = false
+    for i in 0..ld.keep.kept.sheets.len() { if ld.keep.kept.sheets[i].sheet == sheet { any = true } }
+    if !any { return }
+    let at = xlsx_kept_sheet(mut ld.keep, sheet)
+    for e in move std.mem.replace(mut ld.keep.kept.sheets[at].elements, Vec.new()) {
+        let next = move e
+        if !next.rel_id.is_empty() {
+            let kept: Option<XlsxKeptRel> = .None
+            // The drawing for notes is made anew
+            let wanted = !(noted && next.name == "legacyDrawing")
+            for i in 0..rels.len() {
+                if wanted && kept.is_none() && rels[i].id == next.rel_id { kept = xlsx_keep_rel(mut ld.keep, mut pkg, dir, rels[i]) }
+            }
+            if move kept is .Some(rel) {
+                next.rel = .Some(ld.keep.kept.sheets[at].rels.len())
+                ld.keep.kept.sheets[at].rels.push(move rel)
+            } else if next.name != "pageSetup" {
+                continue
+            }
+        }
+        ld.keep.kept.sheets[at].elements.push(move next)
+    }
+}
+
+/// Changes when a note comes, goes, moves or gets another text.
+priv fn xlsx_notes_hash(wb: Workbook, sheet: SheetId) -> u64 {
+    let all = std.bytes.Bytes.new()
+    for (row, col, note) in move xlsx_notes(wb, sheet) {
+        all.push_str("${row}:${col}:${note.author.len()}:${note.author}${note.text.len()}:${note.text}")
+    }
+    std.hash.wyhash(all.view_of(), 0)
+}
+
+/// Finish collecting: the parts move out of the archive and get their content types.
+priv fn xlsx_kept_result(move keep: XlsxKeep, move pkg: XlsxPackage) -> XlsxPassthrough {
+    let defaults: Map<str, str> = Map.new()
+    let overrides: Map<str, str> = Map.new()
+    if !keep.entries.is_empty() {
+        let _: Result<(), XlsxError> = try xlsx_read_types(mut pkg, mut defaults, mut overrides)
+    }
+    let XlsxKeep { kept, entries, .. } = move keep
+    if entries.is_empty() { return kept }
+    let XlsxPackage { archive, .. } = move pkg
+    let all = zip.Archive.into_entries(move archive)
+    for at in entries {
+        let path = std.text.replace_ascii_byte(all[at].path, 92, 47)
+        let part = XlsxKeptPart {
+            entry: zip.Entry {
+                path: path.clone(),
+                method: all[at].method,
+                crc32: all[at].crc32,
+                uncompressed_size: all[at].uncompressed_size,
+                raw_compressed: std.mem.replace(mut all[at].raw_compressed, Vec.new()),
+            },
+        }
+        if overrides.lookup_str(std.text.ascii_lower_str(path)) is .Some(kind) {
+            part.content_type = kind.clone()
+        } else if defaults.lookup_str(xlsx_extension(path)) is .Some(kind) {
+            part.content_type = kind.clone()
+            part.by_extension = true
+        } else {
+            part.content_type = "application/octet-stream"
+        }
+        kept.parts.push(move part)
+    }
+    kept
+}
+
+/// Content types by extension and by path, both in lower case.
+priv fn xlsx_read_types(mut pkg: XlsxPackage, mut defaults: Map<str, str>, mut overrides: Map<str, str>) fails { XlsxError } {
+    let part = xlsx_find_part(pkg, "[Content_Types].xml") ?? return
+    let x = xlsx_open_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "Types")?
+    while xlsx_child(mut x, root)? is .Some(node) {
+        let kind = xlsx_attr(x, node, "ContentType") ?? ""
+        if kind.is_empty() { continue }
+        if xlsx_named(x, node, "Default") {
+            defaults.insert(std.text.ascii_lower_str(xlsx_attr(x, node, "Extension") ?? ""), move kind)
+        } else if xlsx_named(x, node, "Override") {
+            overrides.insert(std.text.ascii_lower_str(xlsx_resolve("", xlsx_attr(x, node, "PartName") ?? "")), move kind)
+        }
+    }
+}
+
+/// Extension of a path in lower case, without the dot.
+priv fn xlsx_extension(path: str) -> str {
+    let start = path.len()
+    while start > 0 && path.byte(start - 1) != 46 && path.byte(start - 1) != 47 { start = start - 1 }
+    if start == 0 || path.byte(start - 1) == 47 { return "" }
+    let extension = path[start..path.len()].clone()
+    std.text.ascii_lower_str(extension)
+}
+
+// ── Reading Elements ────────────────────────────────────────────────────────
+
+/// Append the attributes of a tag without those of other namespaces. Gives the id of the relationship
+/// among them.
+priv fn xlsx_copy_attrs(x: XlsxXml, node: XlsxNode, mut out: std.bytes.Bytes) -> str {
+    let buf = x.scanner.buffer()
+    let rel = ""
+    let attrs = node.tag.attrs(buf)
+    while attrs.next(buf) is .Some(attr) {
+        let prefix = attr.prefix(buf)
+        if prefix.len() > 0 && !std.bytes.eq(prefix, "xml") {
+            if attr.named(buf, "id") { rel = attr.value(buf) }
+            continue
+        }
+        if std.bytes.eq(attr.qualified(buf), "xmlns") { continue }
+        out.push_byte(32)
+        out.push_bytes(attr.qualified(buf))
+        out.push_str("=\"")
+        xml.escape_attr(mut out, attr.value(buf))
+        out.push_byte(34)
+    }
+    rel
+}
+
+/// Copy an element and close it. Elements of other namespaces inside are left out.
+priv fn xlsx_copy_element(mut x: XlsxXml, node: XlsxNode) -> XlsxKeptXml fails { XlsxError } {
+    let attrs = std.bytes.Bytes.new()
+    let rel_id = xlsx_copy_attrs(x, node, mut attrs)
+    let out = XlsxKeptXml {
+        name: std.text.from_utf8_lossy(node.tag.local(x.scanner.buffer())),
+        attrs: attrs.to_str() ?? "",
+        body: "",
+        rel_id: move rel_id,
+    }
+    if node.empty { return out }
+    let space = std.text.from_utf8_lossy(node.tag.prefix(x.scanner.buffer()))
+    let body = std.bytes.Bytes.new()
+    // Depth of an element being passed over
+    let skipped: u64 = 0
+    while xlsx_token(mut x)? is .Some(tag) {
+        let depth = x.open.len()
+        if depth < node.depth { break }
+        let starts = tag.kind is .StartTag
+        if skipped > 0 {
+            if tag.kind is .EndTag && depth < skipped { skipped = 0 }
+            continue
+        }
+        let buf = x.scanner.buffer()
+        if starts || tag.kind is .EmptyTag {
+            if !std.bytes.eq(tag.prefix(buf), space) {
+                if starts { skipped = depth }
+                continue
+            }
+            body.push_byte(60)
+            body.push_bytes(tag.local(buf))
+            let _ = xlsx_copy_attrs(x, XlsxNode { tag, depth, empty: !starts }, mut body)
+            body.push_str(if starts { ">" } else { "/>" })
+        } else if tag.kind is .EndTag {
+            body.push_str("</")
+            body.push_bytes(tag.local(buf))
+            body.push_byte(62)
+        } else if tag.kind is .Text {
+            xml.escape_text(mut body, xml.decode(tag.content(buf)))
+        } else if tag.kind is .Cdata {
+            xml.escape_text(mut body, std.text.from_utf8_lossy(tag.content(buf)))
+        }
+    }
+    out.body = body.to_str() ?? ""
+    out
+}
+
+priv fn xlsx_element_size(e: XlsxKeptXml) -> u64 { e.name.len() + e.attrs.len() + e.body.len() + e.rel_id.len() }
+
+priv fn xlsx_element_text(e: XlsxKeptXml) -> str {
+    if e.body.is_empty() { "<${e.name}${e.attrs}/>" } else { "<${e.name}${e.attrs}>${e.body}</${e.name}>" }
+}
+
+/// Keep an element of a sheet that the engine has no use for, or note what is lost with it.
+priv fn xlsx_keep_element(mut ld: XlsxLoad, sidx: u64, mut x: XlsxXml, node: XlsxNode) fails { XlsxError } {
+    let name = std.text.from_utf8_lossy(node.tag.local(x.scanner.buffer()))
+    let sheet = ld.wb.sheets[sidx].id
+    match name {
+        "sheetPr" => {
+            while xlsx_child(mut x, node)? is .Some(child) {
+                if !xlsx_named(x, child, "tabColor") && !xlsx_named(x, child, "outlinePr") && !xlsx_named(x, child, "pageSetUpPr") { continue }
+                let copied = xlsx_copy_element(mut x, child)?
+                if !xlsx_keep_room(mut ld.keep, xlsx_element_size(copied)) { continue }
+                let at = xlsx_kept_sheet(mut ld.keep, sheet)
+                ld.keep.kept.sheets[at].properties.push(xlsx_element_text(copied))
+            }
+        },
+        "sheetProtection" | "protectedRanges" | "printOptions" | "pageMargins" | "pageSetup" | "headerFooter" | "rowBreaks"
+            | "colBreaks" | "ignoredErrors" | "legacyDrawing" | "legacyDrawingHF" | "picture" => {
+            let copied = xlsx_copy_element(mut x, node)?
+            if !xlsx_keep_room(mut ld.keep, xlsx_element_size(copied)) { return }
+            let at = xlsx_kept_sheet(mut ld.keep, sheet)
+            ld.keep.kept.sheets[at].elements.push(move copied)
+        },
+        "scenarios" => xlsx_lose(mut ld.keep, XLSX_LOST_SCENARIOS),
+        "controls" | "oleObjects" => xlsx_lose(mut ld.keep, XLSX_LOST_CONTROLS),
+        "extLst" => {
+            while xlsx_child(mut x, node)? is .Some(ext) {
+                while xlsx_child(mut x, ext)? is .Some(child) {
+                    if xlsx_named(x, child, "sparklineGroups") {
+                        xlsx_lose(mut ld.keep, XLSX_LOST_SPARKLINES)
+                    } else if xlsx_named(x, child, "conditionalFormattings") || xlsx_named(x, child, "dataValidations") {
+                        xlsx_lose(mut ld.keep, XLSX_LOST_EXTENDED_RULES)
+                    } else if xlsx_named(x, child, "slicerList") || xlsx_named(x, child, "timelineRefs") {
+                        xlsx_lose(mut ld.keep, XLSX_LOST_SLICERS)
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Keep how a sheet is shown, as far as the engine does not know it. The first view counts.
+priv fn xlsx_keep_view(mut keep: XlsxKeep, sheet: SheetId, x: XlsxXml, node: XlsxNode) {
+    let attrs = ""
+    for name in ["showGridLines", "showRowColHeaders", "showZeros", "rightToLeft"] {
+        if xlsx_attr(x, node, name).is_none() { continue }
+        let on = xlsx_attr_bool(x, node, name, true)
+        if on != (name != "rightToLeft") { attrs.push(" ${name}=\"${if on { "1" } else { "0" }}\"") }
+    }
+    for name in ["zoomScale", "zoomScaleNormal"] {
+        if xlsx_attr_u64(x, node, name) is .Some(zoom) {
+            if zoom >= 10 && zoom <= 400 && zoom != 100 { attrs.push(" ${name}=\"${zoom}\"") }
+        }
+    }
+    if attrs.is_empty() || !xlsx_keep_room(mut keep, attrs.len()) { return }
+    let at = xlsx_kept_sheet(mut keep, sheet)
+    if keep.kept.sheets[at].view_attrs.is_empty() { keep.kept.sheets[at].view_attrs = move attrs }
+}
+
+/// Relationships that attributes in a piece of XML name.
+priv fn xlsx_ids_in(text: str, by_id: Map<str, u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let at: u64 = 1
+    while at < text.len() {
+        let quote = text.byte(at)
+        at = at + 1
+        if (quote != 34 && quote != 39) || text.byte(at - 2) != 61 { continue }
+        let start = at
+        while at < text.len() && text.byte(at) != quote { at = at + 1 }
+        if by_id.lookup_str(text[start..at]) is .Some(k) { out.push(k) }
+    }
+    out
+}
+
+/// Keep the anchors of a drawing that are not read as charts.
+priv fn xlsx_keep_drawing(
+    mut ld: XlsxLoad,
+    mut pkg: XlsxPackage,
+    sidx: u64,
+    dir: str,
+    rels: [XlsxRel],
+    move head: str,
+    move root: str,
+    anchors: [str],
+) {
+    if ld.keep.strict {
+        xlsx_lose(mut ld.keep, XLSX_LOST_PARTS)
+        return
+    }
+    let text = ""
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..rels.len() { by_id.insert(rels[i].id.clone(), i) }
+    let known: Set<u64> = Set.new()
+    let kept: Vec<XlsxKeptRel> = Vec.new()
+    for i in 0..anchors.len() {
+        // Slicers and controls are nothing without what the sheet has for them
+        if std.text.contains(anchors[i], "drawing/2010/slicer") || std.text.contains(anchors[i], "drawing/2012/timeslicer") {
+            xlsx_lose(mut ld.keep, XLSX_LOST_SLICERS)
+            continue
+        }
+        if std.text.contains(anchors[i], "compatExt") {
+            xlsx_lose(mut ld.keep, XLSX_LOST_CONTROLS)
+            continue
+        }
+        let whole = xlsx_keep_room(mut ld.keep, anchors[i].len())
+        for k in xlsx_ids_in(anchors[i], by_id) {
+            if !whole || known.contains(k) { continue }
+            match move xlsx_keep_rel(mut ld.keep, mut pkg, dir, rels[k]) {
+                .Some(rel) => {
+                    let _ = known.insert(k)
+                    kept.push(move rel)
+                },
+                .None => {
+                    xlsx_lose(mut ld.keep, XLSX_LOST_PARTS)
+                    whole = false
+                },
+            }
+        }
+        if whole { text.push(anchors[i]) }
+    }
+    if text.is_empty() { return }
+    let at = xlsx_kept_sheet(mut ld.keep, ld.wb.sheets[sidx].id)
+    ld.keep.kept.sheets[at].drawing = .Some(XlsxKeptDrawing { head: move head, root: move root, anchors: move text, rels: move kept })
+}
+
+/// Let go of what is kept for a sheet that is deleted, which cannot be undone.
+priv fn xlsx_forget_sheet(mut wb: Workbook, sheet: SheetId) {
+    let .Some(k) = move std.mem.replace(mut wb.xlsx_passthrough, .None) else { return }
+    if xlsx_kept_index(k, sheet) is .Some(at) {
+        let _ = try k.sheets.remove(at)
+        let led_to: Vec<bool> = Vec.filled(k.parts.len(), false)
+        for i in 0..k.root_rels.len() { xlsx_mark_parts(mut led_to, k.root_rels[i]) }
+        for i in 0..k.book_rels.len() { xlsx_mark_parts(mut led_to, k.book_rels[i]) }
+        for i in 0..k.sheets.len() {
+            for j in 0..k.sheets[i].rels.len() { xlsx_mark_parts(mut led_to, k.sheets[i].rels[j]) }
+            if k.sheets[i].drawing is .Some(d) {
+                for j in 0..d.rels.len() { xlsx_mark_parts(mut led_to, d.rels[j]) }
+            }
+        }
+        // The others keep their index
+        for i in 0..led_to.len() { if !led_to[i] { k.parts[i].entry.raw_compressed = Vec.new() } }
+    }
+    wb.xlsx_passthrough = .Some(move k)
+}
+
+// ── Writing ─────────────────────────────────────────────────────────────────
+
+/// Index of what is kept for a sheet.
+priv fn xlsx_kept_index(k: XlsxPassthrough, sheet: SheetId) -> Option<u64> {
+    for i in 0..k.sheets.len() { if k.sheets[i].sheet == sheet { return .Some(i) } }
+    .None
+}
+
+/// Whether an element still goes with the sheet.
+priv fn xlsx_element_applies(wb: Workbook, sheet: SheetId, e: XlsxKeptXml) -> bool {
+    e.name != "legacyDrawing" || xlsx_notes(wb, sheet).is_empty()
+}
+
+/// Whether threaded comments still go with the notes, of which each has one for older applications.
+priv fn xlsx_threads_apply(wb: Workbook, s: XlsxKeptSheet, rel: XlsxKeptRel) -> bool {
+    !rel.kind.ends_with("/threadedComment") || xlsx_notes_hash(wb, s.sheet) == s.notes_hash
+}
+
+/// For each kept part whether saving the workbook as it is now writes it.
+priv fn xlsx_kept_in_use(wb: Workbook) -> Vec<bool> {
+    let .Some(k) = wb.xlsx_passthrough else { return Vec.new() }
+    let used: Vec<bool> = Vec.filled(k.parts.len(), false)
+    if used.is_empty() { return used }
+    for i in 0..k.root_rels.len() { xlsx_mark_parts(mut used, k.root_rels[i]) }
+    for i in 0..k.book_rels.len() { xlsx_mark_parts(mut used, k.book_rels[i]) }
+    for i in 0..k.sheets.len() {
+        let s = k.sheets[i]
+        if !wb.sheet_index_by_id.contains(s.sheet) { continue }
+        let named: Vec<bool> = Vec.filled(s.rels.len(), false)
+        for j in 0..s.elements.len() {
+            if s.elements[j].rel is .Some(at) {
+                named[at] = true
+                if xlsx_element_applies(wb, s.sheet, s.elements[j]) { xlsx_mark_parts(mut used, s.rels[at]) }
+            }
+        }
+        for j in 0..s.rels.len() { if !named[j] && xlsx_threads_apply(wb, s, s.rels[j]) { xlsx_mark_parts(mut used, s.rels[j]) } }
+        if s.drawing is .Some(d) {
+            for j in 0..d.rels.len() { xlsx_mark_parts(mut used, d.rels[j]) }
+        }
+    }
+    used
+}
+
+priv fn xlsx_mark_parts(mut used: Vec<bool>, rel: XlsxKeptRel) {
+    for at in rel.parts { used[at.to_u64()] = true }
+}
+
+/// Number after which drawings and charts of ours are counted, so that none gets the name of a kept one.
+priv fn xlsx_first_free(wb: Workbook) -> u64 {
+    let last: u64 = 0
+    if wb.xlsx_passthrough is .Some(k) {
+        for i in 0..k.parts.len() {
+            let path = std.text.ascii_lower_str(k.parts[i].entry.path)
+            if !path.starts_with("xl/drawings/") && !path.starts_with("xl/charts/") { continue }
+            let end = xlsx_dir_len(path)
+            while end < path.len() && path.byte(end) != 46 { end = end + 1 }
+            let start = end
+            while start > 0 && is_digit(path.byte(start - 1)) { start = start - 1 }
+            last = std.num.max(last, xlsx_digits(std.bytes.of_str(path[start..end])) ?? 0)
+        }
+    }
+    last
+}
+
+/// Target of a relationship, as seen from the folder `dir`: "", "xl/" or one within that.
+priv fn xlsx_push_kept_rel(mut out: std.bytes.Bytes, rel: XlsxKeptRel, id: str, dir: str) {
+    out.push_str("<Relationship Id=\"")
+    xml.escape_attr(mut out, id)
+    out.push_str("\" Type=\"")
+    xml.escape_attr(mut out, rel.kind)
+    out.push_str("\" Target=\"")
+    if rel.external {
+        xml.escape_attr(mut out, rel.target)
+        out.push_str("\" TargetMode=\"External\"/>")
+        return
+    }
+    let inside = rel.target.starts_with("xl/")
+    let deep = dir.len() > 3
+    if deep { out.push_str("../") }
+    if !inside && !dir.is_empty() { out.push_str("../") }
+    xml.escape_attr(mut out, if inside && !dir.is_empty() { rel.target[3..rel.target.len()].clone() } else { rel.target.clone() })
+    out.push_str("\"/>")
+}
+
+/// Relationships of the package or the workbook, counting ids on from `last`.
+priv fn xlsx_push_kept_rels(mut out: std.bytes.Bytes, rels: Vec<XlsxKeptRel>, last: u64, dir: str) {
+    for i in 0..rels.len() { xlsx_push_kept_rel(mut out, rels[i], "rId${last + i + 1}", dir) }
+}
+
+/// Content types of the kept parts. `extensions` are those that have a type already.
+priv fn xlsx_push_kept_types(mut out: std.bytes.Bytes, wb: Workbook, mut extensions: Set<str>) {
+    let .Some(k) = wb.xlsx_passthrough else { return }
+    let used = xlsx_kept_in_use(wb)
+    // The schema lets them be mixed, but defaults usually come first
+    for i in 0..k.parts.len() {
+        let p = k.parts[i]
+        if !used[i] || !p.by_extension || xlsx_is_rels(p.entry.path) { continue }
+        let extension = xlsx_extension(p.entry.path)
+        if extension == "xml" || !extensions.insert(extension.clone()) { continue }
+        out.push_str("<Default Extension=\"")
+        xml.escape_attr(mut out, extension)
+        out.push_str("\" ContentType=\"")
+        xml.escape_attr(mut out, p.content_type)
+        out.push_str("\"/>")
+    }
+    for i in 0..k.parts.len() {
+        let p = k.parts[i]
+        if !used[i] || xlsx_is_rels(p.entry.path) || (p.by_extension && xlsx_extension(p.entry.path) != "xml") { continue }
+        out.push_str("<Override PartName=\"/")
+        xml.escape_attr(mut out, p.entry.path)
+        out.push_str("\" ContentType=\"")
+        xml.escape_attr(mut out, p.content_type)
+        out.push_str("\"/>")
+    }
+}
+
+priv fn xlsx_put_kept(mut archive: zip.Archive, wb: Workbook) fails { XlsxError } {
+    let .Some(k) = wb.xlsx_passthrough else { return }
+    let used = xlsx_kept_in_use(wb)
+    for i in 0..k.parts.len() {
+        if !used[i] { continue }
+        archive.put_entry(k.parts[i].entry.clone()) catch {
+            err => fail XlsxError { reason: "cannot store ${k.parts[i].entry.path}: ${err}" },
+        }
+    }
+}
+
+/// The kept elements of a sheet with these names, in this order, and the relationships they need.
+priv fn xlsx_push_kept(mut out: std.bytes.Bytes, mut rels: std.bytes.Bytes, mut rel_count: u64, wb: Workbook, sheet: SheetId, names: [str]) {
+    let .Some(k) = wb.xlsx_passthrough else { return }
+    let .Some(at) = xlsx_kept_index(k, sheet) else { return }
+    let s = k.sheets[at]
+    for name in names {
+        for i in 0..s.elements.len() {
+            let e = s.elements[i]
+            if e.name != name || !xlsx_element_applies(wb, sheet, e) { continue }
+            out.push_str("<${e.name}")
+            out.push_str(e.attrs)
+            if e.rel is .Some(rel) {
+                rel_count = rel_count + 1
+                xlsx_push_kept_rel(mut rels, s.rels[rel], "rId${rel_count}", "xl/worksheets/")
+                out.push_str(" r:id=\"rId${rel_count}\"")
+            }
+            if e.body.is_empty() {
+                out.push_str("/>")
+            } else {
+                out.push_str(">")
+                out.push_str(e.body)
+                out.push_str("</${e.name}>")
+            }
+            break
+        }
+    }
+}
+
+/// Relationships of a sheet that no element names.
+priv fn xlsx_push_loose_rels(mut rels: std.bytes.Bytes, mut rel_count: u64, wb: Workbook, sheet: SheetId) {
+    let .Some(k) = wb.xlsx_passthrough else { return }
+    let .Some(at) = xlsx_kept_index(k, sheet) else { return }
+    let s = k.sheets[at]
+    let named: Vec<bool> = Vec.filled(s.rels.len(), false)
+    for i in 0..s.elements.len() { if s.elements[i].rel is .Some(rel) { named[rel] = true } }
+    for i in 0..s.rels.len() {
+        if named[i] || !xlsx_threads_apply(wb, s, s.rels[i]) { continue }
+        rel_count = rel_count + 1
+        xlsx_push_kept_rel(mut rels, s.rels[i], "rId${rel_count}", "xl/worksheets/")
+    }
+}
+
+/// Whether the sheet needs a drawing part.
+priv fn xlsx_has_drawing(wb: Workbook, s: Sheet) -> bool {
+    if !s.charts.is_empty() { return true }
+    let .Some(k) = wb.xlsx_passthrough else { return false }
+    let .Some(at) = xlsx_kept_index(k, s.id) else { return false }
+    k.sheets[at].drawing.is_some()
+}
