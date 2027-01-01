@@ -1,0 +1,546 @@
+namespace engine
+
+// Tests of the rules that stand for the dependencies of copied formulas (`dep_rules.blood`).
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+/// Formula text in a row: `@` is the number of the row, `<` and `>` those of the rows before and after.
+priv fn dr_at(pattern: str, row: u32) -> str {
+    pattern.replace("@", "${row + 1}").replace("<", "${row}").replace(">", "${row + 2}")
+}
+
+/// Small, but with the usual threshold.
+priv fn dr_new(rows: u32, cols: u32) -> Workbook {
+    let wb = px_new(rows, cols)
+    wb.deps.rules.min_uses = RULE_MIN_USES
+    wb
+}
+
+priv fn dr_fill(mut wb: Workbook, sheet: SheetId, col: u32, first: u32, count: u32, pattern: str) -> ChangeSet {
+    let writes: Vec<CellWriteOp> = Vec.new()
+    for row in first..first + count { writes.push(CellWriteOp { sheet, row, col, input: px_input(dr_at(pattern, row)) }) }
+    workbook_set_cells(mut wb, move writes)
+}
+
+priv fn dr_clear(mut wb: Workbook, sheet: SheetId, col: u32, first: u32, count: u32) {
+    let writes: Vec<CellWriteOp> = Vec.new()
+    for row in first..first + count { writes.push(CellWriteOp { sheet, row, col, input: CellInput.Empty }) }
+    let _ = workbook_set_cells(mut wb, move writes)
+}
+
+priv fn dr_rules(wb: Workbook) -> u64 { wb.deps.rules.items.len() - wb.deps.rules.free_items.len() }
+
+/// Formulas with an entry of their own.
+priv fn dr_owners(wb: Workbook) -> u64 { wb.deps.owners.len() - wb.deps.free_owners.len() }
+
+priv fn dr_reads(reads: FormulaDeps, at: CellAddr) -> bool {
+    for i in 0..reads.points.len() { if reads.points[i] == at { return true } }
+    for i in 0..reads.ranges.len() { if target_has(reads.ranges[i], at) { return true } }
+    false
+}
+
+priv fn dr_refers(reads: FormulaDeps, sheet: SheetId) -> bool {
+    if vec_contains_sheet(reads.placed_sheets.view_of(), sheet) { return true }
+    for i in 0..reads.points.len() { if reads.points[i].sheet == sheet { return true } }
+    for i in 0..reads.ranges.len() { if reads.ranges[i].sheet == sheet { return true } }
+    false
+}
+
+/// Whether rules and entries agree with the formulas: compares who reads each cell with what the formulas
+/// say one by one. Live formulas are left out there, as their references are not in their text.
+priv fn dr_check(wb: Workbook) -> str {
+    let keys = wb.formulas.keys_view()
+    let reads: Vec<FormulaDeps> = Vec.new()
+    let live: Vec<u32> = Vec.filled(wb.deps.rules.columns.len(), 0)
+    for i in 0..keys.len() {
+        let owner = wb.formulas.values_view()[i].owner_id
+        let template = wb.formulas.values_view()[i].template_id
+        let (row, col) = formula_cell(wb, keys[i])
+        let name = "${keys[i].sheet.raw}!${fz_a1(col, row, 0)}"
+        let .Some(program) = move formula_program(wb, keys[i]) else { return "no formula" }
+        reads.push(ast_extract_deps(program, keys[i].sheet))
+        let column = TemplateColumnKey { template, sheet: keys[i].sheet, col }
+        let .Some(slot) = wb.deps.rules.columns.index_of_opt(column) else { return "${name} is not counted" }
+        live[slot] = live[slot] + 1
+        let rule = wb.deps.rules.columns.values_view()[slot].rule
+        if (owner == OWNER_NONE) != (rule != NO_LINK) { return "${name} has a rule and an entry, or neither" }
+        if owner != OWNER_NONE {
+            if wb.deps.owners[owner.to_u64()].key != keys[i] { return "${name} has the entry of another formula" }
+        } else {
+            let r = rule.to_u64()
+            if wb.deps.rules.items[r].column != column { return "${name} has the rule of another column" }
+            if row < wb.deps.rules.items[r].min_row || row > wb.deps.rules.items[r].max_row {
+                return "${name} is outside the rows of its rule"
+            }
+        }
+        if wb.live_formulas.contains(keys[i]) { continue }
+        for s in 0..wb.sheets.len() {
+            let sheet = wb.sheets[s].id
+            if dep_graph_refers_to(wb, keys[i], sheet) != dr_refers(reads[i], sheet) { return "${name} refers to sheet ${sheet.raw}, or not" }
+        }
+    }
+    let owned: u64 = 0
+    for i in 0..live.len() {
+        let c = wb.deps.rules.columns.values_view()[i]
+        if live[i] != c.live { return "a column has ${live[i]} formulas, not ${c.live}" }
+        if c.rule == NO_LINK { owned = owned + c.live.to_u64() }
+    }
+    if owned != dr_owners(wb) { return "${dr_owners(wb)} entries for ${owned} formulas" }
+
+    for s in 0..wb.sheets.len() {
+        for row in 0..sheet_row_count(wb.sheets[s]) + 2 {
+            for col in 0..wb.sheets[s].col_count + 2 {
+                let d = dr_check_cell(wb, CellAddr { sheet: wb.sheets[s].id, row, col }, reads)
+                if d != "" { return d }
+            }
+        }
+    }
+    ""
+}
+
+priv fn dr_check_cell(wb: Workbook, at: CellAddr, reads: Vec<FormulaDeps>) -> str {
+    let found: Vec<u32> = Vec.new()
+    cell_readers(wb, at, mut found)
+    let near: Vec<u32> = Vec.new()
+    area_readers(wb, SpillArea { sheet: at.sheet, row: at.row, col: at.col, rows: 2, cols: 2 }, mut near)
+    let marked: Vec<u8> = Vec.filled(reads.len(), 0)
+    for i in 0..found.len() { marked[found[i].to_u64()] = 1 }
+    for i in 0..near.len() { marked[near[i].to_u64()] = marked[near[i].to_u64()] | 2 }
+    for i in 0..reads.len() {
+        let key = wb.formulas.keys_view()[i]
+        if wb.live_formulas.contains(key) { continue }
+        let one = dr_reads(reads[i], at)
+        let any = one || dr_reads(reads[i], CellAddr { row: at.row + 1, ..at }) || dr_reads(reads[i], CellAddr { col: at.col + 1, ..at })
+            || dr_reads(reads[i], CellAddr { row: at.row + 1, col: at.col + 1, ..at })
+        if (marked[i] & 1 != 0) == one && (marked[i] & 2 != 0) == any { continue }
+        let (r, c) = formula_cell(wb, key)
+        return "${key.sheet.raw}!${fz_a1(c, r, 0)} reads ${at.sheet.raw}!${fz_a1(at.col, at.row, 0)}: ${one} ${any}, found ${marked[i]}"
+    }
+    ""
+}
+
+/// About what the graph takes, in bytes.
+priv fn dr_bytes(g: DepGraph) -> u64 {
+    g.owners.len() * 32 + g.points.capacity() * 20 + g.point_edges.len() * 20 + g.groups.len() * 28
+        + g.group_index.capacity() * 28 + g.range_edges.len() * 20 + g.sheet_links.len() * 8
+        + g.rules.columns.capacity() * 32 + g.rules.refs.len() * 48 + g.rules.items.len() * 96
+        + g.owner_names.capacity() * 40
+}
+
+priv fn dr_numbers(mut wb: Workbook, sheet: SheetId, rows: u32, cols: u32) {
+    let writes: Vec<CellWriteOp> = Vec.new()
+    for row in 0..rows {
+        for col in 0..cols {
+            writes.push(CellWriteOp { sheet, row, col, input: CellInput.Int { val: ((row * 7 + col * 3) % 11).to_i64() } })
+        }
+    }
+    let _ = workbook_set_cells(mut wb, move writes)
+}
+
+// ── Making & Dropping ───────────────────────────────────────────────────────
+
+test "rules_come_with_the_sixteenth_copy_and_go_below_eight" {
+    let wb = dr_new(40, 8)
+    dr_numbers(mut wb, PX, 40, 2)
+    wb.history = history_log_new()
+    let _ = dr_fill(mut wb, PX, 2, 0, 15, "=A@+$$B$$1")
+    assert dr_rules(wb) == 0 && dr_owners(wb) == 15 && dr_check(wb) == ""
+    let _ = px_put(mut wb, PX, "C16", "=A16+$$B$$1")
+    assert dr_rules(wb) == 1 && dr_owners(wb) == 0 && dr_check(wb) == ""
+    // Another formula in the column has an entry of its own
+    let _ = px_put(mut wb, PX, "C20", "=A20*2")
+    assert dr_rules(wb) == 1 && dr_owners(wb) == 1 && dr_check(wb) == ""
+    // Holes need no care, whatever is in them
+    for i in 0u32..8 { let _ = px_set(mut wb, PX, i * 2, 2, if i % 2 == 0 { "5" } else { "" }) }
+    assert dr_rules(wb) == 1 && dr_check(wb) == ""
+    assert px_changed(px_put(mut wb, PX, "B1", "100")) == 8
+    assert px_get(wb, PX, "C2") == "107" && px_get(wb, PX, "C1") == "5"
+    // With seven left the rule goes
+    let _ = px_put(mut wb, PX, "C2", "")
+    assert dr_rules(wb) == 0 && dr_owners(wb) == 8 && dr_check(wb) == ""
+    assert px_changed(px_put(mut wb, PX, "B1", "200")) == 7
+    // and does not come back with the eighth
+    let _ = px_put(mut wb, PX, "C2", "=A2+$$B$$1")
+    assert dr_rules(wb) == 0 && dr_check(wb) == ""
+    while workbook_undo(mut wb).is_some() { assert dr_check(wb) == "" && px_check_templates(wb) == "" }
+    assert wb.formulas.is_empty() && dr_rules(wb) == 0 && dr_owners(wb) == 0 && wb.deps.rules.columns.is_empty()
+    while workbook_redo(mut wb).is_some() { assert dr_check(wb) == "" }
+    assert px_get(wb, PX, "C2") == "207" && px_check(wb) == ""
+}
+
+test "rules_wait_until_copies_are_close_together" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Data", 20000, 4)
+    for i in 0u32..16 { let _ = px_set(mut wb, s, i * 1200, 2, "=$$B$$1+A${i * 1200 + 1}") }
+    assert dr_rules(wb) == 0 && dr_owners(wb) == 16
+    let _ = dr_fill(mut wb, s, 2, 1, 400, "=$$B$$1+A@")
+    assert dr_rules(wb) == 1 && dr_owners(wb) == 0
+    assert px_changed(px_put(mut wb, s, "B1", "3")) == 416
+    // Once those in the middle are gone, the others are too few for so many rows
+    dr_clear(mut wb, s, 2, 1, 400)
+    assert dr_rules(wb) == 0 && dr_owners(wb) == 16
+    assert px_changed(px_put(mut wb, s, "B1", "4")) == 16
+}
+
+test "rules_know_every_kind_of_reference" {
+    let patterns = [
+        "=A@*2",
+        "=A@+$$B$$3",
+        "=SUM(A@:B@)",
+        "=SUM(A@:A>)-B<",
+        "=SUM(A$$1:A@)",
+        "=SUM(A$$9:A@)",
+        "=SUM(A@:A$$9)",
+        "=SUM($$A$$2:$$B$$6)+COUNT(A:A)",
+        "=SUM($$22:$$22)*A@",
+        "=SUMIF(A@:A>,\"=2\",B@)",
+        "=SUMIF($$A$$1:$$A$$9,A@,B$$1)",
+        "=SUMIF(A$$3:A@,\"=2\",B@)",
+        "=AVERAGEIF(A:A,A@,B:B)",
+        "=ROW(A@)+ROWS(A@:B>)",
+        "=ROW(A@)+A@",
+        "=Calc!A@+SUM(Calc!$$A$$1:$$B$$4)",
+        "=SUM(Base)+A@",
+        "=LET(x,A@,x*x+Rate)",
+        "=COUNTIFS($$A$$1:$$A$$20,A@,$$B$$1:$$B$$20,3)",
+        "=VLOOKUP(A@,$$A$$1:$$B$$20,2,FALSE)",
+    ]
+    for i in 0..patterns.len() {
+        // `A9:A$9` and `A$9:A10` are two templates, with too few copies for the usual threshold
+        let wb = px_new(24, 6)
+        dr_numbers(mut wb, PX, 24, 2)
+        dr_numbers(mut wb, PY, 24, 2)
+        assert workbook_set_defined_name(mut wb, "Base", .None, r"Data!$A$2:$A$5").is_ok()
+        assert workbook_set_defined_name(mut wb, "Rate", .None, r"Calc!$B$2").is_ok()
+        // Row 1 has none above, which `<` needs
+        let _ = dr_fill(mut wb, PX, 3, 1, 20, patterns[i])
+        // A criteria range that grows gives the sum range another height in each copy
+        assert (dr_rules(wb) == 0) == patterns[i].starts_with("=SUMIF(A$$3")
+        assert dr_check(wb) == ""
+        let cells = ["A4", "B3", "A9", "B12"]
+        for k in 0..cells.len() {
+            let _ = px_put(mut wb, PX, cells[k], "5")
+            let _ = px_put(mut wb, PY, cells[k], "6")
+            assert px_check(wb) == ""
+        }
+        let _ = workbook_insert_rows(mut wb, PX, 5, 2)
+        assert dr_check(wb) == "" && px_check(wb) == ""
+        let _ = workbook_delete_rows(mut wb, PX, 2, 3)
+        assert dr_check(wb) == "" && px_check(wb) == ""
+        let _ = workbook_insert_cols(mut wb, PX, 1, 1)
+        assert dr_check(wb) == "" && px_check(wb) == ""
+        for _ in 0..3 { assert workbook_undo(mut wb).is_some() && dr_check(wb) == "" && px_check(wb) == "" }
+    }
+}
+
+test "rules_of_lookups_keep_edits_targeted" {
+    let wb = dr_new(60, 6)
+    for i in 0u32..50 {
+        let _ = px_set(mut wb, PX, i, 0, "k$i")
+        let _ = px_set(mut wb, PX, i, 1, "$i")
+        let _ = px_set(mut wb, PY, i, 0, "k${i % 25}")
+    }
+    let _ = dr_fill(mut wb, PY, 1, 0, 50, "=VLOOKUP(A@,Data!$$A$$1:$$B$$50,2,FALSE)")
+    let _ = dr_fill(mut wb, PY, 2, 0, 50, "=INDEX(Data!$$B$$1:$$B$$50,MATCH(A@,Data!$$A$$1:$$A$$50,0))")
+    let _ = dr_fill(mut wb, PY, 3, 0, 50, "=SUMIFS(Data!$$B$$1:$$B$$50,Data!$$A$$1:$$A$$50,A@)")
+    assert dr_rules(wb) == 3 && dr_owners(wb) == 0
+    let at = CellAddr { sheet: PX, row: 7, col: 1 }
+    let queue: Vec<StableCellKey> = Vec.new()
+    track_edits(mut wb, 1)
+    wb.cell_edits.items.push(CellEdit { at, old: CellValue.Int { val: 7 }, new: CellValue.Int { val: 8 } })
+    assert filter_edits(mut wb, [at], mut queue).is_empty()
+    // Two rows look for k7, with three formulas each
+    assert queue.len() == 6
+    assert px_changed(px_put(mut wb, PX, "B8", "70")) == 6
+    assert px_changed(px_put(mut wb, PX, "B40", "70")) == 0
+    assert px_check(wb) == "" && dr_check(wb) == ""
+}
+
+test "rules_split_when_a_running_balance_is_sorted" {
+    let wb = dr_new(30, 5)
+    dr_numbers(mut wb, PX, 30, 1)
+    let _ = px_put(mut wb, PX, "B1", "=A1")
+    let _ = dr_fill(mut wb, PX, 1, 1, 29, "=B<+A@")
+    let _ = dr_fill(mut wb, PX, 2, 0, 30, "=A@*2")
+    assert dr_rules(wb) == 2 && dr_owners(wb) == 1
+    let now = wb.sheets[0].row_ids.clone()
+    // No row keeps the one above, and no distance is there often
+    let mixed: Vec<RowId> = [now[(i * i + i) / 2 % 31 % 30] for i in 0..30]
+    let order: Vec<RowId> = Vec.new()
+    for i in 0..30 { if !order.contains(mixed[i]) { order.push(mixed[i]) } }
+    for i in 0..30 { if !order.contains(now[29 - i]) { order.push(now[29 - i]) } }
+    let before = px_cells(wb, true)
+    let _ = workbook_reorder_rows(mut wb, PX, order)
+    // The column that only reads its own rows is as it was
+    assert rule_of(wb, StableCellKey { sheet: PX, col: 2, row_id: now[3] }).is_some()
+    assert dr_owners(wb) > 10
+    assert dr_check(wb) == "" && px_check(wb) == ""
+    let _ = px_put(mut wb, PX, "A1", "50")
+    assert dr_check(wb) == "" && px_check(wb) == ""
+    for _ in 0..2 { assert workbook_undo(mut wb).is_some() }
+    assert dr_rules(wb) == 2 && dr_owners(wb) == 1 && dr_check(wb) == ""
+    assert fz_diff(before, px_cells(wb, true)) == ""
+}
+
+test "rules_find_cycles" {
+    let wb = dr_new(30, 4)
+    let _ = dr_fill(mut wb, PX, 1, 0, 20, "=B@+1")
+    assert dr_rules(wb) == 1 && px_get(wb, PX, "B7") == "#CYCLE!" && dr_check(wb) == ""
+    let _ = dr_fill(mut wb, PX, 2, 0, 20, "=C>+1")
+    assert px_get(wb, PX, "C1") == "20"
+    let _ = px_put(mut wb, PX, "C21", "=C5")
+    assert px_get(wb, PX, "C1") == "#CYCLE!" && px_get(wb, PX, "C20") == "#CYCLE!" && px_check(wb) == ""
+    let _ = px_put(mut wb, PX, "C21", "1")
+    assert px_get(wb, PX, "C1") == "21" && px_check(wb) == ""
+}
+
+test "rules_follow_their_names" {
+    let wb = dr_new(30, 4)
+    dr_numbers(mut wb, PX, 30, 2)
+    assert workbook_set_defined_name(mut wb, "Rate", .None, r"Data!$B$2").is_ok()
+    let _ = dr_fill(mut wb, PX, 2, 0, 20, "=A@*Rate")
+    assert dr_rules(wb) == 1 && wb.deps.owner_names.is_empty() && dr_check(wb) == ""
+    assert dep_graph_name_dependents(wb, ["rate"]).len() == 20
+    assert workbook_set_defined_name(mut wb, "Rate", .None, r"Data!$B$3").is_ok()
+    assert dr_rules(wb) == 1 && dr_check(wb) == "" && px_check(wb) == ""
+    let _ = px_put(mut wb, PX, "B3", "100")
+    assert px_get(wb, PX, "C2") == "700" && px_check(wb) == ""
+    // What INDIRECT refers to is not for a rule to say
+    assert workbook_set_defined_name(mut wb, "Rate", .None, "INDIRECT(\"Data!B4\")").is_ok()
+    assert dr_rules(wb) == 0 && dr_owners(wb) == 20 && dr_check(wb) == ""
+    assert workbook_undo(mut wb).is_some()
+    assert dr_rules(wb) == 1 && dr_owners(wb) == 0 && dr_check(wb) == "" && px_check(wb) == ""
+    let _ = workbook_delete_defined_name(mut wb, "Rate", .None)
+    assert px_get(wb, PX, "C2") == "#NAME?" && dr_check(wb) == ""
+    assert workbook_undo(mut wb).is_some()
+    assert px_get(wb, PX, "C2") == "700" && dr_check(wb) == ""
+}
+
+test "rules_survive_sheets_coming_and_going" {
+    let wb = dr_new(24, 4)
+    dr_numbers(mut wb, PY, 24, 2)
+    let _ = dr_fill(mut wb, PX, 0, 0, 20, "=SUM(Calc!A@:B@)")
+    let _ = dr_fill(mut wb, PX, 1, 0, 20, "=Later!A@")
+    assert dr_rules(wb) == 1 && dr_owners(wb) == 20
+    let later = workbook_create_sheet(mut wb, "Later", 24, 4)
+    assert dr_rules(wb) == 2 && dr_owners(wb) == 0 && dr_check(wb) == ""
+    let _ = px_put(mut wb, later, "A3", "9")
+    assert px_get(wb, PX, "B3") == "9"
+    assert workbook_rename_sheet(mut wb, PY, "Other") && dr_check(wb) == "" && px_check(wb) == ""
+    let _ = workbook_delete_sheet(mut wb, PY)
+    assert px_get(wb, PX, "A3") == "#REF!" && dr_check(wb) == ""
+    assert dep_graph_referencers_of_sheet(wb, PY).is_empty()
+}
+
+// ── Speed & Size ────────────────────────────────────────────────────────────
+
+test "sums_of_rows_do_not_slow_each_other_down" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Data", 10000, 6)
+    dr_numbers(mut wb, s, 10000, 4)
+    let t0 = std.perf.now_ns()
+    let _ = dr_fill(mut wb, s, 4, 0, 10000, "=SUM(A@:D@)")
+    let filled = std.perf.now_ns() - t0
+    t0 = std.perf.now_ns()
+    for i in 0u32..1000 { assert px_changed(px_set(mut wb, s, i * 9, 1, "${1000 + i}")) == 1 }
+    let edited = std.perf.now_ns() - t0
+    // No range of its own for each formula, which every change would have to be compared with
+    assert dr_rules(wb) == 1 && dr_owners(wb) == 0 && wb.deps.groups.len() == wb.deps.free_groups.len()
+    assert dr_bytes(wb.deps) < 10000
+    // Generous, as tests run side by side
+    assert filled < 1000000000 && edited < 1000000000
+}
+
+test "copied_formulas_take_next_to_nothing" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Data", 5000, 8)
+    dr_numbers(mut wb, s, 5000, 2)
+    let _ = px_put(mut wb, s, "F1", "=C1")
+    let _ = dr_fill(mut wb, s, 2, 0, 5000, "=A@*B@")
+    let _ = dr_fill(mut wb, s, 3, 0, 5000, "=C@*0.08")
+    let _ = dr_fill(mut wb, s, 4, 0, 5000, "=C@+D@")
+    let _ = dr_fill(mut wb, s, 5, 1, 4999, "=F<+E@")
+    assert dr_rules(wb) == 4 && dr_owners(wb) == 1 && dr_bytes(wb.deps) < 20000
+    let again = match move workbook_load_snapshot(workbook_save_snapshot(wb).view_of()) { .Ok(loaded) => move loaded, .Err(_) => workbook_new() }
+    assert dr_rules(again) == 4 && dr_owners(again) == 1 && dr_bytes(again.deps) < 20000
+    assert px_get(again, s, "F5000") == px_get(wb, s, "F5000")
+}
+
+// ── Against a Workbook Without Rules ────────────────────────────────────────
+
+const DR_ROWS: u32 = 14
+
+/// An operation drawn once, to be done to two workbooks.
+priv struct DrOp {
+    kind: u64
+    sheet: SheetId
+    row: u32
+    col: u32
+    count: u32
+    text: str
+    order: Vec<u32>
+}
+
+priv fn dr_ref(mut t: std.Tape) -> str {
+    let col = col_index_to_letters(fz_u32(mut t, 5))
+    match t.pick(8) {
+        0 | 1 | 2 => "${col}@",
+        3 => "${col}<",
+        4 => "${col}>",
+        5 => "$$${col}$$${1 + t.pick(8)}",
+        6 => "${col}$$${1 + t.pick(8)}",
+        _ => "Calc!${col}@",
+    }
+}
+
+priv fn dr_span(mut t: std.Tape) -> str {
+    let a = col_index_to_letters(fz_u32(mut t, 5))
+    let b = col_index_to_letters(fz_u32(mut t, 5))
+    let n = 1 + t.pick(8)
+    match t.pick(9) {
+        0 | 1 => "${a}@:${b}@",
+        2 => "${a}<:${a}>",
+        3 => "${a}$$${n}:${a}@",
+        4 => "${a}@:${b}$$${n}",
+        5 => "$$${a}$$2:$$${b}$$${n}",
+        6 => "${a}:${a}",
+        7 => "${n}:${n}",
+        _ => "Data!${a}$$1:${b}$$9",
+    }
+}
+
+priv fn dr_pattern(mut t: std.Tape) -> str {
+    let r = dr_ref(mut t)
+    match t.pick(16) {
+        0 | 1 => "=${r}+${dr_ref(mut t)}",
+        2 | 3 => "=SUM(${dr_span(mut t)})",
+        4 => "=SUM(${dr_span(mut t)})+${r}",
+        5 => "=SUMIF(${dr_span(mut t)},2,${r})",
+        6 => "=AVERAGEIF(${dr_span(mut t)},3,${dr_span(mut t)})",
+        7 => "=ROW(${r})+ROWS(${dr_span(mut t)})",
+        8 => "=VLOOKUP(${r},$$A$$1:$$C$$9,2,FALSE)",
+        9 => "=COUNTIFS($$A$$1:$$A$$9,${r})",
+        10 => "=SUM(${fz_name(mut t)})+${r}",
+        11 => "=LET(x,${r},x+x)",
+        12 => "=SUM(INDIRECT(\"A@\"),${r})",
+        13 => "=SEQUENCE(1,2,${r})",
+        14 => "=Later!A@+${r}",
+        _ => "=IF(${r}=3,${dr_ref(mut t)},SUM(${dr_span(mut t)}))",
+    }
+}
+
+priv fn dr_draw(mut t: std.Tape, wb: Workbook) -> DrOp {
+    let sheet = if t.pick(4) == 3 { PY } else { PX }
+    let rows = std.num.max(workbook_sheet_row_count(wb, sheet), 1).to_u64()
+    let op = DrOp {
+        kind: t.pick(16),
+        sheet,
+        row: fz_u32(mut t, rows),
+        col: fz_u32(mut t, 5),
+        count: 1 + fz_u32(mut t, 3),
+        text: "",
+        order: Vec.new(),
+    }
+    if op.kind < 5 {
+        // Mostly whole columns
+        if t.pick(3) > 0 { op.row = fz_u32(mut t, 2) }
+        op.count = 3 + fz_u32(mut t, DR_ROWS.to_u64() + 4)
+        op.text = dr_pattern(mut t)
+    } else if op.kind < 8 {
+        op.text = match t.pick(4) { 0 => "", 1 => dr_pattern(mut t), _ => "${t.pick(9)}" }
+    } else if op.kind == 10 {
+        let order: Vec<u32> = [i.to_u32() for i in 0..rows]
+        let i = order.len()
+        while i > 1 {
+            i = i - 1
+            let j = i - t.pick(i + 1)
+            let tmp = order[i]
+            order[i] = order[j]
+            order[j] = tmp
+        }
+        op.order = move order
+    } else if op.kind == 13 {
+        let n = 1 + t.pick(8)
+        op.text = match t.pick(5) {
+            0 => "Data!$$A$$${n}",
+            1 => "Calc!$$A$$1:$$B$$${n}",
+            2 => "=0.5",
+            3 => "=${fz_name(mut t)}+1",
+            _ => "INDIRECT(\"Data!A${n}\")",
+        }
+    }
+    op
+}
+
+priv fn dr_apply(mut wb: Workbook, op: DrOp) {
+    let sheet = op.sheet
+    match op.kind {
+        0 | 1 | 2 | 3 | 4 => {
+            // The first row has none above
+            let first = if op.row == 0 && op.text.contains("<") { 1u32 } else { op.row }
+            let _ = dr_fill(mut wb, sheet, op.col, first, op.count, op.text)
+        },
+        5 | 6 | 7 => {
+            let row = if op.text.contains("<") { std.num.max(op.row, 1) } else { op.row }
+            let _ = px_set(mut wb, sheet, row, op.col, dr_at(op.text, row))
+        },
+        8 => { let _ = workbook_insert_rows(mut wb, sheet, op.row, op.count) },
+        9 => { let _ = workbook_delete_rows(mut wb, sheet, op.row, op.count) },
+        10 => {
+            let sidx = sheet.raw.to_u64()
+            if op.order.len() == wb.sheets[sidx].row_ids.len() {
+                let order: Vec<RowId> = [wb.sheets[sidx].row_ids[i.to_u64()] for i in op.order]
+                let _ = workbook_reorder_rows(mut wb, sheet, move order)
+            }
+        },
+        11 => {
+            if op.count == 1 {
+                let _ = workbook_delete_cols(mut wb, sheet, op.col, 1)
+            } else {
+                let _ = workbook_insert_cols(mut wb, sheet, op.col, 1)
+            }
+        },
+        12 => { let _ = workbook_rename_sheet(mut wb, sheet, if op.count == 1 { "Later" } else { "S${sheet.raw}${op.count}" }) },
+        13 => {
+            let name = match op.count { 1 => "Rate", 2 => "Sales", _ => "Total" }
+            let _ = workbook_set_defined_name(mut wb, name, .None, op.text)
+        },
+        14 => { for _ in 0..op.count { let _ = workbook_undo(mut wb) } },
+        _ => { for _ in 0..op.count { let _ = workbook_redo(mut wb) } },
+    }
+}
+
+/// Whatever is done to a workbook, rules give the same results as an entry for each formula, and as
+/// entering everything anew.
+test "fuzz_template_rules_match_arena" (seed: u64, mut random: std.Tape) {
+    let wb = px_new(DR_ROWS, 5)
+    // Few copies are enough here, but not always
+    wb.deps.rules.min_uses = match random.pick(4) { 0 => 2, 1 => 4, 2 => 7, _ => RULE_MIN_USES }
+    let plain = px_new(DR_ROWS, 5)
+    plain.deps.rules.min_uses = std.u32.MAX
+    dr_numbers(mut wb, PX, DR_ROWS, 2)
+    dr_numbers(mut plain, PX, DR_ROWS, 2)
+    for _ in 0..8 + random.pick(10) {
+        let op = dr_draw(mut random, wb)
+        dr_apply(mut wb, op)
+        dr_apply(mut plain, op)
+        assert dr_rules(plain) == 0
+        assert dr_check(wb) == ""
+        assert fz_diff(px_cells(plain, true), px_cells(wb, true)) == ""
+        assert px_check_templates(wb) == ""
+        // Which of two arrays gives way depends on the order they were entered in
+        if wb.spills.formulas.is_empty() && wb.live_formulas.is_empty() {
+            assert fz_diff(px_cells(px_rebuilt(wb), true), px_cells(wb, true)) == ""
+        }
+    }
+    while workbook_undo(mut wb).is_some() {
+        assert workbook_undo(mut plain).is_some()
+        assert dr_check(wb) == ""
+        assert fz_diff(px_cells(plain, true), px_cells(wb, true)) == ""
+    }
+    while workbook_redo(mut wb).is_some() {
+        assert workbook_redo(mut plain).is_some()
+        assert dr_check(wb) == ""
+        assert fz_diff(px_cells(plain, true), px_cells(wb, true)) == ""
+    }
+}

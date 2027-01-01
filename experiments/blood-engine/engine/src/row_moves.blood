@@ -5,7 +5,7 @@ namespace engine
 // In a sheet where each formula reads cells of its own row, moving the rows below an inserted one
 // changes no template: every reference keeps its distance. Only formulas whose references end up at
 // another distance get another template, and only those whose input changed are evaluated. Row tokens
-// keep the dependency graph right for all of them (`depgraph.blood`).
+// and rules keep the dependency graph right for all of them (`depgraph.blood`, `dep_rules.blood`).
 
 /// Relative references this close only need a look at the rows near the edit.
 priv const NEAR_ROWS: u32 = 64
@@ -268,7 +268,7 @@ priv fn follow_rows(
     }
     if lossy { lost.broken.push((key, template_import(mut lost.pool, wb.templates, template))) }
     if broken || traits.special {
-        if !on_sheet && !dep_graph_refers_to(wb.deps, key, sheet) { return }
+        if !on_sheet && !dep_graph_refers_to(wb, key, sheet) { return }
         let ast = template_formula(wb.templates, template, old_row, key.col)
         edit_rows(mut ast, key.sheet, sheet, edit, order)
         moves.renewed.push((key, move ast))
@@ -303,9 +303,13 @@ priv fn edit_rows(mut ast: ExprArena, owner: SheetId, sheet: SheetId, edit: RowE
 priv fn apply_row_moves(mut wb: Workbook, sheet: SheetId, edit: RowEdit, order: [u32], move moves: RowMoves) {
     let RowMoves { swaps, renewed, .. } = move moves
     // Templates are released last, as `memo` and `reach` went by their ids
+    let swapped: Vec<StableCellKey> = Vec.with_capacity(swaps.len())
     for k in 0..swaps.len() {
         let (i, next) = swaps[k]
         let old = next
+        let key = wb.formulas.keys_view()[i]
+        swapped.push(key)
+        leave_column(mut wb.deps, TemplateColumnKey { template: wb.formulas.values_view()[i].template_id, sheet: key.sheet, col: key.col })
         wb.formulas.with_value_mut(i) { mut rec => old = std.mem.replace(mut rec.template_id, next) }
         template_release(mut wb.templates, old)
     }
@@ -322,6 +326,10 @@ priv fn apply_row_moves(mut wb: Workbook, sheet: SheetId, edit: RowEdit, order: 
         RowEdit.Insert { at, count } => dep_graph_shift_rows(mut wb.deps, sheet, at, count, true),
         RowEdit.Delete { at, count } => dep_graph_shift_rows(mut wb.deps, sheet, at, count, false),
         RowEdit.Reorder => dep_graph_reorder_rows(mut wb.deps, sheet, order),
+    }
+    // Only now do rows mean the same everywhere. Taking formulas out has moved the records.
+    for k in 0..swapped.len() {
+        if wb.formulas.index_of_opt(swapped[k]) is .Some(at) { track_formula(mut wb, at) }
     }
     for (key, f) in move taken { install_template(mut wb, key, move f) }
 }
@@ -369,10 +377,10 @@ priv fn formulas_follow_cols(
     mut dirty_formulas: Vec<StableCellKey>,
 ) {
     shift_key_cols(mut dirty_formulas, sheet, at, count, insert)
-    let keys = dep_graph_referencers_of_sheet(wb.deps, sheet)
+    let keys = dep_graph_referencers_of_sheet(wb, sheet)
     let readers = keys.len()
     for key in formula_keys_from_col(wb, sheet, at) {
-        if !dep_graph_refers_to(wb.deps, key, sheet) { keys.push(key) }
+        if !dep_graph_refers_to(wb, key, sheet) { keys.push(key) }
     }
     let held: Vec<HeldFormula> = Vec.new()
     for i in 0..keys.len() {

@@ -7,6 +7,8 @@ pub struct FormulaRecord {
     /// Grows with every formula entered. Of two arrays that overlap, the older formula's stays.
     pub stamp: u64
     pub template_id: u32
+    /// Its entry in the dependency graph, or `OWNER_NONE` if a rule says what it reads
+    priv owner_id: u32
 }
 
 /// Unified headless spreadsheet engine:
@@ -170,20 +172,15 @@ priv fn install_template(mut wb: Workbook, key: StableCellKey, move f: TakenForm
     let TakenFormula { template, cached, raw_source, stamp, drawn } = move f
     let t = template.to_u64()
     let traits = wb.templates.items[t].traits
-    let (row, col) = formula_cell(wb, key)
     if traits.unresolved {
         let _ = wb.unresolved_sheet_formulas.insert(key)
     } else if wb.unresolved_sheet_formulas.len() > 0 {
         let _ = wb.unresolved_sheet_formulas.remove(key)
     }
     if traits.names {
+        let (row, col) = formula_cell(wb, key)
         let k = prepare_named_program(mut wb, template, key.sheet, row, col)
-        dep_graph_register_names(mut wb.deps, key, wb.templates.items[t].programs[k].names.clone())
-        dep_graph_register(mut wb.deps, key, wb.templates.items[t].programs[k].arena)
         traits = wb.templates.items[t].programs[k].traits
-    } else {
-        template_write_out(mut wb.templates, template, row, col)
-        dep_graph_register(mut wb.deps, key, wb.templates.items[t].arena)
     }
     if traits.subtotal { let _ = wb.subtotal_formulas.insert(key) }
     if traits.sparkline { let _ = wb.sparkline_formulas.insert(key) }
@@ -197,7 +194,8 @@ priv fn install_template(mut wb: Workbook, key: StableCellKey, move f: TakenForm
     if raw_source.is_some() {
         wb.formula_extras.insert(key, FormulaExtra { raw_source: move raw_source, live_refs: Vec.new() })
     }
-    wb.formulas.insert(key, FormulaRecord { cached: move cached, stamp, template_id: template })
+    let at = wb.formulas.put(key, FormulaRecord { cached: move cached, stamp, template_id: template, owner_id: OWNER_NONE })
+    track_formula(mut wb, at)
     // Like the cached value, what it draws holds until the next recalculation
     if drawn.is_some() && traits.sparkline { let _ = set_sparkline(mut wb, key, move drawn) }
 }
@@ -210,7 +208,7 @@ priv fn new_stamp(mut wb: Workbook) -> u64 {
 
 /// Take a formula out, with its template still counting it: store it again, or release the template.
 priv fn take_formula(mut wb: Workbook, key: StableCellKey) -> Option<TakenFormula> {
-    dep_graph_unregister(mut wb.deps, key)
+    untrack_formula(mut wb, key)
     if wb.unresolved_sheet_formulas.len() > 0 {
         let _ = wb.unresolved_sheet_formulas.remove(key)
     }
@@ -235,7 +233,7 @@ priv fn take_formula(mut wb: Workbook, key: StableCellKey) -> Option<TakenFormul
     }
     match move wb.formulas.remove(key) {
         .Some(rec) => {
-            let FormulaRecord { cached, stamp, template_id } = move rec
+            let FormulaRecord { cached, stamp, template_id, .. } = move rec
             .Some(TakenFormula { template: template_id, cached: move cached, raw_source: move raw_source, stamp, drawn: move drawn })
         },
         .None => .None,
@@ -990,6 +988,7 @@ priv fn recalc_incremental(
     mut cs: ChangeSet,
 ) {
     wb.range_agg_cache.cond = cond_ranges_new()
+    settle_rules(mut wb)
     let broad = filter_edits(mut wb, dirty_addrs, mut queue)
     for key in std.mem.replace(mut wb.live_pending, Vec.new()) { queue.push(key) }
     if wb.volatile_formulas.len() > 0 {
@@ -1041,21 +1040,13 @@ priv fn recalc_round(
     mut seen_rows: Set<DirtyRow>,
     mut cs: ChangeSet,
 ) {
-    let plan = plan_recalc(
-        wb.deps,
-        dirty_addrs,
-        dirty_formulas,
-        wb.sheets.view_of(),
-        wb.sheet_index_by_id,
-        wb.spills,
-        pass,
-    )
+    let plan = plan_recalc(wb, dirty_addrs, dirty_formulas, pass)
 
     // A cycle through cells that an array fills may be none once the array is made anew
     let retry: Set<u64> = Set.new()
     if !wb.spills.active.is_empty() && !plan.cycles.is_empty() {
-        for i in 0..plan.owners.len() {
-            let step = order_step(wb.deps, plan, i)
+        for i in 0..plan.places.len() {
+            let step = order_step(wb, plan, i)
             if !step.is_cyclic || !wb.spills.active.contains(step.key) { continue }
             let tried = pass.retries.lookup(step.key) ?? 0
             if tried >= MAX_SPILL_RETRIES { continue }
@@ -1065,8 +1056,8 @@ priv fn recalc_round(
         }
     }
 
-    for i in 0..plan.owners.len() {
-        let step = order_step(wb.deps, plan, i)
+    for i in 0..plan.places.len() {
+        let step = order_step(wb, plan, i)
         let key = step.key
         let next_val = CellValue.Err { err: CellError.Cycle }
         let is_cyclic = step.is_cyclic
@@ -1088,7 +1079,9 @@ priv fn recalc_round(
                 let own = std.mem.replace(mut program.ast, move placed)
                 put_program(mut wb, key.sheet, program.template, move own)
                 if !live_refs_settled(wb, key, refs) {
-                    dep_graph_register(mut wb.deps, key, program.ast)
+                    // No rule covers live formulas
+                    let owner = match wb.formulas.get_view(key) { .Some(rec) => rec.owner_id, .None => OWNER_NONE }
+                    if owner != OWNER_NONE { dep_graph_register(mut wb.deps, owner, ast_extract_deps(program.ast, key.sheet)) }
                     set_live_refs(mut wb, key, move refs)
                     pass.next.push(key)
                     if last { is_cyclic = true } else { again = true }
@@ -1204,7 +1197,7 @@ pub fn workbook_bulk_load_i64(mut wb: Workbook, sheet: SheetId, move rows: Vec<V
     range_cache_invalidate_sheet(mut wb.range_agg_cache, sheet)
     wb.revision = wb.revision + 1
 
-    let referencers = dep_graph_referencers_of_sheet(wb.deps, sheet)
+    let referencers = dep_graph_referencers_of_sheet(wb, sheet)
     if !referencers.is_empty() || !wb.spills.moved_sheets.is_empty() {
         recalc_formulas(mut wb, referencers.view_of())
     }
@@ -1228,7 +1221,7 @@ priv fn drop_formulas_in_row(mut wb: Workbook, sidx: u64, phys_row: u32) {
 /// Mark formulas reading a whole-column or whole-row range on `sheet`: they depend on how many
 /// rows and columns exist, not only on what the cells hold.
 priv fn push_open_range_dependents(wb: Workbook, sheet: SheetId, mut dirty_formulas: Vec<StableCellKey>) {
-    dep_graph_open_range_readers(wb.deps, sheet, mut dirty_formulas)
+    dep_graph_open_range_readers(wb, sheet, mut dirty_formulas)
 }
 
 priv fn note_appended_row(mut appended: Vec<AppendedRowsInfo>, sheet: SheetId, row_id: RowId) {
@@ -1510,7 +1503,6 @@ pub fn workbook_set_cells(mut wb: Workbook, move writes: Vec<CellWriteOp>) -> Ch
     if writes.len() > 1000 {
         // Growing step by step would hold everything twice for a moment
         wb.formulas.reserve(formulas)
-        dep_graph_reserve(mut wb.deps, formulas)
         dirty_formulas.reserve(formulas)
     }
 
@@ -1585,7 +1577,7 @@ priv fn patch_formula(mut wb: Workbook, key: StableCellKey, move ast: ExprArena,
 priv fn cells_moved(mut wb: Workbook, sheet: SheetId, mut dirty_formulas: Vec<StableCellKey>) {
     wb.cell_edits.incomplete = true
     if sheet_has_arrays(wb, sheet) {
-        for key in dep_graph_referencers_of_sheet(wb.deps, sheet) { dirty_formulas.push(key) }
+        for key in dep_graph_referencers_of_sheet(wb, sheet) { dirty_formulas.push(key) }
     }
     spill_forget_sheet(mut wb, sheet)
     range_cache_invalidate_sheet(mut wb.range_agg_cache, sheet)
@@ -1958,7 +1950,7 @@ pub fn workbook_delete_sheet(mut wb: Workbook, sheet: SheetId) -> ChangeSet {
     forget_named_programs(mut wb.templates, sheet)
     let _ = edit_names(mut wb, sheet, RefEdit.DeleteSheet, mut dirty_formulas)
     rebind_name_users(mut wb, tables.view_of(), mut dirty_formulas)
-    let refs = dep_graph_referencers_of_sheet(wb.deps, sheet)
+    let refs = dep_graph_referencers_of_sheet(wb, sheet)
     for i in 0..refs.len() {
         dirty_formulas.push(refs[i])
         let .Some(ast) = move formula_ast(wb, refs[i]) else { continue }
@@ -2346,11 +2338,11 @@ priv fn remove_appended_rows(
             if it.sheet != sheet { continue }
             let .Some(row) = sheet_get_physical_row(wb.sheets[sidx], it.row_id) else { continue }
             if row >= first {
-                dep_graph_direct_dependents(wb.deps, CellAddr { sheet, row, col: it.col }, mut dirty_formulas)
+                dep_graph_direct_dependents(wb, CellAddr { sheet, row, col: it.col }, mut dirty_formulas)
             }
         }
-        for area in spills_on_sheet(wb.spills, sheet) { dep_graph_area_dependents(wb.deps, area, mut dirty_formulas) }
-        for area in wb.spills.released { dep_graph_area_dependents(wb.deps, area, mut dirty_formulas) }
+        for area in spills_on_sheet(wb.spills, sheet) { dep_graph_area_dependents(wb, area, mut dirty_formulas) }
+        for area in wb.spills.released { dep_graph_area_dependents(wb, area, mut dirty_formulas) }
         spill_forget_sheet(mut wb, sheet)
         // As long as an array has not added more rows since, there are none below
         let below = hold_formulas_below(mut wb, sidx, first + appended[i].count)

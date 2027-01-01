@@ -626,6 +626,13 @@ pub struct FormulaDeps {
     pub ranges: Vec<RangeTarget>
     /// Sheets of references that only matter for where they point, not for what the cells hold
     pub placed_sheets: Vec<SheetId>
+    /// Which of the points, and of the first and last rows of the ranges, stay where they are when the
+    /// formula is copied to another row. One bit for each.
+    priv locked_points: u64
+    priv locked_starts: u64
+    priv locked_ends: u64
+    /// Whether copies read cells at the same distance, going by these locks
+    priv same_shape: bool
 }
 
 /// Sheet a reference points at, or `.None` while its sheet name is unresolved.
@@ -674,11 +681,39 @@ priv fn anchored_sum_range(a: ExprArena, criteria_arg: u32, sum_arg: u32, owner_
     })
 }
 
+/// Whether the first and the last row of a range stay where they are in copies of its formula.
+priv fn range_rows_locked(r: RangeRefNode) -> (bool, bool) {
+    if r.kind == RangeKind.WholeCols { return (true, true) }
+    if r.start_row <= r.end_row { (r.start_row_abs, r.end_row_abs) } else { (r.end_row_abs, r.start_row_abs) }
+}
+
+/// The same for `anchored_sum_range`, or `.None` if its height is not the same in all copies.
+priv fn anchored_rows_locked(a: ExprArena, criteria_arg: u32, sum_arg: u32, found: RangeTarget) -> Option<(bool, bool)> {
+    if a.nodes[criteria_arg.to_u64()] is ExprNode.RangeRef { r } {
+        let (first, last) = range_rows_locked(r)
+        if first != last { return .None }
+    }
+    let locked = match a.nodes[sum_arg.to_u64()] {
+        ExprNode.CellRef { r } => r.row_abs,
+        ExprNode.RangeRef { r } => {
+            let (first, last) = range_rows_locked(r)
+            if first != last { return .None }
+            first
+        },
+        _ => return .None,
+    }
+    .Some((locked, locked || found.end_row == std.u32.MAX))
+}
+
 pub fn ast_extract_deps(a: ExprArena, owner_sheet: SheetId) -> FormulaDeps {
     let points: Vec<CellAddr> = Vec.new()
     let ranges: Vec<RangeTarget> = Vec.new()
     let placed_sheets: Vec<SheetId> = Vec.new()
     let placed = placed_refs(a)
+    let locked_points: u64 = 0
+    let locked_starts: u64 = 0
+    let locked_ends: u64 = 0
+    let same_shape = true
 
     for i in 0..a.nodes.len() {
         if i < placed.len() && placed[i] {
@@ -694,11 +729,15 @@ pub fn ast_extract_deps(a: ExprArena, owner_sheet: SheetId) -> FormulaDeps {
             // `A1#` changes whenever the formula in A1 is evaluated
             ExprNode.CellRef { r } | ExprNode.SpillRef { r } => {
                 if ref_target(r.sheet_name, r.target_sheet, owner_sheet) is .Some(sheet) {
+                    if r.row_abs && points.len() < 64 { locked_points = locked_points | (1u64 << points.len()) }
                     points.push(CellAddr { sheet, row: r.row, col: r.col })
                 }
             },
             ExprNode.RangeRef { r } => {
                 if ref_target(r.sheet_name, r.target_sheet, owner_sheet) is .Some(sheet) {
+                    let (first, last) = range_rows_locked(r)
+                    if first && ranges.len() < 64 { locked_starts = locked_starts | (1u64 << ranges.len()) }
+                    if last && ranges.len() < 64 { locked_ends = locked_ends | (1u64 << ranges.len()) }
                     ranges.push(range_target(r, sheet))
                 }
             },
@@ -706,6 +745,12 @@ pub fn ast_extract_deps(a: ExprArena, owner_sheet: SheetId) -> FormulaDeps {
                 if arg_count == 3 && (name == "SUMIF" || name == "AVERAGEIF") {
                     let first = arg_start.to_u64()
                     if anchored_sum_range(a, a.call_args[first], a.call_args[first + 2], owner_sheet) is .Some(rt) {
+                        if anchored_rows_locked(a, a.call_args[first], a.call_args[first + 2], rt) is .Some((start, end)) {
+                            if start && ranges.len() < 64 { locked_starts = locked_starts | (1u64 << ranges.len()) }
+                            if end && ranges.len() < 64 { locked_ends = locked_ends | (1u64 << ranges.len()) }
+                        } else {
+                            same_shape = false
+                        }
                         ranges.push(rt)
                     }
                 }
@@ -713,7 +758,16 @@ pub fn ast_extract_deps(a: ExprArena, owner_sheet: SheetId) -> FormulaDeps {
             _ => {},
         }
     }
-    FormulaDeps { points: move points, ranges: move ranges, placed_sheets: move placed_sheets }
+    same_shape = same_shape && points.len() <= 64 && ranges.len() <= 64
+    FormulaDeps {
+        points: move points,
+        ranges: move ranges,
+        placed_sheets: move placed_sheets,
+        locked_points,
+        locked_starts,
+        locked_ends,
+        same_shape,
+    }
 }
 
 /// Marks the references that ROW, COLUMN, ROWS and COLUMNS take: `=ROW(A1)` in A1 is no cycle.

@@ -1,0 +1,621 @@
+namespace engine
+
+// Dependencies of copied formulas.
+//
+// 50000 formulas `=B2*C2`, `=B3*C3`, ... read cells at the same distance from their own, so who reads
+// B700 can be worked out instead of being written down: the formula in row 700, if there is one with this
+// template. A rule says so for one template in one column, whatever number of formulas that is. Formulas
+// whose column has no rule have entries of their own in the dependency graph (`depgraph.blood`).
+//
+// A rule knows the first and the last row with such a formula. Cells in between can hold anything: a
+// formula only counts as a reader once its record shows the template. So these bounds may be too wide,
+// but never too narrow.
+//
+// A column gets a rule with its `RULE_MIN_USES`th copy, and loses it when fewer than half as many are
+// left, or when they are few for the rows they are spread over.
+
+/// `FormulaRecord.owner_id` of a formula that a rule covers.
+priv const OWNER_NONE: u32 = 0xFFFFFFFF
+
+priv const RULE_MIN_USES: u32 = 16
+
+/// Rows there can be for each formula of a new rule. Who reads `$B$1` takes a look at all of them.
+priv const RULE_MAX_SPREAD: u32 = 64
+
+/// References to more columns than this are not listed column by column.
+priv const RULE_NARROW_COLS: u32 = 8
+
+@derive(Copy, Eq, Hash)
+priv struct ColumnKey {
+    sheet: SheetId
+    col: u32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct TemplateColumnKey {
+    template: u32
+    sheet: SheetId
+    col: u32
+}
+
+/// The formulas of one template in one column.
+@derive(Copy)
+priv struct TemplateColumn {
+    live: u32
+    /// Rows they are in, unless there is a rule, which then has these
+    min_row: u32
+    max_row: u32
+    /// Position in `DepRules.items`, or `NO_LINK`
+    rule: u32
+}
+
+priv struct DepRule {
+    column: TemplateColumnKey
+    min_row: u32
+    max_row: u32
+    /// Where to look first for the record of a formula: that of the one in `hint_row` was at `hint_place`,
+    /// and those of the rows below follow every `hint_step` records
+    hint_row: u32
+    hint_place: u64
+    hint_step: u64
+    /// Positions in `DepRules.refs`
+    refs: Vec<u32>
+    /// Sheets the formulas refer to
+    sheets: Vec<SheetId>
+    /// Defined names they mention, in lowercase
+    names: Vec<str>
+}
+
+/// What the formulas of a rule read, as one of their references.
+@derive(Copy, Eq)
+priv struct RuleRef {
+    /// `NO_LINK` for an entry that is free
+    rule: u32
+    sheet: SheetId
+    start_col: u32
+    end_col: u32
+    /// First and last row: a fixed one if locked, else the distance from the formula
+    row0: i64
+    row1: i64
+    locked0: bool
+    locked1: bool
+    is_range: bool
+}
+
+priv struct DepRules {
+    /// `RULE_MIN_USES`, unless a test wants to see more rules, or none
+    min_uses: u32
+    columns: Map<TemplateColumnKey, TemplateColumn>
+    items: Vec<DepRule>
+    free_items: Vec<u32>
+    refs: Vec<RuleRef>
+    free_refs: Vec<u32>
+    /// References by the columns they cover, and by sheet those that cover many
+    by_column: Map<ColumnKey, Vec<u32>>
+    wide: Map<SheetId, Vec<u32>>
+    /// How many refer to whole columns or rows
+    open_refs: u64
+    /// Columns whose rule may not be worth it any more
+    weak: Vec<TemplateColumnKey>
+}
+
+priv fn dep_rules_new() -> DepRules {
+    DepRules {
+        min_uses: RULE_MIN_USES,
+        columns: Map.new(),
+        items: Vec.new(),
+        free_items: Vec.new(),
+        refs: Vec.new(),
+        free_refs: Vec.new(),
+        by_column: Map.new(),
+        wide: Map.new(),
+        open_refs: 0,
+        weak: Vec.new(),
+    }
+}
+
+// ── Formulas Coming & Going ─────────────────────────────────────────────────
+
+/// Enter what a formula reads, going by its record at this position of `Workbook.formulas`. With names,
+/// these have to be expanded already. A formula that only got another template keeps its own entries.
+priv fn track_formula(mut wb: Workbook, at: u64) {
+    let key = wb.formulas.keys_view()[at]
+    let template = wb.formulas.values_view()[at].template_id
+    let owner = wb.formulas.values_view()[at].owner_id
+    let (row, _) = formula_cell(wb, key)
+    let column = TemplateColumnKey { template, sheet: key.sheet, col: key.col }
+    let fresh = TemplateColumn { live: 0, min_row: row, max_row: row, rule: NO_LINK }
+    let slot = wb.deps.rules.columns.ensure(column, fresh)
+    let c = wb.deps.rules.columns.values_view()[slot]
+    c.live = c.live + 1
+    c.min_row = std.num.min(c.min_row, row)
+    c.max_row = std.num.max(c.max_row, row)
+    wb.deps.rules.columns.with_value_mut(slot) { mut v => v = c }
+
+    if c.rule != NO_LINK {
+        let r = c.rule.to_u64()
+        wb.deps.rules.items[r].min_row = std.num.min(wb.deps.rules.items[r].min_row, row)
+        wb.deps.rules.items[r].max_row = std.num.max(wb.deps.rules.items[r].max_row, row)
+        forget_owner(mut wb, at)
+        return
+    }
+    let wanted = c.live >= wb.deps.rules.min_uses && rule_allowed(wb, column) && column_is_dense(mut wb, slot)
+    if owner != OWNER_NONE && !wanted { return }
+    let reads = template_deps(mut wb, column, row)
+    if wanted && reads.same_shape {
+        make_rule(mut wb, slot, reads, row)
+    } else if owner == OWNER_NONE {
+        enter_owner(mut wb, at, reads)
+    }
+}
+
+/// Forget what a formula reads, before its record goes or gets another template.
+priv fn untrack_formula(mut wb: Workbook, key: StableCellKey) {
+    let .Some(at) = wb.formulas.index_of_opt(key) else { return }
+    forget_owner(mut wb, at)
+    leave_column(mut wb.deps, TemplateColumnKey { template: wb.formulas.values_view()[at].template_id, sheet: key.sheet, col: key.col })
+}
+
+/// Drop the formula's own entries, if it has any.
+priv fn forget_owner(mut wb: Workbook, at: u64) {
+    let owner = wb.formulas.values_view()[at].owner_id
+    if owner == OWNER_NONE { return }
+    dep_graph_unregister(mut wb.deps, owner)
+    wb.formulas.with_value_mut(at) { mut rec => rec.owner_id = OWNER_NONE }
+}
+
+priv fn enter_owner(mut wb: Workbook, at: u64, reads: FormulaDeps) {
+    let key = wb.formulas.keys_view()[at]
+    let t = wb.formulas.values_view()[at].template_id
+    let owner = dep_graph_new_owner(mut wb.deps, key, at)
+    if named_program_at(wb.templates, t, key.sheet) is .Some(k) {
+        dep_graph_register_names(mut wb.deps, key, wb.templates.items[t.to_u64()].programs[k].names.clone())
+    }
+    dep_graph_register(mut wb.deps, owner, reads)
+    wb.formulas.with_value_mut(at) { mut rec => rec.owner_id = owner }
+}
+
+/// Count a formula less in its column. The rest of it can wait for `settle_rules`.
+priv fn leave_column(mut g: DepGraph, column: TemplateColumnKey) {
+    let .Some(slot) = g.rules.columns.index_of_opt(column) else { return }
+    let c = g.rules.columns.values_view()[slot]
+    c.live = c.live - 1
+    if c.live == 0 {
+        if c.rule != NO_LINK { drop_rule(mut g, c.rule) }
+        let _ = g.rules.columns.remove(column)
+        return
+    }
+    g.rules.columns.with_value_mut(slot) { mut v => v = c }
+    if c.rule == NO_LINK { return }
+    let r = c.rule.to_u64()
+    let rows = g.rules.items[r].max_row - g.rules.items[r].min_row
+    let sparse = is_power_of_two(c.live) && rows / (4 * RULE_MAX_SPREAD) > c.live
+    if c.live + 1 == g.rules.min_uses / 2 || sparse { g.rules.weak.push(column) }
+}
+
+priv fn is_power_of_two(x: u32) -> bool { x != 0 && x & (x - 1) == 0 }
+
+// ── Making & Dropping Rules ─────────────────────────────────────────────────
+
+/// Whether the formulas read the same cells, seen from theirs, for as long as they have this template.
+priv fn rule_allowed(wb: Workbook, column: TemplateColumnKey) -> bool {
+    let t = column.template.to_u64()
+    let traits = wb.templates.items[t].traits
+    if traits.live || traits.unresolved { return false }
+    if !traits.names { return true }
+    let .Some(k) = named_program_at(wb.templates, column.template, column.sheet) else { return false }
+    let expanded = wb.templates.items[t].programs[k].traits
+    !expanded.live && !expanded.unresolved
+}
+
+/// Whether the formulas of a column without a rule are close together.
+priv fn column_is_dense(mut wb: Workbook, slot: u64) -> bool {
+    let c = wb.deps.rules.columns.values_view()[slot]
+    if (c.max_row - c.min_row) / RULE_MAX_SPREAD < c.live { return true }
+    // The bounds can be too wide. Looking at all rows each time would be too much.
+    if !is_power_of_two(c.live) { return false }
+    let column = wb.deps.rules.columns.keys_view()[slot]
+    let users: Vec<u32> = Vec.new()
+    push_column_users(wb, column, c.min_row.to_i64(), c.max_row.to_i64(), mut users)
+    let (first, last) = rows_of_users(wb, users)
+    c.min_row = first
+    c.max_row = last
+    wb.deps.rules.columns.with_value_mut(slot) { mut v => v = c }
+    (last - first) / RULE_MAX_SPREAD < c.live
+}
+
+priv fn rows_of_users(wb: Workbook, users: Vec<u32>) -> (u32, u32) {
+    let first = std.u32.MAX
+    let last: u32 = 0
+    for i in 0..users.len() {
+        let (row, _) = formula_cell(wb, wb.formulas.keys_view()[users[i].to_u64()])
+        first = std.num.min(first, row)
+        last = std.num.max(last, row)
+    }
+    (std.num.min(first, last), last)
+}
+
+/// What a template reads from a row of the column, with its names expanded.
+priv fn template_deps(mut wb: Workbook, column: TemplateColumnKey, row: u32) -> FormulaDeps {
+    let t = column.template.to_u64()
+    if named_program_at(wb.templates, column.template, column.sheet) is .Some(k) {
+        write_out_program(mut wb.templates.items[t].programs[k], row, column.col)
+        return ast_extract_deps(wb.templates.items[t].programs[k].arena, column.sheet)
+    }
+    template_write_out(mut wb.templates, column.template, row, column.col)
+    ast_extract_deps(wb.templates.items[t].arena, column.sheet)
+}
+
+/// Give a column a rule. `reads` is what the formula in `row` reads.
+priv fn make_rule(mut wb: Workbook, slot: u64, reads: FormulaDeps, row: u32) {
+    let column = wb.deps.rules.columns.keys_view()[slot]
+    let c = wb.deps.rules.columns.values_view()[slot]
+    let names: Vec<str> = match named_program_at(wb.templates, column.template, column.sheet) {
+        .Some(k) => wb.templates.items[column.template.to_u64()].programs[k].names.clone(),
+        .None => Vec.new(),
+    }
+    let sheets: Vec<SheetId> = Vec.new()
+    for i in 0..reads.placed_sheets.len() { add_rule_sheet(mut sheets, reads.placed_sheets[i]) }
+    for i in 0..reads.points.len() { add_rule_sheet(mut sheets, reads.points[i].sheet) }
+    for i in 0..reads.ranges.len() { add_rule_sheet(mut sheets, reads.ranges[i].sheet) }
+    for i in 0..sheets.len() { count_sheet_reader(mut wb.deps, sheets[i], true) }
+
+    let rule = DepRule { column, min_row: c.min_row, max_row: c.max_row, hint_row: 0, hint_place: 0, hint_step: 0, refs: Vec.new(), sheets: move sheets, names: move names }
+    let id = match try wb.deps.rules.free_items.pop() {
+        .Ok(free) => {
+            wb.deps.rules.items[free.to_u64()] = move rule
+            free
+        },
+        .Err(_) => {
+            wb.deps.rules.items.push(move rule)
+            wb.deps.rules.items.len().to_u32() - 1
+        },
+    }
+    for i in 0..reads.points.len() {
+        let p = reads.points[i]
+        let locked = reads.locked_points & (1u64 << i) != 0
+        let at = rule_row(p.row, locked, row)
+        add_rule_ref(mut wb.deps.rules, RuleRef {
+            rule: id,
+            sheet: p.sheet,
+            start_col: p.col,
+            end_col: p.col,
+            row0: at,
+            row1: at,
+            locked0: locked,
+            locked1: locked,
+            is_range: false,
+        })
+    }
+    for i in 0..reads.ranges.len() {
+        let t = reads.ranges[i]
+        let locked0 = reads.locked_starts & (1u64 << i) != 0
+        let locked1 = reads.locked_ends & (1u64 << i) != 0
+        add_rule_ref(mut wb.deps.rules, RuleRef {
+            rule: id,
+            sheet: t.sheet,
+            start_col: t.start_col,
+            end_col: t.end_col,
+            row0: rule_row(t.start_row, locked0, row),
+            row1: rule_row(t.end_row, locked1, row),
+            locked0,
+            locked1,
+            is_range: true,
+        })
+    }
+
+    wb.deps.rules.columns.with_value_mut(slot) { mut v => v.rule = id }
+    let users: Vec<u32> = Vec.new()
+    push_column_users(wb, column, c.min_row.to_i64(), c.max_row.to_i64(), mut users)
+    for i in 0..users.len() { forget_owner(mut wb, users[i].to_u64()) }
+    if users.len() < 2 { return }
+    let a = users[users.len() - 2].to_u64()
+    let b = users[users.len() - 1].to_u64()
+    let (above, _) = formula_cell(wb, wb.formulas.keys_view()[a])
+    let (below, _) = formula_cell(wb, wb.formulas.keys_view()[b])
+    if a < b && above + 1 == below {
+        wb.deps.rules.items[id.to_u64()].hint_row = above
+        wb.deps.rules.items[id.to_u64()].hint_place = a
+        wb.deps.rules.items[id.to_u64()].hint_step = b - a
+    }
+}
+
+priv fn rule_row(row: u32, locked: bool, base: u32) -> i64 { if locked { row.to_i64() } else { row.to_i64() - base.to_i64() } }
+
+priv fn add_rule_sheet(mut sheets: Vec<SheetId>, sheet: SheetId) {
+    if !vec_contains_sheet(sheets.view_of(), sheet) { sheets.push(sheet) }
+}
+
+priv fn ref_is_wide(r: RuleRef) -> bool { r.end_col - r.start_col >= RULE_NARROW_COLS }
+
+priv fn ref_is_open(r: RuleRef) -> bool {
+    r.is_range && ((r.locked1 && r.row1 == std.u32.MAX.to_i64()) || r.end_col == std.u32.MAX)
+}
+
+priv fn add_rule_ref(mut x: DepRules, r: RuleRef) {
+    let rule = r.rule.to_u64()
+    for i in 0..x.items[rule].refs.len() {
+        if x.refs[x.items[rule].refs[i].to_u64()] == r { return }
+    }
+    let id = match try x.free_refs.pop() {
+        .Ok(free) => {
+            x.refs[free.to_u64()] = r
+            free
+        },
+        .Err(_) => {
+            x.refs.push(r)
+            x.refs.len().to_u32() - 1
+        },
+    }
+    x.items[rule].refs.push(id)
+    if ref_is_open(r) { x.open_refs = x.open_refs + 1 }
+    if ref_is_wide(r) {
+        x.wide.push_entry(r.sheet, id)
+        return
+    }
+    for col in r.start_col..=r.end_col { x.by_column.push_entry(ColumnKey { sheet: r.sheet, col }, id) }
+}
+
+priv fn drop_rule(mut g: DepGraph, id: u32) {
+    let at = id.to_u64()
+    for i in 0..g.rules.items[at].sheets.len() { count_sheet_reader(mut g, g.rules.items[at].sheets[i], false) }
+    let refs = std.mem.replace(mut g.rules.items[at].refs, Vec.new())
+    for i in 0..refs.len() { drop_rule_ref(mut g.rules, refs[i]) }
+    g.rules.items[at].sheets = Vec.new()
+    g.rules.items[at].names = Vec.new()
+    g.rules.free_items.push(id)
+}
+
+priv fn drop_rule_ref(mut x: DepRules, id: u32) {
+    let r = x.refs[id.to_u64()]
+    if ref_is_open(r) { x.open_refs = x.open_refs - 1 }
+    if ref_is_wide(r) {
+        let none_left = false
+        let _ = x.wide.modify(r.sheet) { mut ids => none_left = take_id(mut ids, id) }
+        if none_left { let _ = x.wide.remove(r.sheet) }
+    } else {
+        for col in r.start_col..=r.end_col {
+            let key = ColumnKey { sheet: r.sheet, col }
+            let none_left = false
+            let _ = x.by_column.modify(key) { mut ids => none_left = take_id(mut ids, id) }
+            if none_left { let _ = x.by_column.remove(key) }
+        }
+    }
+    x.refs[id.to_u64()].rule = NO_LINK
+    x.free_refs.push(id)
+}
+
+/// Take an id out of a list. Returns whether the list is empty now.
+priv fn take_id(mut ids: Vec<u32>, id: u32) -> bool {
+    let last = ids.len() - 1
+    for i in 0..ids.len() {
+        if ids[i] != id { continue }
+        ids[i] = ids[last]
+        break
+    }
+    ids.truncate(last)
+    last == 0
+}
+
+/// Take a look at the rules that lost many formulas, and have those that are not worth it replaced by
+/// entries of their own. Cells must not be on the move.
+priv fn settle_rules(mut wb: Workbook) {
+    if wb.deps.rules.weak.is_empty() { return }
+    for column in std.mem.replace(mut wb.deps.rules.weak, Vec.new()) {
+        let .Some(slot) = wb.deps.rules.columns.index_of_opt(column) else { continue }
+        let c = wb.deps.rules.columns.values_view()[slot]
+        if c.rule == NO_LINK { continue }
+        let r = c.rule.to_u64()
+        let users: Vec<u32> = Vec.new()
+        push_column_users(wb, column, wb.deps.rules.items[r].min_row.to_i64(), wb.deps.rules.items[r].max_row.to_i64(), mut users)
+        let (first, last) = rows_of_users(wb, users)
+        wb.deps.rules.items[r].min_row = first
+        wb.deps.rules.items[r].max_row = last
+        if c.live >= wb.deps.rules.min_uses / 2 && (last - first) / RULE_MAX_SPREAD < c.live { continue }
+        retire_rule(mut wb.deps, slot)
+        for i in 0..users.len() {
+            let at = users[i].to_u64()
+            let (row, _) = formula_cell(wb, wb.formulas.keys_view()[at])
+            enter_owner(mut wb, at, template_deps(mut wb, column, row))
+        }
+    }
+}
+
+/// Take the rule of a column away. Its formulas have to be entered anew.
+priv fn retire_rule(mut g: DepGraph, slot: u64) {
+    let c = g.rules.columns.values_view()[slot]
+    if c.rule == NO_LINK { return }
+    c.min_row = g.rules.items[c.rule.to_u64()].min_row
+    c.max_row = g.rules.items[c.rule.to_u64()].max_row
+    drop_rule(mut g, c.rule)
+    c.rule = NO_LINK
+    g.rules.columns.with_value_mut(slot) { mut v => v = c }
+}
+
+/// Take the rules away whose formulas mention any of the names (lowercase), as they may stand for
+/// something else now. All formulas in `dep_graph_name_dependents` have to be entered anew.
+priv fn retire_named_rules(mut g: DepGraph, names: [str]) {
+    for slot in 0..g.rules.columns.len() {
+        let rule = g.rules.columns.values_view()[slot].rule
+        if rule != NO_LINK && rule_has_name(g.rules.items[rule.to_u64()], names) { retire_rule(mut g, slot) }
+    }
+}
+
+priv fn rule_has_name(r: DepRule, names: [str]) -> bool {
+    for i in 0..r.names.len() {
+        for k in 0..names.len() { if r.names[i] == names[k] { return true } }
+    }
+    false
+}
+
+// ── Rows on the Move ────────────────────────────────────────────────────────
+
+/// Follow rows being inserted or deleted. What a rule says stays right: formulas whose distances change
+/// get another template.
+priv fn rules_shift_rows(mut x: DepRules, sheet: SheetId, at: u32, count: u32, insert: bool) {
+    edit_column_rows(mut x, sheet) { first, last, _ =>
+        if insert { return (if first >= at { first + count } else { first }, if last >= at { last + count } else { last }) }
+        let end = at + count
+        let next_last = if last >= end { last - count } else if last >= at { std.u32.saturating_sub(at, 1) } else { last }
+        let next_first = if first >= end { first - count } else if first >= at { at } else { first }
+        (std.num.min(next_first, next_last), next_last)
+    }
+}
+
+/// Follow rows changing places.
+priv fn rules_reorder_rows(mut x: DepRules, sheet: SheetId, old_to_new: [u32]) {
+    let rows = old_to_new.len().to_u32()
+    edit_column_rows(mut x, sheet) { first, last, has_rule =>
+        if first >= rows { return (first, last) }
+        // Of few formulas, the rows need not be that exact
+        if !has_rule && last - first > RULE_MAX_SPREAD { return (0u32, std.num.max(last, rows - 1)) }
+        let lo = last
+        let hi = if last >= rows { last } else { 0u32 }
+        for row in first..std.num.min(last + 1, rows) {
+            lo = std.num.min(lo, old_to_new[row.to_u64()])
+            hi = std.num.max(hi, old_to_new[row.to_u64()])
+        }
+        (std.num.min(lo, hi), hi)
+    }
+}
+
+/// Change the rows of all columns of a sheet, given the first, the last, and whether there is a rule.
+priv fn edit_column_rows(mut x: DepRules, sheet: SheetId, f: |u32, u32, bool| -> (u32, u32)) {
+    for slot in 0..x.columns.len() {
+        if x.columns.keys_view()[slot].sheet != sheet { continue }
+        let c = x.columns.values_view()[slot]
+        if c.rule != NO_LINK {
+            let r = c.rule.to_u64()
+            let (first, last) = f(x.items[r].min_row, x.items[r].max_row, true)
+            x.items[r].min_row = first
+            x.items[r].max_row = last
+            continue
+        }
+        let (first, last) = f(c.min_row, c.max_row, false)
+        c.min_row = first
+        c.max_row = last
+        x.columns.with_value_mut(slot) { mut v => v = c }
+    }
+}
+
+// ── Asking ──────────────────────────────────────────────────────────────────
+
+/// Collect the formulas of a column between two rows, as positions in `Workbook.formulas`.
+priv fn push_column_users(wb: Workbook, column: TemplateColumnKey, first: i64, last: i64, mut out: Vec<u32>) {
+    if last < first || last < 0 { return }
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(column.sheet) else { return }
+    let start = std.num.max(first, 0).to_u64()
+    let end = std.num.min(last.to_u64() + 1, wb.sheets[sidx].row_ids.len())
+    if start >= end { return }
+    let keys = wb.formulas.keys_view()
+    let records = wb.formulas.values_view()
+    let count = keys.len()
+    if end - start > count {
+        for i in 0..count {
+            if keys[i].col != column.col || keys[i].sheet != column.sheet || records[i].template_id != column.template { continue }
+            let .Some(row) = sheet_get_physical_row(wb.sheets[sidx], keys[i].row_id) else { continue }
+            if row.to_u64() >= start && row.to_u64() < end { out.push(i.to_u32()) }
+        }
+        return
+    }
+    // Formulas are mostly entered row by row, which makes the next one easy to find
+    let guess = count
+    let found = count
+    for row in start..end {
+        let key = StableCellKey { sheet: column.sheet, col: column.col, row_id: wb.sheets[sidx].row_ids[row] }
+        let at = guess
+        if guess >= count || keys[guess] != key {
+            let .Some(known) = wb.formulas.index_of_opt(key) else { continue }
+            at = known
+        }
+        guess = if found < at { at + (at - found) } else { at + 1 }
+        found = at
+        if records[at].template_id == column.template { out.push(at.to_u32()) }
+    }
+}
+
+/// Collect the formulas of a rule whose reference has a cell in these rows.
+priv fn push_ref_readers(wb: Workbook, r: RuleRef, first: u32, last: u32, mut out: Vec<u32>) {
+    let rule = r.rule.to_u64()
+    let lo = wb.deps.rules.items[rule].min_row.to_i64()
+    let hi = wb.deps.rules.items[rule].max_row.to_i64()
+    let top = first.to_i64()
+    let bottom = last.to_i64()
+    if r.locked0 && r.locked1 {
+        if r.row0 > bottom || r.row1 < top { return }
+    } else if !r.locked0 && !r.locked1 {
+        lo = std.num.max(lo, top - r.row1)
+        hi = std.num.min(hi, bottom - r.row0)
+    } else {
+        // `A$1:A7`, where the other end can be above as well
+        let fixed = if r.locked0 { r.row0 } else { r.row1 }
+        let distance = if r.locked0 { r.row1 } else { r.row0 }
+        if fixed < top { lo = std.num.max(lo, top - distance) }
+        if fixed > bottom { hi = std.num.min(hi, bottom - distance) }
+    }
+    let column = wb.deps.rules.items[rule].column
+    let step = wb.deps.rules.items[rule].hint_step
+    let from = wb.deps.rules.items[rule].hint_row.to_i64()
+    if lo == hi && step > 0 && lo >= from {
+        let at = wb.deps.rules.items[rule].hint_place + (lo - from).to_u64() * step
+        let keys = wb.formulas.keys_view()
+        if at < keys.len() && keys[at].col == column.col && keys[at].sheet == column.sheet {
+            if workbook_get_row_id(wb, column.sheet, lo.to_u32()) == .Some(keys[at].row_id) {
+                if wb.formulas.values_view()[at].template_id == column.template { out.push(at.to_u32()) }
+                return
+            }
+        }
+    }
+    push_column_users(wb, column, lo, hi, mut out)
+}
+
+/// Collect the formulas with a rule that read a cell, by itself (`points`) or in a range (`ranges`).
+priv fn rule_cell_readers(wb: Workbook, addr: CellAddr, points: bool, ranges: bool, mut out: Vec<u32>) {
+    if wb.deps.rules.by_column.get_view(ColumnKey { sheet: addr.sheet, col: addr.col }) is .Some(ids) {
+        for i in 0..ids.len() {
+            let r = wb.deps.rules.refs[ids[i].to_u64()]
+            if if r.is_range { ranges } else { points } { push_ref_readers(wb, r, addr.row, addr.row, mut out) }
+        }
+    }
+    if !ranges || wb.deps.rules.wide.is_empty() { return }
+    let .Some(ids) = wb.deps.rules.wide.get_view(addr.sheet) else { return }
+    for i in 0..ids.len() {
+        let r = wb.deps.rules.refs[ids[i].to_u64()]
+        if r.start_col <= addr.col && addr.col <= r.end_col { push_ref_readers(wb, r, addr.row, addr.row, mut out) }
+    }
+}
+
+/// Collect the formulas with a rule that read any cell of an area.
+priv fn rule_area_readers(wb: Workbook, area: SpillArea, mut out: Vec<u32>) {
+    if area.rows == 0 || area.cols == 0 { return }
+    let refs = wb.deps.rules.refs.view_of()
+    for i in 0..refs.len() {
+        let r = refs[i]
+        if r.rule == NO_LINK || r.sheet != area.sheet { continue }
+        if r.start_col > area.col + (area.cols - 1) || r.end_col < area.col { continue }
+        push_ref_readers(wb, r, area.row, area.row + (area.rows - 1), mut out)
+    }
+}
+
+/// Rule of a formula that has one.
+priv fn rule_of(wb: Workbook, key: StableCellKey) -> Option<u32> {
+    let template = match wb.formulas.get_view(key) {
+        .Some(rec) => rec.template_id,
+        .None => return .None,
+    }
+    let c = wb.deps.rules.columns.lookup(TemplateColumnKey { template, sheet: key.sheet, col: key.col })?
+    if c.rule == NO_LINK { .None } else { .Some(c.rule) }
+}
+
+/// Collect all formulas of some rules. This also works while rows are on the move.
+priv fn push_users_of_rules(wb: Workbook, columns: Set<TemplateColumnKey>, mut out: Vec<StableCellKey>) {
+    if columns.is_empty() { return }
+    let keys = wb.formulas.keys_view()
+    let records = wb.formulas.values_view()
+    for i in 0..keys.len() {
+        if records[i].owner_id != OWNER_NONE { continue }
+        if columns.contains(TemplateColumnKey { template: records[i].template_id, sheet: keys[i].sheet, col: keys[i].col }) {
+            out.push(keys[i])
+        }
+    }
+}
