@@ -1,0 +1,479 @@
+namespace engine
+
+// Interned formats, row ids and flags by slot, shared expansions of names, and finding arrays by cell.
+
+// ── Rules ───────────────────────────────────────────────────────────────────
+
+/// What goes by row slot must agree with the rows of a sheet.
+priv fn sl_check(s: Sheet, styles: u64) -> str {
+    let used: Vec<bool> = Vec.filled(s.row_slots.len(), false)
+    let hidden: u64 = 0
+    let filtered: u64 = 0
+    for row in 0..s.phys_to_slot.len() {
+        used[s.phys_to_slot[row].to_u64()] = true
+        if sheet_is_row_hidden(s, row.to_u32()) { hidden = hidden + 1 }
+        if sheet_is_row_filtered(s, row.to_u32()) { filtered = filtered + 1 }
+        if s.row_index_by_id.lookup(s.row_ids[row]) != .Some(row.to_u32()) { return "row ${row} is not where its id says" }
+    }
+    if s.row_index_by_id.len() != s.row_ids.len() { return "ids of rows that are gone" }
+    if hidden != s.hidden_rows.len() || filtered != s.filter_hidden_rows.len() { return "flags of rows that are gone" }
+    let problem = sl_check_half(s.row_styles, used)
+    if problem == "" { problem = sl_check_half(s.row_styles_high, used) }
+    if problem != "" { return problem }
+    for c in sheet_styled_cells(s) {
+        if c.style.to_u64() >= styles { return "there is no style ${c.style}" }
+    }
+    ""
+}
+
+priv fn sl_check_half(half: Vec<Vec<u16>>, used: Vec<bool>) -> str {
+    for i in 0..half.len() {
+        let len = half[i].len()
+        if len == 0 { continue }
+        if i >= used.len() || !used[i] { return "styles in slot ${i}, which has no row" }
+        if half[i][len - 1] == 0 { return "slot ${i} ends with cells without a style" }
+    }
+    ""
+}
+
+priv fn sy_ok(wb: Workbook) -> bool {
+    for i in 1..wb.styles.len() { if wb.style_index.lookup(wb.styles[i]) != .Some(i.to_u32()) { return false } }
+    for i in 0..wb.sheets.len() { if sl_check(wb.sheets[i], wb.styles.len()) != "" { return false } }
+    !cell_format_is_default(wb.styles[wb.styles.len() - 1]) || wb.styles.len() == 1
+}
+
+priv fn sy_fill(n: u32) -> CellFormat { CellFormat { fill_rgb: .Some(n) } }
+
+/// 10 rows and 6 columns, where each cell has the fill `row * 100 + col`.
+priv fn sy_book() -> Workbook {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "S", 10, 6)
+    let edits: Vec<CellFormatEdit> = Vec.new()
+    for row in 0u32..10 { for col in 0u32..6 { edits.push(CellFormatEdit { row, col, fmt: sy_fill(row * 100 + col) }) } }
+    let _ = workbook_set_cell_formats(mut wb, s, move edits)
+    wb
+}
+
+priv fn sy_shown(wb: Workbook) -> str {
+    let s = wb.sheets[0]
+    let rows: Vec<str> = Vec.new()
+    for row in 0..sheet_row_count(s) {
+        let cells: Vec<str> = Vec.new()
+        for col in 0..s.col_count {
+            let fill = workbook_get_cell_format(wb, s.id, row, col).fill_rgb
+            cells.push(if fill is .Some(n) { "${n}" } else { "-" })
+        }
+        rows.push(std.text.join(cells, " "))
+    }
+    std.text.join(rows, "|")
+}
+
+// ── Styles ──────────────────────────────────────────────────────────────────
+
+test "formats_are_kept_once" {
+    assert std.mem.size_of<CellFormatUndoItem>() == 16
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "S", 100, 10)
+    let _ = workbook_set_range_format(mut wb, s, 0, 0, 99, 4, sy_fill(1))
+    let _ = workbook_set_range_format(mut wb, s, 0, 5, 99, 9, sy_fill(2))
+    let _ = workbook_set_range_format(mut wb, s, 50, 0, 99, 9, sy_fill(1))
+    assert wb.styles.len() == 3 && sheet_styled_cells(wb.sheets[0]).len() == 1000
+    assert sheet_get_cell_style(wb.sheets[0], wb.sheets[0].row_ids[60], 7) == 1
+    let _ = workbook_set_range_format(mut wb, s, 0, 0, 99, 9, cell_format_default())
+    assert sheet_styled_cells(wb.sheets[0]).is_empty() && wb.styles.len() == 3
+    for row in wb.sheets[0].row_styles.view_of() { assert row.is_empty() }
+    while workbook_undo(mut wb).is_some() { assert sy_ok(wb) }
+    assert sheet_styled_cells(wb.sheets[0]).is_empty()
+}
+
+test "range_format_equals_cell_formats" {
+    let a = sy_book()
+    let b = sy_book()
+    let s = SheetId { raw: 0 }
+    let edits: Vec<CellFormatEdit> = Vec.new()
+    for row in 2u32..5 { for col in 1u32..4 { edits.push(CellFormatEdit { row, col, fmt: sy_fill(7) }) } }
+    let one = workbook_set_cell_formats(mut a, s, move edits)
+    let before = sy_shown(b)
+    // Corners in any order
+    let other = workbook_set_range_format(mut b, s, 4, 3, 2, 1, sy_fill(7))
+    assert sy_shown(a) == sy_shown(b) && one.dirty_cells == other.dirty_cells && one.revision == other.revision
+    assert sy_ok(b)
+    let after = sy_shown(b)
+    assert workbook_undo(mut b).is_some() && sy_shown(b) == before
+    assert workbook_redo(mut b).is_some() && sy_shown(b) == after
+    // Nothing to change, no step; what is outside is left out
+    let revision = b.revision
+    let steps = b.history.undo_stack.len()
+    let _ = workbook_set_range_format(mut b, s, 2, 1, 4, 3, sy_fill(7))
+    let _ = workbook_set_range_format(mut b, s, 10, 0, 20, 3, sy_fill(7))
+    let _ = workbook_set_range_format(mut b, SheetId { raw: 9 }, 0, 0, 1, 1, sy_fill(7))
+    assert b.revision == revision && b.history.undo_stack.len() == steps && sheet_row_count(b.sheets[0]) == 10
+    let _ = workbook_set_range_format(mut b, s, 9, 0, std.u32.MAX, 0, sy_fill(8))
+    assert sheet_row_count(b.sheets[0]) == 10 && workbook_get_cell_format(b, s, 9, 0) == sy_fill(8)
+}
+
+test "styles_follow_rows_and_columns" {
+    let wb = sy_book()
+    let s = SheetId { raw: 0 }
+    let states: Vec<str> = [sy_shown(wb)]
+    for step in 0..7 {
+        let _ = match step {
+            0 => workbook_insert_rows(mut wb, s, 3, 2),
+            1 => workbook_delete_rows(mut wb, s, 1, 4),
+            2 => workbook_insert_cols(mut wb, s, 2, 3),
+            3 => workbook_delete_cols(mut wb, s, 1, 2),
+            4 => workbook_delete_cols(mut wb, s, 3, 4),
+            5 => {
+                let order = wb.sheets[0].row_ids.clone()
+                order.reverse()
+                workbook_reorder_rows(mut wb, s, move order)
+            },
+            // Takes the slots of the deleted rows, which must be clean
+            _ => workbook_insert_rows(mut wb, s, 0, 6),
+        }
+        assert sy_ok(wb)
+        states.push(sy_shown(wb))
+    }
+    assert states[1].starts_with("0 1 2 3 4 5|100 101 102 103 104 105|200 201 202 203 204 205|- - - - - -|- - - - - -|300 ")
+    assert states[2].starts_with("0 1 2 3 4 5|300 301 302 303 304 305|400 ")
+    assert states[3].starts_with("0 1 - - - 2 3 4 5|300 301 - - - 302 ")
+    assert states[4].starts_with("0 - - 2 3 4 5|300 - - 302 ")
+    assert states[5].starts_with("0 - -|300 - -|")
+    assert states[6].starts_with("900 - -|800 - -|") && states[6].ends_with("|0 - -")
+    assert states[7].starts_with("- - -|- - -|- - -|- - -|- - -|- - -|900 - -|")
+    for _ in 0..2 {
+        for k in 1..states.len() {
+            assert workbook_undo(mut wb).is_some() && sy_ok(wb)
+            assert sy_shown(wb) == states[states.len() - 1 - k]
+        }
+        for k in 1..states.len() {
+            assert workbook_redo(mut wb).is_some() && sy_ok(wb)
+            assert sy_shown(wb) == states[k]
+        }
+    }
+}
+
+test "styles_survive_files" {
+    let wb = sy_book()
+    let s = SheetId { raw: 0 }
+    let _ = workbook_set_col_format(mut wb, s, 5, CellFormat { bold: true })
+    let _ = workbook_set_range_format(mut wb, s, 0, 2, 9, 5, cell_format_default())
+    let _ = workbook_set_range_format(mut wb, s, 4, 0, 4, 3, CellFormat { italic: true })
+    // Files leave out empty columns at the end
+    let _ = workbook_set_cell(mut wb, s, 9, 5, CellInput.Int { val: 1 })
+    let saved = workbook_save_snapshot(wb)
+    let .Ok(again) = workbook_load_snapshot(saved.view_of()) else {
+        assert false
+        return
+    }
+    assert sy_ok(again) && sy_shown(again) == sy_shown(wb) && workbook_save_snapshot(again) == saved
+    // Formats nothing has any more stay behind
+    assert again.styles.len() < wb.styles.len()
+    let .Ok(file) = workbook_save_xlsx(wb) else {
+        assert false
+        return
+    }
+    let .Ok(loaded) = workbook_load_xlsx(file.view_of()) else {
+        assert false
+        return
+    }
+    assert sy_ok(loaded.wb) && sy_shown(loaded.wb) == sy_shown(wb)
+    for col in 0u32..6 { assert workbook_get_cell_format(loaded.wb, s, 4, col) == workbook_get_cell_format(wb, s, 4, col) }
+}
+
+test "files_cannot_ask_for_endless_style_rows" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "S", 2, 2)
+    let sheet = sheet_new(SheetId { raw: 5 }, "T", 2, 2)
+    // No column formats; bold cells 1000 columns to the right in both rows
+    let file = std.bytes.Bytes.new()
+    file.push_u32_le(0)
+    file.push_u32_le(2)
+    for id in [1u64, 2] {
+        file.push_u64_le(id)
+        file.push_u32_le(1000)
+        file.push_byte(SNAPSHOT_FMT_BOLD.to_u8())
+        file.push_byte(0)
+    }
+    let room: u64 = 3999
+    let r = std.bytes.Reader.new(file.view_of())
+    assert (try load_formats(mut r, mut wb, 7, 0, mut room, mut sheet)) is .Err(_)
+    room = 4000
+    r = std.bytes.Reader.new(file.view_of())
+    sheet = sheet_new(SheetId { raw: 5 }, "T", 2, 2)
+    assert (try load_formats(mut r, mut wb, 7, 0, mut room, mut sheet)) is .Ok(_)
+    assert room == 0 && sheet_styled_cells(sheet) == [StyledCell { row: 0, col: 1000, style: 1 }, StyledCell { row: 1, col: 1000, style: 1 }]
+}
+
+test "there_can_be_more_styles_than_fit_16_bits" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "S", 700, 100)
+    let edits: Vec<CellFormatEdit> = Vec.new()
+    for i in 0u32..70000 { edits.push(CellFormatEdit { row: i / 100, col: i % 100, fmt: sy_fill(i) }) }
+    let _ = workbook_set_cell_formats(mut wb, s, move edits)
+    assert wb.styles.len() == 70001 && !wb.sheets[0].row_styles_high.is_empty() && sy_ok(wb)
+    // Style 65536 has no lower half
+    assert workbook_get_cell_format(wb, s, 655, 35) == sy_fill(65535)
+    assert sheet_get_cell_style(wb.sheets[0], wb.sheets[0].row_ids[655], 35) == 65536
+    let _ = workbook_delete_rows(mut wb, s, 0, 10)
+    let _ = workbook_delete_cols(mut wb, s, 0, 10)
+    let _ = workbook_insert_cols(mut wb, s, 1, 1)
+    assert sy_ok(wb)
+    assert workbook_get_cell_format(wb, s, 645, 0) == sy_fill(65510) && workbook_get_cell_format(wb, s, 645, 26) == sy_fill(65535)
+    let .Some(window) = workbook_read_viewport(mut wb, s, 689, 1, 0, 3) else {
+        assert false
+        return
+    }
+    assert window.rows[0].cells[0].fmt == sy_fill(69910) && window.rows[0].cells[1].fmt == cell_format_default()
+    for _ in 0..3 { let _ = workbook_undo(mut wb) }
+    assert sy_ok(wb)
+    for i in [0u32, 65534, 65535, 65536, 69999] { assert workbook_get_cell_format(wb, s, i / 100, i % 100) == sy_fill(i) }
+    let _ = workbook_undo(mut wb)
+    assert sheet_styled_cells(wb.sheets[0]).is_empty() && sy_ok(wb)
+}
+
+// ── Row Ids and Flags ───────────────────────────────────────────────────────
+
+test "row_ids_have_32_bits" {
+    assert row_id_from_u64(5) == .Some(RowId { raw: 5 })
+    assert row_id_from_u64(MAX_ROW_ID.to_u64()) == .Some(RowId { raw: MAX_ROW_ID })
+    assert row_id_from_u64(MAX_ROW_ID.to_u64() + 1).is_none()
+    assert row_id_from_u64((1u64 << 32) + 1).is_none() && row_id_from_u64(std.u64.MAX).is_none()
+}
+
+test "row_index_is_a_map_only_for_scattered_ids" {
+    let x = row_index_new(0)
+    for i in 0u32..100 { x.insert(RowId { raw: i + 1 }, i) }
+    assert x.len() == 100 && !x.is_sparse && x.lookup(RowId { raw: 7 }) == .Some(6) && x.lookup(RowId { raw: 0 }).is_none()
+    x.insert(RowId { raw: 60000 }, 100)
+    assert !x.is_sparse
+    x.insert(RowId { raw: MAX_ROW_ID }, 101)
+    assert x.is_sparse && x.len() == 102 && x.lookup(RowId { raw: 7 }) == .Some(6) && x.lookup(RowId { raw: MAX_ROW_ID }) == .Some(101)
+    x.insert(RowId { raw: 7 }, 3)
+    assert x.len() == 102 && x.remove(RowId { raw: 7 }) == .Some(3) && x.remove(RowId { raw: 7 }).is_none() && x.len() == 101
+    // Enough rows make up for a large id
+    let y = row_index_new(0)
+    y.insert(RowId { raw: 200000 }, 0)
+    assert y.is_sparse
+    for i in 1u32..100000 { y.insert(RowId { raw: i }, i) }
+    assert !y.is_sparse && y.len() == 100000 && y.lookup(RowId { raw: 200000 }) == .Some(0) && y.lookup(RowId { raw: 99999 }) == .Some(99999)
+    // Rows known to come count already
+    let z = row_index_new(100000)
+    z.insert(RowId { raw: 300000 }, 0)
+    assert !z.is_sparse && z.remove(RowId { raw: 300000 }) == .Some(0) && z.len() == 0
+}
+
+test "sheet_without_ids_left_gets_no_rows" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "S", 2, 2)
+    wb.sheets[0].next_row_id = MAX_ROW_ID.to_u64()
+    let _ = workbook_insert_rows(mut wb, s, 0, 2)
+    assert sheet_row_count(wb.sheets[0]) == 2
+    let _ = workbook_insert_rows(mut wb, s, 0, 1)
+    assert sheet_row_count(wb.sheets[0]) == 3 && wb.sheets[0].row_ids[0] == RowId { raw: MAX_ROW_ID } && sy_ok(wb)
+    let saved = workbook_save_snapshot(wb)
+    assert workbook_load_snapshot(saved.view_of()) is .Ok(again) && sy_ok(again)
+    let _ = workbook_set_cell(mut wb, s, 3, 0, CellInput.Int { val: 1 })
+    let _ = workbook_set_cells(mut wb, [CellWriteOp { sheet: s, row: 5, col: 0, input: CellInput.Formula { source: "=1" } }])
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Formula { source: "=SEQUENCE(9)" })
+    assert sheet_row_count(wb.sheets[0]) == 3
+    assert cell_value_to_display(workbook_get_value(wb, s, 0, 0)) == "#SPILL!"
+}
+
+test "snapshot_rejects_row_ids_beyond_32_bits" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "S", 1, 1)
+    wb.sheets[0].next_row_id = 1u64 << 33
+    assert st_saved_error(wb) == "invalid snapshot: row ids out of range"
+    // The next id, and that of the only row, are a 2 and a 1 in 64 bits
+    wb.sheets[0].next_row_id = 2
+    let saved = workbook_save_snapshot(wb)
+    let found: u64 = 0
+    for i in 0..saved.len() - 8 {
+        if saved[i] != 1 { continue }
+        let zeros = true
+        for k in 1..8 { if saved[i + k] != 0 { zeros = false } }
+        if !zeros { continue }
+        let wrong = saved.clone()
+        wrong[i + 4] = 1
+        if sn_error(wrong.view_of()) == "invalid snapshot: row id out of range" { found = found + 1 }
+    }
+    assert found == 1
+}
+
+test "flags_stay_with_their_rows" {
+    let flags = slot_set_new()
+    assert !flags.put(130, true) && flags.put(130, true) && flags.contains(130) && !flags.contains(129) && !flags.contains(9999)
+    assert flags.len() == 1 && flags.put(130, false) && !flags.put(500, false) && flags.is_empty()
+
+    let wb = sy_book()
+    let s = SheetId { raw: 0 }
+    let _ = workbook_set_rows_hidden(mut wb, s, 2, 3, true)
+    assert workbook_list_hidden_rows(wb, s) == [2u32, 3]
+    let order = wb.sheets[0].row_ids.clone()
+    order.reverse()
+    let _ = workbook_reorder_rows(mut wb, s, move order)
+    assert workbook_list_hidden_rows(wb, s) == [6u32, 7]
+    let _ = workbook_delete_rows(mut wb, s, 5, 2)
+    assert workbook_list_hidden_rows(wb, s) == [5u32] && sy_ok(wb)
+    let _ = workbook_insert_rows(mut wb, s, 0, 2)
+    assert workbook_list_hidden_rows(wb, s) == [7u32] && sy_ok(wb)
+    for _ in 0..3 { let _ = workbook_undo(mut wb) }
+    assert workbook_list_hidden_rows(wb, s) == [2u32, 3] && sy_ok(wb)
+}
+
+test "sort_keeps_one_order_for_undo" {
+    let wb = sy_book()
+    let s = SheetId { raw: 0 }
+    let first = wb.sheets[0].row_ids.clone()
+    let order = first.clone()
+    order.reverse()
+    let _ = workbook_reorder_rows(mut wb, s, order.clone())
+    let HistoryEntry.ReorderRows { order: kept, .. } = wb.history.undo_stack[wb.history.undo_stack.len() - 1] else {
+        assert false
+        return
+    }
+    assert kept == first && std.mem.size_of<RowId>() == 4
+    for _ in 0..3 {
+        assert workbook_undo(mut wb).is_some() && wb.sheets[0].row_ids == first
+        assert workbook_redo(mut wb).is_some() && wb.sheets[0].row_ids == order
+    }
+}
+
+// ── Names ───────────────────────────────────────────────────────────────────
+
+/// Column A has 1 to 20, and B `=A1*Rate+SUM(Data)` filled down.
+priv fn sy_named() -> Workbook {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "S", 20, 6)
+    let _ = workbook_create_sheet(mut wb, "T", 20, 6)
+    let ops: Vec<CellWriteOp> = Vec.new()
+    for row in 0u32..20 {
+        ops.push(CellWriteOp { sheet: s, row, col: 0, input: CellInput.Int { val: row.to_i64() + 1 } })
+        ops.push(CellWriteOp { sheet: s, row, col: 1, input: CellInput.Formula { source: "=A${row + 1}*Rate+SUM(Data)" } })
+    }
+    ops.push(CellWriteOp { sheet: s, row: 0, col: 3, input: CellInput.Int { val: 100 } })
+    let _ = workbook_set_cells(mut wb, move ops)
+    let _ = workbook_set_defined_name(mut wb, "Rate", .None, "=S!$$D$$1")
+    // Without `$`, which means the same in a name
+    let _ = workbook_set_defined_name(mut wb, "Data", .None, "=S!A1:A4")
+    wb
+}
+
+priv fn sy_value(wb: Workbook, sheet: u32, row: u32, col: u32) -> str {
+    cell_value_to_display(workbook_get_value(wb, SheetId { raw: sheet }, row, col))
+}
+
+/// How many expansions the pool has.
+priv fn sy_programs(wb: Workbook) -> u64 {
+    let n: u64 = 0
+    for i in 0..wb.templates.items.len() { n = n + wb.templates.items[i].programs.len() }
+    n
+}
+
+/// The expansion of each formula must be what it would get if it were alone.
+priv fn sy_names_fresh(wb: Workbook) -> bool {
+    for key in wb.formulas.keys_view() {
+        let (.Some(own), .Some(program)) = (formula_ast(wb, key), formula_program(wb, key)) else { return false }
+        let fresh = expand_names(wb, key.sheet, own).ast
+        if format_formula(fresh, wb.sheet_names_by_id).replace("$$", "") != format_formula(program, wb.sheet_names_by_id).replace("$$", "") { return false }
+    }
+    true
+}
+
+test "formulas_share_their_expanded_names" {
+    let wb = sy_named()
+    let s = SheetId { raw: 0 }
+    assert sy_programs(wb) == 1 && wb.formula_extras.is_empty() && sy_names_fresh(wb)
+    assert sy_value(wb, 0, 0, 1) == "110" && sy_value(wb, 0, 19, 1) == "2010"
+    // A cell the names lead to, for formulas far from it
+    let _ = workbook_set_cell(mut wb, s, 0, 3, CellInput.Int { val: 10 })
+    let _ = workbook_set_cell(mut wb, s, 3, 0, CellInput.Int { val: 0 })
+    assert sy_value(wb, 0, 0, 1) == "16" && sy_value(wb, 0, 19, 1) == "206" && sy_value(wb, 0, 3, 1) == "6"
+    // Another meaning
+    let _ = workbook_set_defined_name(mut wb, "Rate", .None, "=2")
+    assert sy_programs(wb) == 1 && sy_value(wb, 0, 19, 1) == "46" && sy_names_fresh(wb)
+    let _ = workbook_delete_defined_name(mut wb, "Data", .None)
+    assert sy_value(wb, 0, 19, 1) == "#NAME?" && sy_names_fresh(wb)
+    for _ in 0..2 { let _ = workbook_undo(mut wb) }
+    assert sy_value(wb, 0, 19, 1) == "206" && sy_names_fresh(wb)
+    for _ in 0..2 { let _ = workbook_redo(mut wb) }
+    assert sy_value(wb, 0, 19, 1) == "#NAME?" && sy_names_fresh(wb)
+}
+
+test "shared_names_are_those_of_the_sheet" {
+    let wb = sy_named()
+    let t = SheetId { raw: 1 }
+    // The same formula on both sheets, which see different names
+    let _ = workbook_set_defined_name(mut wb, "Rate", .Some(t), "=3")
+    for row in 0u32..3 {
+        let _ = workbook_set_cell(mut wb, t, row, 0, CellInput.Int { val: 1 })
+        let _ = workbook_set_cell(mut wb, t, row, 1, CellInput.Formula { source: "=A${row + 1}*Rate+SUM(Data)" })
+    }
+    assert sy_programs(wb) == 2 && sy_names_fresh(wb)
+    assert sy_value(wb, 1, 2, 1) == "13" && sy_value(wb, 0, 2, 1) == "310"
+    let _ = workbook_delete_defined_name(mut wb, "Rate", .Some(t))
+    assert sy_value(wb, 1, 2, 1) == "110" && sy_value(wb, 0, 2, 1) == "310" && sy_names_fresh(wb)
+    let _ = workbook_undo(mut wb)
+    assert sy_value(wb, 1, 2, 1) == "13"
+    let _ = workbook_rename_sheet(mut wb, SheetId { raw: 0 }, "Other")
+    assert sy_value(wb, 1, 2, 1) == "13" && sy_names_fresh(wb)
+    let _ = workbook_delete_sheet(mut wb, t)
+    assert sy_programs(wb) == 1 && sy_value(wb, 0, 2, 1) == "310" && sy_names_fresh(wb)
+}
+
+test "shared_names_follow_rows_and_columns" {
+    let wb = sy_named()
+    let s = SheetId { raw: 0 }
+    let states: Vec<Vec<str>> = [px_cells(wb, true)]
+    for step in 0..6 {
+        let _ = match step {
+            0 => workbook_insert_rows(mut wb, s, 2, 3),
+            1 => workbook_insert_cols(mut wb, s, 0, 1),
+            2 => workbook_delete_rows(mut wb, s, 1, 1),
+            3 => {
+                let order = wb.sheets[0].row_ids.clone()
+                order.reverse()
+                workbook_reorder_rows(mut wb, s, move order)
+            },
+            4 => workbook_delete_rows(mut wb, s, sheet_row_count(wb.sheets[0]) - 1, 1),
+            _ => workbook_delete_cols(mut wb, s, 1, 1),
+        }
+        assert sy_names_fresh(wb) && px_check(wb) == ""
+        states.push(px_cells(wb, true))
+    }
+    for k in 1..states.len() {
+        assert workbook_undo(mut wb).is_some() && sy_names_fresh(wb) && px_check(wb) == ""
+        assert fz_diff(states[states.len() - 1 - k], px_cells(wb, true)) == ""
+    }
+    for k in 1..states.len() {
+        assert workbook_redo(mut wb).is_some() && sy_names_fresh(wb)
+        assert fz_diff(states[k], px_cells(wb, true)) == ""
+    }
+}
+
+// ── Arrays ──────────────────────────────────────────────────────────────────
+
+test "arrays_are_found_by_cell" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "S", 500, 8)
+    let _ = workbook_set_cell(mut wb, s, 60, 1, CellInput.Formula { source: "=SEQUENCE(200, 2)" })
+    let _ = workbook_set_cell(mut wb, s, 60, 4, CellInput.Formula { source: "=SEQUENCE(1, 3)" })
+    assert wb.spills.blocks.len() == 5 && ar_check_table(wb) == ""
+    let tall: Option<CellAddr> = .Some(CellAddr { sheet: s, row: 60, col: 1 })
+    for (row, col) in [(60u32, 2u32), (61, 1), (63, 2), (64, 1), (127, 1), (128, 2), (259, 2)] {
+        assert workbook_get_spill_anchor(wb, s, row, col) == tall
+    }
+    for (row, col) in [(60u32, 1u32), (59, 1), (260, 1), (100, 0), (100, 3), (60, 3), (61, 5), (60, 4), (60, 7)] {
+        assert workbook_get_spill_anchor(wb, s, row, col).is_none()
+    }
+    assert workbook_get_spill_anchor(wb, s, 60, 6) == .Some(CellAddr { sheet: s, row: 60, col: 4 })
+    assert sy_value(wb, 0, 259, 2) == "400" && sy_value(wb, 0, 60, 6) == "3"
+    // Something in the way, and away again
+    let _ = workbook_set_cell(mut wb, s, 200, 2, CellInput.Int { val: 1 })
+    assert workbook_get_spill_anchor(wb, s, 61, 1).is_none() && sy_value(wb, 0, 60, 1) == "#SPILL!" && ar_check_table(wb) == ""
+    let _ = workbook_undo(mut wb)
+    assert workbook_get_spill_anchor(wb, s, 259, 2) == tall && ar_check_table(wb) == ""
+    let _ = workbook_insert_rows(mut wb, s, 0, 10)
+    assert workbook_get_spill_anchor(wb, s, 269, 2) == .Some(CellAddr { sheet: s, row: 70, col: 1 }) && ar_check_table(wb) == ""
+}

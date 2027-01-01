@@ -38,6 +38,11 @@ pub struct Workbook {
     pub custom_num_fmts: Vec<str>
     /// Id by code
     priv num_fmt_ids: Map<str, u32>
+    /// Counts the changes of names, tables among them
+    priv names_epoch: u64 = 0
+    /// Every format cells have, by style id: see `styles.blood`. The first is the default one.
+    pub styles: Vec<CellFormat>
+    priv style_index: Map<CellFormat, u32>
     /// Formulas with INDIRECT, OFFSET, RAND, ROW() or COLUMN(), and those the next recalculation must include.
     priv live_formulas: Set<StableCellKey>
     priv live_pending: Vec<StableCellKey>
@@ -81,6 +86,8 @@ pub fn workbook_new() -> Workbook {
         name_records: Vec.new(),
         custom_num_fmts: Vec.new(),
         num_fmt_ids: Map.new(),
+        styles: [cell_format_default()],
+        style_index: Map.new(),
         live_formulas: Set.new(),
         live_pending: Vec.new(),
         subtotal_formulas: Set.new(),
@@ -164,20 +171,18 @@ priv fn install_template(mut wb: Workbook, key: StableCellKey, move f: TakenForm
     let t = template.to_u64()
     let traits = wb.templates.items[t].traits
     let (row, col) = formula_cell(wb, key)
-    template_write_out(mut wb.templates, template, row, col)
     if traits.unresolved {
         let _ = wb.unresolved_sheet_formulas.insert(key)
     } else if wb.unresolved_sheet_formulas.len() > 0 {
         let _ = wb.unresolved_sheet_formulas.remove(key)
     }
-    let resolved: Option<ExprArena> = .None
     if traits.names {
-        let ExpandedAst { ast: expanded, names } = expand_names(wb, key.sheet, wb.templates.items[t].arena)
-        dep_graph_register_names(mut wb.deps, key, move names)
-        dep_graph_register(mut wb.deps, key, expanded)
-        traits = formula_traits(expanded)
-        resolved = .Some(move expanded)
+        let k = prepare_named_program(mut wb, template, key.sheet, row, col)
+        dep_graph_register_names(mut wb.deps, key, wb.templates.items[t].programs[k].names.clone())
+        dep_graph_register(mut wb.deps, key, wb.templates.items[t].programs[k].arena)
+        traits = wb.templates.items[t].programs[k].traits
     } else {
+        template_write_out(mut wb.templates, template, row, col)
         dep_graph_register(mut wb.deps, key, wb.templates.items[t].arena)
     }
     if traits.subtotal { let _ = wb.subtotal_formulas.insert(key) }
@@ -189,8 +194,8 @@ priv fn install_template(mut wb: Workbook, key: StableCellKey, move f: TakenForm
         let _ = wb.live_formulas.insert(key)
         wb.live_pending.push(key)
     }
-    if resolved.is_some() || raw_source.is_some() {
-        wb.formula_extras.insert(key, FormulaExtra { raw_source: move raw_source, resolved: move resolved, live_refs: Vec.new() })
+    if raw_source.is_some() {
+        wb.formula_extras.insert(key, FormulaExtra { raw_source: move raw_source, live_refs: Vec.new() })
     }
     wb.formulas.insert(key, FormulaRecord { cached: move cached, stamp, template_id: template })
     // Like the cached value, what it draws holds until the next recalculation
@@ -1080,7 +1085,8 @@ priv fn recalc_round(
             if is_live {
                 // Even in a cycle, which another target may break
                 let LiveAst { ast: placed, refs } = resolve_live_cell(wb, key, program.ast)
-                put_program(mut wb, key, std.mem.replace(mut program, FormulaProgram { ast: move placed, template: .None }))
+                let own = std.mem.replace(mut program.ast, move placed)
+                put_program(mut wb, key.sheet, program.template, move own)
                 if !live_refs_settled(wb, key, refs) {
                     dep_graph_register(mut wb.deps, key, program.ast)
                     set_live_refs(mut wb, key, move refs)
@@ -1098,7 +1104,10 @@ priv fn recalc_round(
                 }
                 if is_sparkline { drawn = sparkline_of(wb, key.sheet, program.ast, program.ast.root) }
             }
-            if !is_live { put_program(mut wb, key, move program) }
+            if !is_live {
+                let FormulaProgram { ast, template } = move program
+                put_program(mut wb, key.sheet, template, move ast)
+            }
         }
         if is_array && is_cyclic && !again { spill_mark_cyclic(mut wb, key, mut pass, mut seen_cells, mut seen_rows, mut cs) }
         let changed = false
@@ -1118,10 +1127,10 @@ priv fn recalc_round(
     }
 }
 
-/// A formula while it is evaluated: on loan from the template pool or `FormulaExtra.resolved`.
+/// A formula while it is evaluated: on loan from the template pool, with its names expanded.
 priv struct FormulaProgram {
     ast: ExprArena
-    template: Option<u32>
+    template: u32
 }
 
 priv fn take_program(mut wb: Workbook, key: StableCellKey) -> Option<FormulaProgram> {
@@ -1129,23 +1138,20 @@ priv fn take_program(mut wb: Workbook, key: StableCellKey) -> Option<FormulaProg
         .Some(rec) => rec.template_id,
         .None => return .None,
     }
-    if !wb.formula_extras.is_empty() {
-        let expanded: Option<ExprArena> = .None
-        let _ = wb.formula_extras.modify(key) { mut extra => expanded = std.mem.replace(mut extra.resolved, .None) }
-        if move expanded is .Some(ast) { return .Some(FormulaProgram { ast: move ast, template: .None }) }
-    }
     let (row, col) = formula_cell(wb, key)
-    .Some(FormulaProgram { ast: template_take(mut wb.templates, t, row, col), template: .Some(t) })
+    let .Some(k) = named_program_at(wb.templates, t, key.sheet) else {
+        return .Some(FormulaProgram { ast: template_take(mut wb.templates, t, row, col), template: t })
+    }
+    let i = t.to_u64()
+    write_out_program(mut wb.templates.items[i].programs[k], row, col)
+    let ast = std.mem.replace(mut wb.templates.items[i].programs[k].arena, expr_arena_new())
+    .Some(FormulaProgram { ast: move ast, template: t })
 }
 
-priv fn put_program(mut wb: Workbook, key: StableCellKey, move p: FormulaProgram) {
-    let FormulaProgram { ast, template } = move p
-    match template {
-        .Some(t) => template_put_back(mut wb.templates, t, move ast),
-        .None => {
-            let back: Option<ExprArena> = .Some(move ast)
-            let _ = wb.formula_extras.modify(key) { mut extra => extra.resolved = std.mem.replace(mut back, .None) }
-        },
+priv fn put_program(mut wb: Workbook, sheet: SheetId, t: u32, move ast: ExprArena) {
+    match named_program_at(wb.templates, t, sheet) {
+        .Some(k) => { wb.templates.items[t.to_u64()].programs[k].arena = move ast },
+        .None => template_put_back(mut wb.templates, t, move ast),
     }
 }
 
@@ -1238,6 +1244,11 @@ priv fn note_appended_row(mut appended: Vec<AppendedRowsInfo>, sheet: SheetId, r
     appended.push(AppendedRowsInfo { sheet, count: 1, row_ids: move row_ids })
 }
 
+/// Whether a cell in this row can be written. Row ids can be used up in theory.
+priv fn sheet_has_or_can_add_row(s: Sheet, row: u32) -> bool {
+    row < sheet_row_count(s) || sheet_can_add_rows(s, row.to_u64() + 1 - s.row_ids.len())
+}
+
 /// Write one cell and keep its old content in `undo`.
 priv fn apply_single_cell_write(
     mut wb: Workbook,
@@ -1256,6 +1267,7 @@ priv fn apply_single_cell_write(
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
     let before = value_before_write(wb, sheet, row, col)
     // Ensure row exists
+    if !sheet_has_or_can_add_row(wb.sheets[sidx], row) { return }
     let old_cols = wb.sheets[sidx].col_count
     let grew = false
     while sheet_row_count(wb.sheets[sidx]) <= row {
@@ -1314,6 +1326,7 @@ priv fn write_plain_cells(
     for w in move writes {
         let CellWriteOp { sheet, row, col, input } = move w
         let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { continue }
+        if !sheet_has_or_can_add_row(wb.sheets[sidx], row) { continue }
         while sheet_row_count(wb.sheets[sidx]) <= row {
             note_appended_row(mut appended, sheet, sheet_append_empty_row(mut wb.sheets[sidx]))
             cs.structural_changed = true
@@ -1593,7 +1606,7 @@ pub fn workbook_insert_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else {
         return empty_change_set(wb.revision)
     }
-    if count == 0 {
+    if count == 0 || !sheet_can_add_rows(wb.sheets[sidx], count.to_u64()) {
         return empty_change_set(wb.revision)
     }
     let old_len = sheet_row_count(wb.sheets[sidx])
@@ -1641,7 +1654,7 @@ priv fn delete_rows_keeping(mut wb: Workbook, sidx: u64, at_row: u32, count: u32
     }
     let deleted = sheet_delete_rows(mut wb.sheets[sidx], at_row, count)
     for i in 0..deleted.len() {
-        lost.cell_bytes = lost.cell_bytes + row_cells_bytes(deleted[i].cells) + deleted[i].formats.len() * std.mem.size_of<(u32, CellFormat)>()
+        lost.cell_bytes = lost.cell_bytes + row_cells_bytes(deleted[i].cells) + (deleted[i].styles.len() + deleted[i].styles_high.len()) * 2
     }
     deleted
 }
@@ -1718,8 +1731,7 @@ pub fn workbook_reorder_rows(mut wb: Workbook, sheet: SheetId, move new_order: V
 
     push_moved_history(mut wb, sheet, HistoryEntry.ReorderRows {
         sheet,
-        old_order: move old_order,
-        new_order: move new_order,
+        order: move old_order,
         name_patches: move name_patches,
     }, move merges, move rules, mut cs)
     cs
@@ -1943,6 +1955,7 @@ pub fn workbook_delete_sheet(mut wb: Workbook, sheet: SheetId) -> ChangeSet {
 
     let _ = move_rules(mut wb, sheet, .Some(RefEdit.DeleteSheet), known)
     drop_names_of_sheet(mut wb, sheet)
+    forget_named_programs(mut wb.templates, sheet)
     let _ = edit_names(mut wb, sheet, RefEdit.DeleteSheet, mut dirty_formulas)
     rebind_name_users(mut wb, tables.view_of(), mut dirty_formulas)
     let refs = dep_graph_referencers_of_sheet(wb.deps, sheet)
@@ -2024,7 +2037,7 @@ pub fn workbook_set_col_width(mut wb: Workbook, sheet: SheetId, col: u32, width:
 pub fn workbook_get_cell_format(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> CellFormat {
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return cell_format_default() }
     match sheet_get_row_id(wb.sheets[sidx], row) {
-        .Some(rid) => sheet_get_cell_format(wb.sheets[sidx], rid, col),
+        .Some(rid) => sheet_get_cell_format(wb.sheets[sidx], wb.styles.view_of(), rid, col),
         .None => sheet_get_col_format(wb.sheets[sidx], col),
     }
 }
@@ -2102,35 +2115,6 @@ priv fn apply_freeze(mut wb: Workbook, sheet: SheetId, rows: u32, cols: u32) {
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
     wb.sheets[sidx].freeze_rows = rows
     wb.sheets[sidx].freeze_cols = cols
-}
-
-/// Give cells a format of their own, as one undo step. The default format takes it away again, so
-/// the cell then follows its column. Edits outside the sheet's rows or the addressable columns are
-/// skipped: unlike writing a value, formatting never grows the sheet. If nothing changes, neither
-/// the revision nor the history does.
-pub fn workbook_set_cell_formats(mut wb: Workbook, sheet: SheetId, move edits: Vec<CellFormatEdit>) -> ChangeSet {
-    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else {
-        return empty_change_set(wb.revision)
-    }
-    let cs = empty_change_set(wb.revision + 1)
-    let seen_cells = seen_cells_new()
-    let seen_rows: Set<DirtyRow> = Set.new()
-    let items: Vec<CellFormatUndoItem> = Vec.new()
-    for i in 0..edits.len() {
-        let e = edits[i]
-        if e.col.to_u64() >= MAX_REF_COLS { continue }
-        let .Some(row_id) = sheet_get_row_id(wb.sheets[sidx], e.row) else { continue }
-        let old_fmt = sheet_set_cell_format(mut wb.sheets[sidx], row_id, e.col, e.fmt)
-        if old_fmt == e.fmt { continue }
-        items.push(CellFormatUndoItem { row_id, col: e.col, old_fmt, new_fmt: e.fmt })
-        record_dirty(sheet, e.row, row_id, e.col, mut seen_cells, mut seen_rows, mut cs)
-    }
-    if items.is_empty() {
-        return empty_change_set(wb.revision)
-    }
-    wb.revision = cs.revision
-    history_push(mut wb.history, HistoryEntry.FormatBatch { sheet, items: move items })
-    cs
 }
 
 /// Set the format of a whole column; cells with a format of their own keep it. Reported like a
@@ -2403,6 +2387,20 @@ priv fn complete_order(s: Sheet, order: [RowId]) -> Vec<RowId> {
     out
 }
 
+/// Bring the rows of a sheet into another order. Gives the one they had, to go back.
+priv fn exchange_row_order(mut wb: Workbook, sheet: SheetId, move order: Vec<RowId>, mut dirty_formulas: Vec<StableCellKey>) -> Vec<RowId> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return order }
+    let current = wb.sheets[sidx].row_ids.view_of().to_vec()
+    let wanted = complete_order(wb.sheets[sidx], order.view_of())
+    let .Some(old_to_new) = sheet_reorder_rows(mut wb.sheets[sidx], wanted.view_of()) else { return order }
+    formulas_follow_reorder(mut wb, sheet, old_to_new.view_of(), mut dirty_formulas)
+    if current.len() == order.len() { return current }
+    // The rows that `complete_order` added may be gone when this is used
+    let known: Set<RowId> = Set.new()
+    for i in 0..order.len() { let _ = known.insert(order[i]) }
+    [id for id in current if known.contains(id)]
+}
+
 /// Sheet whose rows or columns `entry` moves, which its cached range aggregates do not survive.
 priv fn history_entry_moves_cells(entry: HistoryEntry) -> Option<SheetId> {
     match entry {
@@ -2496,15 +2494,10 @@ priv fn revert_history_entry(
             apply_name_patches(mut wb, name_patches.view_of(), true, mut dirty_formulas)
             HistoryEntry.DeleteCols { sheet, deleted_cols: move deleted_cols, lost: move lost, name_patches: move name_patches }
         },
-        HistoryEntry.ReorderRows { sheet, old_order, new_order, name_patches } => {
-            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
-                let order = complete_order(wb.sheets[sidx], old_order.view_of())
-                if sheet_reorder_rows(mut wb.sheets[sidx], order.view_of()) is .Some(old_to_new) {
-                    formulas_follow_reorder(mut wb, sheet, old_to_new.view_of(), mut dirty_formulas)
-                }
-            }
+        HistoryEntry.ReorderRows { sheet, order, name_patches } => {
+            let back = exchange_row_order(mut wb, sheet, move order, mut dirty_formulas)
             apply_name_patches(mut wb, name_patches.view_of(), true, mut dirty_formulas)
-            HistoryEntry.ReorderRows { sheet, old_order: move old_order, new_order: move new_order, name_patches: move name_patches }
+            HistoryEntry.ReorderRows { sheet, order: move back, name_patches: move name_patches }
         },
         HistoryEntry.Compound { entries } => {
             for k in 0..entries.len() {
@@ -2552,7 +2545,7 @@ priv fn revert_other_entry(
                 while i > 0 {
                     i = i - 1
                     let it = items[i]
-                    let _ = sheet_set_cell_format(mut wb.sheets[sidx], it.row_id, it.col, it.old_fmt)
+                    let _ = sheet_set_cell_style(mut wb.sheets[sidx], it.row_id, it.col, it.old_style)
                     dirty_keys.push(StableCellKey { sheet, row_id: it.row_id, col: it.col })
                 }
             }
@@ -2700,15 +2693,10 @@ priv fn replay_history_entry(
             apply_name_patches(mut wb, name_patches.view_of(), false, mut dirty_formulas)
             HistoryEntry.DeleteCols { sheet, deleted_cols: move deleted_cols, lost: move lost, name_patches: move name_patches }
         },
-        HistoryEntry.ReorderRows { sheet, old_order, new_order, name_patches } => {
-            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
-                let order = complete_order(wb.sheets[sidx], new_order.view_of())
-                if sheet_reorder_rows(mut wb.sheets[sidx], order.view_of()) is .Some(old_to_new) {
-                    formulas_follow_reorder(mut wb, sheet, old_to_new.view_of(), mut dirty_formulas)
-                }
-            }
+        HistoryEntry.ReorderRows { sheet, order, name_patches } => {
+            let back = exchange_row_order(mut wb, sheet, move order, mut dirty_formulas)
             apply_name_patches(mut wb, name_patches.view_of(), false, mut dirty_formulas)
-            HistoryEntry.ReorderRows { sheet, old_order: move old_order, new_order: move new_order, name_patches: move name_patches }
+            HistoryEntry.ReorderRows { sheet, order: move back, name_patches: move name_patches }
         },
         HistoryEntry.Compound { entries } => {
             for k in 0..entries.len() {
@@ -2751,7 +2739,7 @@ priv fn replay_other_entry(
             if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
                 for i in 0..items.len() {
                     let it = items[i]
-                    let _ = sheet_set_cell_format(mut wb.sheets[sidx], it.row_id, it.col, it.new_fmt)
+                    let _ = sheet_set_cell_style(mut wb.sheets[sidx], it.row_id, it.col, it.new_style)
                     dirty_keys.push(StableCellKey { sheet, row_id: it.row_id, col: it.col })
                 }
             }
@@ -2942,15 +2930,19 @@ pub fn workbook_read_viewport(
         }
         let linked = !wb.sheets[sidx].hyperlinks.is_empty()
         let noted = !wb.sheets[sidx].comments.is_empty()
+        let col_formats: Vec<CellFormat> = [sheet_get_col_format(wb.sheets[sidx], c) for c in start_col..end_col]
         for r in start_row..end_row {
             let rid = wb.sheets[sidx].row_ids[r.to_u64()]
             let top = row_metrics_get_top(wb.sheets[sidx].metrics, total_rows, r)
             let height = row_metrics_get_height(wb.sheets[sidx].metrics, total_rows, r)
+            let slot = wb.sheets[sidx].phys_to_slot[r.to_u64()].to_u64()
+            let styled_end = slot_style_width(wb.sheets[sidx], slot)
             let cells_out: Vec<ViewportCell> = Vec.with_capacity(col_count.to_u64())
             for c in start_col..end_col {
                 let is_f = workbook_is_formula(wb, sheet, r, c)
                 let val = workbook_get_value(wb, sheet, r, c)
-                let look = CondFormatResult { fmt: sheet_get_cell_format(wb.sheets[sidx], rid, c) }
+                let style = if c < styled_end { slot_style(wb.sheets[sidx], slot, c) } else { 0 }
+                let look = CondFormatResult { fmt: if style != 0 { wb.styles[style.to_u64()] } else { col_formats[(c - start_col).to_u64()] } }
                 if !programs.is_empty() { look = cond_apply(wb, programs, CellAddr { sheet, row: r, col: c }, val, look.fmt) }
                 cells_out.push(ViewportCell {
                     col: c,
@@ -2970,7 +2962,7 @@ pub fn workbook_read_viewport(
                 top,
                 height,
                 cells: move cells_out,
-                hidden: wb.sheets[sidx].hidden_rows.contains(rid) || wb.sheets[sidx].filter_hidden_rows.contains(rid),
+                hidden: sheet_is_row_hidden(wb.sheets[sidx], r) || sheet_is_row_filtered(wb.sheets[sidx], r),
             })
         }
     }

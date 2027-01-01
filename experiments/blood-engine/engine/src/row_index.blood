@@ -1,0 +1,147 @@
+namespace engine
+
+// Lookup tables of a sheet's rows: where a row is by its id, and flags by row slot.
+
+/// Largest id a row can have. Ids count up from 1 and are not given out again.
+pub const MAX_ROW_ID: u32 = 0xFFFFFFFE
+
+/// Row id from a file or another program, where ids have 64 bits. `.None` if no row can have it.
+pub fn row_id_from_u64(raw: u64) -> Option<RowId> {
+    if raw > MAX_ROW_ID.to_u64() { .None } else { .Some(RowId { raw: raw.to_u32() }) }
+}
+
+priv const NO_ROW_AT: u32 = 0xFFFFFFFF
+
+/// Ids up to this are listed however few rows there are.
+priv const ROW_INDEX_SLACK: u64 = 65536
+
+/// Physical row by row id. As the ids of a sheet count up, this is a plain list with the row of each
+/// id. Only where most ids are of rows long gone, or a file made them up, is it a map.
+pub struct RowIndex {
+    priv flat: Vec<u32>
+    priv sparse: Map<RowId, u32>
+    priv is_sparse: bool
+    priv live: u64
+    /// Rows that are about to be entered
+    priv expected: u64
+    /// Largest id entered while `is_sparse`
+    priv top: u64
+}
+
+/// An index that about `rows` rows will be entered in.
+pub fn row_index_new(rows: u64) -> RowIndex {
+    RowIndex {
+        flat: Vec.with_capacity(if rows == 0 { 0 } else { rows + 1 }),
+        sparse: Map.new(),
+        is_sparse: false,
+        live: 0,
+        expected: rows,
+        top: 0,
+    }
+}
+
+pub fn RowIndex.len(x: RowIndex) -> u64 { x.live }
+
+pub fn RowIndex.lookup(x: RowIndex, id: RowId) -> Option<u32> {
+    if x.is_sparse { return x.sparse.lookup(id) }
+    let i = id.raw.to_u64()
+    if i >= x.flat.len() { return .None }
+    let row = x.flat[i]
+    if row == NO_ROW_AT { .None } else { .Some(row) }
+}
+
+pub fn RowIndex.contains(x: RowIndex, id: RowId) -> bool { RowIndex.lookup(x, id).is_some() }
+
+/// Enter a row, or its new place.
+pub fn RowIndex.insert(mut x: RowIndex, id: RowId, row: u32) {
+    let i = id.raw.to_u64()
+    if !x.is_sparse && i >= x.flat.len() {
+        if i > ROW_INDEX_SLACK + 4 * std.num.max(x.live, x.expected) {
+            row_index_to_sparse(mut x)
+        } else {
+            while x.flat.len() <= i { x.flat.push(NO_ROW_AT) }
+        }
+    }
+    if !x.is_sparse {
+        if x.flat[i] == NO_ROW_AT { x.live = x.live + 1 }
+        x.flat[i] = row
+        return
+    }
+    x.sparse.insert(id, row)
+    x.live = x.sparse.len()
+    x.top = std.num.max(x.top, i)
+    // Well below where it became a map, so that it does not go back and forth
+    if x.top <= ROW_INDEX_SLACK / 2 + 2 * x.live { row_index_to_flat(mut x) }
+}
+
+pub fn RowIndex.remove(mut x: RowIndex, id: RowId) -> Option<u32> {
+    if x.is_sparse {
+        let old = x.sparse.remove(id)
+        x.live = x.sparse.len()
+        return old
+    }
+    let old = RowIndex.lookup(x, id)
+    if old.is_some() {
+        x.flat[id.raw.to_u64()] = NO_ROW_AT
+        x.live = x.live - 1
+    }
+    old
+}
+
+priv fn row_index_to_sparse(mut x: RowIndex) {
+    let flat = std.mem.replace(mut x.flat, Vec.new())
+    let map: Map<RowId, u32> = Map.with_capacity(x.live + 1)
+    for i in 0..flat.len() {
+        if flat[i] == NO_ROW_AT { continue }
+        map.insert(RowId { raw: i.to_u32() }, flat[i])
+        x.top = i
+    }
+    x.sparse = move map
+    x.is_sparse = true
+}
+
+priv fn row_index_to_flat(mut x: RowIndex) {
+    let map = std.mem.replace(mut x.sparse, Map.new())
+    let flat: Vec<u32> = Vec.filled(x.top + 1, NO_ROW_AT)
+    for id in map.keys_view() { flat[id.raw.to_u64()] = map.lookup(id) ?? NO_ROW_AT }
+    x.flat = move flat
+    x.is_sparse = false
+    x.top = 0
+}
+
+// ── Flags ───────────────────────────────────────────────────────────────────
+
+/// A flag for each row slot, one bit each. Sorting rows leaves it alone.
+pub struct SlotSet {
+    priv words: Vec<u64>
+    priv count: u64
+}
+
+pub fn slot_set_new() -> SlotSet { SlotSet { words: Vec.new(), count: 0 } }
+
+pub fn SlotSet.len(s: SlotSet) -> u64 { s.count }
+
+pub fn SlotSet.is_empty(s: SlotSet) -> bool { s.count == 0 }
+
+pub fn SlotSet.contains(s: SlotSet, slot: u32) -> bool {
+    let at = (slot / 64).to_u64()
+    at < s.words.len() && s.words[at] & slot_bit(slot) != 0
+}
+
+/// Set or clear a flag. Gives what it was.
+pub fn SlotSet.put(mut s: SlotSet, slot: u32, on: bool) -> bool {
+    let was = SlotSet.contains(s, slot)
+    if was == on { return was }
+    let at = (slot / 64).to_u64()
+    while s.words.len() <= at { s.words.push(0) }
+    s.words[at] = s.words[at] ^ slot_bit(slot)
+    if on {
+        s.count = s.count + 1
+    } else {
+        s.count = s.count - 1
+        if s.count == 0 { s.words = Vec.new() }
+    }
+    was
+}
+
+priv fn slot_bit(slot: u32) -> u64 { 1u64 << (slot % 64).to_u64() }

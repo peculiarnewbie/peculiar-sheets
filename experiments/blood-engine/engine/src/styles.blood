@@ -1,0 +1,252 @@
+namespace engine
+
+// Formats of cells as numbers.
+//
+// A workbook has each format once, in `Workbook.styles`; a cell has its position there, its style id.
+// 0 is the default format and stands for "no format of its own". The ids lie in one list per row slot
+// (`Sheet.row_styles`), so that rows can be moved and sorted without touching them, and a row without
+// formats takes no memory. Entries of `styles` stay for good, since the history refers to them.
+//
+// Ids are kept in two halves of 16 bits. The upper ones are all 0, and their lists empty, until a
+// workbook has more than 65536 different formats.
+
+/// A cell with a format of its own, and the id of that.
+@derive(Copy, Eq)
+pub struct StyledCell {
+    pub row: u32
+    pub col: u32
+    pub style: u32
+}
+
+/// Id of a format, entering it if it is new.
+pub fn workbook_intern_style(mut wb: Workbook, fmt: CellFormat) -> u32 {
+    if cell_format_is_default(fmt) { return 0 }
+    if wb.style_index.lookup(fmt) is .Some(id) { return id }
+    let id = wb.styles.len().to_u32()
+    wb.styles.push(fmt)
+    wb.style_index.insert(fmt, id)
+    id
+}
+
+// ── Rows of Ids ─────────────────────────────────────────────────────────────
+
+/// Row lists start with room for this many cells, if the sheet has them.
+priv const STYLE_ROW_MIN: u64 = 16
+
+priv fn style_half(rows: Vec<Vec<u16>>, slot: u64, col: u64) -> u16 {
+    if slot < rows.len() && col < rows[slot].len() { rows[slot][col] } else { 0 }
+}
+
+priv fn put_style_half(mut rows: Vec<Vec<u16>>, slot: u64, col: u64, half: u16, cols: u64) {
+    if slot >= rows.len() {
+        if half == 0 { return }
+        while rows.len() <= slot { rows.push(Vec.new()) }
+    }
+    if col >= rows[slot].len() {
+        if half == 0 { return }
+        if rows[slot].is_empty() {
+            rows[slot] = Vec.with_capacity(std.num.max(col + 1, std.num.min(cols, STYLE_ROW_MIN)))
+        }
+        while rows[slot].len() <= col { rows[slot].push(0) }
+    }
+    rows[slot][col] = half
+    if half == 0 && col + 1 == rows[slot].len() { trim_style_row(mut rows[slot]) }
+}
+
+priv fn trim_style_row(mut row: Vec<u16>) {
+    let len = row.len()
+    while len > 0 && row[len - 1] == 0 { len = len - 1 }
+    if len == 0 { row = Vec.new() } else { row.truncate(len) }
+}
+
+priv fn take_style_row(mut rows: Vec<Vec<u16>>, slot: u64) -> Vec<u16> {
+    if slot >= rows.len() { return Vec.new() }
+    std.mem.replace(mut rows[slot], Vec.new())
+}
+
+priv fn put_style_row(mut rows: Vec<Vec<u16>>, slot: u64, ids: [u16]) {
+    if ids.is_empty() { return }
+    while rows.len() <= slot { rows.push(Vec.new()) }
+    rows[slot] = ids.to_vec()
+}
+
+priv fn style_rows_insert_gap(mut rows: Vec<Vec<u16>>, at: u64, count: u64) {
+    for i in 0..rows.len() {
+        let len = rows[i].len()
+        if at >= len { continue }
+        let out: Vec<u16> = Vec.with_capacity(len + count)
+        for k in 0..at { out.push(rows[i][k]) }
+        for _ in 0..count { out.push(0) }
+        for k in at..len { out.push(rows[i][k]) }
+        rows[i] = move out
+    }
+}
+
+priv fn style_rows_remove_span(mut rows: Vec<Vec<u16>>, at: u64, count: u64) {
+    for i in 0..rows.len() {
+        let len = rows[i].len()
+        if at >= len { continue }
+        for k in at + count..len { rows[i][k - count] = rows[i][k] }
+        rows[i].truncate(std.num.max(at, std.u64.saturating_sub(len, count)))
+        trim_style_row(mut rows[i])
+    }
+}
+
+// ── Cells of a Sheet ────────────────────────────────────────────────────────
+
+priv fn slot_style(s: Sheet, slot: u64, col: u32) -> u32 {
+    let low = style_half(s.row_styles, slot, col.to_u64()).to_u32()
+    if s.row_styles_high.is_empty() { return low }
+    low | (style_half(s.row_styles_high, slot, col.to_u64()).to_u32() << 16)
+}
+
+priv fn set_slot_style(mut s: Sheet, slot: u64, col: u32, style: u32) -> u32 {
+    let old = slot_style(s, slot, col)
+    if old == style { return old }
+    let cols = s.col_count.to_u64()
+    put_style_half(mut s.row_styles, slot, col.to_u64(), (style & 0xFFFF).to_u16(), cols)
+    if style > 0xFFFF || !s.row_styles_high.is_empty() {
+        put_style_half(mut s.row_styles_high, slot, col.to_u64(), (style >> 16).to_u16(), cols)
+    }
+    old
+}
+
+/// Memory for the cells without a style that a row has to list to get to this one. Readers of files
+/// limit it, as a few bytes can ask for a cell far to the right.
+priv fn style_padding(s: Sheet, slot: u64, col: u32) -> u64 {
+    std.u64.saturating_sub(col.to_u64(), slot_style_width(s, slot).to_u64()) * std.mem.size_of<u16>()
+}
+
+/// Id of a cell's own format, 0 for none.
+pub fn sheet_get_cell_style(s: Sheet, row_id: RowId, col: u32) -> u32 {
+    if s.row_styles.is_empty() && s.row_styles_high.is_empty() { return 0 }
+    match sheet_row_slot(s, row_id) {
+        .Some(slot) => slot_style(s, slot.to_u64(), col),
+        .None => 0,
+    }
+}
+
+/// Give a cell the format with this id and return the id it had. With 0 the column format shows
+/// again. Nothing happens if there is no such row.
+pub fn sheet_set_cell_style(mut s: Sheet, row_id: RowId, col: u32, style: u32) -> u32 {
+    match sheet_row_slot(s, row_id) {
+        .Some(slot) => set_slot_style(mut s, slot.to_u64(), col, style),
+        .None => 0,
+    }
+}
+
+/// Format in effect for a cell: its own, else its column's. `styles` are those of the workbook.
+pub fn sheet_get_cell_format(s: Sheet, styles: [CellFormat], row_id: RowId, col: u32) -> CellFormat {
+    let style = sheet_get_cell_style(s, row_id, col)
+    if style != 0 { styles[style.to_u64()] } else { sheet_get_col_format(s, col) }
+}
+
+/// The cells with a format of their own, row by row.
+pub fn sheet_styled_cells(s: Sheet) -> Vec<StyledCell> {
+    let out: Vec<StyledCell> = Vec.new()
+    if s.row_styles.is_empty() && s.row_styles_high.is_empty() { return out }
+    for row in 0..s.phys_to_slot.len() {
+        let slot = s.phys_to_slot[row].to_u64()
+        for col in 0..slot_style_width(s, slot) {
+            let style = slot_style(s, slot, col)
+            if style != 0 { out.push(StyledCell { row: row.to_u32(), col, style }) }
+        }
+    }
+    out
+}
+
+/// Columns up to the last cell of a row with a format of its own.
+priv fn slot_style_width(s: Sheet, slot: u64) -> u32 {
+    let low = if slot < s.row_styles.len() { s.row_styles[slot].len() } else { 0 }
+    let high = if slot < s.row_styles_high.len() { s.row_styles_high[slot].len() } else { 0 }
+    std.num.max(low, high).to_u32()
+}
+
+/// Take the ids of columns that are about to be deleted.
+priv fn take_deleted_col_styles(s: Sheet, mut removed: DeletedColsData) {
+    if s.row_styles.is_empty() && s.row_styles_high.is_empty() { return }
+    for row in 0..s.row_ids.len() {
+        let slot = s.phys_to_slot[row].to_u64()
+        let end = std.num.min(slot_style_width(s, slot), removed.at_col + removed.count)
+        for col in removed.at_col..end {
+            let style = slot_style(s, slot, col)
+            if style != 0 { removed.cell_styles.push(DeletedCellStyle { row_id: s.row_ids[row], col_offset: col - removed.at_col, style }) }
+        }
+    }
+}
+
+// ── Workbook ────────────────────────────────────────────────────────────────
+
+/// Give cells a format of their own, as one undo step. The default format takes it away again, so
+/// the cell then follows its column. Edits outside the sheet's rows or the addressable columns are
+/// skipped: unlike writing a value, formatting never grows the sheet. If nothing changes, neither
+/// the revision nor the history does.
+pub fn workbook_set_cell_formats(mut wb: Workbook, sheet: SheetId, move edits: Vec<CellFormatEdit>) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let change = style_change_new(wb)
+    // Neighbors mostly get the same format
+    let fmt = cell_format_default()
+    let style: u32 = 0
+    for i in 0..edits.len() {
+        let e = edits[i]
+        if e.col.to_u64() >= MAX_REF_COLS || e.row >= sheet_row_count(wb.sheets[sidx]) { continue }
+        if e.fmt != fmt {
+            fmt = e.fmt
+            style = workbook_intern_style(mut wb, fmt)
+        }
+        change_cell_style(mut wb.sheets[sidx], e.row, e.col, style, mut change)
+    }
+    finish_style_change(mut wb, sheet, move change)
+}
+
+/// Like `workbook_set_cell_formats`, with one format for all cells between two corners. What lies
+/// outside the sheet's rows or the addressable columns is left out.
+pub fn workbook_set_range_format(
+    mut wb: Workbook,
+    sheet: SheetId,
+    r0: u32,
+    c0: u32,
+    r1: u32,
+    c1: u32,
+    fmt: CellFormat,
+) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let change = style_change_new(wb)
+    let style = workbook_intern_style(mut wb, fmt)
+    let row_end = std.num.min(std.num.max(r0, r1).to_u64() + 1, wb.sheets[sidx].row_ids.len())
+    let col_end = std.num.min(std.num.max(c0, c1).to_u64() + 1, MAX_REF_COLS)
+    for row in std.num.min(r0, r1).to_u64()..row_end {
+        for col in std.num.min(c0, c1).to_u64()..col_end {
+            change_cell_style(mut wb.sheets[sidx], row.to_u32(), col.to_u32(), style, mut change)
+        }
+    }
+    finish_style_change(mut wb, sheet, move change)
+}
+
+/// New styles of some cells, with what it takes to undo and report them.
+priv struct StyleChange {
+    items: Vec<CellFormatUndoItem>
+    seen_cells: SeenCells
+    seen_rows: Set<DirtyRow>
+    cs: ChangeSet
+}
+
+priv fn style_change_new(wb: Workbook) -> StyleChange {
+    StyleChange { items: Vec.new(), seen_cells: seen_cells_new(), seen_rows: Set.new(), cs: empty_change_set(wb.revision + 1) }
+}
+
+priv fn change_cell_style(mut s: Sheet, row: u32, col: u32, style: u32, mut change: StyleChange) {
+    let old_style = set_slot_style(mut s, s.phys_to_slot[row.to_u64()].to_u64(), col, style)
+    if old_style == style { return }
+    let row_id = s.row_ids[row.to_u64()]
+    change.items.push(CellFormatUndoItem { row_id, col, old_style, new_style: style })
+    record_dirty(s.id, row, row_id, col, mut change.seen_cells, mut change.seen_rows, mut change.cs)
+}
+
+priv fn finish_style_change(mut wb: Workbook, sheet: SheetId, move change: StyleChange) -> ChangeSet {
+    let StyleChange { items, cs, .. } = move change
+    if items.is_empty() { return empty_change_set(wb.revision) }
+    wb.revision = cs.revision
+    history_push(mut wb.history, HistoryEntry.FormatBatch { sheet, items: move items })
+    cs
+}

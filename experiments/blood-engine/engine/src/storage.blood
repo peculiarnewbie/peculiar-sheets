@@ -128,8 +128,9 @@ pub struct DeletedRowData {
     pub row_id: RowId
     pub cells: RowCells
     pub height_override: Option<f64>
-    /// Cell formats of the row by column
-    pub formats: Vec<(u32, CellFormat)>
+    /// The row of `Sheet.row_styles` and `Sheet.row_styles_high`
+    pub styles: Vec<u16>
+    pub styles_high: Vec<u16>
     pub hidden: bool = false
     pub outline_level: u8 = 0
     /// Hidden by the filter
@@ -153,10 +154,10 @@ pub struct DeletedColWidth {
 }
 
 @derive(Copy)
-pub struct DeletedCellFormat {
+pub struct DeletedCellStyle {
     pub row_id: RowId
     pub col_offset: u32
-    pub fmt: CellFormat
+    pub style: u32
 }
 
 @derive(Copy)
@@ -171,7 +172,7 @@ pub struct DeletedColsData {
     pub count: u32
     pub cells: Vec<DeletedColCell>
     pub widths: Vec<DeletedColWidth>
-    pub cell_formats: Vec<DeletedCellFormat>
+    pub cell_styles: Vec<DeletedCellStyle>
     pub col_formats: Vec<DeletedColFormat>
     /// Offsets of hidden columns
     pub hidden: Vec<u32>
@@ -283,7 +284,7 @@ priv fn row_cells_remove_span(
     }
 }
 
-/// Key of a cell format. Rows go by id, so row moves leave formats alone.
+/// Key of a link or note. Rows go by id, so row moves leave these alone.
 @derive(Copy, Eq, Hash)
 pub struct CellFmtKey {
     pub row_id: RowId
@@ -297,16 +298,21 @@ pub struct Sheet {
     pub name: str
     pub col_count: u32
     pub row_ids: Vec<RowId>
-    pub row_index_by_id: Map<RowId, u32>
+    pub row_index_by_id: RowIndex
     pub phys_to_slot: Vec<u32>
     pub row_slots: Vec<RowCells>
     pub free_slots: Vec<u32>
     pub metrics: RowMetrics
     pub col_widths: Map<u32, f64>
     pub default_col_width: f64
-    /// Only non-default formats are stored, here and in `col_formats`.
-    pub cell_formats: Map<CellFmtKey, CellFormat>
+    /// Style ids of cells by row slot and column, without trailing zeros: see `styles.blood`. There
+    /// can be fewer rows than slots.
+    priv row_styles: Vec<Vec<u16>>
+    /// Upper halves of the ids
+    priv row_styles_high: Vec<Vec<u16>>
+    /// Only non-default formats are stored
     pub col_formats: Map<u32, CellFormat>
+    /// At most `MAX_ROW_ID` + 1, when there can be no more rows
     pub next_row_id: u64
     /// Rows and columns that stay in view while the rest scrolls
     pub freeze_rows: u32 = 0
@@ -315,7 +321,8 @@ pub struct Sheet {
     /// sheet, and no two overlap. Read only: change them with `workbook_merge_cells` and
     /// `workbook_unmerge_cells`. The `sheet_*` functions leave them alone.
     pub merges: Vec<CellMerge>
-    pub hidden_rows: Set<RowId>
+    /// Rows hidden by hand, by slot: see `sheet_is_row_hidden`
+    priv hidden_rows: SlotSet
     pub hidden_cols: Set<u32>
     /// The sheet itself is hidden
     pub hidden: bool = false
@@ -327,8 +334,8 @@ pub struct Sheet {
     pub auto_filter: Option<AutoFilter> = .None
     pub cond_formats: Vec<CondFormatRule>
     pub validations: Vec<DataValidation>
-    /// Rows the filter hides, apart from those hidden by hand in `hidden_rows`
-    pub filter_hidden_rows: Set<RowId>
+    /// Rows the filter hides, by slot, apart from those hidden by hand in `hidden_rows`
+    priv filter_hidden_rows: SlotSet
     pub hyperlinks: Map<CellFmtKey, CellHyperlink>
     pub comments: Map<CellFmtKey, CellComment>
     /// Tables, charts and pivot tables. Read only: change them with the `workbook_*` functions. The
@@ -340,14 +347,14 @@ pub struct Sheet {
 
 pub fn sheet_new(id: SheetId, move name: str, initial_rows: u32, initial_cols: u32) -> Sheet {
     let row_ids: Vec<RowId> = Vec.with_capacity(initial_rows.to_u64())
-    let row_index_by_id: Map<RowId, u32> = Map.with_capacity(initial_rows.to_u64())
+    let row_index_by_id = row_index_new(initial_rows.to_u64())
     let phys_to_slot: Vec<u32> = Vec.with_capacity(initial_rows.to_u64())
     let row_slots: Vec<RowCells> = Vec.with_capacity(initial_rows.to_u64())
 
     for i in 0..initial_rows.to_u64() {
-        let rid = RowId { raw: i + 1 }
+        let rid = RowId { raw: i.to_u32() + 1 }
         row_ids.push(rid)
-        row_index_by_id.insert(move rid, i.to_u32())
+        row_index_by_id.insert(rid, i.to_u32())
         phys_to_slot.push(i.to_u32())
         row_slots.push(RowCells.Empty)
     }
@@ -364,17 +371,18 @@ pub fn sheet_new(id: SheetId, move name: str, initial_rows: u32, initial_cols: u
         metrics: row_metrics_new(DEFAULT_ROW_HEIGHT),
         col_widths: Map.new(),
         default_col_width: DEFAULT_COL_WIDTH,
-        cell_formats: Map.new(),
+        row_styles: Vec.new(),
+        row_styles_high: Vec.new(),
         col_formats: Map.new(),
         next_row_id: initial_rows.to_u64() + 1,
         merges: Vec.new(),
-        hidden_rows: Set.new(),
+        hidden_rows: slot_set_new(),
         hidden_cols: Set.new(),
         row_outline_levels: Map.new(),
         col_outline_levels: Map.new(),
         cond_formats: Vec.new(),
         validations: Vec.new(),
-        filter_hidden_rows: Set.new(),
+        filter_hidden_rows: slot_set_new(),
         hyperlinks: Map.new(),
         comments: Map.new(),
         tables: Vec.new(),
@@ -393,6 +401,16 @@ pub fn sheet_get_row_id(s: Sheet, phys_row: u32) -> Option<RowId> {
 
 pub fn sheet_get_physical_row(s: Sheet, row_id: RowId) -> Option<u32> {
     s.row_index_by_id.lookup(row_id)
+}
+
+/// Where the content of a row is: in `row_slots`, and in all that goes by slot.
+priv fn sheet_row_slot(s: Sheet, row_id: RowId) -> Option<u32> {
+    .Some(s.phys_to_slot[s.row_index_by_id.lookup(row_id)?.to_u64()])
+}
+
+/// Whether there are ids left for more rows.
+priv fn sheet_can_add_rows(s: Sheet, count: u64) -> bool {
+    count <= MAX_ROW_ID.to_u64() + 1 - s.next_row_id
 }
 
 pub fn sheet_get_raw(s: Sheet, phys_row: u32, col: u32) -> RawCell {
@@ -436,19 +454,6 @@ pub fn sheet_set_packed_i64_row(mut s: Sheet, phys_row: u32, move values: Vec<i6
 
 // ── Formats ─────────────────────────────────────────────────────────────────
 
-/// Set the format of one cell and return the one it had. The default format is stored as absence,
-/// which lets the column format through again.
-pub fn sheet_set_cell_format(mut s: Sheet, row_id: RowId, col: u32, fmt: CellFormat) -> CellFormat {
-    let key = CellFmtKey { row_id, col }
-    let old = s.cell_formats.lookup(key) ?? cell_format_default()
-    if cell_format_is_default(fmt) {
-        let _ = s.cell_formats.remove(key)
-    } else {
-        s.cell_formats.insert(key, fmt)
-    }
-    old
-}
-
 /// Set the format of a column and return the one it had.
 pub fn sheet_set_col_format(mut s: Sheet, col: u32, fmt: CellFormat) -> CellFormat {
     let old = sheet_get_col_format(s, col)
@@ -464,36 +469,9 @@ pub fn sheet_get_col_format(s: Sheet, col: u32) -> CellFormat {
     s.col_formats.lookup(col) ?? cell_format_default()
 }
 
-/// Format in effect for a cell: its own, else its column's.
-pub fn sheet_get_cell_format(s: Sheet, row_id: RowId, col: u32) -> CellFormat {
-    if !s.cell_formats.is_empty() {
-        if s.cell_formats.lookup(CellFmtKey { row_id, col }) is .Some(fmt) { return fmt }
-    }
-    sheet_get_col_format(s, col)
-}
-
-/// Take the cell formats of rows that are about to be returned as deleted.
-priv fn take_deleted_row_formats(mut s: Sheet, mut deleted: Vec<DeletedRowData>) {
-    if s.cell_formats.is_empty() { return }
-    let index: Map<RowId, u64> = Map.with_capacity(deleted.len())
-    for i in 0..deleted.len() { index.insert(deleted[i].row_id, i) }
-    let keys = s.cell_formats.keys_view().to_vec()
-    for i in 0..keys.len() {
-        let .Some(at) = index.lookup(keys[i].row_id) else { continue }
-        if s.cell_formats.remove(keys[i]) is .Some(fmt) {
-            deleted[at].formats.push((keys[i].col, fmt))
-        }
-    }
-}
-
 priv fn shift_formats_insert(mut s: Sheet, at_col: u32, count: u32) {
-    let cells: Map<CellFmtKey, CellFormat> = Map.with_capacity(s.cell_formats.len())
-    for key in s.cell_formats.keys_view() {
-        let .Some(fmt) = s.cell_formats.lookup(key) else { continue }
-        let col = if key.col >= at_col { key.col + count } else { key.col }
-        cells.insert(CellFmtKey { row_id: key.row_id, col }, fmt)
-    }
-    s.cell_formats = move cells
+    style_rows_insert_gap(mut s.row_styles, at_col.to_u64(), count.to_u64())
+    style_rows_insert_gap(mut s.row_styles_high, at_col.to_u64(), count.to_u64())
     let cols: Map<u32, CellFormat> = Map.new()
     for col in s.col_formats.keys_view() {
         let .Some(fmt) = s.col_formats.lookup(col) else { continue }
@@ -506,18 +484,9 @@ priv fn shift_formats_insert(mut s: Sheet, at_col: u32, count: u32) {
 priv fn shift_formats_delete(mut s: Sheet, mut removed: DeletedColsData) {
     let at_col = removed.at_col
     let count = removed.count
-    let cells: Map<CellFmtKey, CellFormat> = Map.with_capacity(s.cell_formats.len())
-    for key in s.cell_formats.keys_view() {
-        let .Some(fmt) = s.cell_formats.lookup(key) else { continue }
-        if key.col < at_col {
-            cells.insert(key, fmt)
-        } else if key.col - at_col < count {
-            removed.cell_formats.push(DeletedCellFormat { row_id: key.row_id, col_offset: key.col - at_col, fmt })
-        } else {
-            cells.insert(CellFmtKey { row_id: key.row_id, col: key.col - count }, fmt)
-        }
-    }
-    s.cell_formats = move cells
+    take_deleted_col_styles(s, mut removed)
+    style_rows_remove_span(mut s.row_styles, at_col.to_u64(), count.to_u64())
+    style_rows_remove_span(mut s.row_styles_high, at_col.to_u64(), count.to_u64())
     let cols: Map<u32, CellFormat> = Map.new()
     for col in s.col_formats.keys_view() {
         let .Some(fmt) = s.col_formats.lookup(col) else { continue }
@@ -534,12 +503,22 @@ priv fn shift_formats_delete(mut s: Sheet, mut removed: DeletedColsData) {
 
 // ── Hidden Rows & Columns, Outline Levels ───────────────────────────────────
 
+/// Whether a row is hidden by hand.
+pub fn sheet_is_row_hidden(s: Sheet, phys_row: u32) -> bool { slot_flag(s, s.hidden_rows, phys_row) }
+
+/// Whether the filter hides a row.
+pub fn sheet_is_row_filtered(s: Sheet, phys_row: u32) -> bool { slot_flag(s, s.filter_hidden_rows, phys_row) }
+
+priv fn slot_flag(s: Sheet, flags: SlotSet, phys_row: u32) -> bool {
+    !flags.is_empty() && phys_row.to_u64() < s.phys_to_slot.len() && flags.contains(s.phys_to_slot[phys_row.to_u64()])
+}
+
 priv fn sheet_set_row_hidden(mut s: Sheet, row_id: RowId, hidden: bool) {
-    let _ = if hidden { s.hidden_rows.insert(row_id) } else { s.hidden_rows.remove(row_id) }
+    if sheet_row_slot(s, row_id) is .Some(slot) { let _ = s.hidden_rows.put(slot, hidden) }
 }
 
 priv fn sheet_set_row_filtered(mut s: Sheet, row_id: RowId, hidden: bool) {
-    let _ = if hidden { s.filter_hidden_rows.insert(row_id) } else { s.filter_hidden_rows.remove(row_id) }
+    if sheet_row_slot(s, row_id) is .Some(slot) { let _ = s.filter_hidden_rows.put(slot, hidden) }
 }
 
 priv fn sheet_set_col_hidden(mut s: Sheet, col: u32, hidden: bool) {
@@ -622,13 +601,13 @@ priv fn sheet_alloc_slot(mut s: Sheet, move cells: RowCells) -> u32 {
 }
 
 pub fn sheet_append_empty_row(mut s: Sheet) -> RowId {
-    let rid = RowId { raw: s.next_row_id }
+    let rid = RowId { raw: s.next_row_id.to_u32() }
     s.next_row_id = s.next_row_id + 1
     let phys = s.row_ids.len().to_u32()
     let slot = sheet_alloc_slot(mut s, RowCells.Empty)
     s.row_ids.push(rid)
     s.phys_to_slot.push(slot)
-    s.row_index_by_id.insert(move rid, phys)
+    s.row_index_by_id.insert(rid, phys)
     rid
 }
 
@@ -653,7 +632,7 @@ pub fn sheet_insert_rows(
         let rid = match explicit_ids {
             .Some(ids) => ids[i],
             .None => {
-                let next = RowId { raw: s.next_row_id }
+                let next = RowId { raw: s.next_row_id.to_u32() }
                 s.next_row_id = s.next_row_id + 1
                 next
             },
@@ -688,7 +667,7 @@ pub fn sheet_insert_rows(
     // Update row_index_by_id only for inserted + shifted rows
     for i in split..new_len {
         let rid = s.row_ids[i]
-        s.row_index_by_id.insert(move rid, i.to_u32())
+        s.row_index_by_id.insert(rid, i.to_u32())
     }
 
     row_metrics_mark_dirty(mut s.metrics)
@@ -713,10 +692,8 @@ pub fn sheet_restore_deleted_rows(mut s: Sheet, at_row: u32, rows_data: [Deleted
         if rows_data[i].height_override is .Some(h) {
             let _ = row_metrics_set_height(mut s.metrics, rows_data[i].row_id, .Some(h))
         }
-        for k in 0..rows_data[i].formats.len() {
-            let (col, fmt) = rows_data[i].formats[k]
-            let _ = sheet_set_cell_format(mut s, rows_data[i].row_id, col, fmt)
-        }
+        put_style_row(mut s.row_styles, slot, rows_data[i].styles.view_of())
+        put_style_row(mut s.row_styles_high, slot, rows_data[i].styles_high.view_of())
         sheet_set_row_hidden(mut s, rows_data[i].row_id, rows_data[i].hidden)
         sheet_set_row_outline(mut s, rows_data[i].row_id, rows_data[i].outline_level)
         sheet_set_row_filtered(mut s, rows_data[i].row_id, rows_data[i].filtered)
@@ -752,15 +729,15 @@ pub fn sheet_delete_rows(mut s: Sheet, at_row: u32, count: u32) -> Vec<DeletedRo
             row_id: rid,
             cells: move cells,
             height_override: height_ov,
-            formats: Vec.new(),
-            hidden: s.hidden_rows.remove(rid),
+            styles: take_style_row(mut s.row_styles, slot.to_u64()),
+            styles_high: take_style_row(mut s.row_styles_high, slot.to_u64()),
+            hidden: s.hidden_rows.put(slot, false),
             outline_level: s.row_outline_levels.remove(rid) ?? 0,
-            filtered: s.filter_hidden_rows.remove(rid),
+            filtered: s.filter_hidden_rows.put(slot, false),
             hyperlinks: Vec.new(),
             comments: Vec.new(),
         })
     }
-    take_deleted_row_formats(mut s, mut deleted)
     take_deleted_row_links(mut s, mut deleted)
 
     let new_len = old_len.to_u64() - actual.to_u64()
@@ -779,7 +756,7 @@ pub fn sheet_delete_rows(mut s: Sheet, at_row: u32, count: u32) -> Vec<DeletedRo
 
     for i in start..new_len {
         let rid = s.row_ids[i]
-        s.row_index_by_id.insert(move rid, i.to_u32())
+        s.row_index_by_id.insert(rid, i.to_u32())
     }
 
     row_metrics_mark_dirty(mut s.metrics)
@@ -837,7 +814,7 @@ pub fn sheet_delete_cols(mut s: Sheet, at_col: u32, count: u32) -> DeletedColsDa
         count: actual,
         cells: move cells,
         widths: move widths,
-        cell_formats: Vec.new(),
+        cell_styles: Vec.new(),
         col_formats: Vec.new(),
         hidden: Vec.new(),
         outline_levels: Vec.new(),
@@ -864,9 +841,9 @@ pub fn sheet_restore_deleted_cols(mut s: Sheet, data: DeletedColsData) {
     for i in 0..data.widths.len() {
         s.col_widths.insert(data.at_col + data.widths[i].col_offset, data.widths[i].width)
     }
-    for i in 0..data.cell_formats.len() {
-        let f = data.cell_formats[i]
-        let _ = sheet_set_cell_format(mut s, f.row_id, data.at_col + f.col_offset, f.fmt)
+    for i in 0..data.cell_styles.len() {
+        let f = data.cell_styles[i]
+        let _ = sheet_set_cell_style(mut s, f.row_id, data.at_col + f.col_offset, f.style)
     }
     for i in 0..data.col_formats.len() {
         let f = data.col_formats[i]
@@ -928,7 +905,7 @@ pub fn sheet_reorder_rows(mut s: Sheet, new_order: [RowId]) -> Option<Vec<u32>> 
     s.phys_to_slot = move next_slots
     for new_idx in 0..n {
         let rid = s.row_ids[new_idx]
-        s.row_index_by_id.insert(move rid, new_idx.to_u32())
+        s.row_index_by_id.insert(rid, new_idx.to_u32())
     }
     row_metrics_mark_dirty(mut s.metrics)
     .Some(move old_to_new)

@@ -50,6 +50,24 @@ priv struct FormulaTemplate {
     hash: u64
     traits: FormulaTraits
     refs: Vec<TemplateRef>
+    /// If it has names: the formula with these expanded, for each sheet that needed it
+    programs: Vec<NamedProgram>
+}
+
+/// A formula with its names replaced by what they stand for on a sheet. What a name refers to is
+/// locked in it, so that it can be written out for another cell like the formula itself.
+priv struct NamedProgram {
+    sheet: SheetId
+    /// `Workbook.names_epoch` when it was made. With an older one it still holds for the formulas that
+    /// use it, but has to be made anew for the next one.
+    epoch: u64
+    /// Written out for the cell in this row and column
+    arena: ExprArena
+    row: u32
+    col: u32
+    traits: FormulaTraits
+    /// See `ExpandedAst.names`
+    names: Vec<str>
 }
 
 pub struct FormulaTemplates {
@@ -399,7 +417,7 @@ priv fn template_intern(mut p: FormulaTemplates, move a: ExprArena, row: u32, co
     }
     let traits = formula_traits(a)
     let refs = template_refs(a, row)
-    template_add(mut p, FormulaTemplate { arena: move a, row, col, uses: 1, hash, traits, refs: move refs })
+    template_add(mut p, FormulaTemplate { arena: move a, row, col, uses: 1, hash, traits, refs: move refs, programs: Vec.new() })
 }
 
 priv fn template_find(p: FormulaTemplates, a: ExprArena, hash: u64, row: u32, col: u32) -> Option<u32> {
@@ -440,6 +458,7 @@ priv fn template_import(mut p: FormulaTemplates, from: FormulaTemplates, t: u32)
         hash,
         traits: from.items[i].traits,
         refs: from.items[i].refs.view_of().to_vec(),
+        programs: Vec.new(),
     })
 }
 
@@ -452,7 +471,73 @@ priv fn template_release(mut p: FormulaTemplates, t: u32) {
     if p.by_hash.lookup(hash) == .Some(t) { let _ = p.by_hash.remove(hash) }
     p.items[i].arena = expr_arena_new()
     p.items[i].refs = Vec.new()
+    p.items[i].programs = Vec.new()
     p.free.push(t)
+}
+
+// ── Expanded Names ──────────────────────────────────────────────────────────
+
+/// Position of the expansion for a sheet in `FormulaTemplate.programs`.
+priv fn named_program_at(p: FormulaTemplates, t: u32, sheet: SheetId) -> Option<u64> {
+    let i = t.to_u64()
+    for k in 0..p.items[i].programs.len() {
+        if p.items[i].programs[k].sheet == sheet { return .Some(k) }
+    }
+    .None
+}
+
+/// Have the expansion of a template for a sheet up to date and written out for a cell. Returns its
+/// position.
+priv fn prepare_named_program(mut wb: Workbook, t: u32, sheet: SheetId, row: u32, col: u32) -> u64 {
+    let i = t.to_u64()
+    let known = named_program_at(wb.templates, t, sheet)
+    if known is .Some(k) {
+        if wb.templates.items[i].programs[k].epoch == wb.names_epoch {
+            write_out_program(mut wb.templates.items[i].programs[k], row, col)
+            return k
+        }
+    }
+    template_write_out(mut wb.templates, t, row, col)
+    let ExpandedAst { ast, names } = expand_names(wb, sheet, wb.templates.items[i].arena)
+    lock_expanded_refs(mut ast, wb.templates.items[i].arena)
+    let traits = formula_traits(ast)
+    let program = NamedProgram { sheet, epoch: wb.names_epoch, arena: move ast, row, col, traits, names: move names }
+    if known is .Some(k) {
+        wb.templates.items[i].programs[k] = move program
+        return k
+    }
+    wb.templates.items[i].programs.push(move program)
+    wb.templates.items[i].programs.len() - 1
+}
+
+priv fn write_out_program(mut p: NamedProgram, row: u32, col: u32) {
+    rebase_formula(mut p.arena, (p.row, p.col), (row, col))
+    p.row = row
+    p.col = col
+}
+
+/// Lock the references that came with names. Those of the formula itself are where they were in
+/// `own`, which `expand_names` sees to.
+priv fn lock_expanded_refs(mut a: ExprArena, own: ExprArena) {
+    for i in 0..a.nodes.len() {
+        if i < own.nodes.len() && !(own.nodes[i] is ExprNode.NameRef { .. }) { continue }
+        if !(a.nodes[i] is ExprNode.CellRef { .. } | ExprNode.RangeRef { .. } | ExprNode.SpillRef { .. }) { continue }
+        a.nodes[i] = match move std.mem.replace(mut a.nodes[i], ExprNode.EmptyArg) {
+            ExprNode.CellRef { r } => ExprNode.CellRef { r: CellRefNode { row_abs: true, col_abs: true, ..r } },
+            ExprNode.SpillRef { r } => ExprNode.SpillRef { r: CellRefNode { row_abs: true, col_abs: true, ..r } },
+            ExprNode.RangeRef { r } => ExprNode.RangeRef {
+                r: RangeRefNode { start_row_abs: true, start_col_abs: true, end_row_abs: true, end_col_abs: true, ..r },
+            },
+            other => move other,
+        }
+    }
+}
+
+/// Drop the expansions for a sheet that goes away.
+priv fn forget_named_programs(mut p: FormulaTemplates, sheet: SheetId) {
+    for i in 0..p.items.len() {
+        if named_program_at(p, i.to_u32(), sheet) is .Some(k) { let _ = try p.items[i].programs.remove(k) }
+    }
 }
 
 // ── Formulas of a Workbook ──────────────────────────────────────────────────
@@ -461,8 +546,6 @@ priv fn template_release(mut p: FormulaTemplates, t: u32) {
 priv struct FormulaExtra {
     /// Original text, kept only when it failed to parse. Valid formulas are formatted from the template.
     raw_source: Option<str> = .None
-    /// The formula with its defined names replaced by what they stand for; `.None` when it has none.
-    resolved: Option<ExprArena> = .None
     /// Targets of INDIRECT and OFFSET calls entered in the dependency graph.
     live_refs: Vec<RangeTarget>
 }
@@ -501,12 +584,15 @@ priv fn formula_raw_source(wb: Workbook, key: StableCellKey) -> Option<str> {
 
 /// The formula of a cell with its defined names expanded.
 priv fn formula_program(wb: Workbook, key: StableCellKey) -> Option<ExprArena> {
-    if !wb.formula_extras.is_empty() {
-        if wb.formula_extras.get_view(key) is .Some(extra) {
-            if extra.resolved is .Some(program) { return .Some(expr_arena_clone(program)) }
-        }
+    let t = match wb.formulas.get_view(key) {
+        .Some(rec) => rec.template_id,
+        .None => return .None,
     }
-    formula_ast(wb, key)
+    let .Some(k) = named_program_at(wb.templates, t, key.sheet) else { return formula_ast(wb, key) }
+    let i = t.to_u64()
+    let a = expr_arena_clone(wb.templates.items[i].programs[k].arena)
+    rebase_formula(mut a, (wb.templates.items[i].programs[k].row, wb.templates.items[i].programs[k].col), formula_cell(wb, key))
+    .Some(move a)
 }
 
 priv fn formula_traits_of(wb: Workbook, key: StableCellKey) -> Option<FormulaTraits> {

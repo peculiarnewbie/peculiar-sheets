@@ -260,6 +260,8 @@ const SNAPSHOT_SIDE_COLOR: u8 = 128
 /// Widest sheet a snapshot may declare; far beyond `ZZZ`, but keeps a corrupt count from turning
 /// into an endless scan.
 const SNAPSHOT_MAX_COLS: u32 = 16777216
+/// Memory that gaps between the formats of cells may take in a whole file
+const SNAPSHOT_STYLE_PADDING: u64 = 1073741824
 
 priv fn put_str(mut out: std.bytes.Bytes, s: str) {
     out.push_u32_le(s.len().to_u32())
@@ -304,7 +306,7 @@ priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
     out.push_byte(if s.hidden { 1 } else { 0 })
     out.push_u64_le(s.next_row_id)
     out.push_u32_le(sheet_row_count(s))
-    for i in 0..s.row_ids.len() { out.push_u64_le(s.row_ids[i].raw) }
+    for i in 0..s.row_ids.len() { out.push_u64_le(s.row_ids[i].raw.to_u64()) }
     for i in 0..s.row_ids.len() {
         match s.row_slots[s.phys_to_slot[i].to_u64()] {
             RowCells.Empty => out.push_byte(0),
@@ -334,7 +336,7 @@ priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
     }
     out.push_u32_le(heights.len().to_u32())
     for i in 0..heights.len() {
-        out.push_u64_le(heights[i].raw)
+        out.push_u64_le(heights[i].raw.to_u64())
         put_f64(mut out, s.metrics.overrides_by_id.lookup(heights[i]) ?? DEFAULT_ROW_HEIGHT)
     }
     out.push_u32_le(s.col_widths.len().to_u32())
@@ -348,11 +350,12 @@ priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
         out.push_u32_le(col)
         put_format(mut out, wb, sheet_get_col_format(s, col))
     }
-    out.push_u32_le(s.cell_formats.len().to_u32())
-    for key in s.cell_formats.keys_view() {
-        out.push_u64_le(key.row_id.raw)
-        out.push_u32_le(key.col)
-        put_format(mut out, wb, s.cell_formats.lookup(key) ?? cell_format_default())
+    let styled = sheet_styled_cells(s)
+    out.push_u32_le(styled.len().to_u32())
+    for c in styled {
+        out.push_u64_le(s.row_ids[c.row.to_u64()].raw.to_u64())
+        out.push_u32_le(c.col)
+        put_format(mut out, wb, wb.styles[c.style.to_u64()])
     }
 }
 
@@ -366,8 +369,8 @@ priv fn save_structure(mut out: std.bytes.Bytes, s: Sheet) {
         out.push_u32_le(m.c1)
     }
     out.push_u32_le(s.hidden_rows.len().to_u32())
-    for id in s.row_ids {
-        if s.hidden_rows.contains(id) { out.push_u64_le(id.raw) }
+    for i in 0..s.row_ids.len() {
+        if sheet_is_row_hidden(s, i.to_u32()) { out.push_u64_le(s.row_ids[i].raw.to_u64()) }
     }
     let hidden_cols = s.hidden_cols.items_view().to_vec()
     sort_indices(mut hidden_cols)
@@ -376,7 +379,7 @@ priv fn save_structure(mut out: std.bytes.Bytes, s: Sheet) {
     out.push_u32_le(s.row_outline_levels.len().to_u32())
     for id in s.row_ids {
         if s.row_outline_levels.lookup(id) is .Some(level) {
-            out.push_u64_le(id.raw)
+            out.push_u64_le(id.raw.to_u64())
             out.push_byte(level)
         }
     }
@@ -575,8 +578,9 @@ priv fn load_workbook(data: [u8]) -> Workbook fails { SnapshotError } {
         wb.next_pivot_id = take_u32(mut r)?
     }
     let num_fmts = wb.custom_num_fmts.len()
+    let padding_left = SNAPSHOT_STYLE_PADDING
     for _ in 0..sheet_count {
-        let s = load_sheet(mut r, wb, version, num_fmts, mut formulas)?
+        let s = load_sheet(mut r, mut wb, version, num_fmts, mut padding_left, mut formulas)?
         if s.id.raw >= wb.next_sheet_id || wb.sheet_index_by_id.contains(s.id) { fail bad_snapshot("bad sheet id") }
         wb.sheet_index_by_id.insert(s.id, wb.sheets.len())
         wb.sheet_id_by_lower_name.insert(std.text.ascii_lower_str(s.name), s.id)
@@ -675,9 +679,10 @@ priv fn is_cell_size(px: f64) -> bool {
 
 priv fn load_sheet(
     mut r: std.bytes.Reader,
-    wb: Workbook,
+    mut wb: Workbook,
     version: u32,
     num_fmts: u64,
+    mut padding_left: u64,
     mut formulas: Vec<SavedFormula>,
 ) -> Sheet fails { SnapshotError } {
     let id = SheetId { raw: take_u32(mut r)? }
@@ -691,12 +696,14 @@ priv fn load_sheet(
     }
     if version >= 5 { s.hidden = take_bool(mut r)? }
     s.next_row_id = take_u64(mut r)?
+    if s.next_row_id > MAX_ROW_ID.to_u64() + 1 { fail bad_snapshot("row ids out of range") }
 
     // A row takes its id and at least a tag
     let row_count = take_count(mut r, 9)?
+    s.row_index_by_id = row_index_new(row_count)
     for i in 0..row_count {
-        let row_id = RowId { raw: take_u64(mut r)? }
-        if row_id.raw >= s.next_row_id || s.row_index_by_id.contains(row_id) { fail bad_snapshot("bad row id") }
+        let row_id = take_row_id(mut r)?
+        if row_id.raw.to_u64() >= s.next_row_id || s.row_index_by_id.contains(row_id) { fail bad_snapshot("bad row id") }
         s.row_ids.push(row_id)
         s.row_index_by_id.insert(row_id, i.to_u32())
         s.phys_to_slot.push(i.to_u32())
@@ -711,7 +718,7 @@ priv fn load_sheet(
     if version >= 7 { load_objects(mut r, wb, mut s)? }
 
     for _ in 0..take_count(mut r, 16)? {
-        let row_id = RowId { raw: take_u64(mut r)? }
+        let row_id = take_row_id(mut r)?
         let height = std.f64.from_bits(take_u64(mut r)?)
         if !s.row_index_by_id.contains(row_id) { fail bad_snapshot("height of an unknown row") }
         if is_cell_size(height) && height >= 1.0 { let _ = row_metrics_set_height(mut s.metrics, row_id, .Some(height)) }
@@ -721,7 +728,7 @@ priv fn load_sheet(
         let width = std.f64.from_bits(take_u64(mut r)?)
         if is_cell_size(width) { s.col_widths.insert(col, width) }
     }
-    if version >= 2 { load_formats(mut r, version, num_fmts, mut s)? }
+    if version >= 2 { load_formats(mut r, mut wb, version, num_fmts, mut padding_left, mut s)? }
     s
 }
 
@@ -738,13 +745,13 @@ priv fn load_structure(mut r: std.bytes.Reader, mut s: Sheet) fails { SnapshotEr
     if s.merges.len() != count { fail bad_snapshot("overlapping merged cells") }
 
     for _ in 0..take_count(mut r, 8)? {
-        let row_id = RowId { raw: take_u64(mut r)? }
+        let row_id = take_row_id(mut r)?
         if !s.row_index_by_id.contains(row_id) { fail bad_snapshot("unknown hidden row") }
         sheet_set_row_hidden(mut s, row_id, true)
     }
     for _ in 0..take_count(mut r, 4)? { sheet_set_col_hidden(mut s, take_state_col(mut r)?, true) }
     for _ in 0..take_count(mut r, 9)? {
-        let row_id = RowId { raw: take_u64(mut r)? }
+        let row_id = take_row_id(mut r)?
         if !s.row_index_by_id.contains(row_id) { fail bad_snapshot("outline level of an unknown row") }
         sheet_set_row_outline(mut s, row_id, take_outline_level(mut r)?)
     }
@@ -752,6 +759,11 @@ priv fn load_structure(mut r: std.bytes.Reader, mut s: Sheet) fails { SnapshotEr
         let col = take_state_col(mut r)?
         sheet_set_col_outline(mut s, col, take_outline_level(mut r)?)
     }
+}
+
+/// Files have 64 bits for a row id.
+priv fn take_row_id(mut r: std.bytes.Reader) -> RowId fails { SnapshotError } {
+    row_id_from_u64(take_u64(mut r)?) ?? fail bad_snapshot("row id out of range")
 }
 
 /// Like formats, these may lie right of the last used column.
@@ -767,7 +779,14 @@ priv fn take_outline_level(mut r: std.bytes.Reader) -> u8 fails { SnapshotError 
     level
 }
 
-priv fn load_formats(mut r: std.bytes.Reader, version: u32, num_fmts: u64, mut s: Sheet) fails { SnapshotError } {
+priv fn load_formats(
+    mut r: std.bytes.Reader,
+    mut wb: Workbook,
+    version: u32,
+    num_fmts: u64,
+    mut padding_left: u64,
+    mut s: Sheet,
+) fails { SnapshotError } {
     let format_bytes: u64 = if version >= 4 { 2 } else { 5 }
     for _ in 0..take_count(mut r, 4 + format_bytes)? {
         let col = take_format_col(mut r)?
@@ -775,11 +794,16 @@ priv fn load_formats(mut r: std.bytes.Reader, version: u32, num_fmts: u64, mut s
         let _ = sheet_set_col_format(mut s, col, fmt)
     }
     for _ in 0..take_count(mut r, 12 + format_bytes)? {
-        let row_id = RowId { raw: take_u64(mut r)? }
-        if !s.row_index_by_id.contains(row_id) { fail bad_snapshot("format of an unknown row") }
+        let row_id = take_row_id(mut r)?
+        let slot = sheet_row_slot(s, row_id) ?? fail bad_snapshot("format of an unknown row")
         let col = take_format_col(mut r)?
         let fmt = if version >= 4 { take_format(mut r, num_fmts)? } else { take_old_format(mut r)? }
-        let _ = sheet_set_cell_format(mut s, row_id, col, fmt)
+        let style = workbook_intern_style(mut wb, fmt)
+        if style == 0 { continue }
+        let padding = style_padding(s, slot.to_u64(), col)
+        if padding > padding_left { fail bad_snapshot("formats take too much memory") }
+        padding_left = padding_left - padding
+        let _ = set_slot_style(mut s, slot.to_u64(), col, style)
     }
 }
 
