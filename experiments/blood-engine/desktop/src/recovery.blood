@@ -1,0 +1,172 @@
+/// Copies of open workbooks for after a crash: `<state dir>/recovery/<id>.pswb`, and a `manifest.json`
+/// that says what they are. Every file is replaced in one step. A snapshot is written before the
+/// manifest names it and deleted before the manifest forgets it, so a crash in between leaves a file
+/// without an entry or the other way round; `recovery_list` skips both, `recovery_prune_old` removes them.
+namespace desktop
+
+@derive(std.Json, Eq, Show)
+pub struct RecoveryEntry {
+    /// Names the files, so only ASCII letters, digits, `-` and `_`, and at most 128 of them
+    pub id: str
+    /// Workbook title for display
+    pub title: str
+    /// Where the workbook was saved before, else empty
+    pub original_path: str
+    /// UTC, since 1970
+    pub saved_at_ms: u64
+    pub snapshot_path: str
+}
+
+@derive(std.Json)
+priv struct RecoveryManifest {
+    entries: Vec<RecoveryEntry>
+}
+
+pub fn recovery_dir(base_state_dir: str) -> str { std.path.join(base_state_dir, "recovery") }
+
+pub fn recovery_manifest_path(base_state_dir: str) -> str { std.path.join(recovery_dir(base_state_dir), "manifest.json") }
+
+priv fn recovery_snapshot_path(base_state_dir: str, id: str) -> str { std.path.join(recovery_dir(base_state_dir), "$id.pswb") }
+
+/// Anything else could name a file outside the folder.
+priv fn recovery_id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+/// Save a copy of `wb` under `id`, in place of an earlier one.
+pub fn recovery_save_local(base_state_dir: str, id: str, title: str, original_path: str, now_ms: u64, wb: engine.Workbook) -> Result<RecoveryEntry, str> needs { std.sys.Fs } {
+    if !recovery_id_ok(id) { return .Err("Cannot autosave $title: bad recovery id") }
+    let path = recovery_snapshot_path(base_state_dir, id)
+    let entry = RecoveryEntry {
+        id: id.clone()
+        title: title.clone()
+        original_path: original_path.clone()
+        saved_at_ms: now_ms
+        snapshot_path: path.clone()
+    }
+    try {
+        std.sys.Fs.make_dir_all(recovery_dir(base_state_dir))?
+        let entries = recovery_read_manifest(base_state_dir)?
+        std.sys.Fs.write_atomic(path, engine.workbook_save_snapshot(wb).view_of())?
+        let kept = recovery_without(entries, id)
+        kept.push(entry.clone())
+        recovery_write_manifest(base_state_dir, move kept)?
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err("Cannot autosave $title: ${io_error_text(kind)}") }
+    }
+    .Ok(move entry)
+}
+
+/// Forget the copy saved under `id`, for when its workbook was saved or closed. None is fine, too.
+pub fn recovery_clear(base_state_dir: str, id: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !recovery_id_ok(id) { return .Err("Cannot remove autosave: bad recovery id") }
+    try {
+        recovery_remove_file(recovery_snapshot_path(base_state_dir, id))?
+        let entries = recovery_read_manifest(base_state_dir)?
+        let kept = recovery_without(entries, id)
+        if kept.len() < entries.len() { recovery_write_manifest(base_state_dir, move kept)? }
+    } catch {
+        std.sys.IoError { kind, .. } => { return .Err("Cannot remove autosave: ${io_error_text(kind)}") }
+    }
+    .Ok(())
+}
+
+/// The copies that can be restored, newest first. Empty when the manifest is missing or unreadable.
+pub fn recovery_list(base_state_dir: str) -> Vec<RecoveryEntry> needs { std.sys.Fs } {
+    let entries: Vec<RecoveryEntry> = recovery_read_manifest(base_state_dir) ?? return Vec.new()
+    let out: Vec<RecoveryEntry> = Vec.new()
+    for e in entries {
+        if std.sys.Fs.exists(e.snapshot_path) ?? false { out.push(e.clone()) }
+    }
+    out.sort_by { a, b =>
+        if a.saved_at_ms > b.saved_at_ms { Ordering.Less } else if a.saved_at_ms < b.saved_at_ms { Ordering.Greater } else { Ordering.Equal }
+    }
+    out
+}
+
+pub fn recovery_load_workbook(entry: RecoveryEntry) -> Result<engine.Workbook, str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(entry.snapshot_path)? } catch {
+        std.sys.IoError { kind, .. } => { return .Err("Cannot recover ${entry.title}: ${io_error_text(kind)}") }
+    }
+    match move engine.workbook_load_snapshot(bytes.view_of()) {
+        .Ok(wb) => .Ok(move wb)
+        .Err(reason) => .Err("Cannot recover ${entry.title}: $reason")
+    }
+}
+
+/// Delete the copies saved more than `max_age_ms` ago, and snapshots of that age that the manifest does
+/// not name. Gives how many were deleted. One that cannot be deleted now is left for the next time.
+pub fn recovery_prune_old(base_state_dir: str, now_ms: u64, max_age_ms: u64) -> u32 needs { std.sys.Fs } {
+    let entries: Vec<RecoveryEntry> = recovery_read_manifest(base_state_dir) ?? return 0
+    // Times in the future come from a clock that was set back, and count as new
+    let oldest = std.u64.saturating_sub(now_ms, max_age_ms)
+    let removed: u32 = 0
+    let kept: Vec<RecoveryEntry> = Vec.new()
+    let named: Set<str> = Set.new()
+    for e in entries {
+        if e.saved_at_ms < oldest && (try recovery_remove_file(e.snapshot_path)).is_ok() {
+            removed = removed + 1
+        } else {
+            let _ = named.insert("${e.id}.pswb")
+            kept.push(e.clone())
+        }
+    }
+    if kept.len() < entries.len() {
+        // If this fails, `recovery_list` still skips them, as their files are gone
+        let _ = try recovery_write_manifest(base_state_dir, move kept)
+    }
+    let files: Vec<std.sys.DirEntry> = std.sys.Fs.list(recovery_dir(base_state_dir)) ?? return removed
+    for f in files {
+        if !f.name.ends_with(".pswb") || named.contains(f.name) { continue }
+        let path = std.path.join(recovery_dir(base_state_dir), f.name)
+        let stat: std.sys.Stat = std.sys.Fs.stat(path) ?? continue
+        let at = std.num.max<i64>(stat.modified.ns, 0).to_u64() / 1000000
+        if at < oldest && (try recovery_remove_file(path)).is_ok() { removed = removed + 1 }
+    }
+    removed
+}
+
+// ── Files ───────────────────────────────────────────────────────────────────
+
+/// Empty when there is none, or one that is no manifest. Fails when it is there but cannot be read now,
+/// as writing a new one would then lose the other entries. The paths are built from the ids, never
+/// taken from the file.
+priv fn recovery_read_manifest(base_state_dir: str) -> Vec<RecoveryEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = try { std.sys.Fs.read_text(recovery_manifest_path(base_state_dir))? } catch {
+        std.Malformed { .. } => { return Vec.new() }
+        std.sys.IoError { kind, path } => {
+            if kind == .NotFound { return Vec.new() }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    let manifest: RecoveryManifest = std.json.decode<RecoveryManifest>(text) ?? return Vec.new()
+    let out: Vec<RecoveryEntry> = Vec.new()
+    for e in manifest.entries {
+        if !recovery_id_ok(e.id) { continue }
+        out.push(RecoveryEntry {
+            id: e.id.clone()
+            title: e.title.clone()
+            original_path: e.original_path.clone()
+            saved_at_ms: e.saved_at_ms
+            snapshot_path: recovery_snapshot_path(base_state_dir, e.id)
+        })
+    }
+    out
+}
+
+priv fn recovery_write_manifest(base_state_dir: str, move entries: Vec<RecoveryEntry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(RecoveryManifest { entries: move entries })
+    std.sys.Fs.write_atomic(recovery_manifest_path(base_state_dir), std.bytes.of_str(text))?
+}
+
+priv fn recovery_without(entries: Vec<RecoveryEntry>, id: str) -> Vec<RecoveryEntry> { [e.clone() for e in entries if e.id != id] }
+
+priv fn recovery_remove_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}

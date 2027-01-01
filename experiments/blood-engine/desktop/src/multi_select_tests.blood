@@ -1,0 +1,196 @@
+/// Tests of `multi_select.blood`.
+namespace desktop
+
+/// A range from an address such as `B2` or `A1:C3`.
+priv fn ms(text: str) -> SelRange {
+    let (r0, c0, r1, c1) = parse_goto_range(text) ?? (9999, 9999, 9999, 9999)
+    SelRange { r0, c0, r1, c1 }
+}
+
+priv fn ms_list(texts: Vec<str>) -> Vec<SelRange> { [ms(t) for t in texts] }
+
+/// What a slow but obvious walk over `size` x `size` cells finds.
+priv fn ms_cells_slow(primary: SelRange, extras: Vec<SelRange>, size: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.new()
+    for row in 0..size {
+        for col in 0..size { if multi_sel_contains(primary, extras, row, col) { out.push((row, col)) } }
+    }
+    out
+}
+
+/// A sheet of 10 columns where the cell at `(row, col)` holds `row * 10 + col`.
+priv fn ms_numbers(rows: u32) -> (engine.Workbook, engine.SheetId) {
+    let wb = engine.workbook_new()
+    let sheet = engine.workbook_create_sheet(mut wb, "S", rows, 10)
+    let writes: Vec<engine.CellWriteOp> = Vec.new()
+    for row in 0..rows {
+        for col in 0..10u32 { writes.push(engine.CellWriteOp { sheet, row, col, input: parse_user_input("${row * 10 + col}") }) }
+    }
+    let _ = engine.workbook_set_cells(mut wb, move writes)
+    (wb, sheet)
+}
+
+test "multi_sel_ corners are put in order" {
+    assert sel_norm(5, 1, 2, 7) == SelRange { r0: 2, c0: 1, r1: 5, c1: 7 }
+    assert sel_norm(3, 3, 3, 3) == ms("D4")
+    let backwards = SelRange { r0: 4, c0: 3, r1: 1, c1: 2 }
+    assert multi_sel_contains(backwards, [], 2, 2)
+    assert multi_sel_total_cells(backwards, [], 100) == 8
+    assert multi_sel_all(backwards, ms_list(["C2:D5"])) == ms_list(["C2:D5"])
+}
+
+test "multi_sel_ contains looks at every range" {
+    let extras = ms_list(["D1:D5", "F9"])
+    for (row, col) in [(0u32, 0u32), (2, 1), (4, 3), (8, 5)] { assert multi_sel_contains(ms("A1:B3"), extras, row, col) }
+    for (row, col) in [(3u32, 0u32), (0, 2), (5, 3), (8, 4)] { assert !multi_sel_contains(ms("A1:B3"), extras, row, col) }
+}
+
+test "multi_sel_ all drops repeats and keeps the order" {
+    assert multi_sel_all(ms("A1"), ms_list(["B2", "A1", "C3:C4", "B2"])) == ms_list(["A1", "B2", "C3:C4"])
+}
+
+test "multi_sel_ adding makes the new range active" {
+    let (p, extras) = multi_sel_add_range(ms("A1:B3"), [], ms("D1:D5"))
+    assert p == ms("D1:D5") && extras == ms_list(["A1:B3"])
+    let (p2, extras2) = multi_sel_add_range(p, extras, ms("F1"))
+    assert p2 == ms("F1") && extras2 == ms_list(["A1:B3", "D1:D5"])
+    // A known range becomes active again instead of being there twice
+    let (p3, extras3) = multi_sel_add_range(p2, extras2, ms("A1:B3"))
+    assert p3 == ms("A1:B3") && extras3 == ms_list(["D1:D5", "F1"])
+    let (p4, extras4) = multi_sel_add_range(p3, extras3, p3)
+    assert p4 == p3 && extras4 == extras3
+}
+
+test "multi_sel_ keeps at most 64 extras" {
+    let (p, extras) = (sel_norm(0, 0, 0, 0), Vec.new<SelRange>())
+    for i in 1..200u32 {
+        let (next, more) = multi_sel_add_range(p, extras, sel_norm(i * 2, 0, i * 2, 0))
+        p = next
+        extras = more
+        assert extras.len() == std.num.min<u64>(i.to_u64(), MULTI_SEL_MAX_EXTRAS)
+    }
+    // The first ranges stay, and the last one is active
+    assert extras[0] == ms("A1") && extras[63] == ms("A127") && p == ms("A399")
+    // A list that was too long is cut
+    let long: Vec<SelRange> = [sel_norm(i, 5, i, 5) for i in 0..100u32]
+    assert multi_sel_add_range(ms("A1"), long, ms("B1")).1.len() == MULTI_SEL_MAX_EXTRAS
+}
+
+test "multi_sel_ toggling a cell" {
+    // Adds
+    let (p, extras) = multi_sel_toggle_cell(ms("A1"), [], 2, 2)
+    assert p == ms("C3") && extras == ms_list(["A1"])
+    // Takes out an extra; the active range stays
+    let (p2, extras2) = multi_sel_toggle_cell(p, extras, 0, 0)
+    assert p2 == ms("C3") && extras2.is_empty()
+    // The only cell stays
+    let (p3, extras3) = multi_sel_toggle_cell(p2, extras2, 2, 2)
+    assert p3 == ms("C3") && extras3.is_empty()
+    let (p4, extras4) = multi_sel_toggle_cell(ms("C3"), ms_list(["C3"]), 2, 2)
+    assert p4 == ms("C3") && extras4.is_empty()
+    // Takes out the active range; the newest extra takes over
+    let (p5, extras5) = multi_sel_toggle_cell(ms("C3"), ms_list(["A1:B2", "C3", "E5"]), 2, 2)
+    assert p5 == ms("E5") && extras5 == ms_list(["A1:B2"])
+    assert !multi_sel_contains(p5, extras5, 2, 2)
+    // A cell inside a larger range becomes active, and a second click takes it out again
+    let (p6, extras6) = multi_sel_toggle_cell(ms("A1:B2"), [], 0, 0)
+    assert p6 == ms("A1") && extras6 == ms_list(["A1:B2"])
+    let (p7, extras7) = multi_sel_toggle_cell(p6, extras6, 0, 0)
+    assert p7 == ms("A1:B2") && extras7.is_empty()
+}
+
+test "multi_sel_ counts overlapping cells once" {
+    assert multi_sel_total_cells(ms("A1:B3"), ms_list(["D1:D5"]), 1000) == 11
+    assert multi_sel_total_cells(ms("A1:C3"), ms_list(["B2:D4"]), 1000) == 14
+    assert multi_sel_total_cells(ms("A1:C3"), ms_list(["B2", "A1:C3"]), 1000) == 9
+    assert multi_sel_total_cells(ms("A1:C3"), ms_list(["B2:D4"]), 14) == 14
+    assert multi_sel_total_cells(ms("A1:C3"), ms_list(["B2:D4"]), 13) == 13
+    assert multi_sel_total_cells(ms("A1"), [], 0) == 0
+}
+
+test "multi_sel_ counts the largest ranges without overflow" {
+    let m = std.u32.MAX
+    let all = SelRange { r0: 0, c0: 0, r1: m, c1: m }
+    assert multi_sel_total_cells(all, [all, ms("A1")], std.u64.MAX) == std.u64.MAX
+    assert multi_sel_total_cells(SelRange { r0: 0, c0: m, r1: m, c1: m }, [SelRange { r0: m, c0: 0, r1: m, c1: m }], std.u64.MAX) == 8589934591
+    assert multi_sel_collect_cells(all, [], 3) == [(0, 0), (0, 1), (0, 2)]
+    assert multi_sel_collect_cells(SelRange { r0: m, c0: m, r1: m, c1: m }, [], 9) == [(m, m)]
+}
+
+test "multi_sel_ collects each cell once by rows" {
+    assert multi_sel_collect_cells(ms("B2:C2"), ms_list(["A1:B2"]), 100) == [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2)]
+    assert multi_sel_collect_cells(ms("D1:D2"), ms_list(["A1:A2"]), 3) == [(0, 0), (0, 3), (1, 0)]
+    assert multi_sel_collect_cells(ms("A1:C3"), [], 0).is_empty()
+}
+
+test "multi_sel_ agrees with a walk over all cells" {
+    let seed: u32 = 7
+    for _ in 0..200 {
+        let ranges: Vec<SelRange> = Vec.new()
+        for _ in 0..6 {
+            let at: Vec<u32> = Vec.new()
+            for _ in 0..4 {
+                seed = (seed * 75 + 74) % 65537
+                at.push(seed % 12)
+            }
+            ranges.push(sel_norm(at[0], at[1], at[2], at[3]))
+        }
+        let primary = ranges.pop() ?? ms("A1")
+        let want = ms_cells_slow(primary, ranges, 12)
+        assert multi_sel_collect_cells(primary, ranges, 1000) == want
+        assert multi_sel_total_cells(primary, ranges, 1000) == want.len()
+    }
+}
+
+test "multi_sel_ refs for the name box" {
+    assert multi_sel_format_refs(ms("A1:B3"), ms_list(["D1:D5"])) == "A1:B3, D1:D5"
+    assert multi_sel_format_refs(ms("C7"), []) == "C7"
+    assert multi_sel_format_refs(ms("AA10"), ms_list(["A1", "AA10", "B2:C3"])) == "AA10, A1, B2:C3"
+}
+
+test "multi_sel_ stats over disjoint and overlapping ranges" {
+    let (wb, sheet) = ms_numbers(20)
+    // 0 1 10 11, and 55
+    let st = multi_sel_stats_local(wb, sheet, ms("A1:B2"), ms_list(["F6"]))
+    assert st.count == 5 && st.num_count == 5 && st.sum == 77.0 && st.min == 0.0 && st.max == 55.0 && !st.capped
+    assert std.f64.abs(st.avg - 15.4) < 0.000001
+    // 0 1 10 11 12 21 22
+    let both = multi_sel_stats_local(wb, sheet, ms("A1:B2"), ms_list(["B2:C3", "B2"]))
+    assert both.count == 7 && both.sum == 77.0 && both.max == 22.0
+}
+
+test "multi_sel_ stats skip blanks and count text" {
+    let wb = engine.workbook_new()
+    let sheet = engine.workbook_create_sheet(mut wb, "S", 10, 5)
+    let _ = engine.workbook_set_cell(mut wb, sheet, 0, 0, parse_user_input("-4"))
+    let _ = engine.workbook_set_cell(mut wb, sheet, 2, 2, parse_user_input("=A1*2"))
+    let _ = engine.workbook_set_cell(mut wb, sheet, 3, 3, parse_user_input("text"))
+    let st = multi_sel_stats_local(wb, sheet, ms("A1:B2"), ms_list(["C3:D4"]))
+    assert st.count == 3 && st.num_count == 2 && st.sum == -12.0 && st.min == -8.0 && st.max == -4.0 && st.avg == -6.0
+    // Nothing there, and nothing in the sheet
+    for r in ms_list(["E1:E5", "Z100:AB200"]) {
+        let none = multi_sel_stats_local(wb, sheet, r, [])
+        assert none.count == 0 && none.avg == 0.0 && !none.capped
+    }
+}
+
+test "multi_sel_ stats of one range are those of the status bar" {
+    let (wb, sheet) = ms_numbers(6000)
+    for r in ms_list(["B2:D40", "A1:J5000", "A1:J6000", "C5990:Z9000"]) {
+        let (a, b) = (multi_sel_stats_local(wb, sheet, r, []), compute_selection_stats(wb, sheet, r.r0, r.r1, r.c0, r.c1))
+        assert (a.count, a.num_count, a.capped) == (b.count, b.num_count, b.capped)
+        assert (a.sum, a.avg, a.min, a.max) == (b.sum, b.avg, b.min, b.max)
+    }
+}
+
+test "multi_sel_ stats stop after 50,000 different cells" {
+    let (wb, sheet) = ms_numbers(6000)
+    // Exactly 50,000 cells, most of them selected twice
+    let st = multi_sel_stats_local(wb, sheet, ms("A1:J3000"), ms_list(["A1:J5000", "A2000:J4000"]))
+    assert st.count == STATS_CELL_CAP && st.max == 49999.0 && !st.capped
+    let more = multi_sel_stats_local(wb, sheet, ms("A1:J5000"), ms_list(["A5001"]))
+    assert more.count == STATS_CELL_CAP && more.max == 49999.0 && more.capped
+    // Whole columns only count as far as the sheet goes
+    let cols = multi_sel_stats_local(wb, sheet, sel_norm(0, 0, std.u32.MAX, 1), [sel_norm(0, 1, std.u32.MAX, 2)])
+    assert cols.count == 18000 && !cols.capped
+}

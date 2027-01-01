@@ -1,0 +1,186 @@
+/// Selections of several ranges, as Ctrl+Click and Ctrl+Drag make them: one active range, `primary`,
+/// and the `extras` that were selected before it. Ranges may overlap; whatever counts, lists or sums
+/// cells takes each cell once. No UI or file dependencies.
+namespace desktop
+
+/// Most `extras` that a selection keeps.
+pub const MULTI_SEL_MAX_EXTRAS: u64 = 64
+
+/// A range of cells, both corners included. `sel_norm` puts the corners in order.
+@derive(Copy, Eq, Show)
+pub struct SelRange {
+    pub r0: u32
+    pub c0: u32
+    pub r1: u32
+    pub c1: u32
+}
+
+/// Rows that have the same columns selected. `r1` is included, and so are the last columns of `cols`,
+/// which are in order and do not touch.
+priv struct SelBand {
+    r0: u32
+    r1: u32
+    cols: Vec<(u32, u32)>
+}
+
+/// The range between two corners in any order.
+pub fn sel_norm(a_r: u32, a_c: u32, b_r: u32, b_c: u32) -> SelRange {
+    SelRange {
+        r0: std.num.min<u32>(a_r, b_r)
+        c0: std.num.min<u32>(a_c, b_c)
+        r1: std.num.max<u32>(a_r, b_r)
+        c1: std.num.max<u32>(a_c, b_c)
+    }
+}
+
+priv fn sel_ordered(r: SelRange) -> SelRange { sel_norm(r.r0, r.c0, r.r1, r.c1) }
+
+priv fn sel_has(r: SelRange, row: u32, col: u32) -> bool { row >= r.r0 && row <= r.r1 && col >= r.c0 && col <= r.c1 }
+
+pub fn multi_sel_contains(primary: SelRange, extras: [SelRange], row: u32, col: u32) -> bool {
+    if sel_has(sel_ordered(primary), row, col) { return true }
+    for i in 0..extras.len() { if sel_has(sel_ordered(extras[i]), row, col) { return true } }
+    false
+}
+
+/// `primary`, then the extras from oldest to newest, without repeats of the same range.
+pub fn multi_sel_all(primary: SelRange, extras: [SelRange]) -> Vec<SelRange> {
+    let out: Vec<SelRange> = [sel_ordered(primary)]
+    for i in 0..extras.len() {
+        let r = sel_ordered(extras[i])
+        if !out.contains(r) { out.push(r) }
+    }
+    out
+}
+
+/// Make `next` the active range and keep the old one as an extra. With `MULTI_SEL_MAX_EXTRAS` extras
+/// there is no room for the old one, so `next` replaces it.
+pub fn multi_sel_add_range(primary: SelRange, extras: Vec<SelRange>, next: SelRange) -> (SelRange, Vec<SelRange>) {
+    let (old, active) = (sel_ordered(primary), sel_ordered(next))
+    let kept: Vec<SelRange> = Vec.new()
+    for i in 0..extras.len() {
+        let r = sel_ordered(extras[i])
+        if r != active && r != old && !kept.contains(r) && kept.len() < MULTI_SEL_MAX_EXTRAS { kept.push(r) }
+    }
+    if old != active && kept.len() < MULTI_SEL_MAX_EXTRAS { kept.push(old) }
+    (active, kept)
+}
+
+/// Ctrl+Click on a cell. A cell that was selected by itself is taken out again, unless nothing else is
+/// selected; any other becomes the active range. After the active one is taken out, the newest extra
+/// is active. A cell inside a larger range cannot be taken out of it.
+pub fn multi_sel_toggle_cell(primary: SelRange, extras: Vec<SelRange>, row: u32, col: u32) -> (SelRange, Vec<SelRange>) {
+    let cell = SelRange { r0: row, c0: col, r1: row, c1: col }
+    let all = multi_sel_all(primary, extras)
+    if all.len() < 2 || !all.contains(cell) { return multi_sel_add_range(primary, extras, cell) }
+    let rest: Vec<SelRange> = Vec.new()
+    for i in 1..all.len() { if all[i] != cell { rest.push(all[i]) } }
+    if all[0] != cell { return (all[0], rest) }
+    let active = rest.pop() ?? cell
+    (active, rest)
+}
+
+/// How many different cells are selected, but at most `cap`. To learn whether there are more than `n`,
+/// pass `n + 1`. The effort depends on the number of ranges, not on their size.
+pub fn multi_sel_total_cells(primary: SelRange, extras: [SelRange], cap: u64) -> u64 {
+    let total: u64 = 0
+    for band in sel_bands(multi_sel_all(primary, extras)) {
+        let width: u64 = 0
+        for (c0, c1) in band.cols { width = width + (c1 - c0).to_u64() + 1 }
+        total = std.u64.saturating_add(total, std.u64.saturating_mul((band.r1 - band.r0).to_u64() + 1, width))
+        if total >= cap { return cap }
+    }
+    total
+}
+
+/// The selected cells as `(row, col)`, each once, by row and then column. Only the first `max_cells`.
+pub fn multi_sel_collect_cells(primary: SelRange, extras: [SelRange], max_cells: u64) -> Vec<(u32, u32)> {
+    sel_band_cells(sel_bands(multi_sel_all(primary, extras)), max_cells)
+}
+
+/// Such as `A1:B3, D1:D5`, with the active range first.
+pub fn multi_sel_format_refs(primary: SelRange, extras: [SelRange]) -> str {
+    let all = multi_sel_all(primary, extras)
+    std.text.join([range_ref_label(r.r0, r.c0, r.r1, r.c1) for r in all], ", ")
+}
+
+/// Like `compute_selection_stats`, for all ranges together. Cells outside the sheet do not use up
+/// `STATS_CELL_CAP`.
+pub fn multi_sel_stats_local(wb: engine.Workbook, sheet: engine.SheetId, primary: SelRange, extras: [SelRange]) -> SelectionStats {
+    let st = SelectionStats { count: 0, num_count: 0, sum: 0.0, avg: 0.0, min: 0.0, max: 0.0, capped: false }
+    let (rows, cols) = (engine.workbook_sheet_row_count(wb, sheet), engine.workbook_sheet_col_count(wb, sheet))
+    let inside: Vec<SelRange> = Vec.new()
+    for r in multi_sel_all(primary, extras) {
+        if r.r0 < rows && r.c0 < cols {
+            inside.push(SelRange { r1: std.num.min<u32>(r.r1, rows - 1), c1: std.num.min<u32>(r.c1, cols - 1), ..r })
+        }
+    }
+    let cells = sel_band_cells(sel_bands(inside), STATS_CELL_CAP + 1)
+    if cells.len() > STATS_CELL_CAP {
+        st.capped = true
+        let _ = try cells.pop()
+    }
+    for (row, col) in cells {
+        let num: Option<f64> = match engine.workbook_get_value(wb, sheet, row, col) {
+            .Empty => { continue }
+            .Int { val } => .Some(val.to_f64())
+            .Float { val } => .Some(val)
+            _ => .None
+        }
+        st.count = st.count + 1
+        let .Some(n) = num else { continue }
+        if st.num_count == 0 || n < st.min { st.min = n }
+        if st.num_count == 0 || n > st.max { st.max = n }
+        st.num_count = st.num_count + 1
+        st.sum = st.sum + n
+    }
+    if st.num_count > 0 { st.avg = st.sum / st.num_count.to_f64() }
+    st
+}
+
+// ── Bands ───────────────────────────────────────────────────────────────────
+
+/// The cells of `ranges`, whose corners are in order, as bands from top to bottom without overlaps.
+priv fn sel_bands(ranges: Vec<SelRange>) -> Vec<SelBand> {
+    // Where a band may start. 64 bits, as the row after the last one may not fit in 32
+    let edges: Vec<u64> = Vec.new()
+    for r in ranges {
+        edges.push(r.r0.to_u64())
+        edges.push(r.r1.to_u64() + 1)
+    }
+    edges.sort()
+    let by_col = ranges.clone()
+    by_col.sort_by { a, b => if a.c0 < b.c0 { Ordering.Less } else if a.c0 > b.c0 { Ordering.Greater } else { Ordering.Equal } }
+    let out: Vec<SelBand> = Vec.new()
+    for i in 1..edges.len() {
+        if edges[i - 1] == edges[i] { continue }
+        let (r0, r1) = (edges[i - 1].to_u32(), (edges[i] - 1).to_u32())
+        let cols: Vec<(u32, u32)> = Vec.new()
+        for r in by_col {
+            if r.r0 > r0 || r.r1 < r1 { continue }
+            let n = cols.len()
+            if n > 0 && r.c0.to_u64() <= cols[n - 1].1.to_u64() + 1 {
+                cols[n - 1] = (cols[n - 1].0, std.num.max<u32>(cols[n - 1].1, r.c1))
+            } else {
+                cols.push((r.c0, r.c1))
+            }
+        }
+        if !cols.is_empty() { out.push(SelBand { r0, r1, cols }) }
+    }
+    out
+}
+
+priv fn sel_band_cells(bands: Vec<SelBand>, max_cells: u64) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.new()
+    for band in bands {
+        for row in band.r0..=band.r1 {
+            for (c0, c1) in band.cols {
+                for col in c0..=c1 {
+                    if out.len() >= max_cells { return out }
+                    out.push((row, col))
+                }
+            }
+        }
+    }
+    out
+}
