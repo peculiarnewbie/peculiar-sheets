@@ -1,0 +1,186 @@
+/// Tooltips: when they show, where, and through a real `ui.Scene` with no window or GPU.
+namespace desktop
+
+priv struct TipFrame { tip: TooltipState, mode: ThemeMode, w: f32, h: f32 }
+
+priv fn tip_frame_draw(s: TipFrame, mut v: ui.View<AppMsg>) { draw_tooltip(mut v, s.tip, palette(s.mode), s.w, s.h) }
+
+priv fn tip_scene(t: TooltipState, mode: ThemeMode, w: f32, h: f32) -> ui.Scene<AppMsg> {
+    let frame = TipFrame { tip: t.clone(), mode, w, h }
+    let scene = ui.Scene.open<AppMsg>(UI_NODE_CAPACITY, w, h)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(frame, mut shell, ui.OutlineText {}, tip_frame_draw)
+    move scene
+}
+
+priv fn tip_node() -> ui.Id { ui.Id.root().child("tooltip_layer").child("tooltip") }
+
+/// Over a button of 28 x 28, with no tooltip yet.
+priv fn tip_over(id: str, x: f32, y: f32) -> TooltipState {
+    let (next, _, _) = tooltip_enter(tooltip_empty(), id, "Bold", "Ctrl+B", x, y, 28.0, 28.0)
+    move next
+}
+
+priv fn tip_shown(id: str, x: f32, y: f32) -> TooltipState {
+    let t = tip_over(id, x, y)
+    tooltip_timer_fire(t, t.gen)
+}
+
+test "tooltip_state: entering a control asks for one timer, which shows it" {
+    let (t, wait, gen) = tooltip_enter(tooltip_empty(), "bold", "Bold", "Ctrl+B", 100.0, 40.0, 28.0, 30.0)
+    assert wait && gen == t.gen
+    assert t.hovered_id == "bold" && t.shown_id == "" && !tooltip_is_visible(t)
+    assert t.label == "Bold" && t.shortcut == "Ctrl+B"
+    assert t.anchor_x == 100.0 && t.anchor_y == 40.0 && t.anchor_w == 28.0 && t.anchor_h == 30.0
+    let shown = tooltip_timer_fire(t, gen)
+    assert shown.shown_id == "bold" && tooltip_is_visible(shown)
+}
+
+test "tooltip_state: moving on the same control starts no other timer" {
+    let t = tip_over("bold", 100.0, 40.0)
+    let (again, wait, gen) = tooltip_enter(t, "bold", "Not bold", "", 104.0, 40.0, 28.0, 28.0)
+    assert !wait && gen == t.gen && again.gen == t.gen
+    assert again.label == "Not bold" && again.anchor_x == 104.0
+    assert tooltip_is_visible(tooltip_timer_fire(again, t.gen))
+    // Nor does it hide one that shows
+    let (still, wait_shown, _) = tooltip_enter(tip_shown("bold", 0.0, 0.0), "bold", "Bold", "", 0.0, 0.0, 28.0, 28.0)
+    assert !wait_shown && tooltip_is_visible(still)
+}
+
+test "tooltip_state: a timer of an earlier control shows nothing" {
+    let first = tip_over("bold", 100.0, 40.0)
+    let (second, wait, gen) = tooltip_enter(first, "italic", "Italic", "Ctrl+I", 130.0, 40.0, 28.0, 28.0)
+    assert wait && gen != first.gen
+    assert tooltip_timer_fire(second, first.gen) == second
+    assert tooltip_timer_fire(second, gen).shown_id == "italic"
+}
+
+test "tooltip_state: leaving and coming back is not served by the first timer" {
+    let first = tip_over("bold", 100.0, 40.0)
+    let gone = tooltip_leave(first, "bold")
+    assert !tooltip_is_visible(tooltip_timer_fire(gone, first.gen))
+    assert !tooltip_is_visible(tooltip_timer_fire(gone, gone.gen))
+    let (back, wait, gen) = tooltip_enter(gone, "bold", "Bold", "", 100.0, 40.0, 28.0, 28.0)
+    assert wait
+    assert !tooltip_is_visible(tooltip_timer_fire(back, first.gen))
+    assert tooltip_is_visible(tooltip_timer_fire(back, gen))
+}
+
+test "tooltip_state: one that shows moves on to the next control at once" {
+    let (next, wait, _) = tooltip_enter(tip_shown("bold", 100.0, 40.0), "italic", "Italic", "Ctrl+I", 130.0, 40.0, 28.0, 28.0)
+    assert !wait && tooltip_is_visible(next)
+    assert next.shown_id == "italic" && next.label == "Italic" && next.anchor_x == 130.0
+    // The leave of the first control may come after the enter of the second
+    assert tooltip_leave(next, "bold") == next
+}
+
+test "tooltip_state: leaving clears its own control, or any with an empty id" {
+    let t = tip_shown("bold", 100.0, 40.0)
+    assert tooltip_leave(t, "italic") == t
+    for id in ["bold", ""] {
+        let gone = tooltip_leave(t, id)
+        assert gone.hovered_id == "" && gone.shown_id == "" && gone.label == "" && !tooltip_is_visible(gone)
+    }
+}
+
+test "tooltip_state: a click hides it, and stops one that waits" {
+    let hidden = tooltip_hide(tip_shown("bold", 100.0, 40.0))
+    assert !tooltip_is_visible(hidden) && hidden.hovered_id == ""
+    let waiting = tip_over("bold", 100.0, 40.0)
+    assert !tooltip_is_visible(tooltip_timer_fire(tooltip_hide(waiting), waiting.gen))
+}
+
+test "tooltip_state: the next one comes sooner for a while" {
+    assert tooltip_delay_ms(tooltip_empty(), 1000) == TOOLTIP_COLD_MS
+    let gone = tooltip_leave_at(tip_shown("bold", 100.0, 40.0), "bold", 1000)
+    let (next, wait, _) = tooltip_enter(gone, "italic", "Italic", "", 130.0, 40.0, 28.0, 28.0)
+    assert wait
+    assert tooltip_delay_ms(next, 1299) == TOOLTIP_WARM_MS
+    assert tooltip_delay_ms(next, 1300) == TOOLTIP_COLD_MS
+    // Passing over a control without waiting for its tooltip does not count
+    assert tooltip_delay_ms(tooltip_leave_at(tip_over("bold", 100.0, 40.0), "bold", 1000), 1001) == TOOLTIP_COLD_MS
+}
+
+test "tooltip_state: nothing without an id or a label" {
+    let (t, wait, gen) = tooltip_enter(tip_shown("bold", 0.0, 0.0), "", "Bold", "", 0.0, 0.0, 28.0, 28.0)
+    assert !wait && !tooltip_is_visible(tooltip_timer_fire(t, gen))
+    let (bare, _, bare_gen) = tooltip_enter(tooltip_empty(), "bold", "", "", 0.0, 0.0, 28.0, 28.0)
+    assert !tooltip_is_visible(tooltip_timer_fire(bare, bare_gen))
+}
+
+test "tooltip_pos: below the middle of the control" {
+    let (x, y, w) = tooltip_pos(tip_shown("bold", 400.0, 40.0), 1280.0, 800.0)
+    assert y == 40.0 + 28.0 + TOOLTIP_GAP
+    assert (x + w / 2.0 - 414.0).abs() <= 0.5
+}
+
+test "tooltip_pos: stays inside the left, right and bottom edges" {
+    let (left, _, _) = tooltip_pos(tip_shown("bold", 0.0, 40.0), 1280.0, 800.0)
+    assert left == TOOLTIP_MARGIN
+    let (right, _, w) = tooltip_pos(tip_shown("bold", 1252.0, 40.0), 1280.0, 800.0)
+    assert right == 1280.0 - w - TOOLTIP_MARGIN
+    let (_, above, _) = tooltip_pos(tip_shown("bold", 400.0, 770.0), 1280.0, 800.0)
+    assert above == 770.0 - TOOLTIP_GAP - TOOLTIP_H
+    // The last place where it still fits below
+    let low = 800.0f32 - TOOLTIP_MARGIN - TOOLTIP_H - TOOLTIP_GAP - 28.0
+    let (_, fits, _) = tooltip_pos(tip_shown("bold", 400.0, low), 1280.0, 800.0)
+    assert fits == low + 28.0 + TOOLTIP_GAP
+    let (_, flips, _) = tooltip_pos(tip_shown("bold", 400.0, low + 1.0), 1280.0, 800.0)
+    assert flips < low
+}
+
+test "tooltip_pos: a window smaller than the tooltip" {
+    let (x, y, w) = tooltip_pos(tip_shown("bold", 10.0, 5.0), 60.0, 30.0)
+    assert x == TOOLTIP_MARGIN && y == TOOLTIP_MARGIN && w == 60.0 - 2.0 * TOOLTIP_MARGIN
+    let (_, _, none) = tooltip_pos(tip_shown("bold", 0.0, 0.0), 0.0, 0.0)
+    assert none == 0.0
+}
+
+test "tooltip_draw: a pill in the colors of both themes, where it belongs" {
+    for mode in [ThemeMode.Dark, ThemeMode.Light] {
+        let p = palette(mode)
+        let scene = tip_scene(tip_shown("bold", 400.0, 40.0), mode, 1280.0, 800.0)
+        let .Some(at) = scene.rect_of(tip_node()) else { assert false; return }
+        assert at.y == 40.0 + 28.0 + TOOLTIP_GAP && at.h == TOOLTIP_H
+        assert (at.x + at.w / 2.0 - 414.0).abs() <= 0.5
+        // Text and shortcut are inside, side by side
+        let .Some(label) = scene.rect_of(tip_node().child("label")) else { assert false; return }
+        let .Some(keys) = scene.rect_of(tip_node().child("shortcut")) else { assert false; return }
+        assert label.x >= at.x + TOOLTIP_PAD - 0.5 && label.x + label.w <= keys.x
+        assert keys.x + keys.w <= at.x + at.w - TOOLTIP_PAD + 0.5
+        let found = false
+        for st in scene.slab.v.decl.styles {
+            if st.bg is .Some(bg) && same_color(bg, p.raised) {
+                found = true
+                assert st.overlay && !st.blocks_input && st.border_w == 1.0 && st.shadow_blur > 0.0
+            }
+        }
+        assert found
+    }
+}
+
+test "tooltip_draw: nothing while it waits, and no badge without a shortcut" {
+    let empty = tip_scene(tooltip_empty(), .Dark, 1280.0, 800.0)
+    let waiting = tip_scene(tip_over("bold", 400.0, 40.0), .Dark, 1280.0, 800.0)
+    assert waiting.rect_of(tip_node()).is_none()
+    assert waiting.slab.v.decl.id.len() == empty.slab.v.decl.id.len()
+    let plain = tip_shown("bold", 400.0, 40.0)
+    plain.shortcut = ""
+    let scene = tip_scene(plain, .Dark, 1280.0, 800.0)
+    assert scene.rect_of(tip_node()).is_some() && scene.rect_of(tip_node().child("shortcut")).is_none()
+}
+
+test "tooltip_draw: stays in the window at every edge, also with a long label" {
+    for (x, y) in [(0.0f32, 0.0f32), (372.0, 0.0), (0.0, 272.0), (372.0, 272.0)] {
+        for label in ["Bold", "Insert a pivot table from the selected cells and put it on a new sheet after this one, with totals"] {
+            let t = tip_shown("bold", x, y)
+            t.label = label.clone()
+            let scene = tip_scene(t, .Light, 400.0, 300.0)
+            let .Some(at) = scene.rect_of(tip_node()) else { assert false; return }
+            assert at.x >= TOOLTIP_MARGIN && at.x + at.w <= 400.0 - TOOLTIP_MARGIN
+            assert at.y >= TOOLTIP_MARGIN && at.y + at.h <= 300.0 - TOOLTIP_MARGIN
+            let .Some(keys) = scene.rect_of(tip_node().child("shortcut")) else { assert false; return }
+            assert keys.x + keys.w <= at.x + at.w
+        }
+    }
+}
