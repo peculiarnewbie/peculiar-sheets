@@ -377,7 +377,49 @@ pub struct DesktopApp {
     pub tooltip: TooltipState = tooltip_empty()
     /// `app_update_live` has to start the timer of the tooltip
     pub tooltip_due: bool = false
+
+    /// What the field of the find bar shows: `find_input`, with the selection.
+    pub find_field: ui.TextField = ui.TextField {}
+    /// The cells that match, in reading order, and what they were looked up for.
+    pub find_hits: Vec<(u32, u32)> = []
+    find_hits_at: Option<FindKey> = .None
+    /// There are more than `FIND_HITS_MAX`, or the server could not say
+    pub find_capped: bool = false
+    pub find_failed: Option<str> = .None
+
+    /// A range that stays selected while Enter and Tab go through its cells.
+    pub sel_pin: Option<SelectionPin> = .None
+    /// The column where the last run of Tabs began, to which Enter returns, and the cell it has got to.
+    pub tab_start_col: Option<u32> = .None
+    tab_at: Option<(engine.SheetId, u32, u32)> = .None
+    /// The arrow keys move the caret in a formula, also where they could point at cells. F2 switches.
+    pub arrows_in_text: bool = false
+    /// What was copied or cut, outlined with dashes: sheet, first row, last row, first column, last column.
+    pub clip_shown: Option<(engine.SheetId, u32, u32, u32, u32)> = .None
+    /// The chart that Delete removes, and the one that is drawn over the others.
+    pub selected_chart_id: Option<u32> = .None
+    pub top_chart_id: Option<u32> = .None
+    /// The cell under the pointer that has a tooltip.
+    pub grid_tip: Option<(u32, u32)> = .None
+    /// A text field other than that of the formula has the focus.
+    pub field_focused: bool = false
 }
+
+/// A selected range with the active cell somewhere in it. It counts only as long as that is where the
+/// cursor is.
+@derive(Copy, Eq)
+pub struct SelectionPin { pub sheet: engine.SheetId, pub range: (u32, u32, u32, u32), pub row: u32, pub col: u32 }
+
+/// Everything that the matches of the find bar depend on.
+@derive(Eq)
+priv struct FindKey { sheet: engine.SheetId, revision: u64, query: str, replaces: bool, match_case: bool, whole_cell: bool, in_formulas: bool }
+
+/// Matches that are counted. The server gives no more than this either.
+pub const FIND_HITS_MAX: u64 = 5000
+
+/// Of a cell under the pointer, in points of the window.
+@derive(Eq)
+pub struct GridTip { pub row: u32, pub col: u32, pub label: str, pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
 
 pub enum AppMsg {
     // Window and scrolling; the selection stays
@@ -391,6 +433,14 @@ pub enum AppMsg {
     FlushWheel
     /// The pointer is over something else now.
     HoverCursor { cursor: ui.PointerCursor }
+    /// The same over the grid, where a cell with a link or a note has a tooltip.
+    HoverGrid { cursor: ui.PointerCursor, tip: Option<GridTip> }
+    /// Where the caret of the formula bar or the editor in the cell has got to, which fields only report after
+    /// an edit. In the formula bar this also begins an edit.
+    CaretSeen { anchor: u64, caret: u64, in_bar: bool }
+    FieldFocused { on: bool }
+    /// Move the focus to a control of a bar.
+    FocusControl { id: ui.Id }
     /// The pointer is over a control with a tooltip, whose frame is given in window points.
     TipHover { id: str, label: str, shortcut: str, x: f32, y: f32, w: f32, h: f32 }
     TipLeave { id: str }
@@ -427,6 +477,11 @@ pub enum AppMsg {
     EditFormulaField { change: ui.FieldChange, in_bar: bool }
     /// Put a reference to this cell into the formula, or with `extend` stretch the one put there last.
     PickFormulaCell { row: u32, col: u32, extend: bool }
+    /// The same for whole columns and rows, from their headers.
+    PickFormulaCols { col: u32, extend: bool }
+    PickFormulaRows { row: u32, extend: bool }
+    /// An arrow key in a formula that waits for a reference: point at the next cell that way.
+    PointFormula { drow: i32, dcol: i32, extend: bool }
     /// Go through `A1`, `$A$1`, `A$1` and `$A1` at the caret.
     CycleFormulaRef
     MoveSuggestion { delta: i32 }
@@ -440,6 +495,8 @@ pub enum AppMsg {
     // Clipboard and fill
     Copy
     Cut
+    /// Takes the dashes around what was copied away. What was cut will not move any more.
+    ClearClip
     RequestPaste
     ApplyPaste { text: str }
     OpenPasteSpecial
@@ -481,6 +538,9 @@ pub enum AppMsg {
     UnhideRows
     HideSelectedCols
     UnhideCols
+    /// These hidden ones, from the mark in the header.
+    ShowRows { r0: u32, r1: u32 }
+    ShowCols { c0: u32, c1: u32 }
     HideActiveSheet
     UnhideSheet { sheet: engine.SheetId }
     /// One outline level deeper, or back up.
@@ -488,6 +548,10 @@ pub enum AppMsg {
     UngroupSelectedRows
     CollapseAllRowGroups
     ExpandAllRowGroups
+    /// Rows up to this level, 0 for only those outside of groups.
+    ShowRowLevel { level: u8 }
+    /// Hide or show the group that ends above this row.
+    ToggleRowGroup { row: u32 }
 
     // Filter
     /// Takes the filter of the sheet away, or puts one on the selection or the table around the cursor.
@@ -526,6 +590,7 @@ pub enum AppMsg {
     RemoveTableAtSelection
     InsertChartFromSelection { kind: engine.ChartKind }
     RemoveChart { chart_id: u32 }
+    SelectChart { chart_id: u32 }
     MoveChart { chart_id: u32, anchor_col: u32, anchor_row: u32 }
     /// Shows the chart this far from its place, until `MoveChart` gives it a new one.
     DragChart { chart_id: u32, dx: f32, dy: f32 }
@@ -609,6 +674,7 @@ pub enum AppMsg {
     UpdateNameBox { text: str }
     CommitNameBox
     CancelNameBox
+    FocusNameBox
 
     // Fill handle
     StartFillDrag
@@ -652,14 +718,21 @@ pub enum AppMsg {
     CancelRenameSheet
     DeleteActiveSheet
 
-    // Find and go to
+    // Find and replace. Only `CloseFind` closes the bars
+    /// Shows the find bar alone, or if it is there already, goes back to it with its text selected.
     ToggleFind
     UpdateFindInput { text: str }
+    EditFindField { change: ui.FieldChange }
+    /// The next match. It does not read addresses; those are for the name box.
     RunFindOrGoto
+    FindPrev
     CloseFind
+    /// Like `ToggleFind`, with the replace bar.
     ToggleReplace
     UpdateReplaceInput { text: str }
     ToggleReplaceOption { option: ReplaceOption }
+    /// Replaces in the active cell if it matches, and goes on to the next match.
+    ReplaceOne
     ReplaceAll
 
     // Files. The first three and closing ask first when there are unsaved changes
@@ -962,6 +1035,7 @@ priv fn app_push_formula(mut writes: Vec<engine.CellWriteOp>, sheet: engine.Shee
 /// Selected rectangle: first row, last row, first column, last column. It has merged cells either whole
 /// or not at all, except for whole columns or rows: those are only what was picked.
 pub fn app_selection(s: DesktopApp) -> (u32, u32, u32, u32) {
+    if app_pinned_range(s) is .Some(range) { return range }
     let sel = (
         std.num.min<u32>(s.anchor_row, s.focus_row),
         std.num.max<u32>(s.anchor_row, s.focus_row),
@@ -970,6 +1044,24 @@ pub fn app_selection(s: DesktopApp) -> (u32, u32, u32, u32) {
     )
     if s.merges.is_empty() || sel_has_all_rows(s, sel) || sel_has_all_cols(s, sel) { return sel }
     grow_to_merges(s, sel)
+}
+
+/// The range that Enter and Tab are going through, if the cursor is still where they left it.
+priv fn app_pinned_range(s: DesktopApp) -> Option<(u32, u32, u32, u32)> {
+    let pin = s.sel_pin?
+    let here = (s.anchor_row, s.anchor_col) == (pin.row, pin.col) && (s.focus_row, s.focus_col) == (pin.row, pin.col)
+    if here && pin.sheet == s.active_sheet && pin.range.1 < s.total_rows { .Some(pin.range) } else { .None }
+}
+
+/// Make the whole range the selection again, for what moves its corners.
+priv fn app_unpin(mut s: DesktopApp) {
+    if app_pinned_range(s) is .Some((r0, r1, c0, c1)) {
+        s.anchor_row = r0
+        s.anchor_col = c0
+        s.focus_row = r1
+        s.focus_col = c1
+    }
+    s.sel_pin = .None
 }
 
 priv fn sel_has_all_rows(s: DesktopApp, sel: (u32, u32, u32, u32)) -> bool { sel.0 == 0 && sel.1.to_u64() + 1 >= s.total_rows.to_u64() }
@@ -1438,6 +1530,9 @@ priv fn app_offset(at: u32, delta: i64, count: u32) -> u32 {
 }
 
 priv fn app_select(mut s: DesktopApp, row: u32, col: u32, extend: bool) needs { protocol.Transport } {
+    s.sel_pin = .None
+    // Whole columns stay so while more of them are selected, and the view does not follow their last row
+    let (by_cols, by_rows) = if extend { (sel_has_all_rows(s, app_corners(s)), sel_has_all_cols(s, app_corners(s))) } else { (false, false) }
     if extend {
         s.focus_row = row
         s.focus_col = col
@@ -1449,8 +1544,14 @@ priv fn app_select(mut s: DesktopApp, row: u32, col: u32, extend: bool) needs { 
     if !extend {
         if app_merge_at(s, s.anchor_row, s.anchor_col) is .Some(m) { return app_reveal_merge(mut s, m) }
     }
-    app_reveal_row(mut s, s.focus_row)
-    app_reveal_col(mut s, s.focus_col)
+    if !(by_cols && sel_has_all_rows(s, app_corners(s))) { app_reveal_row(mut s, s.focus_row) }
+    if !(by_rows && sel_has_all_cols(s, app_corners(s))) { app_reveal_col(mut s, s.focus_col) }
+}
+
+/// What lies between the two corners of the selection, without growing it to merges.
+priv fn app_corners(s: DesktopApp) -> (u32, u32, u32, u32) {
+    (std.num.min<u32>(s.anchor_row, s.focus_row), std.num.max<u32>(s.anchor_row, s.focus_row),
+        std.num.min<u32>(s.anchor_col, s.focus_col), std.num.max<u32>(s.anchor_col, s.focus_col))
 }
 
 priv fn app_move_cursor(mut s: DesktopApp, drow: i64, dcol: i64, extend: bool) needs { protocol.Transport } {
@@ -1484,6 +1585,7 @@ priv fn app_extend_selection(mut s: DesktopApp, drow: i64, dcol: i64) needs { pr
 
 /// Whole columns or rows: the view follows only the header that was clicked.
 priv fn app_select_col(mut s: DesktopApp, col: u32, extend: bool) {
+    s.sel_pin = .None
     if !extend { s.anchor_col = col }
     s.focus_col = col
     s.anchor_row = 0
@@ -1493,6 +1595,7 @@ priv fn app_select_col(mut s: DesktopApp, col: u32, extend: bool) {
 }
 
 priv fn app_select_row(mut s: DesktopApp, row: u32, extend: bool) needs { protocol.Transport } {
+    s.sel_pin = .None
     if !extend { s.anchor_row = row }
     s.focus_row = row
     s.anchor_col = 0
@@ -1502,6 +1605,7 @@ priv fn app_select_row(mut s: DesktopApp, row: u32, extend: bool) needs { protoc
 }
 
 priv fn app_select_all(mut s: DesktopApp) {
+    s.sel_pin = .None
     s.anchor_row = 0
     s.anchor_col = 0
     s.focus_row = std.u32.saturating_sub(s.total_rows, 1)
@@ -1548,7 +1652,120 @@ priv fn app_first_cell(s: DesktopApp) -> (u32, u32) {
     (shown_from(0, s.total_rows, s.hidden_rows) ?? 0, shown_from(0, s.display_col_count, s.hidden_cols) ?? 0)
 }
 
+// ── Enter & Tab ─────────────────────────────────────────────────────────────
+
+/// Enter and Tab. In a selected range they go through its cells. Otherwise they move the cursor, and Enter
+/// after a run of Tabs returns to the column where that began.
+priv fn app_enter_move(mut s: DesktopApp, drow: i64, dcol: i64) needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = app_selection(s)
+    let one = (r0, c0) == (r1, c1) || app_merge_at(s, r0, c0) == .Some(engine.CellMerge { r0, c0, r1, c1 })
+    if !one { return app_cycle_selection(mut s, (r0, r1, c0, c1), drow, dcol) }
+    let run_start: Option<u32> = if s.tab_at == .Some((s.active_sheet, s.anchor_row, s.anchor_col)) { s.tab_start_col } else { .None }
+    s.tab_start_col = .None
+    s.tab_at = .None
+    let from = s.anchor_col
+    app_move_cursor(mut s, drow, dcol, false)
+    if dcol != 0 {
+        s.tab_start_col = .Some(run_start ?? from)
+        s.tab_at = .Some((s.active_sheet, s.anchor_row, s.anchor_col))
+    } else if drow != 0 && run_start is .Some(col) { app_select(mut s, s.anchor_row, col, false) }
+}
+
+/// The next shown index within a span, one way or the other.
+priv fn next_in_span(at: u32, forward: bool, first: u32, last: u32, hidden: Set<u32>) -> Option<u32> {
+    if forward { return if at >= last { .None } else { shown_from(at + 1, last + 1, hidden) } }
+    if at <= first { .None } else { shown_up_to(at - 1, first, hidden) }
+}
+
+/// Enter goes down the columns of the range, Tab along its rows, and both start over at the end. Hidden
+/// cells are left out, and a merge counts once.
+priv fn app_cycle_selection(mut s: DesktopApp, range: (u32, u32, u32, u32), drow: i64, dcol: i64) needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = range
+    let start = app_active_cell(s)
+    let (row, col) = start
+    let (top, bottom) = shown_ends(r0, r1, s.hidden_rows)
+    let (left, right) = shown_ends(c0, c1, s.hidden_cols)
+    let down = drow != 0
+    let forward = drow + dcol > 0
+    while drow != 0 || dcol != 0 {
+        if down {
+            if next_in_span(row, forward, r0, r1, s.hidden_rows) is .Some(next) { row = next } else {
+                row = if forward { top } else { bottom }
+                col = next_in_span(col, forward, c0, c1, s.hidden_cols) ?? (if forward { left } else { right })
+            }
+        } else if next_in_span(col, forward, c0, c1, s.hidden_cols) is .Some(next) { col = next } else {
+            col = if forward { left } else { right }
+            row = next_in_span(row, forward, r0, r1, s.hidden_rows) ?? (if forward { top } else { bottom })
+        }
+        if (row, col) == start { break }
+        let .Some(m) = app_merge_at(s, row, col) else { break }
+        if (m.r0, m.c0) == (row, col) { break }
+    }
+    s.anchor_row = row
+    s.anchor_col = col
+    s.focus_row = row
+    s.focus_col = col
+    s.sel_pin = .Some(SelectionPin { sheet: s.active_sheet, range, row, col })
+    app_sync_sheet(mut s)
+    app_reveal_row(mut s, row)
+    app_reveal_col(mut s, col)
+}
+
 // ── Editing ─────────────────────────────────────────────────────────────────
+
+/// Whether the formula being typed cannot be finished yet, as it ends where a reference or a value has to
+/// follow. Only Enter and the like write such a thing into the cell.
+pub fn app_formula_open(s: DesktopApp) -> bool { app_edits_formula(s) && formula_expects_ref(s.formula_input, s.formula_input.len()) }
+
+/// Whether the arrow keys point at cells now.
+pub fn app_arrows_point(s: DesktopApp) -> bool {
+    if s.arrows_in_text || !app_picks_refs(s) || (s.autocomplete.open && !s.autocomplete.items.is_empty()) { return false }
+    s.formula_pick.active || formula_room_for_ref(s.formula_input, s.formula_caret)
+}
+
+/// The caret was moved by a key or the mouse.
+priv fn app_see_caret(mut s: DesktopApp, anchor: u64, caret: u64, in_bar: bool) {
+    let (from, to) = (fa_clamp(s.formula_input, anchor), fa_clamp(s.formula_input, caret))
+    if !s.editing {
+        s.editing = true
+        s.edit_in_bar = in_bar
+    }
+    s.formula_field.select(from, to)
+    s.formula_caret = to
+    // The next reference goes where the caret is now
+    if s.formula_pick.active && (from != to || to != s.formula_pick.token_end) { s.formula_pick = formula_pick_inactive() }
+}
+
+/// A reference to whole columns or rows, begun or stretched on a header.
+priv fn app_pick_lines(mut s: DesktopApp, kind: PickKind, at: u32, extend: bool) needs { protocol.Transport } {
+    if !app_picks_refs(s) { return }
+    let sheet: Option<str> = if s.edit_home.is_some() { .Some(app_active_sheet_name(s)) } else { .None }
+    let (text, caret, state) = formula_pick_lines(s.formula_input, s.formula_caret, s.formula_pick, sheet, kind, at, extend) ?? return
+    app_set_formula(mut s, text, caret)
+    s.formula_pick = state
+    s.autocomplete = formula_autocomplete_closed()
+    if kind == .Cols {
+        s.pick_corner = (s.pick_corner.0, at)
+        app_reveal_col(mut s, at)
+    } else {
+        s.pick_corner = (at, s.pick_corner.1)
+        app_reveal_row(mut s, at)
+    }
+}
+
+/// An arrow key: the cell beside the one pointed at last, or at first beside the one being edited.
+priv fn app_point(mut s: DesktopApp, drow: i32, dcol: i32, extend: bool) needs { protocol.Transport } {
+    if !app_picks_refs(s) { return }
+    let going = s.formula_pick.active
+    let (row, col) = if going { s.pick_corner } else { app_active_cell(s) }
+    let to_row = step_shown(row, drow.to_i64(), s.total_rows, s.hidden_rows)
+    let to_col = step_shown(col, dcol.to_i64(), std.num.max<u32>(s.display_col_count, col + 1), s.hidden_cols)
+    if going && s.formula_pick.kind == .Cols {
+        if dcol != 0 { app_pick_lines(mut s, .Cols, to_col, extend) }
+    } else if going && s.formula_pick.kind == .Rows {
+        if drow != 0 { app_pick_lines(mut s, .Rows, to_row, extend) }
+    } else { app_pick_ref(mut s, to_row, to_col, extend && going) }
+}
 
 /// Called when the workbook content changed. A cut only holds until the next change, since its
 /// source may no longer be where it was; its text can still be pasted as a copy.
@@ -1597,6 +1814,8 @@ priv fn app_clear_commands(s: DesktopApp) -> Vec<engine.Command> {
     let cmds: Vec<engine.Command> = Vec.new()
     let (r0, r1, c0, c1) = app_selection(s)
     for row in r0..=r1 {
+        // Nobody would see that these are gone
+        if s.hidden_rows.contains(row) { continue }
         for col in c0..=c1 {
             if app_is_blank(s, s.active_sheet, row, col) { continue }
             cmds.push(.SetCell { sheet: s.active_sheet, row, col, input: .Empty })
@@ -1605,8 +1824,33 @@ priv fn app_clear_commands(s: DesktopApp) -> Vec<engine.Command> {
     cmds
 }
 
+/// `remote_clear`, without the hidden rows.
+priv fn app_clear_remote(mut s: DesktopApp) needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = app_selection(s)
+    let runs = shown_runs(r0, r1, s.hidden_rows)
+    if runs.len() == 1 && runs[0] == (r0, r1) { return remote_clear(mut s) }
+    if runs.is_empty() {
+        s.status_msg = "Nothing to clear"
+        return
+    }
+    let ops: Vec<protocol.PatchOp> = Vec.with_capacity(runs.len())
+    for (first, last) in runs { ops.push(.ClearRange { sheet_id: remote_sheet_id(s), range: range_ref_label(first, c0, last, c1) }) }
+    let _ = remote_edit(mut s, move ops, "Cleared the visible rows of ${app_selection_label(s)}", "Nothing to clear")
+}
+
+/// The stretches of a span that are not hidden, as first and last index.
+priv fn shown_runs(first: u32, last: u32, hidden: Set<u32>) -> Vec<(u32, u32)> {
+    if hidden.is_empty() { return [(first, last)] }
+    let out: Vec<(u32, u32)> = Vec.new()
+    for i in first..=last {
+        if hidden.contains(i) { continue }
+        if !out.is_empty() && out[out.len() - 1].1 + 1 == i { out[out.len() - 1] = (out[out.len() - 1].0, i) } else { out.push((i, i)) }
+    }
+    out
+}
+
 priv fn app_clear_selection(mut s: DesktopApp) needs { protocol.Transport } {
-    if s.remote.live { return remote_clear(mut s) }
+    if s.remote.live { return app_clear_remote(mut s) }
     let cmds = app_clear_commands(s)
     s.status_msg = "Cleared ${app_count(cmds.len(), "cell")}"
     let (r0, r1, c0, c1) = app_selection(s)
@@ -1633,6 +1877,7 @@ priv fn app_copy(mut s: DesktopApp, cut: bool) -> AppEffect needs { protocol.Tra
     s.clip_is_cut = cut
     s.clip_cut_bounds = if cut { .Some((s.active_sheet, r0, r1, c0, c1)) } else { .None }
     app_note_clip(mut s, r0, c0, r1, c1)
+    s.clip_shown = .Some((s.active_sheet, r0, r1, c0, c1))
     s.status_msg = "${if cut { "Cut" } else { "Copied" }} ${app_selection_label(s)}"
     .CopyToOsClipboard { text: s.clip_tsv.clone() }
 }
@@ -2218,37 +2463,213 @@ priv fn app_delete_active_sheet(mut s: DesktopApp) needs { protocol.Transport } 
     s.status_msg = "Deleted $name"
 }
 
-// ── Find & Go To ────────────────────────────────────────────────────────────
+// ── Find & Replace ──────────────────────────────────────────────────────────
 
-/// An address or range inside the sheet goes there. Anything else, such as "FY24", is searched for.
-priv fn app_find_or_goto(mut s: DesktopApp) needs { protocol.Transport } {
-    let query = s.find_input.trim()
-    if query.is_empty() {
-        s.status_msg = "Type an address or text to find"
-        return
+/// What to look for. Spaces around it count only when they are to be replaced.
+priv fn app_find_query(s: DesktopApp) -> str {
+    if s.find_input.trim().is_empty() { "" } else if s.replace_open { s.find_input.clone() } else { s.find_input.trim().clone() }
+}
+
+/// Select all of the text in the find bar, for the next key to replace.
+priv fn app_select_find_text(mut s: DesktopApp) {
+    // Another revision also selects it again where the caret has been moved since
+    s.find_field = ui.TextField { value: s.find_input.clone(), rev: s.find_field.rev + 1 }
+    s.find_field.select_all()
+}
+
+/// Whether a cell matches. While replacing, that is a cell which Replace would change, by the options of
+/// that bar. Otherwise it is one that shows the text or has it in its formula.
+priv fn find_accepts(key: FindKey, pattern: engine.WildcardPattern, shown: str, formula: Option<str>) -> bool {
+    if !key.replaces {
+        if clip_text_matches(pattern, shown) { return true }
+        return formula is .Some(source) && clip_text_matches(pattern, source)
     }
-    if app_goto(mut s, query) {
-        s.status_msg = "Went to ${app_selection_label(s)}"
-        return
+    let text = if formula is .Some(source) {
+        if !key.in_formulas { return false }
+        source.clone()
+    } else { shown.clone() }
+    if key.whole_cell { return if key.match_case { text == key.query } else { std.text.eq_fold(text, key.query) } }
+    if key.match_case { text.contains(key.query) } else { clip_text_matches(pattern, text) }
+}
+
+priv fn find_pattern(query: str) -> engine.WildcardPattern {
+    // The engine's matcher folds Unicode case; `~` takes the special meaning from its wildcards
+    engine.wildcard_compile(query.replace("~", "~~").replace("*", "~*").replace("?", "~?"))
+}
+
+/// Look the matches up again if the sheet or the search has changed.
+priv fn app_refresh_hits(mut s: DesktopApp) needs { protocol.Transport } {
+    if !s.find_open { return }
+    let key = FindKey {
+        sheet: s.active_sheet, revision: s.revision, query: app_find_query(s), replaces: s.replace_open,
+        match_case: s.replace_open && s.replace_match_case, whole_cell: s.replace_open && s.replace_whole_cell, in_formulas: s.replace_open && s.replace_in_formulas,
     }
-    let found: Option<(u32, u32)> = if s.remote.live {
-        match remote_find_next(s, query) {
-            .Ok(at) => at
-            .Err(reason) => {
-                s.status_msg = "Cannot search: $reason"
-                return
+    if s.find_hits_at is .Some(at) && at == key { return }
+    s.find_failed = .None
+    s.find_capped = false
+    let hits: Vec<(u32, u32)> = Vec.new()
+    if !key.query.is_empty() {
+        let pattern = find_pattern(key.query)
+        if s.remote.live {
+            let asked = s.remote.client.find(s.remote.doc_id, protocol.FindReq {
+                sheet: .Some(remote_sheet_name(s, s.active_sheet)), query: key.query.clone(), max_results: .Some(MAX_FIND),
+            })
+            match asked {
+                .Ok(found) => {
+                    s.find_capped = found.matches.len() >= FIND_HITS_MAX
+                    for i in 0..found.matches.len() {
+                        let m = found.matches[i]
+                        if find_accepts(key, pattern, m.display, m.formula) { hits.push((m.row, m.col)) }
+                    }
+                }
+                .Err(reason) => { s.find_failed = .Some(reason.clone()) }
+            }
+        } else if s.wb.sheet_index_by_id.lookup(s.active_sheet) is .Some(at) {
+            let widths = engine.workbook_row_widths(s.wb, at)
+            for r in 0..widths.len() {
+                let row = r.to_u32()
+                for col in 0..widths[r] {
+                    let value = engine.workbook_get_value(s.wb, s.active_sheet, row, col)
+                    let formula = engine.workbook_get_formula_text(s.wb, s.active_sheet, row, col)
+                    if value is .Empty && formula.is_none() { continue }
+                    if find_accepts(key, pattern, engine.cell_value_to_display(value), formula) { hits.push((row, col)) }
+                    if hits.len() > FIND_HITS_MAX { break }
+                }
+                if hits.len() > FIND_HITS_MAX { break }
+            }
+            if hits.len() > FIND_HITS_MAX {
+                hits.truncate(FIND_HITS_MAX)
+                s.find_capped = true
             }
         }
-    } else {
-        find_next_cell(s.wb, s.active_sheet, query, s.anchor_row, s.anchor_col)
     }
-    match found {
-        .Some((row, col)) => {
-            app_select(mut s, row, col, false)
-            s.status_msg = "Found \"$query\" in ${cell_ref_label(row, col)}"
+    s.find_hits = move hits
+    s.find_hits_at = .Some(move key)
+}
+
+/// Where the cursor is among the matches.
+priv fn app_hit_index(s: DesktopApp) -> Option<u64> {
+    let cell = app_active_cell(s)
+    for i in 0..s.find_hits.len() { if s.find_hits[i] == cell { return .Some(i) } }
+    .None
+}
+
+/// `3 of 12`, or how many there are while the cursor is at none of them. Empty without a search.
+pub fn app_find_counter(s: DesktopApp) -> str {
+    if app_find_query(s).is_empty() { return "" }
+    if s.find_failed.is_some() { return "Cannot search" }
+    let n = s.find_hits.len()
+    if n == 0 { return "0 of 0" }
+    let all = if s.find_capped { "$n+" } else { "$n" }
+    match app_hit_index(s) {
+        .Some(i) => "${i + 1} of $all"
+        .None => if n == 1 && !s.find_capped { "1 match" } else { "$all matches" }
+    }
+}
+
+/// To the next match after the cursor, or the one before it. Starts over at the end.
+priv fn app_find(mut s: DesktopApp, forward: bool) needs { protocol.Transport } {
+    let query = app_find_query(s)
+    if query.is_empty() {
+        s.status_msg = "Type the text to find"
+        return
+    }
+    app_refresh_hits(mut s)
+    if s.find_failed is .Some(reason) {
+        s.status_msg = "Cannot search: $reason"
+        return
+    }
+    let here = app_active_cell(s)
+    let to: Option<(u32, u32)> = .None
+    for i in 0..s.find_hits.len() {
+        let at = s.find_hits[i]
+        let after = at.0 > here.0 || (at.0 == here.0 && at.1 > here.1)
+        if forward && after {
+            to = .Some(at)
+            break
         }
-        .None => { s.status_msg = "\"$query\" was not found" }
+        if !forward && !after && at != here { to = .Some(at) }
     }
+    // Past those that were counted
+    if to.is_none() && forward && s.find_capped && !s.remote.live && !s.replace_open { to = find_next_cell(s.wb, s.active_sheet, query, here.0, here.1) }
+    let wraps = to.is_none()
+    if wraps && !s.find_hits.is_empty() { to = .Some(s.find_hits[if forward { 0 } else { s.find_hits.len() - 1 }]) }
+    let .Some((row, col)) = to else {
+        s.status_msg = "\"$query\" was not found"
+        return
+    }
+    app_select(mut s, row, col, false)
+    let around = if !wraps || s.find_hits.len() == 1 { "" } else if forward { ", starting over from the top" } else { ", starting over from the bottom" }
+    s.status_msg = "Found \"$query\" in ${cell_ref_label(row, col)}$around"
+}
+
+/// `text` with the query replaced by the rules of the replace bar. `.None` if that changes nothing.
+priv fn app_replaced(s: DesktopApp, text: str) -> Option<str> {
+    let (query, with) = (app_find_query(s), s.replace_input.clone())
+    if query.is_empty() { return .None }
+    // The mark that keeps text from being read as a number is not part of it
+    let body = if text.starts_with("'") { text[1..text.len()].clone() } else { text.clone() }
+    if s.replace_whole_cell {
+        let same = if s.replace_match_case { body == query } else { std.text.eq_fold(body, query) }
+        return if same && body != with { .Some(with) } else { .None }
+    }
+    let pattern = find_pattern(query)
+    let chars = std.text.char_count(query)
+    let out = std.bytes.Bytes.new()
+    if body.len() != text.len() { out.push_str("'") }
+    let from: u64 = 0
+    while from < body.len() {
+        let found: Option<u64> = if s.replace_match_case { try body.find_from(query, from) } else { engine.wildcard_find(pattern, body, from) }
+        let .Some(at) = found else { break }
+        out.push_str(body[from..at])
+        out.push_str(with)
+        from = at
+        // Letters can differ in length from their other case, but not in number
+        for _ in 0..chars { if from < body.len() { from = from + std.text.decode_char(body, from).len } }
+    }
+    if from == 0 { return .None }
+    out.push_str(body[from..body.len()])
+    let next = out.to_str() ?? return .None
+    if next == text { .None } else { .Some(move next) }
+}
+
+priv fn app_replace_one(mut s: DesktopApp) needs { protocol.Transport } {
+    if app_find_query(s).is_empty() {
+        s.status_msg = "Type the text to replace"
+        return
+    }
+    app_refresh_hits(mut s)
+    if app_hit_index(s).is_none() {
+        let before = s.status_msg.clone()
+        app_find(mut s, true)
+        if app_hit_index(s).is_some() { s.status_msg = "${s.status_msg}. Replace once more to change it" } else if s.status_msg.is_empty() { s.status_msg = before }
+        return
+    }
+    let (row, col) = app_active_cell(s)
+    let label = cell_ref_label(row, col)
+    let .Some(text) = app_replaced(s, s.formula_input) else {
+        // Only its format shows the text
+        app_find(mut s, true)
+        s.status_msg = "There is nothing to replace in the content of $label"
+        return
+    }
+    if !s.remote.live && text.starts_with("=") && !engine.parse_formula_checked(text, s.wb.sheet_id_by_lower_name).1 {
+        s.status_msg = "$label stays as it is, as its formula would not work any more"
+        return
+    }
+    s.formula_input = text
+    s.formula_caret = s.formula_input.len()
+    s.editing = true
+    if !app_commit_pending(mut s) {
+        // The reason is in the status bar; the cell keeps what it had
+        s.editing = false
+        return
+    }
+    if !s.remote.live { s.revision = s.wb.revision }
+    app_refresh_hits(mut s)
+    let left = s.find_hits.len()
+    if left > 0 { app_find(mut s, true) }
+    s.status_msg = if left == 0 { "Replaced in $label, no more matches" } else { "Replaced in $label, $left ${if left == 1 { "match" } else { "matches" }} left" }
 }
 
 // ── Calculation ─────────────────────────────────────────────────────────────
@@ -2515,6 +2936,46 @@ priv fn app_auto_scroll(mut s: DesktopApp, gen: u64) needs { protocol.Transport 
     if !s.name_box_editing { s.name_box_input = app_selection_label(s) }
 }
 
+// ── Row Groups & Rules ──────────────────────────────────────────────────────
+
+/// The deepest outline level of the rows, 0 without any group.
+pub fn app_deepest_row_level(s: DesktopApp) -> u8 {
+    let most: u8 = 0
+    for row in s.row_outlines.keys_view() { most = std.num.max<u8>(most, s.row_outlines.lookup(row) ?? 0) }
+    most
+}
+
+/// First and last row of the group that ends right above a row, which then carries its button. Of groups
+/// that end together, it is the outermost one.
+pub fn app_group_above(s: DesktopApp, row: u32) -> Option<(u32, u32)> {
+    if row == 0 || s.row_outlines.is_empty() { return .None }
+    let own = s.row_outlines.lookup(row) ?? 0
+    let first = row
+    while first > 0 && (s.row_outlines.lookup(first - 1) ?? 0) > own { first = first - 1 }
+    if first == row { .None } else { .Some((first, row - 1)) }
+}
+
+pub fn app_group_collapsed(s: DesktopApp, row: u32) -> bool { row > 0 && app_row_hidden_by_hand(s, row - 1) }
+
+/// Whether the form of the conditional formats holds a rule that the sheet has already.
+priv fn app_repeats_cond_format(s: DesktopApp) -> bool {
+    if app_open_builder(s) != .Some(.CondFormat) { return false }
+    let .Ok(rule) = cf_editor_build_rule(s.builders.cf) else { return false }
+    let there: Vec<engine.CondFormatRule> = Vec.new()
+    if s.remote.live {
+        let at = remote_sheet_at(s, s.active_sheet) ?? return false
+        for i in 0..s.remote.sheets[at].cond_formats.len() {
+            if protocol.cond_format_from_dto(s.remote.sheets[at].cond_formats[i]) is .Ok(known) { there.push(known) }
+        }
+    } else { there = engine.workbook_get_cond_formats(s.wb, s.active_sheet) }
+    for i in 0..there.len() {
+        // The order in which it applies does not make it another rule
+        there[i].priority = rule.priority
+        if there[i] == rule { return true }
+    }
+    false
+}
+
 // ── Update ──────────────────────────────────────────────────────────────────
 
 priv enum AppMsgKind {
@@ -2533,13 +2994,16 @@ priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
         .SwitchSheet { .. } | .StepSheet { .. } if app_picks_refs(s) || (s.editing && s.edit_home.is_some()) => .KeepsEdit
         // The date goes into what is being typed
         .InsertToday if s.editing => .KeepsEdit
+        // A menu may be opened only to look at it
+        .ToggleMenu { .. } if s.editing => .KeepsEdit
         .Builder { msg: .Open { .. } | .OpenChart { .. } } => .CommitsEdit
         .Builder { .. } => .KeepsEdit
         .Resized { .. } | .Wheel { .. } | .FlushWheel | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
             | .UpdateColResize { .. } | .UpdateRowResize { .. } | .DragChart { .. } | .DragChartCorner { .. }
             | .StepZoom { .. } | .SetZoom { .. } | .HoverMenu { .. } | .MenuHighlight { .. } | .OpenSubmenu { .. } | .CloseSubmenu | .ScrollMenu { .. }
             | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. } => .View
-        .EditFormulaField { .. } | .PickFormulaCell { .. } | .CycleFormulaRef
+        .EditFormulaField { .. } | .PickFormulaCell { .. } | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CycleFormulaRef
+            | .CaretSeen { .. } | .ClearClip | .EditFindField { .. }
             | .MoveSuggestion { .. } | .AcceptSuggestion { .. } | .CloseSuggestions
             | .TogglePasteTranspose | .UpdateColorHex { .. }
             | .ToggleReplace | .UpdateReplaceInput { .. } | .ToggleReplaceOption { .. } | .PdfExported { .. } => .KeepsEdit
@@ -2564,9 +3028,10 @@ priv fn app_spares_clip(msg: AppMsg) -> bool {
     match msg {
         .Resized { .. } | .Wheel { .. } | .FlushWheel | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
             | .DragEdge { .. } | .StopAutoScroll | .SelectCell { .. } | .MoveCursor { .. } | .Home { .. } | .End { .. } | .Page { .. } | .JumpCursor { .. }
-            | .SelectCol { .. } | .SelectRow { .. } | .SelectAll | .UpdateNameBox { .. } | .CommitNameBox | .CancelNameBox => true
+            | .SelectCol { .. } | .SelectRow { .. } | .SelectAll | .UpdateNameBox { .. } | .CommitNameBox | .CancelNameBox | .FocusNameBox => true
         // `app_write_typed` writes what was typed
         .StartEdit | .StartEditWithChar { .. } | .UpdateFormulaInput { .. } | .EditFormulaField { .. } | .PickFormulaCell { .. }
+            | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CaretSeen { .. } | .ClearClip | .SelectChart { .. }
             | .CycleFormulaRef | .MoveSuggestion { .. } | .AcceptSuggestion { .. } | .CloseSuggestions
             | .CommitEdit { .. } | .CancelEdit | .PickValidationOption { .. } | .ClearSelection => true
         .Copy | .Cut | .RequestPaste | .ApplyPaste { .. } | .OpenPasteSpecial | .TogglePasteTranspose | .PasteSpecial { .. } => true
@@ -2578,7 +3043,7 @@ priv fn app_spares_clip(msg: AppMsg) -> bool {
             | .HoverMenu { .. } | .MenuHighlight { .. } | .OpenSubmenu { .. } | .CloseSubmenu | .ScrollMenu { .. }
             | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. }
             | .SwitchSheet { .. } | .StepSheet { .. } | .OpenRenameSheet | .UpdateRenameInput { .. } | .CancelRenameSheet
-            | .ToggleFind | .UpdateFindInput { .. } | .RunFindOrGoto | .CloseFind
+            | .ToggleFind | .UpdateFindInput { .. } | .EditFindField { .. } | .RunFindOrGoto | .FindPrev | .CloseFind
             | .ToggleReplace | .UpdateReplaceInput { .. } | .ToggleReplaceOption { .. } => true
         .TriggerSave | .TriggerSaveAs | .TriggerSaveSnapshot | .TriggerExportCsv | .TriggerExportPdf
             | .PdfExported { .. } | .FileSaved { .. } | .FileError { .. } => true
@@ -2605,6 +3070,11 @@ priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
     if !(msg is .UpdateNameBox { .. } | .CommitNameBox) { s.name_box_editing = false }
     if !(msg is .UpdateFillDrag { .. } | .EndFillDrag) { s.fill_drag_active = false }
     s.chart_drag = .None
+    if !(msg is .SelectChart { .. } | .MoveChart { .. } | .EndChartResize | .Builder { .. } | .ToggleMenu { .. } | .CloseOverlays | .ToggleTheme
+        | .Undo | .Redo | .CaretSeen { .. } | .TriggerSave | .FileSaved { .. }) { s.selected_chart_id = .None }
+    if !(msg is .CommitEdit { .. } | .StartEdit | .StartEditWithChar { .. } | .EditFormulaField { .. } | .UpdateFormulaInput { .. }
+        | .PickFormulaCell { .. } | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CycleFormulaRef | .MoveSuggestion { .. }
+        | .AcceptSuggestion { .. } | .CloseSuggestions | .CaretSeen { .. } | .InsertToday | .CancelEdit) { s.tab_start_col = .None }
     if !(msg is .EndChartResize) { s.chart_resize = .None }
     if !(msg is .EndColResize) { s.resizing_col = .None }
     if !(msg is .EndRowResize) { s.resizing_row = .None }
@@ -2642,7 +3112,8 @@ priv fn app_moves_in_menu(msg: AppMsg) -> bool {
 
 /// Whether a message only notes something down, which the sheet does not show.
 priv fn app_only_notes(msg: AppMsg) -> bool {
-    msg is .WheelQueued { .. } | .ZoomQueued { .. } | .HoverCursor { .. } | .GrabThumb { .. } | .DropThumb | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. }
+    msg is .WheelQueued { .. } | .ZoomQueued { .. } | .HoverCursor { .. } | .HoverGrid { .. } | .FieldFocused { .. } | .FocusControl { .. }
+        | .GrabThumb { .. } | .DropThumb | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. }
         || app_moves_in_menu(msg)
 }
 
@@ -2654,6 +3125,11 @@ priv fn app_note(mut s: DesktopApp, msg: AppMsg) {
         .WheelQueued { dx, dy, precise, at_ms } => app_queue_wheel(mut s, dx, dy, precise, at_ms)
         .ZoomQueued { dy, precise } => app_queue_zoom(mut s, dy, precise)
         .HoverCursor { cursor } => { s.cursor = cursor }
+        .HoverGrid { cursor, tip } => {
+            s.cursor = cursor
+            app_hover_tip(mut s, tip)
+        }
+        .FieldFocused { on } => { s.field_focused = on }
         .GrabThumb { vertical, hold } => { s.thumb_hold = .Some(ThumbHold { vertical, offset: hold }) }
         .DropThumb => { s.thumb_hold = .None }
         .TipHover { id, label, shortcut, x, y, w, h } => {
@@ -2684,6 +3160,22 @@ priv fn app_note(mut s: DesktopApp, msg: AppMsg) {
     }
 }
 
+priv fn app_hover_tip(mut s: DesktopApp, tip: Option<GridTip>) {
+    match tip {
+        .Some(t) => {
+            if app_menu_open(s) { return }
+            let (next, due, _) = tooltip_enter(s.tooltip, "cell_${t.row}_${t.col}", t.label, "", t.x, t.y, t.w, t.h)
+            s.tooltip = move next
+            s.tooltip_due = due
+            s.grid_tip = .Some((t.row, t.col))
+        }
+        .None => {
+            if s.grid_tip is .Some((row, col)) { s.tooltip = tooltip_leave_at(s.tooltip, "cell_${row}_$col", app_tip_now()) }
+            s.grid_tip = .None
+        }
+    }
+}
+
 /// Messages that move the cursor and change no cell, unless they commit an edit.
 priv fn app_moves_cursor(msg: AppMsg) -> bool {
     msg is .SelectCell { .. } | .DragEdge { .. } | .StopAutoScroll | .MoveCursor { .. } | .Home { .. } | .End { .. } | .Page { .. } | .JumpCursor { .. }
@@ -2696,7 +3188,18 @@ pub fn app_apply_msg(mut s: DesktopApp, move msg: AppMsg) -> AppEffect { provide
 /// Apply one message and refresh. The returned effect is for the caller to carry out.
 pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { protocol.Transport } {
     // Not something the user did, so it ends nothing that the user is doing
-    if msg is .ServerNews { events, lost } { return app_server_news(mut s, events, lost) }
+    if msg is .ServerNews { events, lost } {
+        let was_cut = s.clip_is_cut
+        let effect = app_server_news(mut s, events, lost)
+        if was_cut && !s.clip_is_cut { s.clip_shown = .None }
+        app_refresh_hits(mut s)
+        return move effect
+    }
+    if msg is .CaretSeen { anchor, caret, in_bar } && s.editing {
+        // Comes with every move of the caret, and changes nothing that has to be read again
+        app_see_caret(mut s, anchor, caret, in_bar)
+        return .None
+    }
     if app_only_notes(msg) {
         app_note(mut s, msg)
         return .None
@@ -2707,6 +3210,7 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
     }
     if msg is .FlushWheel && !app_wheel_pending(s) { return .None }
     s.tooltip = tooltip_hide(s.tooltip)
+    s.grid_tip = .None
     let kind = app_msg_kind(s, msg)
     s.remote.reuse_view = kind is .View || app_moves_cursor(msg)
     s.col_room = if s.remote.reuse_view && !(msg is .Resized { .. } | .StepZoom { .. } | .SetZoom { .. }) { s.scroll_col } else { 0 }
@@ -2714,6 +3218,12 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
     let was_at = (s.scroll_row, s.scroll_col, s.zoom_pct)
     app_update_clock(mut s)
     app_end_transients(mut s, msg, kind is .View)
+    if kind is .CommitsEdit && !(msg is .CommitEdit { .. }) && app_formula_open(s) {
+        s.status_msg = "Finish the formula first, or press Esc to give it up"
+        app_refresh_all(mut s)
+        return .None
+    }
+    let doc_before = s.revision
     if kind is .CommitsEdit && !app_commit_pending(mut s) {
         app_refresh_all(mut s)
         return .None
@@ -2721,6 +3231,9 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
     if !app_spares_clip(msg) { app_keep_clip(mut s) }
     let before = s.wb.revision
     let edits = !(msg is .RecalcVolatile)
+    let clips = msg is .Copy | .Cut
+    let pastes = msg is .ApplyPaste { .. }
+    let moved = pastes && s.clip_is_cut
     let effect = app_dispatch(mut s, move msg)
     match kind {
         .Document => app_refresh_all(mut s)
@@ -2733,8 +3246,11 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
         _ => {
             if edits && s.wb.revision != before { app_note_change(mut s) }
             app_refresh_all(mut s)
+            // What was copied can be pasted many times, but the outline would be wrong after other edits
+            if moved || (!clips && !pastes && edits && s.revision != doc_before) { s.clip_shown = .None }
         }
     }
+    if !(kind is .View) { app_refresh_hits(mut s) }
     effect
 }
 
@@ -2771,7 +3287,7 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         }
         // Like any message, it has ended that already
         .StopAutoScroll => {}
-        .WheelQueued { .. } | .ZoomQueued { .. } | .HoverCursor { .. } | .GrabThumb { .. } | .DropThumb | .AutoScrollTick { .. } => {}
+        .WheelQueued { .. } | .ZoomQueued { .. } | .HoverCursor { .. } | .HoverGrid { .. } | .FieldFocused { .. } | .FocusControl { .. } | .GrabThumb { .. } | .DropThumb | .AutoScrollTick { .. } => {}
         .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. } | .HoverMenu { .. } | .MenuHighlight { .. } | .OpenSubmenu { .. } | .CloseSubmenu | .ScrollMenu { .. } => {}
         .MoveCursor { drow, dcol, extend } => app_move_cursor(mut s, drow.to_i64(), dcol.to_i64(), extend)
         .Home { ctrl } => {
@@ -2800,7 +3316,14 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .JumpCursor { dir, extend } => app_jump(mut s, dir, extend)
 
         .StartEdit => {
-            if !s.editing { s.formula_caret = s.formula_input.len() }
+            if s.editing {
+                s.arrows_in_text = !s.arrows_in_text
+                s.formula_pick = formula_pick_inactive()
+                s.status_msg = if s.arrows_in_text { "Arrow keys move the caret" } else { "Arrow keys point at cells" }
+            } else {
+                s.formula_caret = s.formula_input.len()
+                s.arrows_in_text = false
+            }
             s.editing = true
             return .FocusFormulaBar
         }
@@ -2809,7 +3332,10 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             let (text, caret) = if s.editing {
                 let at = fa_clamp(s.formula_input, s.formula_caret)
                 fa_splice(s.formula_input, at, at, ch)
-            } else { (ch.clone(), ch.len()) }
+            } else {
+                s.arrows_in_text = false
+                (ch.clone(), ch.len())
+            }
             app_type_formula(mut s, text, caret)
             return .FocusFormulaBar
         }
@@ -2819,12 +3345,19 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         }
         .EditFormulaField { change, in_bar } => app_edit_field(mut s, change, in_bar)
         .PickFormulaCell { row, col, extend } => app_pick_ref(mut s, row, col, extend)
+        .PickFormulaCols { col, extend } => app_pick_lines(mut s, .Cols, col, extend)
+        .PickFormulaRows { row, extend } => app_pick_lines(mut s, .Rows, row, extend)
+        .PointFormula { drow, dcol, extend } => app_point(mut s, drow, dcol, extend)
+        .CaretSeen { anchor, caret, in_bar } => {
+            s.arrows_in_text = false
+            app_see_caret(mut s, anchor, caret, in_bar)
+        }
         .CycleFormulaRef => app_cycle_ref(mut s)
         .MoveSuggestion { delta } => formula_autocomplete_move(mut s.autocomplete, delta.to_i64())
         .AcceptSuggestion { index } => app_take_suggestion(mut s, index)
         // Any message but the two above does
         .CloseSuggestions => {}
-        .CommitEdit { move_row, move_col } => app_move_cursor(mut s, move_row.to_i64(), move_col.to_i64(), false)
+        .CommitEdit { move_row, move_col } => app_enter_move(mut s, move_row.to_i64(), move_col.to_i64())
         .CancelEdit => {
             let _ = app_go_home(mut s)
             s.editing = false
@@ -2833,6 +3366,12 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
 
         .Copy => { return app_copy(mut s, false) }
         .Cut => { return app_copy(mut s, true) }
+        .ClearClip => {
+            s.status_msg = if s.clip_is_cut { "Cut cancelled" } else { "" }
+            s.clip_shown = .None
+            s.clip_is_cut = false
+            s.clip_cut_bounds = .None
+        }
         .RequestPaste => {
             s.paste_ask = PasteAsk {}
             return .RequestPasteFromOsClipboard
@@ -2846,13 +3385,18 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             s.paste_ask = PasteAsk { mode, transpose }
             return .RequestPasteFromOsClipboard
         }
-        .ApplyPaste { text } => app_paste(mut s, text)
+        .ApplyPaste { text } => {
+            app_unpin(mut s)
+            app_paste(mut s, text)
+        }
         .FillDown => app_fill_down(mut s)
         .FillRight => app_fill_right(mut s)
         .InsertToday => {
             app_insert_today(mut s)
             if s.editing { return .FocusFormulaBar }
         }
+        // Enter in the form would add the same rule again and again
+        .Builder { msg: .Apply } if app_repeats_cond_format(s) => set_builder_error(mut s, .Some("This sheet has that rule already"))
         .Builder { msg } => app_builder_msg(mut s, move msg)
 
         // While typing, Undo takes back the typing
@@ -2919,12 +3463,25 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .UnhideRows => app_unhide_rows(mut s)
         .HideSelectedCols => app_set_cols_hidden(mut s, c0, c1, true, "Hid ${app_count((c1 - c0 + 1).to_u64(), "column")}")
         .UnhideCols => app_unhide_cols(mut s)
+        .ShowRows { r0: first, r1: last } => app_set_rows_hidden(mut s, first, last, false, "Showed ${app_count((last - first + 1).to_u64(), "row")}")
+        .ShowCols { c0: first, c1: last } => app_set_cols_hidden(mut s, first, last, false, "Showed ${app_count((last - first + 1).to_u64(), "column")}")
         .HideActiveSheet => app_hide_active_sheet(mut s)
         .UnhideSheet { sheet: target } => app_unhide_sheet(mut s, target)
         .GroupSelectedRows => app_group_rows(mut s, true)
         .UngroupSelectedRows => app_group_rows(mut s, false)
         .CollapseAllRowGroups => app_show_levels(mut s, 0)
         .ExpandAllRowGroups => app_show_levels(mut s, engine.MAX_OUTLINE_LEVEL)
+        .ShowRowLevel { level } => {
+            let all = level >= app_deepest_row_level(s)
+            app_show_levels(mut s, if all { engine.MAX_OUTLINE_LEVEL } else { level })
+            if level > 0 && !all && !s.row_outlines.is_empty() { s.status_msg = "Row groups shown down to level $level" }
+        }
+        .ToggleRowGroup { row } => {
+            if app_group_above(s, row) is .Some((first, last)) {
+                let hides = !app_group_collapsed(s, row)
+                app_set_rows_hidden(mut s, first, last, hides, "${if hides { "Collapsed" } else { "Expanded" }} rows ${first + 1} to ${last + 1}")
+            }
+        }
 
         .ToggleAutoFilter => app_toggle_filter(mut s)
         .ReapplyAutoFilter => app_reapply_filter(mut s)
@@ -2961,6 +3518,10 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .CreateTableFromSelection => app_create_table(mut s)
         .RemoveTableAtSelection => app_remove_table(mut s)
         .InsertChartFromSelection { kind } => app_insert_chart(mut s, kind)
+        .SelectChart { chart_id } => {
+            s.selected_chart_id = .Some(chart_id)
+            s.top_chart_id = .Some(chart_id)
+        }
         .RemoveChart { chart_id } => app_remove_chart(mut s, chart_id)
         .MoveChart { chart_id, anchor_col, anchor_row } => app_move_chart(mut s, chart_id, anchor_col, anchor_row)
         .DragChartCorner { chart_id, start_x, start_y, x, y } => app_drag_chart_corner(mut s, chart_id, (start_x, start_y), (x, y))
@@ -3047,9 +3608,10 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         }
         .CommitNameBox => app_commit_name_box(mut s)
         // Any message but the two above ends the editing
-        .CancelNameBox => {}
+        .CancelNameBox | .FocusNameBox => {}
 
         .StartFillDrag => {
+            app_unpin(mut s)
             s.fill_drag_active = true
             s.fill_preview_end_row = r1
             s.fill_preview_end_col = c1
@@ -3066,7 +3628,10 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             }
         }
         .EndFillDrag => app_end_fill_drag(mut s)
-        .FillBeside => app_fill_beside(mut s)
+        .FillBeside => {
+            app_unpin(mut s)
+            app_fill_beside(mut s)
+        }
 
         .StartColResize { col, x } => app_start_col_resize(mut s, col, x)
         .UpdateColResize { x } => {
@@ -3118,18 +3683,29 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .DeleteActiveSheet => app_delete_active_sheet(mut s)
 
         .ToggleFind => {
-            s.find_open = !s.find_open || s.replace_open
+            s.find_open = true
             s.replace_open = false
+            app_select_find_text(mut s)
         }
-        .UpdateFindInput { text } => { s.find_input = move text }
-        .RunFindOrGoto => app_find_or_goto(mut s)
+        .UpdateFindInput { text } => {
+            s.find_input = move text
+            s.find_field = ui.TextField { value: s.find_input.clone(), rev: s.find_field.rev + 1 }
+            s.find_field.select(s.find_input.len(), s.find_input.len())
+        }
+        .EditFindField { change } => {
+            let _ = s.find_field.apply_change(change)
+            s.find_input = s.find_field.value.clone()
+        }
+        .RunFindOrGoto => app_find(mut s, true)
+        .FindPrev => app_find(mut s, false)
         .CloseFind => {
             s.find_open = false
             s.replace_open = false
         }
         .ToggleReplace => {
-            s.replace_open = !s.replace_open
-            s.find_open = s.replace_open
+            s.replace_open = true
+            s.find_open = true
+            app_select_find_text(mut s)
         }
         .UpdateReplaceInput { text } => { s.replace_input = move text }
         .ToggleReplaceOption { option } => match option {
@@ -3138,6 +3714,7 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             .InFormulas => { s.replace_in_formulas = !s.replace_in_formulas }
             .AllSheets => { s.replace_all_sheets = !s.replace_all_sheets }
         }
+        .ReplaceOne => app_replace_one(mut s)
         .ReplaceAll => app_replace_all(mut s)
 
         .NewBlank => { return app_leave_document(mut s, .NewBlank) }
