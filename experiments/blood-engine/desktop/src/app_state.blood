@@ -83,6 +83,10 @@ pub enum AppEffect {
     /// Open a new document on the server, then send `AppMsg.ServerDocOpened` or `AppMsg.FileError`.
     /// `mode` is `"blank"` or `"sample_50k"`; `note` is for the status bar.
     OpenServerDoc { mode: str, note: str }
+    /// Same as `RequestSaveDialog`, for a PDF of the active sheet; then send `AppMsg.PdfExported`.
+    RequestExportPdfDialog
+    /// Open a web address in the browser, if `UrlOpener` takes it.
+    OpenUrl { url: str }
     /// Close the window; unsaved changes were saved or given up.
     QuitApp
 }
@@ -125,8 +129,27 @@ pub struct DesktopApp {
 
     pub editing: bool
     pub formula_input: str
+    /// Byte position in `formula_input` where the last edit ended.
+    pub formula_caret: u64
+    /// What the formula bar and the editor in the cell show: `formula_input`, with the selection.
+    pub formula_field: ui.TextField
+    /// The last typing was in the formula bar, so the focus goes back there.
+    pub edit_in_bar: bool
+    /// Set while the window shows another sheet than that of the cell being edited.
+    pub edit_home: Option<EditHome>
+    /// A reference being put into the formula by pressing cells, and the corner of it under the pointer.
+    pub formula_pick: FormulaPickState
+    pub pick_corner: (u32, u32)
+    pub autocomplete: AutocompleteState
     pub find_open: bool
     pub find_input: str
+    /// The second row of the find bar.
+    pub replace_open: bool
+    pub replace_input: str
+    pub replace_match_case: bool
+    pub replace_whole_cell: bool
+    pub replace_in_formulas: bool
+    pub replace_all_sheets: bool
     pub rename_open: bool
     pub rename_input: str
 
@@ -214,6 +237,19 @@ pub struct DesktopApp {
     pub clip_is_cut: bool
     /// Sheet, first row, last row, first column, last column.
     pub clip_cut_bounds: Option<(engine.SheetId, u32, u32, u32, u32)>
+    /// The same cells with formulas and formats, and the revision they were copied in.
+    pub internal_clip: InternalClipboard
+    pub clip_revision: u64
+    /// For the paste that waits for the OS clipboard.
+    pub paste_ask: PasteAsk
+    pub paste_special_open: bool
+    pub paste_transpose: bool
+
+    pub color_picker: ColorPickerState
+    /// Of the cells, in percent. Sizes of rows and columns are kept as they are at 100.
+    pub zoom_pct: u16
+    /// The time of now as a date serial, set by the window code. `.None` leaves the workbook's clock alone.
+    pub clock: Option<f64>
 
     /// Caches written by `app_refresh`, read by drawing.
     pub rows: Vec<engine.ViewportRow>
@@ -267,12 +303,25 @@ pub enum AppMsg {
     /// Last column, or the last cell of the sheet with `ctrl`.
     End { ctrl: bool }
     Page { down: bool, extend: bool }
+    /// Ctrl+Arrow: to the end of the filled cells, or over blank ones to the next filled one.
+    JumpCursor { dir: NavDir, extend: bool }
 
     // Editing
     StartEdit
     /// Typing on a selected cell replaces its content.
     StartEditWithChar { ch: str }
+    /// All of the text, with the caret at its end.
     UpdateFormulaInput { text: str }
+    /// What a text field reports, in the formula bar or in the cell.
+    EditFormulaField { change: ui.FieldChange, in_bar: bool }
+    /// Put a reference to this cell into the formula, or with `extend` stretch the one put there last.
+    PickFormulaCell { row: u32, col: u32, extend: bool }
+    /// Go through `A1`, `$A$1`, `A$1` and `$A1` at the caret.
+    CycleFormulaRef
+    MoveSuggestion { delta: i32 }
+    /// `.None` takes the selected one.
+    AcceptSuggestion { index: Option<u64> }
+    CloseSuggestions
     CommitEdit { move_row: i32, move_col: i32 }
     CancelEdit
     ClearSelection
@@ -282,6 +331,10 @@ pub enum AppMsg {
     Cut
     RequestPaste
     ApplyPaste { text: str }
+    OpenPasteSpecial
+    TogglePasteTranspose
+    /// Like `RequestPaste`, but only part of what was copied, or turned around.
+    PasteSpecial { mode: engine.PasteMode, transpose: bool }
     FillDown
 
     Undo
@@ -296,6 +349,10 @@ pub enum AppMsg {
     SortActiveCol { ascending: bool }
     ToggleRowHeight
     AdjustColWidth { delta: f32 }
+    /// To the width of its content, or of all selected columns if it is one of them.
+    AutoFitCol { col: u32 }
+    /// New values for NOW, TODAY, RAND and RANDBETWEEN.
+    RecalcVolatile
 
     MergeSelection
     UnmergeSelection
@@ -364,8 +421,9 @@ pub enum AppMsg {
     CommitLink
     CancelLink
     DeleteLink
-    /// Goes to a place in the workbook; any other address is only shown.
+    /// Goes to a place in the workbook, or opens a web address.
     FollowActiveLink
+    FollowLinkAt { row: u32, col: u32 }
 
     // Formatting of the selection; whole columns get a column format
     ApplyNumFormat { fmt: engine.NumberFormat }
@@ -382,6 +440,13 @@ pub enum AppMsg {
     /// 24-bit 0xRRGGBB in place of a palette color. `.None` takes either away.
     SetFillRgb { rgb: Option<u32> }
     SetTextRgb { rgb: Option<u32> }
+    /// To the next preset size.
+    StepFontSize { bigger: bool }
+    OpenColorPicker { target: ColorPickerTarget }
+    UpdateColorHex { text: str }
+    ApplyColorHex
+    /// Ends the color picker. `.None` takes the color away.
+    PickColor { rgb: Option<u32> }
     /// Thin lines: `"all"` around every cell, or `"outer"`, `"top"` or `"bottom"` on the edges of the
     /// selection. `"none"` takes all borders away.
     SetBorders { preset: str }
@@ -389,6 +454,8 @@ pub enum AppMsg {
 
     // View options
     ToggleTheme
+    StepZoom { zoom_in: bool }
+    SetZoom { pct: u16 }
     /// One frozen row or none; frozen columns stay.
     ToggleFreezeRow
     SetFreeze { rows: u32, cols: u32 }
@@ -425,7 +492,10 @@ pub enum AppMsg {
     CloseOverlays
 
     // Sheets
+    /// While a formula is being edited to point at cells, this only shows the sheet.
     SwitchSheet { sheet: engine.SheetId }
+    /// To the next or previous tab, going around.
+    StepSheet { forward: bool }
     AddSheet
     OpenRenameSheet
     UpdateRenameInput { text: str }
@@ -438,6 +508,10 @@ pub enum AppMsg {
     UpdateFindInput { text: str }
     RunFindOrGoto
     CloseFind
+    ToggleReplace
+    UpdateReplaceInput { text: str }
+    ToggleReplaceOption { option: ReplaceOption }
+    ReplaceAll
 
     // Files. The first three and closing ask first when there are unsaved changes
     NewBlank
@@ -451,6 +525,8 @@ pub enum AppMsg {
     TriggerSaveAs
     TriggerSaveSnapshot
     TriggerExportCsv
+    TriggerExportPdf
+    PdfExported { path: str, bytes: u64 }
     FileLoaded { loaded: LoadedWorkbook }
     FileSaved { path: str, msg: str }
     FileError { msg: str }
@@ -506,8 +582,21 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         focus_col: 0,
         editing: false,
         formula_input: "",
+        formula_caret: 0,
+        formula_field: ui.TextField {},
+        edit_in_bar: false,
+        edit_home: .None,
+        formula_pick: formula_pick_inactive(),
+        pick_corner: (0, 0),
+        autocomplete: formula_autocomplete_closed(),
         find_open: false,
         find_input: "",
+        replace_open: false,
+        replace_input: "",
+        replace_match_case: false,
+        replace_whole_cell: false,
+        replace_in_formulas: false,
+        replace_all_sheets: false,
         rename_open: false,
         rename_input: "",
         name_box_input: "",
@@ -561,6 +650,14 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         clip_origin: .None,
         clip_is_cut: false,
         clip_cut_bounds: .None,
+        internal_clip: internal_clip_empty(),
+        clip_revision: 0,
+        paste_ask: PasteAsk {},
+        paste_special_open: false,
+        paste_transpose: false,
+        color_picker: color_picker_closed(),
+        zoom_pct: ZOOM_DEFAULT_PCT,
+        clock: .None,
         rows: Vec.new(),
         frozen_rows: Vec.new(),
         frozen_row: .None,
@@ -727,7 +824,16 @@ pub fn app_selects_whole_rows(s: DesktopApp) -> bool {
 
 /// Width to draw: 0 for a hidden column, and following a header edge while it is dragged.
 pub fn app_col_width(s: DesktopApp, col: u32) -> f32 {
-    if s.resizing_col == .Some(col) { return s.resize_col_preview_w }
+    app_zoomed(s, if s.resizing_col == .Some(col) { s.resize_col_preview_w } else { app_plain_col_width(s, col) })
+}
+
+/// Size on screen of a row or column. Whole points keep the grid lines sharp at any zoom.
+priv fn app_zoomed(s: DesktopApp, size: f32) -> f32 {
+    if s.zoom_pct == ZOOM_DEFAULT_PCT { size } else { std.f32.round(zoom_px(size, s.zoom_pct)) }
+}
+
+/// Width at 100%, 0 for a hidden column.
+priv fn app_plain_col_width(s: DesktopApp, col: u32) -> f32 {
     if s.hidden_cols.contains(col) { 0.0 } else { app_saved_col_width(s, col) }
 }
 
@@ -807,6 +913,7 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
             id: engine.SheetId { raw: s.remote.sheets[i].id }, name: s.remote.sheets[i].name.clone(), hidden: s.remote.sheets[i].hidden,
         } for i in 0..s.remote.sheets.len()]
         remote_refresh_selection(mut s)
+        app_sync_field(mut s)
         remote_read_meta(mut s)
         app_read_charts(mut s)
         return
@@ -822,13 +929,11 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
     s.can_redo = engine.workbook_can_redo(s.wb)
     if !s.editing {
         let (row, col) = app_active_cell(s)
-        s.formula_input = clip_cell_text(s.wb, s.active_sheet, row, col)
+        s.formula_input = protocol.edit_cell_text(s.wb, s.active_sheet, row, col)
     }
-    s.formula_refs = if s.editing && s.formula_input.starts_with("=") {
-        engine.workbook_extract_formula_highlights(s.wb, s.active_sheet, s.formula_input)
-    } else {
-        Vec.new()
-    }
+    app_sync_field(mut s)
+    let shown = app_shown_formula(s)
+    s.formula_refs = if shown.is_empty() { Vec.new() } else { engine.workbook_extract_formula_highlights(s.wb, s.active_sheet, shown) }
     app_read_meta(mut s)
     app_refresh_viewport(mut s)
     app_read_charts(mut s)
@@ -1051,17 +1156,18 @@ priv fn app_read_rows(mut s: DesktopApp, row: u32, rows: u32, col: u32, cols: u3
     move slice.rows
 }
 
-/// Give rows the height that a dragged row edge has now.
+/// Give rows the height they are drawn with: zoomed, and that of a dragged row edge.
 priv fn app_preview_heights(s: DesktopApp, move rows: Vec<engine.ViewportRow>) -> Vec<engine.ViewportRow> {
-    if s.resizing_row is .Some(resized) {
-        let moved = 0.0
-        for i in 0..rows.len() {
-            rows[i].top = rows[i].top + moved
-            if rows[i].row == resized {
-                moved = s.resize_row_preview_h.to_f64() - rows[i].height
-                rows[i].height = s.resize_row_preview_h.to_f64()
-            }
+    if s.resizing_row.is_none() && s.zoom_pct == ZOOM_DEFAULT_PCT { return rows }
+    let moved = 0.0
+    for i in 0..rows.len() {
+        let was = rows[i].height.to_f32()
+        rows[i].top = zoom_px(rows[i].top.to_f32(), s.zoom_pct).to_f64() + moved
+        if s.resizing_row == .Some(rows[i].row) {
+            moved = (app_zoomed(s, s.resize_row_preview_h) - app_zoomed(s, was)).to_f64()
+            was = s.resize_row_preview_h
         }
+        rows[i].height = app_zoomed(s, was).to_f64()
     }
     rows
 }
@@ -1074,7 +1180,11 @@ priv fn app_grid_clear_w(s: DesktopApp) -> f32 { std.num.max(app_grid_w(s) - APP
 
 /// Height to draw, like `app_col_width`.
 priv fn app_row_height(s: DesktopApp, row: u32) -> f32 {
-    if s.resizing_row == .Some(row) { return s.resize_row_preview_h }
+    app_zoomed(s, if s.resizing_row == .Some(row) { s.resize_row_preview_h } else { app_plain_row_height(s, row) })
+}
+
+/// Height at 100%, 0 for a hidden row.
+priv fn app_plain_row_height(s: DesktopApp, row: u32) -> f32 {
     if s.hidden_rows.contains(row) { 0.0 } else { app_saved_row_height(s, row) }
 }
 
@@ -1269,10 +1379,11 @@ priv fn app_note_change(mut s: DesktopApp) {
 /// open.
 priv fn app_commit_pending(mut s: DesktopApp) -> bool needs { protocol.Transport } {
     if !s.editing { return true }
+    if !app_go_home(mut s) { return false }
     s.editing = false
     if s.remote.live { return remote_commit(mut s) }
     let (row, col) = app_active_cell(s)
-    if s.formula_input == clip_cell_text(s.wb, s.active_sheet, row, col) { return true }
+    if s.formula_input == protocol.edit_cell_text(s.wb, s.active_sheet, row, col) { return true }
     let problem = app_input_problem(s, s.formula_input)
     if problem is .Some(reason) {
         let style = engine.workbook_find_validation(s.wb, s.active_sheet, row, col)
@@ -1284,8 +1395,8 @@ priv fn app_commit_pending(mut s: DesktopApp) -> bool needs { protocol.Transport
             }
         }
     }
-    let input = parse_user_input(s.formula_input)
-    let changes = engine.workbook_set_cell(mut s.wb, s.active_sheet, row, col, move input)
+    let parsed = engine.parse_typed_input(s.formula_input)
+    let changes = app_write_typed(mut s, [TsvPasteCell { row, col, parsed: move parsed }])
     s.status_msg = "Set ${cell_ref_label(row, col)}: ${app_count(changes.dirty_cells.len(), "cell")} updated"
     if problem is .Some(reason) { s.status_msg = "Note: $reason" }
     app_note_change(mut s)
@@ -1320,7 +1431,7 @@ priv fn app_clear_selection(mut s: DesktopApp) needs { protocol.Transport } {
 priv fn app_copy(mut s: DesktopApp, cut: bool) -> AppEffect needs { protocol.Transport } {
     let (r0, r1, c0, c1) = app_selection(s)
     if s.remote.live {
-        match remote_selection_tsv(s) {
+        match remote_range_tsv(s, (s.active_sheet, r0, r1, c0, c1), false) {
             .Ok(text) => { s.clip_tsv = text.clone() }
             .Err(reason) => {
                 s.status_msg = "Cannot copy: $reason"
@@ -1333,73 +1444,9 @@ priv fn app_copy(mut s: DesktopApp, cut: bool) -> AppEffect needs { protocol.Tra
     s.clip_origin = .Some((s.active_sheet, r0, c0))
     s.clip_is_cut = cut
     s.clip_cut_bounds = if cut { .Some((s.active_sheet, r0, r1, c0, c1)) } else { .None }
+    app_note_clip(mut s, r0, c0, r1, c1)
     s.status_msg = "${if cut { "Cut" } else { "Copied" }} ${app_selection_label(s)}"
     .CopyToOsClipboard { text: s.clip_tsv.clone() }
-}
-
-/// The OS clipboard may hand text back with other line ends.
-priv fn app_same_clip_text(a: str, b: str) -> bool {
-    a == b || a.replace("\r\n", "\n") == b.replace("\r\n", "\n")
-}
-
-/// Text this app copied moves relative references along. A cut keeps formulas as they are and
-/// empties its source in the same undo step.
-priv fn app_paste(mut s: DesktopApp, text: str) needs { protocol.Transport } {
-    let own = s.clip_origin.is_some() && app_same_clip_text(text, s.clip_tsv)
-    if text.is_empty() && !own {
-        s.status_msg = "Nothing to paste"
-        return
-    }
-    let (r0, _, c0, _) = app_selection(s)
-    let sheet = s.active_sheet
-    let height: u64 = 0
-    let width: u64 = 0
-    for row in parse_tsv_rows(text) {
-        height = height + 1
-        width = std.num.max<u64>(width, row.len())
-    }
-    let last_row = std.num.min<u64>(r0.to_u64() + height, engine.MAX_REF_ROWS) - 1
-    let last_col = std.num.min<u64>(c0.to_u64() + width, engine.MAX_REF_COLS) - 1
-
-    let moving = own && s.clip_is_cut
-    let origin: Option<(u32, u32)> = .None
-    if own && !moving {
-        if s.clip_origin is .Some((_, row, col)) { origin = .Some((row, col)) }
-    }
-    if s.remote.live {
-        if !remote_paste(mut s, text, own, moving) { return }
-    } else {
-        app_paste_local(mut s, text, origin, moving, last_row, last_col)
-    }
-    // The cut cells live here now, so pasting them again copies from here
-    if moving { s.clip_origin = .Some((sheet, r0, c0)) }
-
-    s.anchor_row = r0
-    s.anchor_col = c0
-    s.focus_row = last_row.to_u32()
-    s.focus_col = last_col.to_u32()
-    app_sync_sheet(mut s)
-    s.status_msg = "Pasted $height × $width cells"
-}
-
-/// The cells written end with `last_row` and `last_col`.
-priv fn app_paste_local(mut s: DesktopApp, text: str, origin: Option<(u32, u32)>, moving: bool, last_row: u64, last_col: u64) {
-    let (r0, _, c0, _) = app_selection(s)
-    let sheet = s.active_sheet
-    let cmds: Vec<engine.Command> = Vec.new()
-    if moving {
-        if s.clip_cut_bounds is .Some((from_sheet, fr0, fr1, fc0, fc1)) {
-            for row in fr0..=fr1 {
-                for col in fc0..=fc1 {
-                    let overwritten = from_sheet == sheet && row >= r0 && row.to_u64() <= last_row
-                        && col >= c0 && col.to_u64() <= last_col
-                    if !overwritten && !app_is_blank(s, from_sheet, row, col) { cmds.push(.SetCell { sheet: from_sheet, row, col, input: .Empty }) }
-                }
-            }
-        }
-    }
-    for cmd in move build_paste_commands(s.wb, sheet, r0, c0, text, origin) { cmds.push(move cmd) }
-    let _ = engine.workbook_apply_batch(mut s.wb, move cmds)
 }
 
 priv fn app_fill_down(mut s: DesktopApp) needs { protocol.Transport } {
@@ -1472,6 +1519,7 @@ priv enum FormatPatch {
     Wrap { on: bool }
     Align { align: engine.CellAlign }
     VAlign { valign: engine.VerticalAlign }
+    FontSize { size: u8 }
     Fill { fill_idx: u8 }
     FillRgb { rgb: Option<u32> }
     TextRgb { rgb: Option<u32> }
@@ -1526,6 +1574,7 @@ priv fn app_patch_format(f: engine.CellFormat, patch: FormatPatch, at: CellEdges
         .Wrap { on } => engine.CellFormat { wrap_text: on, ..f }
         .Align { align } => engine.CellFormat { align, ..f }
         .VAlign { valign } => engine.CellFormat { valign, ..f }
+        .FontSize { size } => engine.CellFormat { font_size: size, ..f }
         .Fill { fill_idx } => engine.CellFormat { fill_idx, fill_rgb: .None, ..f }
         .FillRgb { rgb } => engine.CellFormat { fill_idx: 0, fill_rgb: rgb, ..f }
         .TextRgb { rgb } => engine.CellFormat { text_color_idx: 0, text_rgb: rgb, ..f }
@@ -1630,7 +1679,9 @@ priv fn app_set_freeze(mut s: DesktopApp, rows: u32, cols: u32) needs { protocol
 
 priv fn app_sort(mut s: DesktopApp, ascending: bool) needs { protocol.Transport } {
     if s.remote.live { return remote_sort(mut s, ascending) }
-    let order = build_sort_row_order_from(s.wb, s.active_sheet, s.anchor_col, ascending, s.freeze_rows)
+    // Titles stay on top also when they are not frozen
+    let kept = if s.freeze_rows == 0 && engine.workbook_detect_header_row(s.wb, s.active_sheet) { 1 } else { s.freeze_rows }
+    let order = build_sort_row_order_from(s.wb, s.active_sheet, s.anchor_col, ascending, kept)
     let sorted = true
     for i in 0..order.len() {
         if engine.workbook_get_row_id(s.wb, s.active_sheet, i.to_u32()) != .Some(order[i]) {
@@ -1702,7 +1753,7 @@ priv fn app_start_row_resize(mut s: DesktopApp, row: u32, y: f32) {
     s.resizing_col = .None
     s.resizing_row = .None
     s.resize_row_origin_y = y
-    s.resize_row_origin_h = app_row_height(s, row)
+    s.resize_row_origin_h = app_plain_row_height(s, row)
     s.resize_row_preview_h = s.resize_row_origin_h
     s.resizing_row = .Some(row)
 }
@@ -1809,8 +1860,11 @@ priv fn app_replace(mut s: DesktopApp, move next: DesktopApp) needs { protocol.T
     next.window_w = s.window_w
     next.window_h = s.window_h
     next.theme = s.theme
+    next.zoom_pct = s.zoom_pct
+    next.clock = s.clock
     // Pasting from the previous document still works, as plain text
     s = move next
+    app_start_clock(mut s)
     app_refresh_all(mut s)
 }
 
@@ -1919,8 +1973,8 @@ priv fn app_scrolled(at: u32, delta: i64, count: u32, frozen: u32, hidden: Set<u
 priv fn app_wheel(mut s: DesktopApp, dx: f32, dy: f32, shift: bool) {
     // Shift turns a vertical wheel sideways
     let (x, y) = if shift { (dx + dy, 0.0f32) } else { (dx, dy) }
-    let (rows, rest_y) = app_wheel_steps(s.wheel_rest_y + y, engine.DEFAULT_ROW_HEIGHT.to_f32())
-    let (cols, rest_x) = app_wheel_steps(s.wheel_rest_x + x, s.default_col_w)
+    let (rows, rest_y) = app_wheel_steps(s.wheel_rest_y + y, app_zoomed(s, engine.DEFAULT_ROW_HEIGHT.to_f32()))
+    let (cols, rest_x) = app_wheel_steps(s.wheel_rest_x + x, app_zoomed(s, s.default_col_w))
     s.wheel_rest_y = rest_y
     s.wheel_rest_x = rest_x
     s.scroll_row = app_scrolled(s.scroll_row, rows, s.total_rows, s.freeze_rows, s.hidden_rows)
@@ -1940,10 +1994,16 @@ priv enum AppMsgKind {
     Document
 }
 
-priv fn app_msg_kind(msg: AppMsg) -> AppMsgKind {
+priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
     match msg {
+        .SwitchSheet { .. } | .StepSheet { .. } if app_picks_refs(s) || (s.editing && s.edit_home.is_some()) => .KeepsEdit
         .Resized { .. } | .Wheel { .. } | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
-            | .UpdateColResize { .. } | .UpdateRowResize { .. } | .DragChart { .. } => .View
+            | .UpdateColResize { .. } | .UpdateRowResize { .. } | .DragChart { .. }
+            | .StepZoom { .. } | .SetZoom { .. } => .View
+        .EditFormulaField { .. } | .PickFormulaCell { .. } | .CycleFormulaRef
+            | .MoveSuggestion { .. } | .AcceptSuggestion { .. } | .CloseSuggestions
+            | .TogglePasteTranspose | .UpdateColorHex { .. }
+            | .ToggleReplace | .UpdateReplaceInput { .. } | .ToggleReplaceOption { .. } | .PdfExported { .. } => .KeepsEdit
         .StartEdit | .StartEditWithChar { .. } | .UpdateFormulaInput { .. } | .CancelEdit | .Undo | .Redo
             | .UpdateRenameInput { .. } | .CancelRenameSheet
             | .ToggleFind | .UpdateFindInput { .. } | .CloseFind
@@ -1970,7 +2030,10 @@ priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
         | .ApplyFilterPopup) { close_filter_popup(mut s) }
     if !(msg is .Resized { .. } | .ToggleValidationDropdown) { s.validation_dropdown_open = false }
     if msg is .CloseOverlays | .CancelEdit { s.comment_popup_open = false }
+    if !(msg is .Resized { .. } | .TogglePasteTranspose) { s.paste_special_open = false }
+    if !(msg is .Resized { .. } | .UpdateColorHex { .. } | .ApplyColorHex | .PickColor { .. }) { s.color_picker = color_picker_closed() }
     if view_only { return }
+    if !(msg is .MoveSuggestion { .. } | .AcceptSuggestion { .. }) { s.autocomplete = formula_autocomplete_closed() }
     if !(msg is .UpdateNameBox { .. } | .CommitNameBox) { s.name_box_editing = false }
     if !(msg is .UpdateFillDrag { .. } | .EndFillDrag) { s.fill_drag_active = false }
     s.chart_drag = .None
@@ -1989,19 +2052,21 @@ pub fn app_apply_msg(mut s: DesktopApp, move msg: AppMsg) -> AppEffect { provide
 pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { protocol.Transport } {
     // Not something the user did, so it ends nothing that the user is doing
     if msg is .ServerNews { events, lost } { return app_server_news(mut s, events, lost) }
-    let kind = app_msg_kind(msg)
+    let kind = app_msg_kind(s, msg)
+    app_update_clock(mut s)
     app_end_transients(mut s, msg, kind is .View)
     if kind is .CommitsEdit && !app_commit_pending(mut s) {
         app_refresh_all(mut s)
         return .None
     }
     let before = s.wb.revision
+    let edits = !(msg is .RecalcVolatile)
     let effect = app_dispatch(mut s, move msg)
     match kind {
         .Document => app_refresh_all(mut s)
         .View => app_refresh_viewport(mut s)
         _ => {
-            if s.wb.revision != before { app_note_change(mut s) }
+            if edits && s.wb.revision != before { app_note_change(mut s) }
             app_refresh_all(mut s)
         }
     }
@@ -2049,33 +2114,62 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             app_move_cursor(mut s, delta, 0, extend)
         }
 
+        .JumpCursor { dir, extend } => app_jump(mut s, dir, extend)
+
         .StartEdit => {
+            if !s.editing { s.formula_caret = s.formula_input.len() }
             s.editing = true
             return .FocusFormulaBar
         }
         .StartEditWithChar { ch } => {
-            // A second key can arrive before the formula bar has the focus
-            if s.editing { s.formula_input.push(ch) } else { s.formula_input = move ch }
-            s.editing = true
+            // A second key can arrive before the editor has the focus
+            let (text, caret) = if s.editing {
+                let at = fa_clamp(s.formula_input, s.formula_caret)
+                fa_splice(s.formula_input, at, at, ch)
+            } else { (ch.clone(), ch.len()) }
+            app_type_formula(mut s, text, caret)
             return .FocusFormulaBar
         }
         .UpdateFormulaInput { text } => {
-            s.formula_input = move text
-            s.editing = true
+            let end = text.len()
+            app_type_formula(mut s, move text, end)
         }
+        .EditFormulaField { change, in_bar } => app_edit_field(mut s, change, in_bar)
+        .PickFormulaCell { row, col, extend } => app_pick_ref(mut s, row, col, extend)
+        .CycleFormulaRef => app_cycle_ref(mut s)
+        .MoveSuggestion { delta } => formula_autocomplete_move(mut s.autocomplete, delta.to_i64())
+        .AcceptSuggestion { index } => app_take_suggestion(mut s, index)
+        // Any message but the two above does
+        .CloseSuggestions => {}
         .CommitEdit { move_row, move_col } => app_move_cursor(mut s, move_row.to_i64(), move_col.to_i64(), false)
-        .CancelEdit => { s.editing = false }
+        .CancelEdit => {
+            let _ = app_go_home(mut s)
+            s.editing = false
+        }
         .ClearSelection => app_clear_selection(mut s)
 
         .Copy => { return app_copy(mut s, false) }
         .Cut => { return app_copy(mut s, true) }
-        .RequestPaste => { return .RequestPasteFromOsClipboard }
+        .RequestPaste => {
+            s.paste_ask = PasteAsk {}
+            return .RequestPasteFromOsClipboard
+        }
+        .OpenPasteSpecial => {
+            s.paste_special_open = true
+            s.paste_transpose = false
+        }
+        .TogglePasteTranspose => { s.paste_transpose = !s.paste_transpose }
+        .PasteSpecial { mode, transpose } => {
+            s.paste_ask = PasteAsk { mode, transpose }
+            return .RequestPasteFromOsClipboard
+        }
         .ApplyPaste { text } => app_paste(mut s, text)
         .FillDown => app_fill_down(mut s)
 
         // While typing, Undo takes back the typing
         .Undo => {
             if s.editing {
+                let _ = app_go_home(mut s)
                 s.editing = false
                 s.status_msg = "Edit cancelled"
             } else if s.remote.live {
@@ -2142,6 +2236,8 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .SortActiveCol { ascending } => app_sort(mut s, ascending)
         .ToggleRowHeight => app_toggle_row_height(mut s)
         .AdjustColWidth { delta } => app_adjust_col_width(mut s, delta)
+        .AutoFitCol { col } => app_autofit(mut s, col)
+        .RecalcVolatile => app_recalc(mut s)
 
         .MergeSelection => app_merge(mut s)
         .UnmergeSelection => app_unmerge(mut s)
@@ -2191,7 +2287,12 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .CommitLink => app_commit_link(mut s)
         .CancelLink => { s.link_editor_open = false }
         .DeleteLink => { let _ = app_write_link(mut s, app_active_at(s), "") }
-        .FollowActiveLink => app_follow_link(mut s)
+        .FollowActiveLink => { return app_follow_link(mut s) }
+        .FollowLinkAt { row, col } => {
+            app_select(mut s, row, col, false)
+            if s.remote.live { remote_read_meta(mut s) } else { app_read_meta(mut s) }
+            return app_follow_link(mut s)
+        }
 
         .ApplyNumFormat { fmt } => app_format_selection(mut s, .Num { fmt })
         .ToggleBold => {
@@ -2219,6 +2320,14 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .SetFill { fill_idx } => { if fill_idx <= APP_FILL_COLORS { app_format_selection(mut s, .Fill { fill_idx }) } }
         .SetFillRgb { rgb } => app_format_selection(mut s, .FillRgb { rgb: app_rgb(rgb) })
         .SetTextRgb { rgb } => app_format_selection(mut s, .TextRgb { rgb: app_rgb(rgb) })
+        .StepFontSize { bigger } => app_step_font_size(mut s, bigger)
+        .OpenColorPicker { target } => app_open_color_picker(mut s, target)
+        .UpdateColorHex { text } => {
+            s.color_picker.hex_input = move text
+            s.color_picker.error = .None
+        }
+        .ApplyColorHex => app_apply_hex(mut s)
+        .PickColor { rgb } => app_pick_color(mut s, app_rgb(rgb))
         .SetBorders { preset } => match border_preset_from_name(preset) {
             .Some(known) => app_format_selection(mut s, .Borders { preset: known })
             .None => { s.status_msg = "There are no \"$preset\" borders" }
@@ -2226,6 +2335,8 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .ClearFormat => app_format_selection(mut s, .Clear)
 
         .ToggleTheme => { s.theme = if s.theme == .Dark { .Light } else { .Dark } }
+        .StepZoom { zoom_in } => app_set_zoom(mut s, zoom_step(s.zoom_pct, zoom_in))
+        .SetZoom { pct } => app_set_zoom(mut s, pct)
         .ToggleFreezeRow => app_set_freeze(mut s, if s.freeze_rows > 0 { 0 } else { 1 }, s.freeze_cols)
         .SetFreeze { rows, cols } => app_set_freeze(mut s, rows, cols)
         .FreezeToActiveCell => app_set_freeze(mut s, s.anchor_row, s.anchor_col)
@@ -2257,13 +2368,13 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
 
         .StartColResize { col, x } => app_start_col_resize(mut s, col, x)
         .UpdateColResize { x } => {
-            let width = s.resize_col_origin_w + x - s.resize_col_origin_x
+            let width = s.resize_col_origin_w + unzoom_px(x - s.resize_col_origin_x, s.zoom_pct)
             s.resize_col_preview_w = std.f32.clamp(width, APP_MIN_COL_W, APP_MAX_COL_W)
         }
         .EndColResize => app_end_col_resize(mut s)
         .StartRowResize { row, y } => app_start_row_resize(mut s, row, y)
         .UpdateRowResize { y } => {
-            let height = s.resize_row_origin_h + y - s.resize_row_origin_y
+            let height = s.resize_row_origin_h + unzoom_px(y - s.resize_row_origin_y, s.zoom_pct)
             s.resize_row_preview_h = std.f32.clamp(height, APP_MIN_ROW_H, APP_MAX_ROW_H)
         }
         .EndRowResize => app_end_row_resize(mut s)
@@ -2283,7 +2394,10 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .SwitchSheet { sheet: target } => {
             let known = false
             for t in s.tabs { if t.id == target && !t.hidden { known = true } }
-            if target != sheet && known { app_open_sheet(mut s, target) }
+            if target != sheet && known { app_switch_sheet(mut s, target) }
+        }
+        .StepSheet { forward } => {
+            if next_visible_sheet_tab(s.tabs, sheet, forward) is .Some(target) { app_switch_sheet(mut s, target) }
         }
         .AddSheet => app_add_sheet(mut s)
         .OpenRenameSheet => {
@@ -2295,10 +2409,28 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .CancelRenameSheet => { s.rename_open = false }
         .DeleteActiveSheet => app_delete_active_sheet(mut s)
 
-        .ToggleFind => { s.find_open = !s.find_open }
+        .ToggleFind => {
+            s.find_open = !s.find_open || s.replace_open
+            s.replace_open = false
+        }
         .UpdateFindInput { text } => { s.find_input = move text }
         .RunFindOrGoto => app_find_or_goto(mut s)
-        .CloseFind => { s.find_open = false }
+        .CloseFind => {
+            s.find_open = false
+            s.replace_open = false
+        }
+        .ToggleReplace => {
+            s.replace_open = !s.replace_open
+            s.find_open = s.replace_open
+        }
+        .UpdateReplaceInput { text } => { s.replace_input = move text }
+        .ToggleReplaceOption { option } => match option {
+            .MatchCase => { s.replace_match_case = !s.replace_match_case }
+            .WholeCell => { s.replace_whole_cell = !s.replace_whole_cell }
+            .InFormulas => { s.replace_in_formulas = !s.replace_in_formulas }
+            .AllSheets => { s.replace_all_sheets = !s.replace_all_sheets }
+        }
+        .ReplaceAll => app_replace_all(mut s)
 
         .NewBlank => { return app_leave_document(mut s, .NewBlank) }
         .LoadSample50k => { return app_leave_document(mut s, .LoadSample50k) }
@@ -2311,6 +2443,9 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .TriggerSaveAs => { return .RequestSaveDialog }
         .TriggerSaveSnapshot => { return .RequestSaveSnapshotDialog }
         .TriggerExportCsv => { return .RequestExportCsvDialog }
+        .TriggerExportPdf => { return .RequestExportPdfDialog }
+        // A copy, like an exported CSV
+        .PdfExported { path, bytes } => { s.status_msg = "Exported PDF to $path ($bytes bytes)" }
         .FileLoaded { loaded } => app_replace(mut s, desktop_app_from_loaded(move loaded))
         .FileSaved { path, msg } => {
             app_file_saved(mut s, move path, move msg)

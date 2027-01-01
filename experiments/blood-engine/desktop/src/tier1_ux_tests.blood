@@ -1,0 +1,936 @@
+/// Typing, links, formula help, the clipboard, colors, moving around, zoom, find and replace, and PDF,
+/// through the shipped window code: first on a document of this process, then on `ps_server.exe`.
+namespace desktop
+
+priv fn press_mods(mut r: Rig, key: ui.KeyIn, mods: ui.Mods) { input(mut r, .Key { key, mods }) }
+priv fn press_ctrl_shift(mut r: Rig, key: ui.KeyIn) { press_mods(mut r, key, ui.Mods { cmd: true, shift: true }) }
+priv fn said(r: Rig) -> str { r.st.app.status_msg.clone() }
+priv fn typed(r: Rig) -> str { r.st.app.formula_input.clone() }
+priv fn spoken(r: Rig, id: ui.Id) -> str { r.scene.a11y.speak(id) }
+
+/// A press on a cell with keys held, which `ui.Input` has no way to say. False if the grid passes it on.
+priv fn press_with(mut r: Rig, row: u64, col: u64, mods: ui.Mods) -> bool {
+    let (x, y) = cell_point(r, row, col)
+    let rect = r.scene.rect_of(grid_id()) ?? return false
+    let e = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: x - rect.x, y: y - rect.y, rect, mods, time_ns: 0 }
+    match move grid_input(r.st.app, move e) {
+        .Send(msg) => {
+            send(mut r, move msg)
+            true
+        }
+        _ => false
+    }
+}
+
+/// Write cells of the active sheet as if typed there, with what blanks are between `|`.
+priv fn fill(mut r: Rig, row: u32, col: u32, lines: Vec<str>) {
+    for i in 0..lines.len() {
+        let fields = lines[i].split("|")
+        let k: u32 = 0
+        for field in fields {
+            if !field.is_empty() { let _ = engine.workbook_set_cell(mut r.st.app.wb, r.st.app.active_sheet, row + i.to_u32(), col + k, parse_user_input(field)) }
+            k = k + 1
+        }
+    }
+    send(mut r, .CloseOverlays)
+}
+
+priv fn pick_range(mut r: Rig, r0: u32, c0: u32, r1: u32, c1: u32) {
+    send(mut r, .SelectCell { row: r0, col: c0, extend: false })
+    send(mut r, .SelectCell { row: r1, col: c1, extend: true })
+}
+
+priv fn undo_count(mut r: Rig) -> u32 {
+    let n: u32 = 0
+    while r.st.app.can_undo && n < 50 {
+        send(mut r, .Undo)
+        n = n + 1
+    }
+    n
+}
+
+// ── Typed Input ─────────────────────────────────────────────────────────────
+
+test "tier1: typed percents, money and dates get their format, in one undo step" {
+    let r = blank()
+    enter(mut r, "12.5%")
+    enter(mut r, "$1,234.50")
+    enter(mut r, "2026-03-04")
+    assert value(r, 0, 0) == "0.125"
+    assert shown(r, 0, 0).ends_with("%") && shown(r, 1, 0) == "$1,234.50" && shown(r, 2, 0) == "2026-03-04"
+    assert drawn(r, 2, 0).contains("2026-03-04")
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert value(r, 2, 0) == "" && active_format(r.st.app) == engine.cell_format_default()
+    // A format of its own stays
+    pick_cell(mut r, 5, 0)
+    send(mut r, .ApplyNumFormat { fmt: .Decimal2 })
+    enter(mut r, "50%")
+    assert has_num_fmt(format_at(r, 5, 0), .Decimal2) && shown(r, 5, 0) == "0.50"
+}
+
+test "tier1: text that looks like something else is edited with an apostrophe" {
+    let r = blank()
+    for text in ["'00123", "'=A1", "'2026-01-02", "'TRUE"] { enter(mut r, text) }
+    for (row, text) in [(0u32, "'00123"), (1, "'=A1"), (2, "'2026-01-02"), (3, "'TRUE")] {
+        pick_cell(mut r, row, 0)
+        assert typed(r) == text && engine.workbook_get_value(r.st.app.wb, r.st.app.active_sheet, row, 0) is .Text { .. }
+        // Going through without a change changes nothing
+        let at = r.st.app.wb.revision
+        press(mut r, .F { n: 2 })
+        press(mut r, .Enter)
+        assert r.st.app.wb.revision == at
+    }
+    enter(mut r, "plain")
+    pick_cell(mut r, 4, 0)
+    assert typed(r) == "plain"
+}
+
+test "tier1: the clock reaches new and loaded workbooks, and F9 recalculates without an edit" {
+    let r = blank()
+    r.st.app.clock = .Some(46037.5)
+    send(mut r, .NewBlank)
+    assert r.st.app.wb.clock_serial == 46037.5 && r.st.app.clock == .Some(46037.5)
+    let seeded = r.st.app.wb.rng_state
+    press(mut r, .F { n: 9 })
+    assert said(r) == "Nothing to recalculate"
+    enter(mut r, "=NOW()")
+    enter(mut r, "=RAND()")
+    assert value(r, 0, 0) == "46037.5"
+    let first = value(r, 1, 0)
+    r.st.app.unsaved = false
+    r.st.app.clock = .Some(46038.25)
+    press(mut r, .F { n: 9 })
+    assert value(r, 0, 0) == "46038.25" && value(r, 1, 0) != first && said(r) == "Recalculated"
+    assert !r.st.app.unsaved
+    choose(mut r, "Data", "recalc")
+    assert said(r) == "Recalculated" && !r.st.app.unsaved
+    // No undo step either: these are the two cells
+    assert undo_count(mut r) == 2
+
+    // Another document has other random numbers
+    r.st.app.unsaved = false
+    let wb = engine.workbook_new()
+    let sheet = engine.workbook_create_sheet(mut wb, "S", 10, 3)
+    let _ = engine.workbook_set_cell(mut wb, sheet, 0, 0, .Formula { source: "=TODAY()" })
+    send(mut r, .FileLoaded { loaded: LoadedWorkbook { wb: move wb, path: "/a.xlsx", summary: "Opened" } })
+    assert value(r, 0, 0) == "46038" && r.st.app.wb.rng_state != seeded && !r.st.app.unsaved && !r.st.app.can_undo
+}
+
+test "tier1: sorting leaves titles on top, frozen or not" {
+    let r = blank()
+    fill(mut r, 0, 0, ["Name|Units", "b|2", "c|3", "a|1"])
+    pick_cell(mut r, 1, 1)
+    click_button(mut r, "sort_down")
+    assert [value(r, i, 0) for i in 0..4u32] == ["Name", "c", "b", "a"]
+    // Only numbers: the first row sorts as well
+    let plain = blank()
+    fill(mut plain, 0, 0, ["2", "3", "1"])
+    send(mut plain, .SortActiveCol { ascending: true })
+    assert [value(plain, i, 0) for i in 0..3u32] == ["1", "2", "3"]
+}
+
+// ── Links ───────────────────────────────────────────────────────────────────
+
+/// A link in A1, past what the link bar would accept.
+priv fn link_rig(url: str) -> Rig {
+    let r = blank()
+    enter(mut r, "site")
+    let _ = engine.workbook_set_hyperlink(mut r.st.app.wb, r.st.app.active_sheet, 0, 0, .Some(engine.CellHyperlink { url: url.clone() }))
+    send(mut r, .CloseOverlays)
+    r
+}
+
+test "tier1: web links go to the opener, and all others are refused" {
+    provide { UrlOpener.Memory } {
+        let r = link_rig("  https://example.com/a?b=c  ")
+        send(mut r, .FollowLinkAt { row: 0, col: 0 })
+        let .OpenUrl { url } = r.st.last_effect.clone() else { assert false; return }
+        assert url == "https://example.com/a?b=c" && run_link_effect(url) is .None
+        assert UrlOpenerCtrl.opened_urls() == ["https://example.com/a?b=c"]
+
+        for bad in ["javascript:alert(1)", "file:///C:/Windows/System32/calc.exe", "cmd:/c calc", "ms-msdt:/id x"] {
+            let b = link_rig(bad)
+            send(mut b, .FollowLinkAt { row: 0, col: 0 })
+            assert b.st.last_effect == .None && said(b).contains("not supported") && said(b).contains(bad)
+            // Also if it got as far as the opener
+            let .Some(.FileError { msg }) = run_link_effect(bad) else { assert false; return }
+            assert msg.contains("only http and https")
+        }
+        assert UrlOpenerCtrl.opened_urls().len() == 1
+    }
+}
+
+test "tier1: Ctrl+Click follows a link and only selects other cells" {
+    let r = link_rig("https://example.com")
+    let (x, y) = cell_point(r, 0, 0)
+    assert press_with(mut r, 0, 0, ui.Mods { cmd: true })
+    assert r.st.last_effect == .OpenUrl { url: "https://example.com" } && label(r) == "A1"
+    assert !press_with(mut r, 3, 2, ui.Mods { cmd: true })
+    click(mut r, cell_point(r, 3, 2))
+    assert label(r) == "C4" && r.st.last_effect == .None
+    pick_cell(mut r, 0, 0)
+    send(mut r, .OpenContextMenu { x, y, row: 0, col: 0 })
+    choose_context(mut r, "link_go")
+    assert r.st.last_effect == .OpenUrl { url: "https://example.com" }
+}
+
+// ── Formula Help ────────────────────────────────────────────────────────────
+
+test "tier1: pressing and dragging over cells writes references" {
+    let r = blank()
+    fill(mut r, 0, 0, ["1|2", "3|4"])
+    pick_cell(mut r, 5, 0)
+    write(mut r, "=")
+    write(mut r, "SUM(")
+    assert app_picks_refs(r.st.app)
+    drag(mut r, cell_point(r, 0, 0), cell_point(r, 1, 1))
+    assert typed(r) == "=SUM(A1:B2" && r.st.app.editing && label(r) == "A6"
+    assert r.scene.focused() == inline_editor_id(r.st.app) && r.st.app.formula_refs.len() == 1
+    // Another press replaces it, until something is typed
+    click(mut r, cell_point(r, 1, 0))
+    assert typed(r) == "=SUM(A2"
+    write(mut r, ",")
+    click(mut r, cell_point(r, 0, 1))
+    assert typed(r) == "=SUM(A2,B1"
+    assert press_with(mut r, 1, 1, ui.Mods { shift: true })
+    assert typed(r) == "=SUM(A2,B1:B2"
+    write(mut r, ")")
+    press(mut r, .Enter)
+    assert source(r, 5, 0) == "=SUM(A2, B1:B2)" && value(r, 5, 0) == "9" && label(r) == "A7"
+    // After a whole value, a press commits as before
+    write(mut r, "=A1")
+    click(mut r, cell_point(r, 3, 2))
+    assert source(r, 6, 0) == "=A1" && label(r) == "C4" && !r.st.app.editing
+}
+
+test "tier1: references to other sheets, and the way back" {
+    let r = blank()
+    send(mut r, .AddSheet)
+    send(mut r, .OpenRenameSheet)
+    send(mut r, .UpdateRenameInput { text: "Q1 Data" })
+    send(mut r, .CommitRenameSheet)
+    fill(mut r, 1, 1, ["7|8"])
+    let (one, two) = (r.st.app.tabs[0].id, r.st.app.tabs[1].id)
+    send(mut r, .SwitchSheet { sheet: one })
+    pick_cell(mut r, 2, 0)
+    write(mut r, "=")
+    write(mut r, "SUM(")
+    input(mut r, .Activate { id: tabs_id().child("tab").index(1).child("name") })
+    assert r.st.app.active_sheet == two && r.st.app.editing && typed(r) == "=SUM("
+    drag(mut r, cell_point(r, 1, 1), cell_point(r, 1, 2))
+    assert typed(r) == "=SUM('Q1 Data'!B2:C2" && r.scene.focused() == formula_field_id() && r.st.app.formula_refs.len() == 1
+    write(mut r, ")")
+    press(mut r, .Enter)
+    assert r.st.app.active_sheet == one && label(r) == "A4" && value(r, 2, 0) == "15"
+
+    // Escape goes back too, and Ctrl+PgDn shows the other sheet as well
+    write(mut r, "=")
+    press_ctrl(mut r, .PageDown)
+    assert r.st.app.active_sheet == two && r.st.app.editing
+    press(mut r, .Escape)
+    assert r.st.app.active_sheet == one && label(r) == "A4" && !r.st.app.editing && value(r, 3, 0) == ""
+    // A reference to the sheet of the formula needs no name
+    write(mut r, "=")
+    press_ctrl(mut r, .PageDown)
+    press_ctrl(mut r, .PageUp)
+    click(mut r, cell_point(r, 2, 0))
+    assert typed(r) == "=A3"
+    press(mut r, .Enter)
+    assert value(r, 3, 0) == "15"
+}
+
+test "tier1: F4 goes through the locks of a reference" {
+    let r = blank()
+    pick_cell(mut r, 3, 3)
+    write(mut r, "=")
+    write(mut r, "B2")
+    for want in ["=$$B$2", "=B$2", "=$$B2", "=B2"] {
+        press(mut r, .F { n: 4 })
+        assert typed(r) == want && r.st.app.editing
+    }
+    // Also one that was just picked, which can still be dragged on
+    send(mut r, .UpdateFormulaInput { text: "=1+" })
+    click(mut r, cell_point(r, 0, 0))
+    press(mut r, .F { n: 4 })
+    assert typed(r) == "=1+$$A$1"
+    press(mut r, .Enter)
+    assert source(r, 3, 3) == "=1+$$A$1"
+}
+
+test "tier1: names are suggested, chosen with the keys, and closed with Escape first" {
+    let r = blank()
+    let sheet = r.st.app.active_sheet
+    assert engine.workbook_set_defined_name(mut r.st.app.wb, "VatRate", .None, "=Sheet1!$$A$1") is .Ok(_)
+    write(mut r, "=")
+    write(mut r, "V")
+    assert r.st.app.autocomplete.open && r.st.app.autocomplete.items.len() <= 8 && is_drawn(r, suggestions_id())
+    write(mut r, "at")
+    assert r.st.app.autocomplete.items[0].name == "VatRate"
+    press(mut r, .Tab)
+    assert typed(r) == "=VatRate" && r.st.app.editing && !r.st.app.autocomplete.open
+
+    send(mut r, .UpdateFormulaInput { text: "=SU" })
+    let n = r.st.app.autocomplete.items.len()
+    assert n > 1 && n <= 8 && r.st.app.autocomplete.selected == 0
+    press(mut r, .Down)
+    assert r.st.app.autocomplete.selected == 1 && label(r) == "A1"
+    press(mut r, .Up)
+    press(mut r, .Up)
+    assert r.st.app.autocomplete.selected == n - 1
+    press(mut r, .Down)
+    press(mut r, .Down)
+    let second = r.st.app.autocomplete.items[1].name.clone()
+    press(mut r, .Enter)
+    assert typed(r) == "=$second(" && r.st.app.editing && is_drawn(r, call_hint_id())
+
+    send(mut r, .UpdateFormulaInput { text: "=AVER" })
+    press(mut r, .Escape)
+    assert !r.st.app.autocomplete.open && r.st.app.editing && typed(r) == "=AVER"
+    press(mut r, .Escape)
+    assert !r.st.app.editing && typed(r) == ""
+
+    // By the pointer
+    send(mut r, .UpdateFormulaInput { text: "=AVERAG" })
+    let name = r.st.app.autocomplete.items[0].name.clone()
+    input(mut r, .Activate { id: suggestions_id().child("item").index(0) })
+    assert typed(r) == "=$name(" && r.scene.focused() == inline_editor_id(r.st.app)
+    press(mut r, .Escape)
+
+    // Neither a cell nor a complete name keeps Enter from committing
+    write(mut r, "=")
+    write(mut r, "C2")
+    assert !r.st.app.autocomplete.open
+    press(mut r, .Enter)
+    assert source(r, 0, 0) == "=C2" && label(r) == "A2"
+    write(mut r, "=VatRate")
+    press(mut r, .Enter)
+    assert engine.workbook_is_formula(r.st.app.wb, sheet, 1, 0) && !r.st.app.editing
+}
+
+test "tier1: the hint names the argument at the caret" {
+    let r = blank()
+    send(mut r, .UpdateFormulaInput { text: "=IF(A1>1," })
+    assert is_drawn(r, call_hint_id())
+    let now = spoken(r, call_hint_id().child("now"))
+    send(mut r, .UpdateFormulaInput { text: "=IF(A1>1,2," })
+    assert !now.is_empty() && spoken(r, call_hint_id().child("now")) != now
+    send(mut r, .UpdateFormulaInput { text: "=IF(A1>1,2,3)" })
+    assert !is_drawn(r, call_hint_id())
+    assert split_signature("SUM(a, [b], ...)", 0) == ("SUM(", "a", ", [b], ...)")
+    assert split_signature("SUM(a, [b], ...)", 1) == ("SUM(a, ", "[b]", ", ...)")
+    assert split_signature("SUM(a, [b], ...)", 9) == ("SUM(a, [b], ", "...", ")")
+    assert split_signature("PI()", 0) == ("PI()", "", "") && split_signature("odd", 2) == ("odd", "", "")
+}
+
+// ── Clipboard ───────────────────────────────────────────────────────────────
+
+/// A1:B2 with a formula and formats, copied.
+priv fn clip_rig() -> Rig {
+    let r = blank()
+    fill(mut r, 0, 0, ["1|=A1*10", "2|=A2*10"])
+    pick_range(mut r, 0, 1, 1, 1)
+    send(mut r, .ToggleBold)
+    pick_range(mut r, 0, 0, 1, 1)
+    press_ctrl(mut r, .Char { ch: 'c' })
+    r
+}
+
+test "tier1: pasting inside the app brings formulas and formats, once for all" {
+    let r = clip_rig()
+    // The OS clipboard has other line ends
+    r.st.clipboard = r.st.clipboard.replace("\n", "\r\n")
+    pick_cell(mut r, 4, 3)
+    press_ctrl(mut r, .Char { ch: 'v' })
+    assert source(r, 4, 4) == "=D5*10" && value(r, 5, 4) == "20" && format_at(r, 4, 4).bold && !format_at(r, 4, 3).bold
+    assert label(r) == "D5:E6" && said(r) == "Pasted 2 × 2 cells"
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert value(r, 4, 4) == "" && !format_at(r, 4, 4).bold
+    // A selection that the block fits into several times is filled
+    pick_range(mut r, 4, 3, 7, 6)
+    press_ctrl(mut r, .Char { ch: 'v' })
+    assert source(r, 6, 6) == "=F7*10" && label(r) == "D5:G8"
+}
+
+test "tier1: paste special takes values, formats or formulas, and transposes" {
+    let r = clip_rig()
+    for (item, source_want, bold) in [("values", "10", false), ("formats", "", true), ("formulas", "=D5*10", false), ("all", "=D5*10", true)] {
+        pick_cell(mut r, 4, 3)
+        press_ctrl_shift(mut r, .Char { ch: 'v' })
+        assert r.st.app.paste_special_open && is_drawn(r, paste_panel_id())
+        input(mut r, .Activate { id: paste_panel_id().child(item) })
+        assert !r.st.app.paste_special_open && source(r, 4, 4) == source_want && format_at(r, 4, 4).bold == bold
+        press_ctrl(mut r, .Char { ch: 'z' })
+        assert source(r, 4, 4) == "" && !format_at(r, 4, 4).bold
+    }
+    pick_cell(mut r, 4, 3)
+    choose(mut r, "Edit", "paste_special")
+    input(mut r, .Activate { id: paste_panel_id().child("transpose") })
+    assert r.st.app.paste_special_open && r.st.app.paste_transpose
+    input(mut r, .Activate { id: paste_panel_id().child("values") })
+    assert [value(r, 4, 3), value(r, 4, 4), value(r, 5, 3), value(r, 5, 4)] == ["1", "2", "10", "20"]
+    // The next plain paste is plain again
+    pick_cell(mut r, 9, 0)
+    press_ctrl(mut r, .Char { ch: 'v' })
+    assert source(r, 9, 1) == "=A10*10"
+    send(mut r, .OpenContextMenu { x: 200.0, y: 200.0, row: 9, col: 0 })
+    choose_context(mut r, "paste_special")
+    assert r.st.app.paste_special_open
+    press(mut r, .Escape)
+    assert !r.st.app.paste_special_open
+}
+
+test "tier1: text from another app is read as if typed" {
+    let r = clip_rig()
+    r.st.clipboard = "5%\t$2.50\r\n'007\t2026-01-02\r\n"
+    pick_cell(mut r, 4, 0)
+    press_ctrl(mut r, .Char { ch: 'v' })
+    assert shown(r, 4, 0).ends_with("%") && shown(r, 4, 1) == "$2.50" && value(r, 5, 0) == "007" && shown(r, 5, 1) == "2026-01-02"
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert value(r, 4, 0) == "" && format_at(r, 4, 1) == engine.cell_format_default()
+    // One value fills the selection
+    r.st.clipboard = "x"
+    pick_range(mut r, 4, 0, 5, 1)
+    press_ctrl(mut r, .Char { ch: 'v' })
+    assert value(r, 5, 1) == "x" && label(r) == "A5:B6"
+    send(mut r, .PasteSpecial { mode: .Formats, transpose: false })
+    assert said(r).contains("no formats")
+    r.st.clipboard = "a\tb\nc"
+    pick_cell(mut r, 8, 0)
+    send(mut r, .PasteSpecial { mode: .Values, transpose: true })
+    assert [value(r, 8, 0), value(r, 8, 1), value(r, 9, 0)] == ["a", "c", "b"]
+    // Blanks past the end do not make the sheet larger
+    let last = r.st.app.total_rows - 1
+    r.st.clipboard = "end\n\n\n"
+    send(mut r, .SelectCell { row: last, col: 0, extend: false })
+    press_ctrl(mut r, .Char { ch: 'v' })
+    assert value(r, last, 0) == "end" && r.st.app.total_rows == last + 1
+}
+
+test "tier1: what was cut moves with its formats in one step" {
+    let r = clip_rig()
+    press_ctrl(mut r, .Char { ch: 'x' })
+    // Over part of itself
+    pick_cell(mut r, 1, 0)
+    press_ctrl(mut r, .Char { ch: 'v' })
+    assert [value(r, 0, 0), value(r, 1, 0), value(r, 2, 0)] == ["", "1", "2"]
+    assert source(r, 1, 1) == "=A1*10" && !format_at(r, 0, 1).bold && format_at(r, 2, 1).bold
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert [value(r, 0, 0), value(r, 1, 0), value(r, 2, 0)] == ["1", "2", ""] && format_at(r, 0, 1).bold && !format_at(r, 2, 1).bold
+    assert rect_minus((0, 3, 0, 3), (1, 2, 1, 2)) == [(0, 0, 0, 3), (3, 3, 0, 3), (1, 2, 0, 0), (1, 2, 3, 3)]
+    assert rect_minus((0, 1, 0, 1), (5, 6, 0, 1)) == [(0, 1, 0, 1)] && rect_minus((1, 1, 1, 1), (0, 2, 0, 2)).is_empty()
+}
+
+// ── Font Size & Colors ──────────────────────────────────────────────────────
+
+test "tier1: the font size buttons go through the presets and stop at the ends" {
+    let r = blank()
+    enter(mut r, "text")
+    pick_cell(mut r, 0, 0)
+    assert spoken(r, ribbon_id().child("font_size")).contains("11pt")
+    click_button(mut r, "font_up")
+    assert format_at(r, 0, 0).font_size == 12 && spoken(r, ribbon_id().child("font_size")).contains("12pt")
+    click_button(mut r, "font_down")
+    click_button(mut r, "font_down")
+    assert format_at(r, 0, 0).font_size == 10
+    input(mut r, .Activate { id: menu_bar_id().child("Format") })
+    input(mut r, .Activate { id: menu_panel_id().child("font").child("font_up") })
+    assert format_at(r, 0, 0).font_size == 11
+    for (size, button) in [(28u8, "font_up"), (40, "font_up"), (8, "font_down"), (6, "font_down")] {
+        let edit = engine.CellFormatEdit { row: 0, col: 0, fmt: engine.CellFormat { font_size: size } }
+        let _ = engine.workbook_set_cell_formats(mut r.st.app.wb, r.st.app.active_sheet, [edit])
+        send(mut r, .CloseOverlays)
+        click_button(mut r, button)
+        assert format_at(r, 0, 0).font_size == size
+    }
+}
+
+test "tier1: the color pickers set, reset and refuse colors" {
+    let r = blank()
+    enter(mut r, "text")
+    pick_range(mut r, 0, 0, 1, 1)
+    click_button(mut r, "fill_color")
+    assert r.st.app.color_picker.open && r.scene.focused() == hex_field_id()
+    input(mut r, .Activate { id: color_panel_id().child("swatches").index(0).child("swatch_6") })
+    assert format_at(r, 1, 1).fill_rgb == .Some(PICKER_SWATCHES[6]) && !r.st.app.color_picker.open
+    assert r.st.app.can_undo
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert format_at(r, 0, 0).fill_rgb.is_none() && format_at(r, 1, 1).fill_rgb.is_none()
+
+    choose(mut r, "Format", "text_color")
+    assert r.st.app.color_picker.target == .Text
+    write(mut r, "#12")
+    input(mut r, .Activate { id: color_panel_id().child("custom").child("apply") })
+    assert r.st.app.color_picker.open && r.st.app.color_picker.error.is_some() && format_at(r, 0, 0).text_rgb.is_none()
+    send(mut r, .UpdateColorHex { text: "#AA0011" })
+    assert r.st.app.color_picker.error.is_none()
+    press(mut r, .Enter)
+    assert format_at(r, 0, 0).text_rgb == .Some(0xAA0011) && !r.st.app.color_picker.open
+    click_button(mut r, "text_color")
+    assert r.st.app.color_picker.hex_input == "#AA0011"
+    input(mut r, .Activate { id: color_panel_id().child("actions").child("reset") })
+    assert format_at(r, 0, 0).text_rgb.is_none()
+    choose(mut r, "Format", "fill_color")
+    press(mut r, .Escape)
+    assert !r.st.app.color_picker.open
+}
+
+test "tier1: palette ink, and a ribbon that fits the window" {
+    let p = palette(.Dark)
+    for idx in 1..=6u8 {
+        let c = engine.ViewportCell { col: 0, value: .Text { val: "a" }, is_formula: false, fmt: engine.CellFormat { text_color_idx: idx } }
+        assert cell_color(p, c) == ref_color(p, idx - 1)
+    }
+    let r = blank()
+    let .Some(last) = r.scene.rect_of(ribbon_id().child("find")) else { assert false; return }
+    assert last.w == 42.0 && last.x + last.w <= APP_DEFAULT_W - 8.0
+}
+
+// ── Moving Around ───────────────────────────────────────────────────────────
+
+test "tier1: Ctrl+Arrow jumps along the content, with Shift from the moving corner" {
+    let r = blank()
+    fill(mut r, 0, 0, ["1|2||4", "1", "1", "", "", "9"])
+    for (key, want) in [(ui.KeyIn.Down, "A3"), (.Down, "A6"), (.Down, "A1000"), (.Up, "A6"), (.Up, "A3"), (.Up, "A1"), (.Right, "B1"), (.Right, "D1"), (.Right, "Z1"), (.Left, "D1")] {
+        press_ctrl(mut r, key)
+        assert label(r) == want
+    }
+    pick_cell(mut r, 0, 0)
+    press_ctrl_shift(mut r, .Down)
+    press_ctrl_shift(mut r, .Right)
+    assert label(r) == "A1:Z3" && app_active_cell(r.st.app) == (0, 0)
+    press_ctrl_shift(mut r, .Left)
+    assert label(r) == "A1:A3"
+}
+
+test "tier1: Ctrl+PgDn goes through the shown tabs, around the ends" {
+    let r = blank()
+    send(mut r, .AddSheet)
+    send(mut r, .AddSheet)
+    let tabs = [r.st.app.tabs[i].id for i in 0..3]
+    send(mut r, .SwitchSheet { sheet: tabs[1] })
+    send(mut r, .HideActiveSheet)
+    send(mut r, .SwitchSheet { sheet: tabs[0] })
+    press_ctrl(mut r, .PageDown)
+    assert r.st.app.active_sheet == tabs[2]
+    press_ctrl(mut r, .PageDown)
+    assert r.st.app.active_sheet == tabs[0]
+    press_ctrl(mut r, .PageUp)
+    assert r.st.app.active_sheet == tabs[2]
+}
+
+const LONG_TEXT: str = "a rather long text that needs several columns of the sheet"
+/// Auto-fit goes by the letters of the real font, and those of the tests are all alike
+const WIDE_TEXT: str = "MMMM WWWW MMMM WWWW MMMM WWWW MMMM"
+
+priv fn spill_id(row: u32, col: u32) -> ui.Id { app_id().child("spills").child("spill_${row}_$col").child("clip") }
+priv fn spill_w(r: Rig, row: u32, col: u32) -> f32 {
+    match r.scene.rect_of(spill_id(row, col)) {
+        .Some(b) => b.w
+        .None => 0.0
+    }
+}
+
+test "tier1: long text runs on into empty cells only" {
+    let r = blank()
+    enter(mut r, LONG_TEXT)
+    pick_cell(mut r, 5, 5)
+    let free = spill_w(r, 0, 0)
+    assert free > 2.0 * APP_DEFAULT_COL_W && r.scene.a11y.speak(cell_id(0, 0).child("line").child("value")).contains("rather")
+    fill(mut r, 0, 2, ["x"])
+    assert spill_w(r, 0, 0) == 2.0 * APP_DEFAULT_COL_W - 1.0
+    fill(mut r, 0, 1, ["y"])
+    assert !is_drawn(r, spill_id(0, 0))
+    // Neither numbers, nor wrapped, right-aligned or short text
+    fill(mut r, 1, 0, [LONG_TEXT, "123456789012345678901", "short", LONG_TEXT])
+    assert is_drawn(r, spill_id(1, 0)) && !is_drawn(r, spill_id(2, 0)) && !is_drawn(r, spill_id(3, 0))
+    pick_cell(mut r, 1, 0)
+    send(mut r, .ToggleWrapText)
+    assert !is_drawn(r, spill_id(1, 0))
+    pick_cell(mut r, 4, 0)
+    send(mut r, .SetAlign { align: .Right })
+    assert !is_drawn(r, spill_id(4, 0))
+    send(mut r, .SetAlign { align: .Left })
+    assert is_drawn(r, spill_id(4, 0))
+    // Not over merged cells, nor over the cell being edited, nor over the frozen columns' end
+    pick_range(mut r, 4, 2, 5, 3)
+    send(mut r, .MergeSelection)
+    assert spill_w(r, 4, 0) == 2.0 * APP_DEFAULT_COL_W - 1.0
+    pick_cell(mut r, 4, 1)
+    press(mut r, .F { n: 2 })
+    assert !is_drawn(r, spill_id(4, 0))
+    press(mut r, .Escape)
+    send(mut r, .SetFreeze { rows: 0, cols: 1 })
+    assert !is_drawn(r, spill_id(4, 0))
+    send(mut r, .JumpTo { row: 0, col: 2 })
+    assert !is_drawn(r, spill_id(4, 0))
+    send(mut r, .SetFreeze { rows: 1, cols: 2 })
+    send(mut r, .JumpTo { row: 3, col: 4 })
+    assert spill_w(r, 4, 0) == 2.0 * APP_DEFAULT_COL_W - 1.0
+}
+
+test "tier1: text that runs on lets presses through to the cells" {
+    let r = blank()
+    enter(mut r, LONG_TEXT)
+    click(mut r, cell_point(r, 0, 1))
+    assert label(r) == "B1"
+}
+
+test "tier1: a double click on a header edge fits the column in one step" {
+    let r = blank()
+    fill(mut r, 0, 1, [WIDE_TEXT, "b"])
+    let .Some(edge) = r.scene.rect_of(header_id().index(1)) else { assert false; return }
+    let (x, y) = (edge.x + edge.w - 2.0, edge.y + 10.0)
+    // One press alone changes nothing
+    input(mut r, .Down { x, y })
+    input(mut r, .Up { x, y })
+    assert app_col_width(r.st.app, 1) == APP_DEFAULT_COL_W
+    let .Some(grid) = r.scene.rect_of(grid_id()) else { assert false; return }
+    assert is_drawn(r, spill_id(0, 1))
+    grid_send(mut r, .Down { button: .Left, clicks: 2 }, x - grid.x, y - grid.y, false)
+    let wide = app_col_width(r.st.app, 1)
+    assert wide > 300.0 && wide <= APP_MAX_COL_W && !is_drawn(r, spill_id(0, 1))
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert app_col_width(r.st.app, 1) == APP_DEFAULT_COL_W && value(r, 0, 1) == WIDE_TEXT
+    // All selected columns together
+    send(mut r, .SelectCol { col: 0, extend: false })
+    send(mut r, .SelectCol { col: 2, extend: true })
+    send(mut r, .AutoFitCol { col: 1 })
+    assert app_col_width(r.st.app, 1) == wide && app_col_width(r.st.app, 2) < APP_DEFAULT_COL_W
+    send(mut r, .Undo)
+    for col in 0u32..3 { assert app_col_width(r.st.app, col) == APP_DEFAULT_COL_W }
+    assert value(r, 0, 1) == WIDE_TEXT
+}
+
+test "tier1: zoom scales cells, text and presses, and leaves the sheet as it is" {
+    let r = blank()
+    enter(mut r, "1234")
+    let rows = r.st.app.visible_rows
+    press_ctrl(mut r, .Char { ch: '=' })
+    press_ctrl(mut r, .Char { ch: '+' })
+    assert r.st.app.zoom_pct == 125 && said(r) == "Zoom 125%"
+    choose(mut r, "View", "zoom_in")
+    press_ctrl(mut r, .Char { ch: '=' })
+    press_ctrl(mut r, .Char { ch: '=' })
+    assert r.st.app.zoom_pct == 200 && r.st.app.visible_rows < rows
+    let .Some(cell) = r.scene.rect_of(cell_id(2, 1)) else { assert false; return }
+    assert cell.w == 2.0 * APP_DEFAULT_COL_W && cell.h == 2.0 * engine.DEFAULT_ROW_HEIGHT.to_f32() && cell.x == APP_GUTTER_W + 2.0 * APP_DEFAULT_COL_W
+    click(mut r, (cell.x + cell.w - 20.0, cell.y + cell.h - 20.0))
+    assert label(r) == "B3"
+    // A dragged edge follows the pointer, and the sheet keeps the size at 100%
+    let .Some(head) = r.scene.rect_of(header_id().index(0)) else { assert false; return }
+    let edge = head.x + head.w - 2.0
+    drag(mut r, (edge, head.y + 10.0), (edge + 40.0, head.y + 10.0))
+    assert app_col_width(r.st.app, 0) == 2.0 * APP_DEFAULT_COL_W + 40.0
+    press_ctrl(mut r, .Char { ch: '0' })
+    assert r.st.app.zoom_pct == 100 && app_col_width(r.st.app, 0) == APP_DEFAULT_COL_W + 20.0 && r.st.app.visible_rows == rows
+
+    let zoom = main_id().child("bottom").child("zoom")
+    for _ in 0..6 { input(mut r, .Activate { id: zoom.child("zoom_out") }) }
+    assert r.st.app.zoom_pct == 50 && r.st.app.visible_rows > rows + rows / 2 && spoken(r, zoom.child("zoom_reset")).contains("100%")
+    // What fits at 100% does so at any zoom
+    assert drawn(r, 0, 0).contains("1234")
+    let .Some(small) = r.scene.rect_of(cell_id(20, 3)) else { assert false; return }
+    click(mut r, (small.x + 5.0, small.y + 4.0))
+    assert label(r) == "D21"
+    input(mut r, .Activate { id: zoom.child("zoom_reset") })
+    assert r.st.app.zoom_pct == 100
+    // The zoom is of the window, not of the document
+    send(mut r, .SetZoom { pct: 150 })
+    r.st.app.unsaved = false
+    send(mut r, .NewBlank)
+    assert r.st.app.zoom_pct == 150
+    assert cell_font(true, engine.cell_format_default(), 200).size_pt == 2.0 * cell_font(true, engine.cell_format_default()).size_pt
+}
+
+test "tier1: a 4K window at 50% has room for all cells" {
+    let r = rig(desktop_app_new_sample_50k())
+    resize(mut r, 3840.0, 2160.0)
+    send(mut r, .SetZoom { pct: 50 })
+    let last = r.st.app.rows[r.st.app.rows.len() - 1].row.to_u64()
+    assert r.st.app.visible_rows > 120 && is_drawn(r, row_id(last)) && is_drawn(r, main_id().child("bottom").child("zoom"))
+    assert r.st.app.view_cols.len() > 40
+}
+
+// ── Find & Replace, PDF ─────────────────────────────────────────────────────
+
+test "tier1: Ctrl+H replaces everywhere asked for, as one step" {
+    let r = blank()
+    fill(mut r, 0, 0, ["cat|Cat|concat", "=\"cat\"&1|dog"])
+    press_ctrl(mut r, .Char { ch: 'h' })
+    assert r.st.app.find_open && r.st.app.replace_open && r.scene.focused() == find_field_id() && is_drawn(r, replace_field_id())
+    // The bars take room from the grid, and nothing else moves
+    let .Some(grid) = r.scene.rect_of(grid_id()) else { assert false; return }
+    assert grid.h == APP_DEFAULT_H - APP_CHROME_H + COL_HEADER_H - 2.0 * FIND_H && grid.y == grid_top(r.st.app)
+    write(mut r, "cat")
+    input(mut r, .Focus { id: replace_field_id() })
+    write(mut r, "cow")
+    assert r.st.app.find_input == "cat" && r.st.app.replace_input == "cow"
+    let bar = main_id().child("replace")
+    input(mut r, .Activate { id: bar.child("match_case") })
+    input(mut r, .Activate { id: bar.child("replace_all") })
+    assert said(r) == "Replaced 2 cells" && [value(r, 0, 0), value(r, 0, 1), value(r, 0, 2)] == ["cow", "Cat", "concow"]
+    assert source(r, 1, 0).contains("cat")
+    send(mut r, .Undo)
+    assert value(r, 0, 0) == "cat" && value(r, 0, 2) == "concat"
+    input(mut r, .Activate { id: bar.child("match_case") })
+    input(mut r, .Activate { id: bar.child("whole_cell") })
+    input(mut r, .Activate { id: bar.child("replace_all") })
+    assert said(r) == "Replaced 2 cells" && value(r, 0, 1) == "cow" && value(r, 0, 2) == "concat"
+    input(mut r, .Activate { id: bar.child("whole_cell") })
+    input(mut r, .Activate { id: bar.child("in_formulas") })
+    send(mut r, .ReplaceAll)
+    assert source(r, 1, 0).contains("cow")
+    send(mut r, .ReplaceAll)
+    assert said(r).contains("was not found")
+
+    // The other sheet only when asked for
+    send(mut r, .UpdateFindInput { text: "dog" })
+    send(mut r, .AddSheet)
+    send(mut r, .ReplaceAll)
+    assert said(r).contains("was not found")
+    input(mut r, .Activate { id: bar.child("all_sheets") })
+    send(mut r, .ReplaceAll)
+    assert said(r) == "Replaced 1 cell"
+    press_ctrl(mut r, .Char { ch: 'f' })
+    assert r.st.app.find_open && !r.st.app.replace_open
+    press_ctrl(mut r, .Char { ch: 'f' })
+    assert !r.st.app.find_open
+    choose(mut r, "Edit", "replace")
+    assert r.st.app.replace_open
+    press(mut r, .Escape)
+    assert !r.st.app.find_open && !r.st.app.replace_open
+}
+
+test "tier1: the active sheet goes to a PDF, and the document stays unsaved" {
+    provide { std.sys.MemFs, FileDialogHost.Memory } {
+        let r = blank()
+        enter(mut r, "on paper")
+        press_ctrl(mut r, .Char { ch: 'p' })
+        assert r.st.last_effect == .RequestExportPdfDialog
+        FileDialogCtrl.push_reply(.Ok(.Some("/out.pdf")))
+        let .Some(done) = move run_file_effect(r.st.app, r.st.last_effect) else { assert false; return }
+        send(mut r, move done)
+        let data = std.sys.Fs.read("/out.pdf")?
+        assert data.len() > 100 && data[0] == 37 && data[1] == 80
+        assert said(r) == "Exported PDF to /out.pdf (${data.len()} bytes)" && r.st.app.unsaved && r.st.app.file_path.is_none()
+        choose(mut r, "File", "pdf")
+        FileDialogCtrl.push_reply(.Ok(.Some("/out.txt")))
+        let refused = move run_file_effect(r.st.app, r.st.last_effect)
+        assert refused is .Some(.FileError { .. })
+        let cancelled = move run_file_effect(r.st.app, r.st.last_effect)
+        assert cancelled is .None
+    }
+}
+
+// ── Live ────────────────────────────────────────────────────────────────────
+
+priv fn live_cell(r: Rig, row: u32, col: u32) -> protocol.CellInputResp needs { protocol.Transport } {
+    agent_sees(r.st.app.remote.client, r.st.app.remote.doc_id, row, col)
+}
+
+priv fn live_select(mut r: Rig, r0: u32, c0: u32, r1: u32, c1: u32) needs { protocol.Transport } {
+    live_pick(mut r, r0, c0)
+    live_send(mut r, .SelectCell { row: r1, col: c1, extend: true })
+}
+
+test "tier1: live clipboard, paste special and moving" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("t1-clip")?
+        let r = live_rig(new_doc(srv.client, "blank"))
+        assert r.st.app.remote.live
+        live_enter(mut r, "3")
+        live_enter(mut r, "=A1*2")
+        live_select(mut r, 0, 0, 1, 0)
+        live_send(mut r, .ToggleBold)
+        live_ctrl(mut r, 'c')
+        r.st.clipboard = r.st.clipboard.replace("\n", "\r\n")
+        live_pick(mut r, 0, 2)
+        live_ctrl(mut r, 'v')
+        assert live_cell(r, 1, 2).text == "=C1*2" && live_cell(r, 1, 2).fmt.bold && label(r) == "C1:C2"
+        let doc = r.st.app.remote.doc_id.clone()
+        for (mode, text, bold) in [(engine.PasteMode.Values, "6", false), (.Formats, "", true), (.Formulas, "=E1*2", false)] {
+            live_pick(mut r, 0, 4)
+            live_send(mut r, .PasteSpecial { mode, transpose: false })
+            assert live_cell(r, 1, 4).text == text && live_cell(r, 1, 4).fmt.bold == bold
+            live_ctrl(mut r, 'z')
+            assert live_cell(r, 1, 4).text == ""
+        }
+        live_send(mut r, .PasteSpecial { mode: .Values, transpose: true })
+        assert live_cell(r, 0, 5).text == "6" && live_cell(r, 1, 4).text == ""
+        live_ctrl(mut r, 'z')
+
+        // If someone changes what was copied, the paste still has what it was
+        let _ = agent_does(srv.client, doc, "change", [agent_sets("A1", "100")])
+        live_send(mut r, .ServerNews { events: Vec.new(), lost: .None })
+        live_pick(mut r, 5, 0)
+        live_ctrl(mut r, 'v')
+        assert live_cell(r, 5, 0).text == "3" && live_cell(r, 6, 0).text == "=A6*2"
+
+        // Cut: formats and text that looks like a number move along, in one step
+        live_pick(mut r, 8, 0)
+        live_enter(mut r, "'007")
+        live_pick(mut r, 8, 0)
+        live_send(mut r, .ToggleItalic)
+        live_ctrl(mut r, 'x')
+        live_pick(mut r, 9, 1)
+        live_ctrl(mut r, 'v')
+        assert live_cell(r, 9, 1).text == "'007" && live_cell(r, 9, 1).fmt.italic && live_cell(r, 8, 0).text == "" && !live_cell(r, 8, 0).fmt.italic
+        live_ctrl(mut r, 'z')
+        assert live_cell(r, 8, 0).text == "'007" && live_cell(r, 8, 0).fmt.italic && live_cell(r, 9, 1).text == ""
+
+        // Text from another app
+        r.st.clipboard = "5%\t2026-01-02"
+        live_pick(mut r, 11, 0)
+        live_ctrl(mut r, 'v')
+        assert live_cell(r, 11, 0).display.ends_with("%") && live_cell(r, 11, 1).display == "2026-01-02"
+        r.st.clipboard = "z"
+        live_select(mut r, 12, 0, 13, 1)
+        live_ctrl(mut r, 'v')
+        assert live_cell(r, 13, 1).text == "z"
+        assert stop_server(move srv)
+    }
+}
+
+test "tier1: live typing, formula help, links and recalculating" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("t1-formula")?
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        live_enter(mut r, "12%")
+        assert live_cell(r, 0, 0).display.ends_with("%")
+        live_enter(mut r, "'=x")
+        live_pick(mut r, 1, 0)
+        assert typed(r) == "'=x"
+        let _ = agent_does(srv.client, doc, "name", [.SetName { name: "VatRate", formula: "=Sheet1!$$A$1" }])
+        live_send(mut r, .ServerNews { events: Vec.new(), lost: .None })
+        assert r.st.app.remote.names == ["VatRate"]
+
+        // Pointing at another sheet and back
+        live_send(mut r, .AddSheet)
+        let (one, two) = (r.st.app.tabs[0].id, r.st.app.tabs[1].id)
+        live_enter(mut r, "5")
+        live_send(mut r, .SwitchSheet { sheet: one })
+        live_pick(mut r, 2, 0)
+        live_input(mut r, .Commit { text: "=" })
+        live_input(mut r, .Commit { text: "VatR" })
+        assert r.st.app.autocomplete.items[0].name == "VatRate"
+        live_input(mut r, .Key { key: .Tab })
+        live_input(mut r, .Commit { text: "+" })
+        live_send(mut r, .SwitchSheet { sheet: two })
+        assert r.st.app.editing && r.st.app.active_sheet == two
+        let (x, y) = cell_point(r, 0, 0)
+        live_input(mut r, .Down { x, y })
+        live_input(mut r, .Up { x, y })
+        live_input(mut r, .Key { key: .F { n: 4 } })
+        assert typed(r) == "=VatRate+Sheet2!$$A$1" && r.st.app.formula_refs.len() == 1
+        live_input(mut r, .Key { key: .Enter })
+        assert r.st.app.active_sheet == one && live_cell(r, 2, 0).text == "=VatRate+Sheet2!$$A$1" && label(r) == "A4"
+
+        live_enter(mut r, "=RAND()")
+        let before = live_cell(r, 3, 0).display
+        live_input(mut r, .Key { key: .F { n: 9 } })
+        assert said(r) == "Recalculated" && live_cell(r, 3, 0).display != before
+
+        // Titles stay on top
+        live_send(mut r, .SwitchSheet { sheet: two })
+        r.st.clipboard = "Units\n2\n3\n1"
+        live_ctrl(mut r, 'v')
+        live_pick(mut r, 1, 0)
+        live_send(mut r, .SortActiveCol { ascending: true })
+        assert drawn(r, 0, 0).contains("Units") && drawn(r, 1, 0).contains("1") && drawn(r, 3, 0).contains("3")
+
+        live_send(mut r, .OpenLinkEditor)
+        live_send(mut r, .UpdateLinkInput { text: "https://example.com/live" })
+        live_send(mut r, .CommitLink)
+        live_pick(mut r, 5, 5)
+        live_send(mut r, .FollowLinkAt { row: 1, col: 0 })
+        assert r.st.last_effect == .OpenUrl { url: "https://example.com/live" }
+        assert stop_server(move srv)
+    }
+}
+
+test "tier1: live font, colors, zoom, widths and jumps" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("t1-look")?
+        let r = live_rig(new_doc(srv.client, "blank"))
+        live_enter(mut r, WIDE_TEXT)
+        live_pick(mut r, 0, 0)
+        live_input(mut r, .Activate { id: ribbon_id().child("font_up") })
+        assert live_cell(r, 0, 0).fmt.font_size == 12
+        live_send(mut r, .OpenColorPicker { target: .Fill })
+        live_send(mut r, .UpdateColorHex { text: "#fef08a" })
+        live_send(mut r, .ApplyColorHex)
+        live_send(mut r, .OpenColorPicker { target: .Text })
+        live_send(mut r, .PickColor { rgb: .Some(0xDC2626) })
+        let fmt = live_cell(r, 0, 0).fmt
+        assert fmt.fill_rgb == .Some("#FEF08A") && fmt.text_rgb == .Some("#DC2626")
+        live_ctrl(mut r, 'z')
+        assert live_cell(r, 0, 0).fmt.text_rgb.is_none() && live_cell(r, 0, 0).fmt.fill_rgb.is_some()
+        live_send(mut r, .OpenColorPicker { target: .Fill })
+        live_send(mut r, .PickColor { rgb: .None })
+        assert live_cell(r, 0, 0).fmt.fill_rgb.is_none()
+
+        assert is_drawn(r, spill_id(0, 0))
+        live_send(mut r, .AutoFitCol { col: 0 })
+        let wide = app_col_width(r.st.app, 0)
+        assert wide > 300.0 && !is_drawn(r, spill_id(0, 0))
+        live_ctrl(mut r, 'z')
+        assert app_col_width(r.st.app, 0) == APP_DEFAULT_COL_W
+
+        let revision = r.st.app.revision
+        live_send(mut r, .SetZoom { pct: 200 })
+        let .Some(cell) = r.scene.rect_of(cell_id(1, 1)) else { assert false; return }
+        assert cell.w == 2.0 * APP_DEFAULT_COL_W && r.st.app.revision == revision
+        live_send(mut r, .SetZoom { pct: 50 })
+        assert app_row_height(r.st.app, 3) == engine.DEFAULT_ROW_HEIGHT.to_f32() / 2.0 && is_drawn(r, row_id(40))
+        assert stop_server(move srv)
+    }
+}
+
+test "tier1: live jumps read as far as they go" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("t1-jump")?
+        let r = live_rig(new_doc(srv.client, "sample_50k"))
+        live_send(mut r, .JumpCursor { dir: .Down, extend: false })
+        assert label(r) == "A50000"
+        live_send(mut r, .JumpCursor { dir: .Right, extend: true })
+        assert label(r) == "A50000:I50000"
+        live_send(mut r, .JumpCursor { dir: .Up, extend: true })
+        assert label(r) == "A1:I50000" && app_active_cell(r.st.app) == (49999, 0)
+        live_pick(mut r, 30000, 20)
+        live_send(mut r, .JumpCursor { dir: .Left, extend: false })
+        assert label(r) == "I30001"
+        live_pick(mut r, 30000, 20)
+        live_send(mut r, .JumpCursor { dir: .Up, extend: false })
+        assert label(r) == "U1"
+        assert stop_server(move srv)
+    }
+}
+
+test "tier1: live replace all and PDF export" {
+    provide { std.sys.Host, FileDialogHost.Memory, protocol.Transport.Live } {
+        let srv = start_server("t1-pdf")?
+        let r = live_rig(new_doc(srv.client, "blank"))
+        for text in ["cat", "Cat", "concat"] { live_enter(mut r, text) }
+        live_ctrl(mut r, 'h')
+        live_send(mut r, .UpdateFindInput { text: "cat" })
+        live_send(mut r, .UpdateReplaceInput { text: "cow" })
+        live_send(mut r, .ToggleReplaceOption { option: .WholeCell })
+        live_input(mut r, .Activate { id: main_id().child("replace").child("replace_all") })
+        assert said(r) == "Replaced 2 cells" && live_cell(r, 1, 0).text == "cow" && live_cell(r, 2, 0).text == "concat"
+        live_send(mut r, .ReplaceAll)
+        assert said(r).contains("was not found")
+        // Ctrl+Z belongs to the field while that has the focus
+        live_send(mut r, .Undo)
+        assert live_cell(r, 0, 0).text == "cat"
+
+        let path = std.path.join(srv.dir, "sheet.pdf")
+        live_ctrl(mut r, 'p')
+        FileDialogCtrl.push_reply(.Ok(.Some(path.clone())))
+        live_effect(mut r)
+        let data = std.sys.Fs.read(path) ?? Vec.new()
+        assert data.len() > 100 && data[0] == 37 && data[1] == 80
+        assert said(r).contains("sheet.pdf (${data.len()} bytes)") && r.st.app.unsaved
+        assert stop_server(move srv)
+    }
+}

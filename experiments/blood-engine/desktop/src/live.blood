@@ -36,6 +36,8 @@ pub struct RemoteDoc {
     /// Why the server cannot be reached. The window then shows what it last read.
     pub lost: Option<str>
     pub sheets: Vec<protocol.SheetMetaDto>
+    /// Defined names of the workbook.
+    pub names: Vec<str>
     /// The sheet that is active for the server, which is never a hidden one.
     pub server_sheet: engine.SheetId
     /// What the active cell held when it was last read while not being edited.
@@ -56,7 +58,7 @@ pub struct RemoteDoc {
 pub fn RemoteDoc.none() -> RemoteDoc {
     RemoteDoc {
         live: false, client: protocol.Client.new("", ""), doc_id: "", created_here: false, discard: false, lost: .None,
-        sheets: Vec.new(), server_sheet: engine.SheetId { raw: 0 }, cell_text: "", cell_fmt: engine.cell_format_default(), displays: Map.new(), agent_status: "", last_summary: "",
+        sheets: Vec.new(), names: Vec.new(), server_sheet: engine.SheetId { raw: 0 }, cell_text: "", cell_fmt: engine.cell_format_default(), displays: Map.new(), agent_status: "", last_summary: "",
         own_save: 0, row_heights: Map.new(), heights_sheet: engine.SheetId { raw: 0 },
     }
 }
@@ -117,7 +119,8 @@ pub fn remote_pull(mut s: DesktopApp) -> bool needs { protocol.Transport } {
 }
 
 priv fn remote_take_state(mut s: DesktopApp, move state: protocol.DocStateResp) {
-    let protocol.DocStateResp { doc, sheets, can_undo, can_redo, .. } = move state
+    let protocol.DocStateResp { doc, sheets, can_undo, can_redo, defined_names, .. } = move state
+    s.remote.names = [defined_names[i].name.clone() for i in 0..defined_names.len()]
     if doc.revision != s.revision { s.remote.row_heights = Map.new() }
     s.remote.lost = .None
     s.remote.sheets = move sheets
@@ -280,7 +283,7 @@ priv fn app_need_heights(mut s: DesktopApp, row: u32, up: bool) needs { protocol
     while used <= app_grid_h(s) {
         if !s.hidden_rows.contains(at) {
             if !s.remote.row_heights.contains(at) { remote_load_heights(mut s, if up { std.u32.saturating_sub(at, HEIGHT_CHUNK - 1) } else { at }) }
-            used = used + (s.remote.row_heights.lookup(at) ?? 0.0)
+            used = used + app_zoomed(s, s.remote.row_heights.lookup(at) ?? 0.0)
         }
         if up {
             if at == 0 { break }
@@ -417,8 +420,9 @@ priv fn remote_refresh_selection(mut s: DesktopApp) needs { protocol.Transport }
         }
     }
     s.formula_refs = Vec.new()
-    if s.editing && s.formula_input.starts_with("=") {
-        if s.remote.client.highlights(s.remote.doc_id, protocol.HighlightsReq { sheet, formula: s.formula_input.clone() }) is .Ok(found) {
+    let shown = app_shown_formula(s)
+    if !shown.is_empty() {
+        if s.remote.client.highlights(s.remote.doc_id, protocol.HighlightsReq { sheet, formula: shown }) is .Ok(found) {
             s.formula_refs = [engine.FormulaRefHighlight {
                 start_row: found.refs[i].r0, end_row: found.refs[i].r1, start_col: found.refs[i].c0, end_col: found.refs[i].c1,
                 color_idx: found.refs[i].color_idx,
@@ -481,7 +485,7 @@ priv fn app_server_news(mut s: DesktopApp, events: Vec<protocol.DocEvent>, lost:
 
 /// What became of an edit. When `ok` is false, the status bar has the reason.
 @derive(Copy)
-priv struct EditOutcome { ok: bool, changed: bool = false, cells: u64 = 0 }
+priv struct EditOutcome { ok: bool, changed: bool = false, cells: u64 = 0, replaced: u64 = 0 }
 
 /// Send edits as one undo step. Of these, only a `SetCell` is held to the validations.
 priv fn remote_patch(mut s: DesktopApp, move ops: Vec<protocol.PatchOp>, move summary: str) -> EditOutcome needs { protocol.Transport } {
@@ -505,7 +509,7 @@ priv fn remote_edited(mut s: DesktopApp, move answer: Result<protocol.PatchResp,
                 // What follows an edit relies on the new size of the sheet
                 if remote_pull(mut s) { app_sync_sheet(mut s) }
             }
-            EditOutcome { ok: true, changed, cells: resp.dirty_count }
+            EditOutcome { ok: true, changed, cells: resp.dirty_count, replaced: resp.replaced_count ?? 0 }
         }
     }
 }
@@ -560,21 +564,25 @@ priv fn remote_clear(mut s: DesktopApp) needs { protocol.Transport } {
     let _ = remote_edit(mut s, [.ClearRange { sheet_id: remote_sheet_id(s), range: label.clone() }], "Cleared $label", "Nothing to clear")
 }
 
-/// The selection as text, like `encode_range_tsv`.
-priv fn remote_selection_tsv(s: DesktopApp) -> Result<str, str> needs { protocol.Transport } {
-    let (r0, r1, c0, c1) = app_selection(s)
+/// A range as text, like `encode_range_tsv`: sheet, first row, last row, first column, last column.
+/// With `typed`, text that would be read as something else when typed gets a `'`.
+priv fn remote_range_tsv(s: DesktopApp, range: (engine.SheetId, u32, u32, u32, u32), typed: bool) -> Result<str, str> needs { protocol.Transport } {
+    let (sheet, r0, r1, c0, c1) = range
     let out = std.bytes.Bytes.new()
     let row = r0
     while row <= r1 {
         let part = s.remote.client.read_range(s.remote.doc_id, protocol.ReadRangeReq {
-            sheet: .Some(remote_sheet_name(s, s.active_sheet)), range: .Some(range_ref_label(row, c0, r1, c1)), max_rows: .Some(COPY_ROWS),
+            sheet: .Some(remote_sheet_name(s, sheet)), range: .Some(range_ref_label(row, c0, r1, c1)), max_rows: .Some(COPY_ROWS),
         })?
         if part.row_count == 0 { break }
         for r in 0..part.rows.len() {
             if row > r0 || r > 0 { out.push_byte(LF) }
             for c in 0..part.rows[r].len() {
                 if c > 0 { out.push_byte(TAB) }
-                let text = if part.rows[r][c].formula is .Some(source) { source.clone() } else { part.rows[r][c].raw.clone() }
+                let text = part.rows[r][c].raw.clone()
+                if part.rows[r][c].formula is .Some(source) { text = source.clone() } else if typed && part.rows[r][c].kind == "text" {
+                    if !(parse_user_input(text) is .Text { val } && val == text) { text = "'$text" }
+                }
                 clip_push_field(mut out, text)
             }
         }
@@ -587,26 +595,19 @@ priv fn remote_selection_tsv(s: DesktopApp) -> Result<str, str> needs { protocol
     .Ok(out.to_str() ?? "")
 }
 
-/// Paste at the top left of the selection. `moving` empties the cells that were cut.
-priv fn remote_paste(mut s: DesktopApp, text: str, own: bool, moving: bool) -> bool needs { protocol.Transport } {
-    let (r0, _, c0, _) = app_selection(s)
+/// Paste text with its top left at a cell. With `origin`, the cell it was copied from, references in
+/// formulas move along.
+priv fn remote_paste(mut s: DesktopApp, row: u32, col: u32, text: str, origin: Option<(u32, u32)>) -> bool needs { protocol.Transport } {
     let origin_row: Option<u32> = .None
     let origin_col: Option<u32> = .None
-    let cut: Option<protocol.CutBoundsDto> = .None
-    if moving {
-        if s.clip_cut_bounds is .Some((sheet, fr0, fr1, fc0, fc1)) {
-            cut = .Some(protocol.CutBoundsDto { sheet: sheet.raw, r0: fr0, r1: fr1, c0: fc0, c1: fc1 })
-        }
-    } else if own {
-        if s.clip_origin is .Some((_, row, col)) {
-            origin_row = .Some(row)
-            origin_col = .Some(col)
-        }
+    if origin is .Some((from_row, from_col)) {
+        origin_row = .Some(from_row)
+        origin_col = .Some(from_col)
     }
     let op = protocol.PatchOp.PasteTsv {
-        sheet_id: remote_sheet_id(s), row: .Some(r0), col: .Some(remote_col(c0)), tsv: text.clone(), origin_row, origin_col, cut_bounds: move cut,
+        sheet_id: remote_sheet_id(s), row: .Some(row), col: .Some(remote_col(col)), tsv: text.clone(), origin_row, origin_col,
     }
-    remote_patch(mut s, [move op], "Pasted at ${cell_ref_label(r0, c0)}").ok
+    remote_patch(mut s, [move op], "Pasted at ${cell_ref_label(row, col)}").ok
 }
 
 /// Fill `range` from `source`, both on the active sheet.
@@ -646,6 +647,7 @@ priv fn remote_format_selection(mut s: DesktopApp, patch: FormatPatch) needs { p
         .Align { align } => .SetFormat { sheet_id, range, align: .Some(protocol.align_name(align)) }
         .VAlign { valign } => .SetFormat { sheet_id, range, valign: .Some(protocol.valign_name(valign)) }
         // The server also takes the RGB color away for these, unless the edit gives one
+        .FontSize { size } => .SetFormat { sheet_id, range, font_size: .Some(size) }
         .Fill { fill_idx } => .SetFormat { sheet_id, range, fill_idx: .Some(fill_idx) }
         .FillRgb { rgb } => .SetFormat { sheet_id, range, fill_idx: .Some(0), fill_rgb: remote_hex(rgb) }
         .TextRgb { rgb } => .SetFormat { sheet_id, range, text_color_idx: .Some(0), text_rgb: remote_hex(rgb) }
@@ -785,6 +787,13 @@ priv fn remote_save_to(s: DesktopApp, path: str) -> AppMsg needs { protocol.Tran
     }
 }
 
+priv fn remote_export_pdf(s: DesktopApp, path: str) -> AppMsg needs { protocol.Transport } {
+    match s.remote.client.export_pdf(s.remote.doc_id, protocol.ExportPdfReq { path: path.clone(), sheet_id: remote_sheet_id(s) }) {
+        .Ok(done) => .PdfExported { path: done.path.clone(), bytes: done.bytes }
+        .Err(reason) => .FileError { msg: reason.clone() }
+    }
+}
+
 /// Open a document on the server of `client`, which may be a new one if the old one is gone.
 pub fn remote_open(s: DesktopApp, client: protocol.Client, req: protocol.OpenDocReq, note: str) -> AppMsg needs { protocol.Transport } {
     let created = req.mode != "file"
@@ -812,6 +821,7 @@ pub fn run_server_effect(s: DesktopApp, effect: AppEffect, client: protocol.Clie
         .None => .None
         .Some(.Err(msg)) => .Some(.FileError { msg: msg.clone() })
         .Some(.Ok(.Save { path })) => .Some(remote_save_to(s, path))
+        .Some(.Ok(.Pdf { path })) => .Some(remote_export_pdf(s, std.path.resolve(path) ?? path.clone()))
         .Some(.Ok(.Load { path })) => {
             let full: str = std.path.resolve(path) ?? return .Some(.FileError { msg: "Cannot find the file $path" })
             .Some(remote_open(s, client, protocol.OpenDocReq { mode: "file", path: .Some(full), reuse_existing: true }, ""))

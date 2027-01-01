@@ -1,0 +1,340 @@
+/// Drawing for `tier1_ux.blood`: text that runs on into empty cells, suggestions and hints for formulas,
+/// the color picker, paste special, the replace bar and the zoom control.
+namespace desktop
+
+const COLOR_W: f32 = 236.0
+const COLOR_ROW_H: f32 = 30.0
+const PASTE_W: f32 = 240.0
+const ASSIST_W: f32 = 460.0
+const ASSIST_ITEM_H: f32 = 22.0
+const ASSIST_HINT_H: f32 = 24.0
+
+// ── Text Overflow ───────────────────────────────────────────────────────────
+
+/// How wide the text of `cells[at]` is drawn if that is more than its column. `c` is that cell as it is
+/// drawn. The columns of a row end with the pane, or with the last frozen one while nothing is scrolled.
+priv fn cell_spill(s: DesktopApp, line: engine.ViewportRow, at: u64, c: engine.ViewportCell, mut v: ui.View<AppMsg>) -> Option<f32> {
+    if !(c.value is .Text { .. }) || c.fmt.wrap_text || cell_text_align(c) != .Left || at + 1 >= line.cells.len() { return .None }
+    if c.has_sparkline || cell_chip(s, line.row, c.col).is_some() { return .None }
+    let pad = 2.0 * cell_pad(s)
+    let own = app_col_width(s, c.col)
+    let font = cell_font(false, c.fmt, s.zoom_pct)
+    let text = cell_line(app_cell_text(s, line.row, c))
+    if !text_overflows(text, font, own - pad, mut v) { return .None }
+    let cols: Vec<u32> = Vec.new()
+    let widths: Vec<f32> = Vec.new()
+    let frozen = c.col < s.freeze_cols
+    let active = app_active_cell(s)
+    for i in at..line.cells.len() {
+        let col = line.cells[i].col
+        if i > at && ((col < s.freeze_cols) != frozen || (app_edits_here(s) && active == (line.row, col))) { break }
+        // The button of a filter or a list takes the place as well
+        if i > at && cell_chip(s, line.row, col).is_some() { break }
+        cols.push(col)
+        widths.push(app_col_width(s, col))
+    }
+    // One point more than measured, as the last letter may be drawn over the edge
+    let want = v.measure_text(text, font) + pad + 1.0
+    let w = text_overflow_width(line.cells, cols, widths, 0, want, false, true, s.view_merges, line.row)
+    if w > own { .Some(w) } else { .None }
+}
+
+/// Over the grid and below the charts: text that is wider than its cell, as far as the cells beside it
+/// are empty. Presses go through to the grid.
+priv fn draw_spills(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, snap_children: true })
+    let clip = v.style(ui.Style { clip_children: true, snap_children: true, blocks_input: false })
+    let pinned_left = APP_GUTTER_W
+    let main_left = if s.scroll_col > 0 { grid_cols_left(s) } else { APP_GUTTER_W }
+    v.stack("spills", ui.Box { h: .Fill, style: layer }) { mut v =>
+        let top = grid_top(s) + COL_HEADER_H
+        for i in 0..s.frozen_rows.len() {
+            if s.scroll_col > 0 && i < s.frozen_corner_rows.len() { draw_row_spills(s, p, s.frozen_corner_rows[i], pinned_left, top, clip, mut v) }
+            draw_row_spills(s, p, s.frozen_rows[i], main_left, top, clip, mut v)
+            top = top + s.frozen_rows[i].height.to_f32()
+        }
+        for i in 0..s.rows.len() {
+            if s.scroll_col > 0 && i < s.frozen_cols_rows.len() { draw_row_spills(s, p, s.frozen_cols_rows[i], pinned_left, top, clip, mut v) }
+            draw_row_spills(s, p, s.rows[i], main_left, top, clip, mut v)
+            top = top + s.rows[i].height.to_f32()
+        }
+    }
+    v.decorative()
+}
+
+priv fn draw_row_spills(s: DesktopApp, p: Palette, line: engine.ViewportRow, left: f32, top: f32, clip: ui.StyleId, mut v: ui.View<AppMsg>) {
+    let x = left
+    let bottom = grid_top(s) + grid_h(s)
+    let h = std.num.min<f32>(line.height.to_f32(), bottom - top)
+    if h <= 1.0 { return }
+    for at in 0..line.cells.len() {
+        let cell_x = x
+        x = x + app_col_width(s, line.cells[at].col)
+        if !(line.cells[at].value is .Text { .. }) { continue }
+        let c = line.cells[at].clone()
+        if app_edits_here(s) && app_active_cell(s) == (line.row, c.col) { continue }
+        if merge_among(s.view_merges, line.row, c.col).is_some() { continue }
+        if c.has_hyperlink { c.fmt.underline = true }
+        if table_look(s, p, line.row, c.col).bold { c.fmt.bold = true }
+        let .Some(full) = cell_spill(s, line, at, c, mut v) else { continue }
+        let w = std.num.min<f32>(full, grid_w(s) - cell_x)
+        if w <= 1.0 { continue }
+        let font = cell_font(false, c.fmt, s.zoom_pct)
+        let color = cell_color(p, c)
+        let text = cell_line(app_cell_text(s, line.row, c))
+        let ink = v.style(ui.Style { color: .Some(color), font, text_align: .Some(.Left) })
+        let long = text.len().to_f32() * font.effective_pt() * 1.12
+        v.col("spill_${line.row}_${c.col}", ui.Box { h: .Fill, pad: ui.Insets { left: cell_x, top } }) { mut v =>
+            let pad = ui.Insets {
+                left: cell_pad(s), right: 0.0, top: if c.fmt.valign == .Top { CELL_PAD_Y } else { 0.0 },
+                bottom: if c.fmt.valign == .Bottom { CELL_PAD_Y } else { 0.0 },
+            }
+            v.row("clip", ui.Box { w: .Fixed(w - 1.0), h: .Fixed(h), style: clip, pad, align: cell_place(c.fmt.valign) }) { mut v =>
+                v.row("line", ui.Box { w: .Fixed(long) }) { mut v =>
+                    paint_text_lines(c.fmt, text, font, long, .Left, color, mut v)
+                    v.text_box("text", text, .Fixed(long), .Hug, ink)
+                }
+            }
+        }
+    }
+}
+
+// ── Formula Help ────────────────────────────────────────────────────────────
+
+/// Where the editor with the caret is, in points of the window.
+priv fn editor_frame(s: DesktopApp) -> ui.Rect {
+    if s.edit_in_bar || !active_cell_drawn(s) {
+        return ui.Rect { x: NAME_BOX_W + 62.0, y: MENU_H + RIBBON_H, w: 200.0, h: FORMULA_H }
+    }
+    let (row, col) = app_active_cell(s)
+    cell_window_frame(s, row, col)
+}
+
+/// `SUM(number1, [number2], ...)` with the argument at `arg` apart. The last argument of a function that
+/// takes any number of them stands for all further ones.
+pub fn split_signature(signature: str, arg: u32) -> (str, str, str) {
+    let starts: Vec<u64> = Vec.new()
+    let ends: Vec<u64> = Vec.new()
+    let (depth, end) = (0u32, signature.len())
+    for i in 0..signature.len() {
+        match signature.byte(i) {
+            // ( [ {
+            40 | 91 | 123 => {
+                depth = depth + 1
+                if depth == 1 { starts.push(i + 1) }
+            }
+            // ) ] }
+            41 | 93 | 125 => {
+                if depth == 1 {
+                    end = i
+                    break
+                }
+                depth = std.u32.saturating_sub(depth, 1)
+            }
+            44 => {
+                if depth == 1 {
+                    ends.push(i)
+                    starts.push(i + 1)
+                }
+            }
+            _ => {}
+        }
+    }
+    if starts.is_empty() || end <= starts[0] { return (signature.clone(), "", "") }
+    ends.push(end)
+    let at = std.num.min<u64>(arg.to_u64(), starts.len() - 1)
+    let (from, to) = (starts[at], ends[at])
+    while from < to && signature.byte(from) == 32 { from = from + 1 }
+    (signature[0..from].clone(), signature[from..to].clone(), signature[to..signature.len()].clone())
+}
+
+/// Suggested names, and the arguments of the function around the caret. The grid around them stays usable.
+priv fn draw_formula_assist(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    if !app_edits_formula(s) { return }
+    let hint = formula_active_call_hint(s.formula_input, s.formula_caret)
+    let n = if s.autocomplete.open { s.autocomplete.items.len() } else { 0 }
+    if hint.is_none() && n == 0 { return }
+    let list_h = if n == 0 { 0.0f32 } else { n.to_f32() * ASSIST_ITEM_H + 2.0 * PANEL_PAD }
+    let h = list_h + (if hint.is_some() { ASSIST_HINT_H + 2.0 } else { 0.0 })
+    let (x, y) = popup_origin(s, editor_frame(s), ASSIST_W, h + 4.0)
+
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, snap_children: true })
+    let card = ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(p.raised), border: .Some(p.outline), border_w: 1.0, radius: 6.0,
+        shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: if p.mode == .Dark { 0.5 } else { 0.18 }, snap_children: true, clip_children: true,
+    }
+    let pill = v.style(ui.Style { pad: ui.Insets.xy(9.0, 0.0), ..card })
+    let panel = v.style(ui.Style { pad: ui.Insets.all(PANEL_PAD), ..card })
+    let row = ui.Style { pad: ui.Insets.xy(6.0, 0.0), radius: 4.0, hover_bg: .Some(p.hover), pressed_bg: .Some(p.active), bg: .Some(p.raised) }
+    let (row_off, row_on) = (v.style(row), v.style(ui.Style { bg: .Some(p.active), hover_bg: .Some(p.active), ..row }))
+    let plain = ink(mut v, p.muted, font_text(UI_FONT_PT))
+    let strong = ink(mut v, p.text, font_bold(UI_FONT_PT))
+    let name = ink(mut v, p.text, font_semibold(UI_FONT_PT))
+    let small = ink(mut v, p.muted, font_text(11.0))
+    v.col("assist_layer", ui.Box { h: .Fill, style: layer, pad: ui.Insets { left: x, top: y + 2.0 } }) { mut v =>
+        v.col("assist", ui.Box { w: .Fixed(ASSIST_W), gap: 2.0 }) { mut v =>
+            if hint is .Some((help, arg)) {
+                let (before, now, after) = split_signature(help.signature, arg)
+                v.row("hint", ui.Box { w: .Hug, max_w: ASSIST_W, h: .Fixed(ASSIST_HINT_H), style: pill, align: .Center }) { mut v =>
+                    v.text("before", before, plain)
+                    if !now.is_empty() { v.text("now", now, strong) }
+                    if !after.is_empty() { v.text("after", after, plain) }
+                }
+                v.describe_label("${help.signature}: ${help.summary}")
+            }
+            if n > 0 {
+                v.col("items", ui.Box { w: .Fixed(ASSIST_W), style: panel }) { mut v =>
+                    for i in 0..n {
+                        let item = s.autocomplete.items[i].name.clone()
+                        let about = if s.autocomplete.items[i].kind == .Function { s.autocomplete.items[i].signature.clone() } else { "" }
+                        v.row_at("item", i, ui.Box { h: .Fixed(ASSIST_ITEM_H), style: if i == s.autocomplete.selected { row_on } else { row_off }, align: .Center, gap: 8.0 }) { mut v =>
+                            v.text_box("name", item, .Fixed(106.0), .Hug, name)
+                            if !about.is_empty() { v.text_box("signature", fit_text(about, font_text(11.0), 148.0, mut v), .Fixed(150.0), .Hug, small) }
+                            let room: f32 = if about.is_empty() { 316.0 } else { 158.0 }
+                            v.text_box("summary", fit_text(s.autocomplete.items[i].summary, font_text(11.0), room, mut v), .Fixed(room + 2.0), .Hug, small)
+                        }
+                        v.on_click(.AcceptSuggestion { index: .Some(i) })
+                        v.describe_label("$item, ${s.autocomplete.items[i].summary}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Font Size & Colors ──────────────────────────────────────────────────────
+
+priv fn shown_font_size(f: engine.CellFormat) -> u8 { if f.font_size == 0 { 11 } else { f.font_size } }
+
+/// Size of the text, between buttons that change it.
+priv fn draw_font_item(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLooks, f: engine.CellFormat) {
+    let p = palette(s.theme)
+    let look = ui.Style { border: .Some(p.outline), border_w: 1.0, font: font_text(UI_FONT_PT), ..quiet_button(p, p.text) }
+    let button = v.style(look)
+    v.row("font", ui.Box { h: .Fixed(PANEL_ROW_H), style: l.off_row, align: .Center, gap: 6.0 }) { mut v =>
+        v.spacer("check", .Fixed(14.0), .Fixed(1.0))
+        v.text_box("name", "Font Size", .Fill, .Hug, l.name)
+        v.button_box("font_down", "−", .Fixed(22.0), .Fixed(18.0), button, .StepFontSize { bigger: false })
+        v.describe_label("Smaller text")
+        v.text("size", "${shown_font_size(f)}pt", l.name)
+        v.button_box("font_up", "+", .Fixed(22.0), .Fixed(18.0), button, .StepFontSize { bigger: true })
+        v.describe_label("Larger text")
+    }
+}
+
+priv fn color_hint(rgb: Option<u32>) -> str {
+    match rgb {
+        .Some(value) => color_picker_format_hex(value)
+        .None => ""
+    }
+}
+
+/// Button of the ribbon with a strip of the color that the active cell has.
+priv fn draw_color_button(mut v: ui.View<AppMsg>, p: Palette, s: DesktopApp, f: engine.CellFormat, target: ColorPickerTarget) {
+    let fill = target == .Fill
+    let now: Option<ui.Color> = if fill { format_fill(p, f) } else if f.text_rgb is .Some(value) { .Some(ui.Color.from_rgb(value, 1.0)) } else { text_color_palette(p, f.text_color_idx) }
+    let l = pill_looks(p)
+    let style = v.style(ui.Style { font: font_text(UI_FONT_PT), ..(if s.color_picker.open && s.color_picker.target == target { l.on } else { l.plain }) })
+    let text = ink(mut v, p.text, font_text(UI_FONT_PT))
+    let strip = v.style(ui.Style { bg: .Some(now ?? p.outline) })
+    v.col(if fill { "fill_color" } else { "text_color" }, ui.Box { w: .Fixed(34.0), h: .Fixed(24.0), style, align: .Center, justify: .Center }) { mut v =>
+        v.text("name", if fill { "Fill" } else { "Text" }, text)
+        v.rect("strip", ui.Box { w: .Fixed(24.0), h: .Fixed(3.0), style: strip })
+    }
+    v.on_click(.OpenColorPicker { target })
+    v.describe_label(if fill { "Fill color" } else { "Text color" })
+}
+
+priv fn draw_color_picker(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let fill = s.color_picker.target == .Fill
+    let f = active_format(s)
+    let now = if fill { f.fill_rgb } else { f.text_rgb }
+    let title = ink(mut v, p.text, font_semibold(UI_FONT_PT))
+    let error = ink(mut v, p.error, font_text(11.0))
+    let text = font_text(UI_FONT_PT)
+    let plain_look = ui.Style { border: .Some(p.outline), border_w: 1.0, ..quiet_button(p, p.text) }
+    let line = ui.Box { h: .Fixed(COLOR_ROW_H), gap: 6.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }
+    let spec = field_spec(mut v, p, .Fixed(118.0), if s.color_picker.error.is_some() { p.error } else { p.outline })
+    // Under the buttons of the ribbon
+    let x = std.num.min<f32>(std.num.max<f32>(s.window_w * 0.5, 0.0), std.num.max<f32>(s.window_w - COLOR_W - 4.0, 0.0))
+    draw_panel(mut v, p, "color_picker", x, MENU_H + RIBBON_H, COLOR_W, .None) { mut v, _ =>
+        v.row("head", line) { mut v => v.text("title", if fill { "Fill color" } else { "Text color" }, title) }
+        for r in 0..2u64 {
+            v.row_at("swatches", r, ui.Box { h: .Fixed(28.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                for i in r * 8..(r + 1) * 8 {
+                    let value = PICKER_SWATCHES[i]
+                    let on = now == .Some(value)
+                    let color = ui.Color.from_rgb(value, 1.0)
+                    let style = v.style(ui.Style {
+                        bg: .Some(color), hover_bg: .Some(color), pressed_bg: .Some(color), border: .Some(if on { p.accent } else { p.outline }),
+                        hover_border: .Some(p.accent), border_w: if on { 2.0 } else { 1.0 }, radius: 4.0, pad: ui.Insets.zero(),
+                    })
+                    v.button_box("swatch_$i", "", .Fixed(23.0), .Fixed(23.0), style, .PickColor { rgb: .Some(value) })
+                    v.describe_label(PICKER_SWATCH_NAMES[i])
+                }
+            }
+        }
+        v.row("custom", line) { mut v =>
+            v.field("hex_input", "#RRGGBB", s.color_picker.hex_input, spec) { move text => .UpdateColorHex { text: move text } }
+            v.on_key(.Enter, ui.Mods {}, .ApplyColorHex)
+            v.on_key(.Escape, ui.Mods {}, .CloseOverlays)
+            draw_pill(mut v, "apply", "Apply", "Use this color", 56.0, plain_look, text, .ApplyColorHex)
+        }
+        if s.color_picker.error is .Some(why) { v.row("error", ui.Box { h: .Fixed(18.0), pad: ui.Insets.xy(4.0, 0.0) }) { mut v => v.text("text", why, error) } }
+        v.row("actions", line) { mut v => draw_pill(mut v, "reset", "Reset / None", "Take the color away", 96.0, plain_look, text, .PickColor { rgb: .None }) }
+    }
+}
+
+// ── Paste Special ───────────────────────────────────────────────────────────
+
+priv fn draw_paste_special(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let title = ink(mut v, p.text, font_semibold(UI_FONT_PT))
+    let (row, col) = app_active_cell(s)
+    let (x, y) = popup_origin(s, cell_window_frame(s, row, col), PASTE_W, panel_h(6, 1))
+    let modes: [(str, engine.PasteMode); 4] = [("all", .All), ("values", .Values), ("formats", .Formats), ("formulas", .Formulas)]
+    draw_panel(mut v, p, "paste_special", x, y, PASTE_W, .None) { mut v, l =>
+        v.key(.Enter, ui.Mods {}, .PasteSpecial { mode: .All, transpose: s.paste_transpose })
+        v.row("head", ui.Box { h: .Fixed(PANEL_ROW_H), align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v => v.text("title", "Paste Special", title) }
+        for (key, mode) in modes { draw_item(mut v, l, Item { key: key.clone(), name: paste_mode_label(mode) }, .PasteSpecial { mode, transpose: s.paste_transpose }) }
+        draw_rule(mut v, l, "rule")
+        draw_item(mut v, l, Item { key: "transpose", name: "Transpose Rows and Columns", checked: s.paste_transpose }, .TogglePasteTranspose)
+    }
+}
+
+// ── Replace Bar ─────────────────────────────────────────────────────────────
+
+priv fn draw_replace(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let bar = bar_box(mut v, FIND_H, p.ribbon)
+    let name = ink(mut v, p.muted, font_text(UI_FONT_PT))
+    let l = pill_looks(p)
+    let text = font_text(UI_FONT_PT)
+    let look = ui.Style { border: .Some(p.outline), border_w: 1.0, ..l.plain }
+    let spec = field_spec(mut v, p, .Fixed(300.0), p.outline)
+    let options: [(str, str, f32, bool, ReplaceOption); 4] = [
+        ("match_case", "Match Case", 82.0, s.replace_match_case, .MatchCase), ("whole_cell", "Whole Cell", 78.0, s.replace_whole_cell, .WholeCell),
+        ("in_formulas", "In Formulas", 82.0, s.replace_in_formulas, .InFormulas), ("all_sheets", "All Sheets", 74.0, s.replace_all_sheets, .AllSheets),
+    ]
+    v.row("replace", ui.Box { gap: 6.0, ..bar }) { mut v =>
+        paint_bottom_line(mut v, s.window_w, p.divider)
+        v.text_box("name", "Replace with", .Fixed(v.measure_text("Find / Go to", text) + 1.0), .Hug, name)
+        v.field("replace_input", "Blank removes the text", s.replace_input, spec) { move text => .UpdateReplaceInput { text: move text } }
+        v.on_key(.Enter, ui.Mods {}, .ReplaceAll)
+        v.on_key(.Escape, ui.Mods {}, .CloseFind)
+        draw_pill(mut v, "replace_all", "Replace All", "Replace all matches", 84.0, look, text, .ReplaceAll)
+        for (key, label, w, on, option) in options {
+            draw_pill(mut v, key, label, "$label, ${if on { "on" } else { "off" }}", w, if on { l.on } else { l.plain }, text, .ToggleReplaceOption { option })
+        }
+    }
+}
+
+// ── Zoom ────────────────────────────────────────────────────────────────────
+
+priv fn draw_zoom_control(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let l = pill_looks(p)
+    let text = font_text(UI_FONT_PT)
+    v.row("zoom", ui.Box { w: .Hug, align: .Center }) { mut v =>
+        draw_pill(mut v, "zoom_out", "−", "Zoom out", 22.0, if s.zoom_pct > ZOOM_MIN_PCT { l.plain } else { l.off }, text, .StepZoom { zoom_in: false })
+        draw_pill(mut v, "zoom_reset", "${s.zoom_pct}%", "Zoom to 100%", 44.0, l.plain, text, .SetZoom { pct: ZOOM_DEFAULT_PCT })
+        draw_pill(mut v, "zoom_in", "+", "Zoom in", 22.0, if s.zoom_pct < ZOOM_MAX_PCT { l.plain } else { l.off }, text, .StepZoom { zoom_in: true })
+    }
+}

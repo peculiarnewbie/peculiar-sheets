@@ -1,0 +1,704 @@
+/// State behind typing, formula help, the clipboard, colors, moving around, zoom, find and replace, and
+/// recalculating. Each works on the workbook of this process or on the server's document. `app_dispatch`
+/// calls in here; `tier1_render.blood` draws what floats over the grid.
+namespace desktop
+
+// ── Typed Input ─────────────────────────────────────────────────────────────
+
+/// Write cells as if each was typed, as one undo step. A number format that the text suggests, as in
+/// `12%`, goes to cells without one. Blanks do not make the sheet larger.
+priv fn app_write_typed(mut s: DesktopApp, cells: Vec<TsvPasteCell>) -> engine.ChangeSet {
+    let sheet = s.active_sheet
+    let (rows, cols) = (engine.workbook_sheet_row_count(s.wb, sheet), engine.workbook_sheet_col_count(s.wb, sheet))
+    let writes: Vec<engine.CellWriteOp> = Vec.with_capacity(cells.len())
+    for i in 0..cells.len() {
+        let (row, col) = (cells[i].row, cells[i].col)
+        if cells[i].parsed.input is .Empty && (row >= rows || col >= cols) { continue }
+        writes.push(engine.CellWriteOp { sheet, row, col, input: cells[i].parsed.input.clone() })
+    }
+    engine.history_begin_group(mut s.wb.history)
+    let changes = engine.workbook_set_cells(mut s.wb, move writes)
+    let edits: Vec<engine.CellFormatEdit> = Vec.new()
+    for i in 0..cells.len() {
+        if cells[i].parsed.suggested_custom_fmt.is_none() && cells[i].parsed.suggested_fmt.is_none() { continue }
+        let (row, col) = (cells[i].row, cells[i].col)
+        let fmt = engine.workbook_get_cell_format(s.wb, sheet, row, col)
+        if !has_num_fmt(fmt, .General) { continue }
+        if cells[i].parsed.suggested_custom_fmt is .Some(code) {
+            fmt.custom_num_fmt_id = engine.workbook_intern_num_fmt(mut s.wb, code)
+        } else if cells[i].parsed.suggested_fmt is .Some(preset) { fmt.num_fmt = preset }
+        edits.push(engine.CellFormatEdit { row, col, fmt })
+    }
+    if !edits.is_empty() { let _ = engine.workbook_set_cell_formats(mut s.wb, sheet, move edits) }
+    engine.history_end_group(mut s.wb.history)
+    changes
+}
+
+// ── Clock ───────────────────────────────────────────────────────────────────
+
+/// Give a workbook of this process, just made or loaded, the time and random numbers of its own. The
+/// window code sets `s.clock`; without it, as in most tests, the workbook keeps the engine's defaults.
+priv fn app_start_clock(mut s: DesktopApp) {
+    let .Some(serial) = s.clock else { return }
+    if s.remote.live { return }
+    engine.workbook_seed_rng(mut s.wb, std.perf.now_ns() ^ ((serial * 86400000.0).to_u64() << 20))
+    engine.workbook_set_clock_serial(mut s.wb, serial)
+    let _ = engine.workbook_recalc_volatile(mut s.wb)
+}
+
+/// Whatever recalculates from here on uses the time of now.
+priv fn app_update_clock(mut s: DesktopApp) {
+    if s.remote.live { return }
+    if s.clock is .Some(serial) { engine.workbook_set_clock_serial(mut s.wb, serial) }
+}
+
+/// F9. Neither an undo step nor something to save, as the formulas stay the same.
+priv fn app_recalc(mut s: DesktopApp) needs { protocol.Transport } {
+    let changed = false
+    if s.remote.live {
+        let out = remote_edited(mut s, s.remote.client.recalc(s.remote.doc_id, LIVE_ACTOR))
+        if !out.ok { return }
+        changed = out.changed
+    } else {
+        let before = s.wb.revision
+        let _ = engine.workbook_recalc_volatile(mut s.wb)
+        changed = s.wb.revision != before
+    }
+    s.status_msg = if changed { "Recalculated" } else { "Nothing to recalculate" }
+}
+
+// ── Editing a Formula ───────────────────────────────────────────────────────
+
+/// The cell being edited while the window shows another sheet, to point at cells there.
+@derive(Copy, Eq)
+pub struct EditHome {
+    pub sheet: engine.SheetId
+    pub row: u32
+    pub col: u32
+    pub scroll_row: u32
+    pub scroll_col: u32
+}
+
+/// Whether the cell being edited is on the sheet that shows.
+priv fn app_edits_here(s: DesktopApp) -> bool { s.editing && s.edit_home.is_none() }
+
+priv fn app_edits_formula(s: DesktopApp) -> bool { s.editing && s.formula_input.starts_with("=") }
+
+/// Whether pressing a cell puts a reference to it into the formula, in place of moving there.
+pub fn app_picks_refs(s: DesktopApp) -> bool {
+    app_edits_formula(s) && (s.formula_pick.active || formula_expects_ref(s.formula_input, s.formula_caret))
+}
+
+/// New text from the app, not from a field.
+priv fn app_set_formula(mut s: DesktopApp, move text: str, caret: u64) {
+    s.formula_input = move text
+    s.formula_caret = caret
+}
+
+/// Text typed in the formula bar or the cell.
+priv fn app_type_formula(mut s: DesktopApp, move text: str, caret: u64) {
+    app_set_formula(mut s, move text, caret)
+    s.editing = true
+    s.formula_pick = formula_pick_inactive()
+    app_suggest(mut s)
+}
+
+/// A field reports an edit. Moving the caret alone is not reported, so `formula_caret` is where the last
+/// edit ended.
+priv fn app_edit_field(mut s: DesktopApp, change: ui.FieldChange, in_bar: bool) {
+    s.edit_in_bar = in_bar
+    let _ = s.formula_field.apply_change(change)
+    let caret = s.formula_field.selection.caret
+    if s.formula_field.value != s.formula_input { app_type_formula(mut s, s.formula_field.value.clone(), caret) } else { s.formula_caret = caret }
+}
+
+/// Bring the text field in line with the text, and end what only makes sense while editing.
+priv fn app_sync_field(mut s: DesktopApp) {
+    if !s.editing {
+        s.formula_pick = formula_pick_inactive()
+        s.autocomplete = formula_autocomplete_closed()
+        s.edit_home = .None
+        s.edit_in_bar = false
+        s.formula_caret = s.formula_input.len()
+    }
+    let caret = std.num.min<u64>(s.formula_caret, s.formula_input.len())
+    if s.formula_field.value == s.formula_input && (!s.editing || s.formula_field.selection.caret == caret) { return }
+    // Not `set`, which turns line breaks into spaces. A new field also forgets what Ctrl+Z would bring back
+    s.formula_field = ui.TextField { value: s.formula_input.clone(), rev: s.formula_field.rev + 1 }
+    s.formula_field.select(caret, caret)
+}
+
+/// Show another sheet while a formula is being edited, which stays as it is.
+priv fn app_view_sheet(mut s: DesktopApp, target: engine.SheetId) needs { protocol.Transport } {
+    if s.edit_home is .Some(home) {
+        if home.sheet == target {
+            let _ = app_go_home(mut s)
+            return
+        }
+    } else {
+        let (row, col) = app_active_cell(s)
+        s.edit_home = .Some(EditHome { sheet: s.active_sheet, row, col, scroll_row: s.scroll_row, scroll_col: s.scroll_col })
+    }
+    app_open_sheet(mut s, target)
+}
+
+priv fn app_switch_sheet(mut s: DesktopApp, target: engine.SheetId) needs { protocol.Transport } {
+    if s.editing { app_view_sheet(mut s, target) } else { app_open_sheet(mut s, target) }
+}
+
+/// Back to the sheet with the cell being edited. False if that is gone, and the edit with it.
+priv fn app_go_home(mut s: DesktopApp) -> bool needs { protocol.Transport } {
+    let .Some(home) = s.edit_home else { return true }
+    s.edit_home = .None
+    s.active_sheet = home.sheet
+    s.anchor_row = home.row
+    s.anchor_col = home.col
+    s.focus_row = home.row
+    s.focus_col = home.col
+    s.scroll_row = home.scroll_row
+    s.scroll_col = home.scroll_col
+    app_sync_sheet(mut s)
+    if s.active_sheet != home.sheet {
+        s.editing = false
+        s.status_msg = "The sheet of the edited cell is gone"
+        return false
+    }
+    // Committing looks at the validation of the cell
+    if s.remote.live { remote_read_meta(mut s) } else { app_read_meta(mut s) }
+    true
+}
+
+/// Put a reference to a cell into the formula, or stretch the one just put there.
+priv fn app_pick_ref(mut s: DesktopApp, row: u32, col: u32, extend: bool) needs { protocol.Transport } {
+    if !app_picks_refs(s) { return }
+    let sheet: Option<str> = if s.edit_home.is_some() { .Some(app_active_sheet_name(s)) } else { .None }
+    let (text, caret, state) = if s.formula_pick.active {
+        if extend && s.formula_pick.ref_sheet == sheet {
+            formula_update_pick(s.formula_input, s.formula_pick, row, col)
+        } else {
+            formula_replace_pick(s.formula_input, s.formula_pick, sheet, row, col)
+        }
+    } else {
+        formula_begin_pick(s.formula_input, s.formula_caret, sheet, row, col) ?? return
+    }
+    app_set_formula(mut s, text, caret)
+    s.formula_pick = state
+    s.pick_corner = (row, col)
+    s.autocomplete = formula_autocomplete_closed()
+    // Dragging past the edge scrolls
+    app_reveal_row(mut s, row)
+    app_reveal_col(mut s, col)
+}
+
+/// F4.
+priv fn app_cycle_ref(mut s: DesktopApp) {
+    if !app_edits_formula(s) { return }
+    let .Some((text, caret)) = formula_cycle_ref_at(s.formula_input, s.formula_caret) else { return }
+    app_set_formula(mut s, text, caret)
+    if s.formula_pick.active { s.formula_pick.token_end = caret }
+    s.autocomplete = formula_autocomplete_closed()
+}
+
+/// The cells of this sheet that the formula reads. On another sheet than that of the formula, only what
+/// is being picked there is known to be on it.
+priv fn app_shown_formula(s: DesktopApp) -> str {
+    if !app_edits_formula(s) { return "" }
+    if s.edit_home.is_none() { return s.formula_input.clone() }
+    let p = s.formula_pick.clone()
+    if !p.active || p.ref_sheet != .Some(app_active_sheet_name(s)) || p.token_end > s.formula_input.len() { return "" }
+    "=${s.formula_input[p.token_start..p.token_end]}"
+}
+
+// ── Completing Names ────────────────────────────────────────────────────────
+
+/// Defined names and tables of the workbook.
+priv fn app_formula_names(s: DesktopApp) -> (Vec<str>, Vec<str>) {
+    let tables: Vec<str> = Vec.new()
+    if s.remote.live {
+        for i in 0..s.remote.sheets.len() { for k in 0..s.remote.sheets[i].tables.len() { tables.push(s.remote.sheets[i].tables[k].name.clone()) } }
+        return (s.remote.names.clone(), move tables)
+    }
+    for i in 0..s.wb.sheets.len() { for k in 0..s.wb.sheets[i].tables.len() { tables.push(s.wb.sheets[i].tables[k].name.clone()) } }
+    let names: Vec<str> = Vec.new()
+    for d in engine.workbook_list_defined_names(s.wb) { names.push(d.name.clone()) }
+    (move names, move tables)
+}
+
+/// Look for names that fit what was just typed.
+priv fn app_suggest(mut s: DesktopApp) {
+    s.autocomplete = formula_autocomplete_closed()
+    if !app_edits_formula(s) { return }
+    let (names, tables) = app_formula_names(s)
+    let found = formula_autocomplete_query(s.formula_input, s.formula_caret, names, tables)
+    // `C2` is a cell, though `DEC2BIN` has it in its name, and TRUE needs no brackets
+    if engine.parse_a1_ref(found.query).is_some() { return }
+    if std.text.eq_ignore_ascii_case(found.query, "TRUE") || std.text.eq_ignore_ascii_case(found.query, "FALSE") { return }
+    s.autocomplete = move found
+}
+
+/// Whether Enter takes the selected suggestion. It does not for a name that is complete, nor for one
+/// that only contains what was typed, unless it was chosen with the arrow keys.
+pub fn app_enter_completes(s: DesktopApp) -> bool {
+    if !s.autocomplete.open || s.autocomplete.items.is_empty() { return false }
+    if s.autocomplete.selected > 0 { return true }
+    let typed = std.text.ascii_lower_str(s.autocomplete.query)
+    let name = std.text.ascii_lower_str(s.autocomplete.items[0].name)
+    name.starts_with(typed) && (name != typed || s.autocomplete.items[0].kind == .Function)
+}
+
+/// Take a suggestion: that at `index`, or the selected one.
+priv fn app_take_suggestion(mut s: DesktopApp, index: Option<u64>) {
+    if index is .Some(i) { s.autocomplete.selected = i }
+    if formula_autocomplete_accept(s.formula_input, s.autocomplete) is .Some((text, caret)) {
+        app_set_formula(mut s, text, caret)
+        s.formula_pick = formula_pick_inactive()
+    }
+    s.autocomplete = formula_autocomplete_closed()
+}
+
+// ── Copy & Paste ────────────────────────────────────────────────────────────
+
+/// How to paste. Ctrl+V pastes all.
+@derive(Copy, Eq)
+pub struct PasteAsk {
+    pub mode: engine.PasteMode = .All
+    pub transpose: bool = false
+}
+
+/// Most cells that a paste may fill by repeating, as in the engine.
+const PASTE_FILL_MAX: u64 = 1048576
+/// Most cells that one value from another app fills through the server, which gets it as text.
+const PASTE_SEND_MAX: u64 = 100000
+
+/// Where a paste goes: first row, last row, first column, last column. A selected merge counts as its
+/// first cell, as the rest of it shows nothing.
+priv fn paste_target(s: DesktopApp) -> (u32, u32, u32, u32) {
+    let (r0, r1, c0, c1) = app_selection(s)
+    if app_merge_at(s, r0, c0) == .Some(engine.CellMerge { r0, c0, r1, c1 }) { (r0, r0, c0, c0) } else { (r0, r1, c0, c1) }
+}
+
+/// Rows and columns that pasting a block covers: all of the target if the block fits into it a whole
+/// number of times, by the rule of `engine.workbook_paste_special`.
+pub fn paste_extent(target: (u32, u32, u32, u32), rows: u64, cols: u64) -> (u64, u64) {
+    let (h, w) = ((target.1 - target.0).to_u64() + 1, (target.3 - target.2).to_u64() + 1)
+    let fits = rows > 0 && cols > 0 && h % rows == 0 && w % cols == 0 && h * w <= PASTE_FILL_MAX
+    if fits { (h, w) } else { (rows, cols) }
+}
+
+priv fn app_note_clip(mut s: DesktopApp, r0: u32, c0: u32, r1: u32, c1: u32) {
+    let text = s.clip_tsv.replace("\r\n", "\n")
+    s.internal_clip = if s.remote.live {
+        internal_clip_capture_remote(s.active_sheet, r0, c0, r1, c1, text)
+    } else {
+        internal_clip_capture_local(s.wb, s.active_sheet, r0, c0, r1, c1, text)
+    }
+    s.clip_revision = s.revision
+}
+
+/// Rows of fields as text for the clipboard.
+priv fn tsv_from_rows(rows: Vec<Vec<str>>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(LF) }
+        for k in 0..rows[i].len() {
+            if k > 0 { out.push_byte(TAB) }
+            clip_push_field(mut out, rows[i][k])
+        }
+    }
+    // A last row that is one empty cell would read as a trailing newline, which paste ignores
+    let n = out.len()
+    if n > 0 && out.view_of()[n - 1] == LF { out.push_byte(LF) }
+    out.to_str() ?? ""
+}
+
+/// Rows become columns. Short rows count as filled up with blanks.
+pub fn transpose_tsv(tsv: str) -> str {
+    let rows = parse_tsv_rows(tsv)
+    let width: u64 = 0
+    for row in rows { width = std.num.max<u64>(width, row.len()) }
+    let turned: Vec<Vec<str>> = Vec.with_capacity(width)
+    for k in 0..width { turned.push([if k < rows[i].len() { rows[i][k].clone() } else { "" } for i in 0..rows.len()]) }
+    tsv_from_rows(turned)
+}
+
+/// Paste at the selection, as `s.paste_ask` says. Cells copied in this window come with their formulas
+/// and formats, as long as the OS clipboard still has their text; anything else is read as if typed.
+priv fn app_paste(mut s: DesktopApp, text: str) needs { protocol.Transport } {
+    let ask = std.mem.replace(mut s.paste_ask, PasteAsk {})
+    let own = s.internal_clip.active && internal_clip_matches_os(s.internal_clip, text.replace("\r\n", "\n"))
+    if text.is_empty() && !own {
+        s.status_msg = "Nothing to paste"
+        return
+    }
+    let target = paste_target(s)
+    let size: Option<(u64, u64)> = if own && s.clip_is_cut && ask == (PasteAsk {}) {
+        app_paste_move(mut s, target)
+    } else if own {
+        app_paste_cells(mut s, target, ask)
+    } else {
+        app_paste_text(mut s, target, text, ask)
+    }
+    let .Some((rows, cols)) = size else { return }
+    s.anchor_row = target.0
+    s.anchor_col = target.2
+    s.focus_row = (std.num.min<u64>(target.0.to_u64() + rows, engine.MAX_REF_ROWS) - 1).to_u32()
+    s.focus_col = (std.num.min<u64>(target.2.to_u64() + cols, engine.MAX_REF_COLS) - 1).to_u32()
+    app_sync_sheet(mut s)
+    let what = match ask.mode {
+        .All => "Pasted"
+        .Values => "Pasted values of"
+        .Formats => "Pasted formats of"
+        .Formulas => "Pasted formulas of"
+    }
+    s.status_msg = "$what $rows × $cols cells${if ask.transpose { ", transposed" } else { "" }}"
+}
+
+priv fn app_paste_cells(mut s: DesktopApp, target: (u32, u32, u32, u32), ask: PasteAsk) -> Option<(u64, u64)> needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = target
+    let (rows, cols) = ((s.internal_clip.r1 - s.internal_clip.r0).to_u64() + 1, (s.internal_clip.c1 - s.internal_clip.c0).to_u64() + 1)
+    let (down, across) = if ask.transpose { (cols, rows) } else { (rows, cols) }
+    let size = paste_extent(target, down, across)
+    if !s.remote.live {
+        let _ = apply_local_paste_special(mut s.wb, s.active_sheet, r0, c0, r1, c1, s.internal_clip, ask.mode, ask.transpose)
+        return .Some(size)
+    }
+    // The server copies from the cells as they are now. If someone has changed them since, the text has
+    // what was copied
+    if ask.mode == .All && !ask.transpose && s.revision != s.clip_revision {
+        let clip = (s.internal_clip.source_sheet, s.internal_clip.r0, s.internal_clip.r1, s.internal_clip.c0, s.internal_clip.c1)
+        let now: str = remote_range_tsv(s, clip, false).ok() ?? ""
+        if now.replace("\r\n", "\n") != s.internal_clip.tsv_snapshot {
+            return if remote_paste(mut s, r0, c0, s.clip_tsv, .Some((clip.1, clip.3))) { .Some((rows, cols)) } else { .None }
+        }
+        s.clip_revision = s.revision
+    }
+    let op = protocol.PatchOp.PasteSpecial {
+        sheet_id: remote_sheet_id(s), src_sheet_id: .Some(s.internal_clip.source_sheet.raw),
+        src_range: range_ref_label(s.internal_clip.r0, s.internal_clip.c0, s.internal_clip.r1, s.internal_clip.c1),
+        dest_range: range_ref_label(r0, c0, r1, c1), mode: paste_mode_protocol_name(ask.mode), transpose: ask.transpose,
+    }
+    if remote_patch(mut s, [move op], "Pasted at ${cell_ref_label(r0, c0)}").ok { .Some(size) } else { .None }
+}
+
+/// The parts of a rectangle outside another, as first row, last row, first column, last column.
+pub fn rect_minus(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> Vec<(u32, u32, u32, u32)> {
+    if b.0 > a.1 || b.1 < a.0 || b.2 > a.3 || b.3 < a.2 { return [a] }
+    let out: Vec<(u32, u32, u32, u32)> = Vec.new()
+    let (top, bottom) = (std.num.max<u32>(a.0, b.0), std.num.min<u32>(a.1, b.1))
+    if b.0 > a.0 { out.push((a.0, b.0 - 1, a.2, a.3)) }
+    if b.1 < a.1 { out.push((b.1 + 1, a.1, a.2, a.3)) }
+    if b.2 > a.2 { out.push((top, bottom, a.2, b.2 - 1)) }
+    if b.3 < a.3 { out.push((top, bottom, b.3 + 1, a.3)) }
+    out
+}
+
+/// What was cut moves here with its formats, as one undo step. Formulas stay as they are.
+priv fn app_paste_move(mut s: DesktopApp, target: (u32, u32, u32, u32)) -> Option<(u64, u64)> needs { protocol.Transport } {
+    let (r0, _, c0, _) = target
+    let from_sheet = s.internal_clip.source_sheet
+    let from = (s.internal_clip.r0, s.internal_clip.r1, s.internal_clip.c0, s.internal_clip.c1)
+    let (rows, cols) = ((from.1 - from.0).to_u64() + 1, (from.3 - from.2).to_u64() + 1)
+    let last_row = (std.num.min<u64>(r0.to_u64() + rows, engine.MAX_REF_ROWS) - 1).to_u32()
+    let last_col = (std.num.min<u64>(c0.to_u64() + cols, engine.MAX_REF_COLS) - 1).to_u32()
+    let left: Vec<(u32, u32, u32, u32)> = if from_sheet == s.active_sheet { rect_minus(from, (r0, last_row, c0, last_col)) } else { [from] }
+    if s.remote.live {
+        let src = range_ref_label(from.0, from.2, from.1, from.3)
+        let text: str = match remote_range_tsv(s, (from_sheet, from.0, from.1, from.2, from.3), true) {
+            .Ok(tsv) => tsv.clone()
+            .Err(reason) => {
+                s.status_msg = "Cannot paste: $reason"
+                return .None
+            }
+        }
+        let ops: Vec<protocol.PatchOp> = [.PasteSpecial {
+            sheet_id: remote_sheet_id(s), src_sheet_id: .Some(from_sheet.raw), src_range: src.clone(), dest_range: cell_ref_label(r0, c0), mode: "formats",
+        }]
+        for part in left { ops.push(.SetFormat { sheet_id: .Some(from_sheet.raw), range: range_ref_label(part.0, part.2, part.1, part.3), clear: true }) }
+        ops.push(.PasteTsv {
+            sheet_id: remote_sheet_id(s), row: .Some(r0), col: .Some(remote_col(c0)), tsv: text,
+            cut_bounds: .Some(protocol.CutBoundsDto { sheet: from_sheet.raw, r0: from.0, r1: from.1, c0: from.2, c1: from.3 }),
+        })
+        if !remote_patch(mut s, move ops, "Moved $src to ${cell_ref_label(r0, c0)}").ok { return .None }
+    } else {
+        app_move_cells(mut s, left, r0, c0)
+    }
+    // The cells live here now, so pasting them again copies from here
+    app_note_clip(mut s, r0, c0, last_row, last_col)
+    s.clip_origin = .Some((s.active_sheet, r0, c0))
+    s.clip_is_cut = false
+    s.clip_cut_bounds = .None
+    .Some((rows, cols))
+}
+
+/// `left` is what the moved cells leave behind blank.
+priv fn app_move_cells(mut s: DesktopApp, left: Vec<(u32, u32, u32, u32)>, r0: u32, c0: u32) {
+    let (sheet, from_sheet) = (s.active_sheet, s.internal_clip.source_sheet)
+    let writes: Vec<engine.CellWriteOp> = Vec.new()
+    let cleared: Vec<engine.CellFormatEdit> = Vec.new()
+    for part in left {
+        for row in part.0..=part.1 {
+            for col in part.2..=part.3 {
+                if !app_is_blank(s, from_sheet, row, col) { writes.push(engine.CellWriteOp { sheet: from_sheet, row, col, input: .Empty }) }
+                if engine.workbook_get_cell_format(s.wb, from_sheet, row, col) != engine.workbook_get_col_format(s.wb, from_sheet, col) {
+                    cleared.push(engine.CellFormatEdit { row, col, fmt: engine.cell_format_default() })
+                }
+            }
+        }
+    }
+    let (rows, cols) = (engine.workbook_sheet_row_count(s.wb, sheet), engine.workbook_sheet_col_count(s.wb, sheet))
+    let edits: Vec<engine.CellFormatEdit> = Vec.new()
+    for i in 0..s.internal_clip.cells.len() {
+        for k in 0..s.internal_clip.cells[i].len() {
+            let (row, col) = (r0.to_u64() + i, c0.to_u64() + k)
+            if row >= engine.MAX_REF_ROWS || col >= engine.MAX_REF_COLS { continue }
+            let (to_row, to_col) = (row.to_u32(), col.to_u32())
+            let blank = s.internal_clip.cells[i][k].input is .Empty
+            if !blank || (to_row < rows && to_col < cols) {
+                writes.push(engine.CellWriteOp { sheet, row: to_row, col: to_col, input: s.internal_clip.cells[i][k].input.clone() })
+            }
+            app_push_format(s, mut edits, to_row, to_col, s.internal_clip.cells[i][k].fmt)
+        }
+    }
+    engine.history_begin_group(mut s.wb.history)
+    let _ = engine.workbook_set_cells(mut s.wb, move writes)
+    if !cleared.is_empty() { let _ = engine.workbook_set_cell_formats(mut s.wb, from_sheet, move cleared) }
+    if !edits.is_empty() { let _ = engine.workbook_set_cell_formats(mut s.wb, sheet, move edits) }
+    engine.history_end_group(mut s.wb.history)
+}
+
+/// Text from another app.
+priv fn app_paste_text(mut s: DesktopApp, target: (u32, u32, u32, u32), text: str, ask: PasteAsk) -> Option<(u64, u64)> needs { protocol.Transport } {
+    if ask.mode == .Formats {
+        s.status_msg = "The clipboard has text from another app, which has no formats to paste"
+        return .None
+    }
+    let (r0, r1, c0, c1) = target
+    let source = if ask.transpose { transpose_tsv(text) } else { text.clone() }
+    let parsed = parse_tsv_rows(source)
+    let (rows, cols) = (parsed.len(), 0u64)
+    for row in parsed { cols = std.num.max<u64>(cols, row.len()) }
+    // One value fills all of the selection
+    let single = rows == 1 && cols == 1
+    let size = if single { paste_extent(target, 1, 1) } else { (rows, cols) }
+    if !s.remote.live {
+        let _ = app_write_typed(mut s, build_tsv_paste_cells(source, r0, c0, r1, c1, false))
+        return .Some(size)
+    }
+    if single && size != (1, 1) {
+        if size.0 * size.1 <= PASTE_SEND_MAX {
+            let filled: Vec<Vec<str>> = [[parsed[0][0].clone() for _ in 0..size.1] for _ in 0..size.0]
+            source = tsv_from_rows(filled)
+        } else { size = (1, 1) }
+    }
+    if remote_paste(mut s, r0, c0, source, .None) { .Some(size) } else { .None }
+}
+
+// ── Font Size & Colors ──────────────────────────────────────────────────────
+
+/// One preset up or down from the size of the active cell, for all of the selection. Never the other way
+/// for a size beyond the presets.
+priv fn app_step_font_size(mut s: DesktopApp, bigger: bool) needs { protocol.Transport } {
+    let now = active_format(s).font_size
+    let shown: u8 = if now == 0 { 11 } else { now }
+    let next = next_font_size(now, bigger)
+    if (bigger && next <= shown) || (!bigger && next >= shown) {
+        s.status_msg = "$shown pt is the ${if bigger { "largest" } else { "smallest" }} size here"
+        return
+    }
+    app_format_selection(mut s, .FontSize { size: clamp_font_size(next) })
+}
+
+priv fn app_open_color_picker(mut s: DesktopApp, target: ColorPickerTarget) {
+    let f = active_format(s)
+    s.color_picker = color_picker_open(target, if target == .Fill { f.fill_rgb } else { f.text_rgb })
+}
+
+/// `.None` takes the color away, also one of the palette.
+priv fn app_pick_color(mut s: DesktopApp, rgb: Option<u32>) needs { protocol.Transport } {
+    if !s.color_picker.open { return }
+    let target = s.color_picker.target
+    s.color_picker = color_picker_closed()
+    app_format_selection(mut s, if target == .Fill { .FillRgb { rgb } } else { .TextRgb { rgb } })
+}
+
+priv fn app_apply_hex(mut s: DesktopApp) needs { protocol.Transport } {
+    match color_picker_parse_hex(s.color_picker.hex_input) {
+        .Some(rgb) => app_pick_color(mut s, .Some(rgb))
+        .None => { s.color_picker.error = .Some("Use #RRGGBB, such as #2563EB") }
+    }
+}
+
+// ── Moving Around ───────────────────────────────────────────────────────────
+
+/// Rows that a jump through a document on the server reads at first, and then at once.
+const JUMP_FIRST_ROWS: u32 = 500
+const JUMP_ROWS: u32 = 20000
+
+/// Ctrl+Arrow. With Shift, the corner of the selection that moves jumps and the anchor stays.
+priv fn app_jump(mut s: DesktopApp, dir: NavDir, extend: bool) needs { protocol.Transport } {
+    let (row, col) = if extend { (s.focus_row, s.focus_col) } else { app_active_cell(s) }
+    let cols = std.num.max<u32>(s.display_col_count, col + 1)
+    let to: (u32, u32) = if s.remote.live {
+        match remote_jump(s, row, col, dir, cols) {
+            .Ok(at) => at
+            .Err(reason) => {
+                s.status_msg = "Cannot look for the next cell: $reason"
+                return
+            }
+        }
+    } else {
+        ctrl_jump_local(s.wb, s.active_sheet, row, col, dir, s.total_rows, cols, s.hidden_rows, s.hidden_cols, s.merges)
+    }
+    app_select(mut s, to.0, to.1, extend)
+}
+
+/// `ctrl_jump_in_viewport` over as many rows as it takes: cells not read count as blank, so a jump that
+/// ends where the rows do may have to go on.
+priv fn remote_jump(s: DesktopApp, row: u32, col: u32, dir: NavDir, cols: u32) -> Result<(u32, u32), str> needs { protocol.Transport } {
+    let vertical = dir == .Up || dir == .Down
+    // Merges show the content of their first cell, which may lie beside the way
+    let (r0, r1, c0, c1) = (row, row, col, col)
+    for m in s.merges {
+        if row < m.r0 || row > m.r1 { if !vertical { continue } }
+        if col < m.c0 || col > m.c1 { if vertical { continue } }
+        if vertical { c0 = std.num.min<u32>(c0, m.c0) } else { r0 = std.num.min<u32>(r0, m.r0) }
+    }
+    if !vertical {
+        let seen = remote_cells(s, r0, r1, 0, cols - 1)?
+        return .Ok(ctrl_jump_in_viewport(seen, row, col, dir, s.total_rows, cols, s.hidden_rows, s.hidden_cols, s.merges))
+    }
+    let seen: Vec<engine.ViewportRow> = Vec.new()
+    let chunk = JUMP_FIRST_ROWS
+    let last = std.u32.saturating_sub(s.total_rows, 1)
+    let edge = row
+    loop {
+        // The row one is in belongs to the first part
+        let (from, to) = if dir == .Down {
+            (if seen.is_empty() { row } else { edge + 1 }, std.num.min<u32>(edge + chunk, last))
+        } else {
+            (std.u32.saturating_sub(edge, chunk), if seen.is_empty() { row } else { edge - 1 })
+        }
+        if from <= to { for r in move remote_cells(s, from, to, c0, c1)? { seen.push(move r) } }
+        edge = if dir == .Down { to } else { from }
+        let at = ctrl_jump_in_viewport(seen, row, col, dir, s.total_rows, cols, s.hidden_rows, s.hidden_cols, s.merges)
+        let whole = if dir == .Down { edge >= last } else { edge == 0 }
+        let inside = if dir == .Down { at.0 < edge } else { at.0 > edge }
+        if whole || inside { return .Ok(at) }
+        chunk = JUMP_ROWS
+    }
+}
+
+/// Which cells of a block have content, as rows that only tell blank from filled.
+priv fn remote_cells(s: DesktopApp, r0: u32, r1: u32, c0: u32, c1: u32) -> Result<Vec<engine.ViewportRow>, str> needs { protocol.Transport } {
+    let out: Vec<engine.ViewportRow> = Vec.new()
+    for line in app_filled(s, r0, r1, c0, c1)? {
+        let cells: Vec<engine.ViewportCell> = Vec.new()
+        for k in 0..line.len() {
+            if line[k] { cells.push(engine.ViewportCell { col: c0 + k.to_u32(), value: .Bool { val: true }, is_formula: false, fmt: engine.cell_format_default() }) }
+        }
+        out.push(engine.ViewportRow { row: r0 + out.len().to_u32(), row_id: engine.RowId { raw: 0 }, top: 0.0, height: 0.0, cells: move cells })
+    }
+    .Ok(move out)
+}
+
+// ── Column Width by Content ─────────────────────────────────────────────────
+
+/// Rows looked at for the width. The server sends no more than 500 at once.
+const AUTOFIT_ROWS: u32 = 5000
+const AUTOFIT_REMOTE_ROWS: u32 = 500
+
+/// Fit a column to its content, or all of the selected whole columns if it is one of them.
+priv fn app_autofit(mut s: DesktopApp, col: u32) needs { protocol.Transport } {
+    let (_, _, c0, c1) = app_selection(s)
+    let (first, last) = if app_selects_whole_cols(s) && col >= c0 && col <= c1 { (c0, c1) } else { (col, col) }
+    let widths: Vec<(u32, f32)> = Vec.new()
+    for c in first..=last {
+        if s.hidden_cols.contains(c) { continue }
+        let w = if s.remote.live {
+            match remote_autofit_width(mut s, c) {
+                .Ok(fit) => fit
+                .Err(reason) => {
+                    s.status_msg = "Cannot fit the column: $reason"
+                    return
+                }
+            }
+        } else { autofit_col_width_local(s.wb, s.active_sheet, c, s.hidden_rows, s.merges, AUTOFIT_ROWS) }
+        let fit = std.f32.round(w)
+        if fit != app_saved_col_width(s, c) { widths.push((c, fit)) }
+    }
+    if widths.is_empty() {
+        s.status_msg = "Column ${engine.col_index_to_letters(col)} fits its content already"
+        return
+    }
+    app_size_cols(mut s, widths)
+}
+
+/// From the first rows of the sheet and those in view.
+priv fn remote_autofit_width(mut s: DesktopApp, col: u32) -> Result<f32, str> needs { protocol.Transport } {
+    let fit: f32 = APP_MIN_COL_W
+    let starts: Vec<u32> = if s.scroll_row >= AUTOFIT_REMOTE_ROWS { [0, s.scroll_row] } else { [0] }
+    for start_row in starts {
+        let view = s.remote.client.viewport(s.remote.doc_id, protocol.ViewportReq {
+            sheet: s.active_sheet.raw, start_row, row_count: AUTOFIT_REMOTE_ROWS, start_col: col, col_count: 1,
+        })?
+        // Custom formats only show in the text that the server sends
+        let custom: Vec<(str, u8, bool)> = Vec.new()
+        let rows = remote_read_rows(mut s, view.rows, AUTOFIT_REMOTE_ROWS, 1)
+        for i in 0..rows.len() {
+            if rows[i].cells.is_empty() || rows[i].cells[0].fmt.custom_num_fmt_id == 0 || rows[i].hidden { continue }
+            let f = rows[i].cells[0].fmt
+            custom.push((app_cell_text(s, rows[i].row, rows[i].cells[0]), f.font_size, f.bold))
+            rows[i].cells = Vec.new()
+        }
+        fit = std.num.max<f32>(fit, autofit_col_width_from_viewport(col, rows, s.merges))
+        fit = std.num.max<f32>(fit, autofit_col_width_from_samples("", custom, APP_MIN_COL_W, APP_MAX_COL_W))
+    }
+    .Ok(fit)
+}
+
+// ── Zoom ────────────────────────────────────────────────────────────────────
+
+/// The sheet keeps its sizes; only the drawing gets larger. The active cell stays in view if it was.
+priv fn app_set_zoom(mut s: DesktopApp, pct: u16) needs { protocol.Transport } {
+    let (row, col) = app_active_cell(s)
+    let seen = any_within(app_drawn_rows(s), row, row) && any_within(app_drawn_cols(s), col, col)
+    s.zoom_pct = zoom_clamp(pct)
+    s.wheel_rest_x = 0.0
+    s.wheel_rest_y = 0.0
+    if seen {
+        app_reveal_row(mut s, row)
+        app_reveal_col(mut s, col)
+    }
+    s.status_msg = "Zoom ${s.zoom_pct}%"
+}
+
+// ── Replace All ─────────────────────────────────────────────────────────────
+
+/// The check boxes of the replace bar.
+@derive(Copy, Eq)
+pub enum ReplaceOption { MatchCase, WholeCell, InFormulas, AllSheets }
+
+priv fn app_replace_all(mut s: DesktopApp) needs { protocol.Transport } {
+    let query = s.find_input.clone()
+    if query.is_empty() {
+        s.status_msg = "Type the text to replace"
+        return
+    }
+    let count: u64 = 0
+    if s.remote.live {
+        let op = protocol.PatchOp.ReplaceAll {
+            sheet_id: if s.replace_all_sheets { .None } else { remote_sheet_id(s) }, query: query.clone(), replacement: s.replace_input.clone(),
+            match_case: s.replace_match_case, whole_cell: s.replace_whole_cell, in_formulas: s.replace_in_formulas,
+        }
+        let out = remote_patch(mut s, [move op], "Replaced \"${live_note_text(query)}\"")
+        if !out.ok { return }
+        count = out.replaced
+    } else {
+        let done = engine.workbook_replace_all(mut s.wb, engine.ReplaceOptions {
+            query: query.clone(), replacement: s.replace_input.clone(), match_case: s.replace_match_case, whole_cell: s.replace_whole_cell,
+            in_formulas: s.replace_in_formulas, sheet: if s.replace_all_sheets { .None } else { .Some(s.active_sheet) },
+        })
+        count = done.replaced_count
+    }
+    s.status_msg = if count == 0 { "\"$query\" was not found" } else { "Replaced ${app_count(count, "cell")}" }
+}
