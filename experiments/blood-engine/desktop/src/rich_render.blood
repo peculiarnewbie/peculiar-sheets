@@ -1,0 +1,318 @@
+/// What a cell shows beyond one line of plain text: its indent, stretches of text with looks of their own,
+/// turned text, and the icons of conditional formats.
+namespace desktop
+
+/// One step of the indent at 100%, in points
+pub const INDENT_STEP: f32 = 10.0
+/// Side of the icon of a conditional format at 100%, and the room it takes from the value beside it
+pub const CF_ICON_SIZE: f32 = 14.0
+pub const CF_ICON_ROOM: f32 = 18.0
+/// What an indent leaves for the text of a narrow cell.
+const MIN_TEXT_ROOM: f32 = 8.0
+/// From one letter down to the next one of stacked text, in font sizes
+const STACK_EM: f32 = 1.1
+/// The mark for turned text that the cell is too low for
+const TURN_MARK_W: f32 = 14.0
+
+// ── Room ────────────────────────────────────────────────────────────────────
+
+/// Place in `FONT_FAMILIES` of the font of a cell, if it has one that can be drawn.
+priv fn cell_family(s: DesktopApp, f: engine.CellFormat) -> Option<u8> {
+    if f.font_family_id == 0 { return .None }
+    font_family_index(engine.workbook_get_font_family(s.wb, f.font_family_id)?)
+}
+
+/// What the indent takes at the left and at the right of a cell with room for `w`.
+priv fn text_insets(s: DesktopApp, c: engine.ViewportCell, w: f32) -> (f32, f32) {
+    if c.fmt.indent == 0 { return (0.0, 0.0) }
+    let most = std.num.max<f32>(w - 2.0 * cell_pad(s) - MIN_TEXT_ROOM, 0.0)
+    let step = std.num.min<f32>(zoom_px(c.fmt.indent.to_f32() * INDENT_STEP, s.zoom_pct), most)
+    match cell_text_align(c) {
+        .Left => (step, 0.0)
+        .Right => (0.0, step)
+        .Center => (0.0, 0.0)
+    }
+}
+
+/// The value of a cell with its icon. `w` is without the indent.
+priv fn draw_cell_value(s: DesktopApp, p: Palette, row: u32, w: f32, h: f32, c: engine.ViewportCell, may_spill: bool, mut v: ui.View<AppMsg>) {
+    let room = w
+    if c.cf_icon is .Some((kind, index)) {
+        let size = std.num.min<f32>(std.f32.round(zoom_px(CF_ICON_SIZE, s.zoom_pct)), std.num.max<f32>(h - 2.0, 4.0))
+        draw_cf_icon(p, "cf_icon", kind, index, size, mut v)
+        v.describe_label("${cf_icon_name(kind, index)}${if c.cf_hide_value { ", ${app_cell_text(s, row, c)}" } else { "" }}")
+        if c.cf_hide_value { return }
+        let gap = std.num.max<f32>(zoom_px(CF_ICON_ROOM, s.zoom_pct) - size, 2.0)
+        v.spacer("cf_gap", .Fixed(gap), .Fixed(1.0))
+        room = room - size - gap
+        if room - 2.0 * cell_pad(s) < MIN_TEXT_ROOM { return }
+    }
+    if !c.rich_runs.is_empty() && c.value is .Text { .. } && c.fmt.rotation == 0 { return draw_rich_text(s, p, row, room, h, c, may_spill, mut v) }
+    if c.fmt.rotation != 0 {
+        if draw_turned_text(s, p, row, room, h, c, mut v) { return }
+        // Too low for that: a mark says how it is turned, before the text on one line
+        let side = zoom_px(TURN_MARK_W, s.zoom_pct)
+        v.row("turned", ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v => paint_turn_mark(side - 3.0, c.fmt.rotation, cell_color(p, c), mut v) }
+        v.describe_label("Turned by ${c.fmt.rotation}°")
+        room = room - side
+        if room - 2.0 * cell_pad(s) < MIN_TEXT_ROOM { return }
+        draw_cell_text(s, p, row, room, h, engine.ViewportCell { fmt: engine.CellFormat { wrap_text: false, ..c.fmt }, ..c.clone() }, may_spill, mut v)
+        return
+    }
+    draw_cell_text(s, p, row, room, h, c, may_spill, mut v)
+}
+
+// ── Rich Text ───────────────────────────────────────────────────────────────
+
+/// A stretch of a cell's text with one look.
+pub struct RichPiece {
+    pub text: str
+    pub font: ui.Font
+    pub color: ui.Color
+    pub underline: bool
+    pub strike: bool
+    /// `font_lift` in points
+    pub lift: f32
+    pub w: f32
+}
+
+/// The format of a run, which has that of the cell where it says nothing itself.
+priv fn run_format(f: engine.CellFormat, run: engine.RichTextRun) -> engine.CellFormat {
+    engine.CellFormat {
+        bold: run.bold ?? f.bold, italic: run.italic ?? f.italic, underline: run.underline ?? f.underline,
+        strikethrough: run.strike ?? f.strikethrough, font_size: run.font_size ?? f.font_size, ..f
+    }
+}
+
+/// Size of the largest text of a cell with runs, 0 without any.
+priv fn rich_font_pt(s: DesktopApp, c: engine.ViewportCell) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..c.rich_runs.len() { most = std.num.max<f32>(most, cell_font_pt(c.rich_runs[i].font_size ?? c.fmt.font_size, s.zoom_pct)) }
+    most
+}
+
+pub fn rich_pieces(s: DesktopApp, p: Palette, c: engine.ViewportCell, mut v: ui.View<AppMsg>) -> Vec<RichPiece> {
+    let plain = cell_color(p, c)
+    let out: Vec<RichPiece> = Vec.with_capacity(c.rich_runs.len())
+    for i in 0..c.rich_runs.len() {
+        let f = run_format(c.fmt, c.rich_runs[i])
+        let family = if c.rich_runs[i].font_family is .Some(name) { font_family_index(name) } else { cell_family(s, c.fmt) }
+        let font = cell_font(false, f, s.zoom_pct, family)
+        let text = c.rich_runs[i].text.clone()
+        let w = v.measure_text(text, font)
+        out.push(RichPiece {
+            text: move text, font, color: if c.rich_runs[i].color_rgb is .Some(rgb) { ui.Color.from_rgb(rgb, 1.0) } else { plain },
+            underline: f.underline, strike: f.strikethrough, lift: font_lift(family) * font.effective_pt(), w,
+        })
+    }
+    out
+}
+
+/// Only the first line of the text, as of a plain cell that does not wrap.
+priv fn rich_line(pieces: Vec<RichPiece>, mut v: ui.View<AppMsg>) -> Vec<RichPiece> {
+    let out: Vec<RichPiece> = Vec.new()
+    for i in 0..pieces.len() {
+        let text = cell_line(pieces[i].text.clone())
+        let whole = text.len() == pieces[i].text.len()
+        let w = if whole { pieces[i].w } else { v.measure_text(text, pieces[i].font) }
+        out.push(RichPiece { text: move text, w, ..pieces[i].clone() })
+        if !whole { break }
+    }
+    out
+}
+
+/// Put `text` at the end of a line, together with what is there already of the same look.
+priv fn push_piece(mut line: Vec<RichPiece>, mut last: Option<u64>, from: u64, piece: RichPiece, text: str, mut v: ui.View<AppMsg>) {
+    if last == .Some(from) && !line.is_empty() {
+        let at = line.len() - 1
+        line[at].text = "${line[at].text}$text"
+        line[at].w = v.measure_text(line[at].text, piece.font)
+        return
+    }
+    last = .Some(from)
+    line.push(RichPiece { text: text.clone(), w: v.measure_text(text, piece.font), ..piece.clone() })
+}
+
+/// Broken at spaces like `wrap_lines`, and after `max` lines cut off.
+priv fn rich_wrapped(pieces: Vec<RichPiece>, room: f32, max: u64, mut v: ui.View<AppMsg>) -> Vec<Vec<RichPiece>> {
+    let out: Vec<Vec<RichPiece>> = Vec.new()
+    let line: Vec<RichPiece> = Vec.new()
+    let last: Option<u64> = .None
+    for i in 0..pieces.len() {
+        let first = true
+        for part in pieces[i].text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+            if !first {
+                out.push(std.mem.replace(mut line, Vec.new()))
+                last = .None
+                if out.len() >= max { return out }
+            }
+            first = false
+            let at: u64 = 0
+            while at < part.len() {
+                // A word, and the spaces after it
+                let word = at
+                while word < part.len() && part.byte(word) != 32 { word = word + 1 }
+                let end = word
+                while end < part.len() && part.byte(end) == 32 { end = end + 1 }
+                let used = rich_width(line)
+                let word_w = v.measure_text(part[at..word], pieces[i].font)
+                if used > 0.0 && used + word_w > room {
+                    out.push(std.mem.replace(mut line, Vec.new()))
+                    last = .None
+                    if out.len() >= max { return out }
+                } else if word_w > room {
+                    // Wider than a whole line by itself
+                    end = at + fitting_chars(part[at..word], pieces[i].font, room, mut v)
+                }
+                push_piece(mut line, mut last, i, pieces[i], part[at..end].clone(), mut v)
+                at = end
+            }
+        }
+    }
+    if !line.is_empty() { out.push(move line) }
+    out
+}
+
+pub fn rich_width(line: Vec<RichPiece>) -> f32 {
+    let w: f32 = 0.0
+    for i in 0..line.len() { w = w + line[i].w }
+    w
+}
+
+pub fn rich_height(line: Vec<RichPiece>) -> f32 {
+    let pt: f32 = 0.0
+    for i in 0..line.len() { pt = std.num.max<f32>(pt, line[i].font.effective_pt()) }
+    std.f32.round(pt * LINE_EM)
+}
+
+/// On the open group, from `x` on and below `y`. All stand on one baseline, whatever their size.
+priv fn paint_rich_line(line: Vec<RichPiece>, x: f32, y: f32, mut v: ui.View<AppMsg>) {
+    let lift: f32 = 0.0
+    for i in 0..line.len() { lift = std.num.max<f32>(lift, line[i].lift) }
+    let base = y + rich_height(line) / 2.0 + lift
+    let at = x
+    for i in 0..line.len() {
+        let pt = line[i].font.effective_pt()
+        let h = pt * LINE_EM
+        let _ = v.paint_text(line[i].text, ui.PaintText {
+            at: ui.Rect { x: at, y: base - line[i].lift - h / 2.0, w: line[i].w + 2.0, h }, color: line[i].color, font: line[i].font,
+        })
+        if line[i].underline { let _ = paint_block(mut v, at, std.f32.round(base) + 1.0, line[i].w, 1.0, line[i].color) }
+        if line[i].strike { let _ = paint_block(mut v, at, std.f32.round(base - 0.25 * pt), line[i].w, 1.0, line[i].color) }
+        at = at + line[i].w
+    }
+}
+
+/// One node for all of the text, as a plain cell has.
+priv fn draw_rich_text(s: DesktopApp, p: Palette, row: u32, w: f32, h: f32, c: engine.ViewportCell, may_spill: bool, mut v: ui.View<AppMsg>) {
+    let room = w - 2.0 * cell_pad(s)
+    let pieces = rich_pieces(s, p, c, mut v)
+    let lines: Vec<Vec<RichPiece>> = if c.fmt.wrap_text {
+        rich_wrapped(pieces, room, (h / std.num.max<f32>(cell_font_pt(c.fmt.font_size, s.zoom_pct), 1.0)).to_u64() + 1, mut v)
+    } else { [rich_line(pieces, mut v)] }
+    let tall: f32 = 0.0
+    for i in 0..lines.len() { tall = tall + rich_height(lines[i]) }
+    let clip = v.style(ui.Style { clip_children: cell_chip(s, row, c.col).is_some(), snap_children: true })
+    v.row("value", ui.Box { w: .Fixed(room), h: .Fixed(tall), style: clip }) { mut v =>
+        let y: f32 = 0.0
+        for i in 0..lines.len() {
+            let used = rich_width(lines[i])
+            // `draw_spills` draws it over the cells beside this one
+            if used > room && may_spill { return }
+            let x = if used > room { 0.0f32 } else {
+                match cell_text_align(c) {
+                    .Left => 0.0f32
+                    .Center => (room - used) / 2.0
+                    .Right => room - used
+                }
+            }
+            paint_rich_line(lines[i], x, y, mut v)
+            y = y + rich_height(lines[i])
+        }
+    }
+    v.describe_label(app_cell_text(s, row, c))
+}
+
+// ── Turned Text ─────────────────────────────────────────────────────────────
+
+/// Where the letters of turned text go, from the left and the top, and how much room they take. `ui` cannot turn
+/// letters on the desktop, so they stay upright along the line that the text would have. `widths` are theirs.
+pub fn turned_places(widths: Vec<f32>, pt: f32, degrees: i16) -> (Vec<(f32, f32)>, f32, f32) {
+    let line = pt * LINE_EM
+    let down = pt * STACK_EM
+    let out: Vec<(f32, f32)> = Vec.new()
+    let (x, y, wide) = (0.0f32, 0.0f32, 0.0f32)
+    let turn = std.f32.abs(degrees.to_f32()) * TAU / 360.0
+    let (steep, stacked) = (std.f32.abs(degrees.to_f32()) > 60.0, degrees == STACKED || std.num.max<i16>(degrees, -degrees) == 90)
+    for w in widths {
+        out.push((x, y))
+        wide = std.num.max<f32>(wide, x + w)
+        if stacked { y = y + down } else if steep {
+            // Close to upright, letters would run into each other unless each is below the last one
+            x = x + down / std.f32.tan(turn)
+            y = y + down
+        } else {
+            x = x + w
+            y = y + w * std.f32.tan(turn)
+        }
+    }
+    let tall = if out.is_empty() { 0.0f32 } else { out[out.len() - 1].1 + line }
+    // Upwards, the first letter is the lowest
+    if degrees > 0 && degrees != STACKED { out = [(at.0, tall - line - at.1) for at in out] }
+    if stacked { out = [((wide - widths[i]) / 2.0, out[i].1) for i in 0..out.len()] }
+    (move out, wide, tall)
+}
+
+/// False if the cell has not the room for it. Stacked text is then cut off below instead.
+priv fn draw_turned_text(s: DesktopApp, p: Palette, row: u32, w: f32, h: f32, c: engine.ViewportCell, mut v: ui.View<AppMsg>) -> bool {
+    let room = w - 2.0 * cell_pad(s)
+    let numeric = c.value is .Int { .. } || c.value is .Float { .. }
+    let font = cell_font(numeric, c.fmt, s.zoom_pct, cell_family(s, c.fmt))
+    let text = cell_line(app_cell_text(s, row, c))
+    let letters: Vec<str> = Vec.new()
+    let at: u64 = 0
+    while at < text.len() {
+        let end = at + 1
+        while end < text.len() && !std.text.is_char_boundary(text, end) { end = end + 1 }
+        letters.push(text[at..end].clone())
+        at = end
+    }
+    let widths: Vec<f32> = Vec.with_capacity(letters.len())
+    for i in 0..letters.len() { widths.push(v.measure_text(letters[i], font)) }
+    let pt = font.effective_pt()
+    let (places, wide, tall) = turned_places(widths, pt, c.fmt.rotation)
+    let stacked = c.fmt.rotation == STACKED
+    if !stacked && (tall > h || wide > room) { return false }
+    let x = match cell_text_align(c) {
+        .Left => 0.0f32
+        .Center => (room - wide) / 2.0
+        .Right => room - wide
+    }
+    let color = cell_color(p, c)
+    let line = pt * LINE_EM
+    v.row("value", ui.Box { w: .Fixed(room), h: .Fixed(std.num.min<f32>(tall, h)) }) { mut v =>
+        for i in 0..letters.len() {
+            let (left, top) = places[i]
+            if top >= h { break }
+            let _ = v.paint_text(letters[i], ui.PaintText { at: ui.Rect { x: x + left, y: top, w: widths[i] + 2.0, h: line }, color, font })
+        }
+    }
+    v.describe_label(text)
+    true
+}
+
+/// An arrow along turned text, in a square of `side` on the open group.
+priv fn paint_turn_mark(side: f32, degrees: i16, color: ui.Color, mut v: ui.View<AppMsg>) {
+    let turn = -degrees.to_f32() * TAU / 360.0
+    let (dx, dy) = (std.f32.cos(turn), std.f32.sin(turn))
+    let (o, half) = ((side / 2.0 + 1.0, side / 2.0 + 1.0), side * 0.45)
+    let d = (dx, dy)
+    paint_triangle(mut v, off_line(o, d, -half, -0.6), off_line(o, d, half - 3.0, -0.6), off_line(o, d, half - 3.0, 0.6), color)
+    paint_triangle(mut v, off_line(o, d, -half, -0.6), off_line(o, d, half - 3.0, 0.6), off_line(o, d, -half, 0.6), color)
+    paint_triangle(mut v, off_line(o, d, half - 4.0, -2.8), off_line(o, d, half, 0.0), off_line(o, d, half - 4.0, 2.8), color)
+}
+
+/// From `o` so far along the direction `d`, and so far beside it.
+priv fn off_line(o: (f32, f32), d: (f32, f32), along: f32, aside: f32) -> (f32, f32) {
+    (o.0 + d.0 * along - d.1 * aside, o.1 + d.1 * along + d.0 * aside)
+}

@@ -71,7 +71,7 @@ pub enum ThemeMode { Dark, Light }
 
 /// The lists that buttons of the ribbon open. `More` has what the ribbon has no room for.
 @derive(Copy, Eq)
-pub enum RibbonPop { Number, Borders, Align, Chart, Sum, More }
+pub enum RibbonPop { Number, Borders, Align, Chart, Sum, Font, More }
 
 @derive(Copy, Eq)
 pub enum OpenMenu { None, File, Edit, Insert, Format, Data, View, Ribbon { pop: RibbonPop } }
@@ -135,6 +135,7 @@ pub struct SheetTabInfo {
     pub name: str
     /// Not among the tabs, but in the View menu, to be shown again.
     pub hidden: bool = false
+    pub is_protected: bool = false
 }
 
 @derive(Eq, Show)
@@ -146,6 +147,8 @@ pub enum AppEffect {
     RequestPasteFromOsClipboard
     /// Pick and load a file, then send `AppMsg.FileLoaded` or `AppMsg.FileError`.
     RequestOpenDialog
+    /// Pick and read a picture, then send `AppMsg.InsertImage` or `AppMsg.FileError`.
+    RequestImageDialog
     /// Pick a path and save there, then send `AppMsg.FileSaved` or `AppMsg.FileError`.
     RequestSaveDialog
     /// Same as `RequestSaveDialog`, for a `.pswb` snapshot.
@@ -450,6 +453,19 @@ pub struct DesktopApp {
     /// The chart that Delete removes, and the one that is drawn over the others.
     pub selected_chart_id: Option<u32> = .None
     pub top_chart_id: Option<u32> = .None
+    /// The lowest first, of the revision in `images_at`.
+    pub images: Vec<engine.SheetImage> = []
+    pub images_at: Option<(engine.SheetId, u64)> = .None
+    /// One for each of `images`, see `images_render.blood`, and the last one given out.
+    pub image_stamps: Vec<u64> = []
+    pub image_stamp: u64 = 0
+    pub image_textures: Vec<ImageTexture> = []
+    /// The picture that Delete removes. Never set together with `selected_chart_id`.
+    pub selected_image_id: Option<str> = .None
+    pub image_drag: Option<ImageDrag> = .None
+    pub image_resize: Option<ImageResize> = .None
+    /// The last picture is to be selected once `images` are read again.
+    pub image_inserted: bool = false
     /// The cell under the pointer that has a tooltip.
     pub grid_tip: Option<(u32, u32)> = .None
     /// A text field other than that of the formula has the focus.
@@ -666,6 +682,21 @@ pub enum AppMsg {
     EndChartResize
     RefreshActivePivots
 
+    // Pictures of the active sheet
+    TriggerInsertImage
+    /// At the active cell. `width` and `height` are its own, in pixels.
+    InsertImage { name: str, mime: str, bytes: Vec<u8>, width: u32, height: u32 }
+    SelectImage { image_id: str }
+    MoveImage { image_id: str, anchor_row: u32, anchor_col: u32, offset_x: f32, offset_y: f32 }
+    /// Shows the picture this far from its place, until `MoveImage` gives it a new one.
+    DragImage { image_id: str, dx: f32, dy: f32 }
+    /// The bottom right corner of a picture was dragged this far.
+    DragImageCorner { image_id: str, dx: f32, dy: f32 }
+    EndImageResize
+    RemoveImage { image_id: str }
+    /// The window has these now.
+    ImagesUploaded { textures: Vec<ImageTexture> }
+
     // Validation
     /// The list of the active cell, or without one the filter of its column.
     ToggleValidationDropdown
@@ -712,6 +743,14 @@ pub enum AppMsg {
     SetTextRgb { rgb: Option<u32> }
     /// To the next preset size.
     StepFontSize { bigger: bool }
+    /// `""` for the font of the window.
+    SetFontFamily { name: str }
+    /// One step further from the edge that the text begins at, or back.
+    StepIndent { more: bool }
+    /// Degrees from -90 to 90, or `STACKED` for letters below each other.
+    SetRotation { degrees: i16 }
+    /// Locked unless the active cell already is. It matters while the sheet is protected.
+    ToggleLocked
     OpenColorPicker { target: ColorPickerTarget }
     UpdateColorHex { text: str }
     ApplyColorHex
@@ -1281,17 +1320,19 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
         app_refresh_viewport(mut s)
         s.tabs = [SheetTabInfo {
             id: engine.SheetId { raw: s.remote.sheets[i].id }, name: s.remote.sheets[i].name.clone(), hidden: s.remote.sheets[i].hidden,
+            is_protected: s.remote.sheets[i].protection.enabled,
         } for i in 0..s.remote.sheets.len()]
         remote_refresh_selection(mut s)
         app_sync_field(mut s)
         remote_read_meta(mut s)
         app_read_charts(mut s)
+        app_read_images(mut s)
         app_find_spills(mut s)
         return
     }
 
     let tabs: Vec<SheetTabInfo> = Vec.with_capacity(s.wb.sheets.len())
-    for sheet in s.wb.sheets { tabs.push(SheetTabInfo { id: sheet.id, name: sheet.name.clone(), hidden: sheet.hidden }) }
+    for sheet in s.wb.sheets { tabs.push(SheetTabInfo { id: sheet.id, name: sheet.name.clone(), hidden: sheet.hidden, is_protected: sheet.protection.enabled }) }
     s.tabs = move tabs
 
     let (r0, r1, c0, c1) = app_selection(s)
@@ -1308,6 +1349,7 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
     app_read_meta(mut s)
     app_refresh_viewport(mut s)
     app_read_charts(mut s)
+    app_read_images(mut s)
     app_find_spills(mut s)
 }
 
@@ -1892,6 +1934,11 @@ priv fn app_commit_pending(mut s: DesktopApp) -> bool needs { protocol.Transport
     if s.remote.live { return remote_commit(mut s) }
     let (row, col) = app_active_cell(s)
     if s.formula_input == protocol.edit_cell_text(s.wb, s.active_sheet, row, col) { return true }
+    if app_locked_problem(s, row, col, row, col) is .Some(reason) {
+        s.status_msg = reason.clone()
+        s.editing = true
+        return false
+    }
     let problem = app_input_problem(s, s.formula_input)
     if problem is .Some(reason) {
         let style = engine.workbook_find_validation(s.wb, s.active_sheet, row, col)
@@ -1956,9 +2003,10 @@ priv fn shown_runs(first: u32, last: u32, hidden: Set<u32>) -> Vec<(u32, u32)> {
 
 priv fn app_clear_selection(mut s: DesktopApp) needs { protocol.Transport } {
     if s.remote.live { return app_clear_remote(mut s) }
+    let (r0, r1, c0, c1) = app_selection(s)
+    if app_is_locked(mut s, r0, c0, r1, c1) { return }
     let cmds = app_clear_commands(s)
     s.status_msg = "Cleared ${app_count(cmds.len(), "cell")}"
-    let (r0, r1, c0, c1) = app_selection(s)
     app_keep_clip_in(mut s, r0, c0, r1, c1)
     let _ = engine.workbook_apply_batch(mut s.wb, move cmds)
 }
@@ -1997,6 +2045,7 @@ priv fn app_fill_down(mut s: DesktopApp) needs { protocol.Transport } {
         let _ = remote_fill(mut s, range_ref_label(r0, c0, r1, c1), range_ref_label(r0, c0, r0, c1))
         return
     }
+    if app_is_locked(mut s, r0 + 1, c0, r1, c1) { return }
     let cmds = build_fill_down_commands(s.wb, s.active_sheet, r0, r1, c0, c1)
     s.status_msg = "Filled ${app_count(cmds.len(), "cell")}"
     let _ = engine.workbook_apply_batch(mut s.wb, move cmds)
@@ -2024,6 +2073,11 @@ priv enum FormatPatch {
     Align { align: engine.CellAlign }
     VAlign { valign: engine.VerticalAlign }
     FontSize { size: u8 }
+    /// A font that `s.wb` knows by this id, also if the document is on the server
+    FontFamily { id: u16 }
+    Indent { steps: u8 }
+    Rotation { degrees: i16 }
+    Locked { on: bool }
     Fill { fill_idx: u8 }
     FillRgb { rgb: Option<u32> }
     TextRgb { rgb: Option<u32> }
@@ -2080,6 +2134,10 @@ priv fn app_patch_format(f: engine.CellFormat, patch: FormatPatch, at: CellEdges
         .Align { align } => engine.CellFormat { align, ..f }
         .VAlign { valign } => engine.CellFormat { valign, ..f }
         .FontSize { size } => engine.CellFormat { font_size: size, ..f }
+        .FontFamily { id } => engine.CellFormat { font_family_id: id, ..f }
+        .Indent { steps } => engine.CellFormat { indent: steps, ..f }
+        .Rotation { degrees } => engine.CellFormat { rotation: degrees, ..f }
+        .Locked { on } => engine.CellFormat { locked: on, ..f }
         .Fill { fill_idx } => engine.CellFormat { fill_idx, fill_rgb: .None, ..f }
         .FillRgb { rgb } => engine.CellFormat { fill_idx: 0, fill_rgb: rgb, ..f }
         .TextRgb { rgb } => engine.CellFormat { text_color_idx: 0, text_rgb: rgb, ..f }
@@ -2117,6 +2175,7 @@ priv fn app_own_format(s: DesktopApp, row: u32, col: u32, want: engine.CellForma
 /// of their own, as do the first and last cells for lines there; any other selection changes cell by cell.
 priv fn app_format_selection(mut s: DesktopApp, patch: FormatPatch) needs { protocol.Transport } {
     if s.remote.live { return remote_format_selection(mut s, patch) }
+    if app_is_barred(mut s, .FormatCells) { return }
     let (r0, r1, c0, c1) = app_selection(s)
     let sheet = s.active_sheet
     let before = s.wb.revision
@@ -2413,6 +2472,7 @@ priv fn app_set_freeze(mut s: DesktopApp, rows: u32, cols: u32) needs { protocol
 
 priv fn app_sort(mut s: DesktopApp, ascending: bool) needs { protocol.Transport } {
     if s.remote.live { return remote_sort(mut s, ascending) }
+    if app_is_barred(mut s, .Sort) { return }
     // Titles stay on top also when they are not frozen
     let kept = if s.freeze_rows == 0 && engine.workbook_detect_header_row(s.wb, s.active_sheet) { 1 } else { s.freeze_rows }
     let order = build_sort_row_order_from(s.wb, s.active_sheet, s.anchor_col, ascending, kept)
@@ -2435,6 +2495,7 @@ priv fn app_sort(mut s: DesktopApp, ascending: bool) needs { protocol.Transport 
 priv fn app_insert_rows(mut s: DesktopApp, at: u32, count: u32, place: str) needs { protocol.Transport } {
     let done = "Inserted ${app_count(count.to_u64(), "row")} $place"
     if s.remote.live { return remote_structure(mut s, .InsertRows { sheet_id: remote_sheet_id(s), row: .Some(at), count: .Some(count) }, move done) }
+    if app_is_barred(mut s, .InsertRows) { return }
     let _ = engine.workbook_insert_rows(mut s.wb, s.active_sheet, at, count)
     s.status_msg = move done
 }
@@ -2442,6 +2503,7 @@ priv fn app_insert_rows(mut s: DesktopApp, at: u32, count: u32, place: str) need
 priv fn app_insert_cols(mut s: DesktopApp, at: u32, count: u32, place: str) needs { protocol.Transport } {
     let done = "Inserted ${app_count(count.to_u64(), "column")} $place"
     if s.remote.live { return remote_structure(mut s, .InsertCols { sheet_id: remote_sheet_id(s), col: .Some(remote_col(at)), count: .Some(count) }, move done) }
+    if app_is_barred(mut s, .InsertCols) { return }
     let _ = engine.workbook_insert_cols(mut s.wb, s.active_sheet, at, count)
     s.status_msg = move done
 }
@@ -2970,6 +3032,12 @@ priv fn app_replace(mut s: DesktopApp, move next: DesktopApp) needs { protocol.T
     next.clock = s.clock
     next.cli_path = s.cli_path.clone()
     next.server_known = s.server_known
+    // The window still holds these, and frees them by their stamps
+    next.image_textures = s.image_textures.clone()
+    next.image_stamp = std.num.max<u64>(s.image_stamp, next.image_stamp)
+    next.images_at = .None
+    next.images = Vec.new()
+    next.image_stamps = Vec.new()
     // Pasting from the previous document still works, as plain text
     s = move next
     app_start_clock(mut s)
@@ -3281,6 +3349,7 @@ priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
         .Builder { .. } => .KeepsEdit
         .Resized { .. } | .Wheel { .. } | .FlushWheel | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
             | .UpdateColResize { .. } | .UpdateRowResize { .. } | .DragChart { .. } | .DragChartCorner { .. }
+            | .DragImage { .. } | .DragImageCorner { .. } | .ImagesUploaded { .. }
             | .StepZoom { .. } | .SetZoom { .. } | .HoverMenu { .. } | .MenuHighlight { .. } | .OpenSubmenu { .. } | .CloseSubmenu | .ScrollMenu { .. }
             | .MenuPoint { .. } | .MenuAimDrop | .MenuAimTimer { .. } | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. } => .View
         .EditFormulaField { .. } | .PickFormulaCell { .. } | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CycleFormulaRef
@@ -3314,11 +3383,13 @@ priv fn app_spares_clip(msg: AppMsg) -> bool {
         // `app_write_typed` writes what was typed
         .StartEdit | .StartEditWithChar { .. } | .UpdateFormulaInput { .. } | .EditFormulaField { .. } | .PickFormulaCell { .. }
             | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CaretSeen { .. } | .ClearClip | .SelectChart { .. }
+            | .SelectImage { .. } | .TriggerInsertImage | .ImagesUploaded { .. }
             | .CycleFormulaRef | .MoveSuggestion { .. } | .AcceptSuggestion { .. } | .CloseSuggestions
             | .CommitEdit { .. } | .CancelEdit | .PickValidationOption { .. } | .ClearSelection => true
         .Copy | .Cut | .RequestPaste | .ApplyPaste { .. } | .OpenPasteSpecial | .TogglePasteTranspose | .PasteSpecial { .. } => true
         .StartFillDrag | .UpdateFillDrag { .. } | .StartColResize { .. } | .UpdateColResize { .. }
-            | .StartRowResize { .. } | .UpdateRowResize { .. } | .DragChart { .. } | .DragChartCorner { .. } => true
+            | .StartRowResize { .. } | .UpdateRowResize { .. } | .DragChart { .. } | .DragChartCorner { .. }
+            | .DragImage { .. } | .DragImageCorner { .. } => true
         // The results of the copied formulas have been kept
         .RecalcVolatile => true
         .ToggleTheme | .StepZoom { .. } | .SetZoom { .. } | .ToggleMenu { .. } | .OpenContextMenu { .. } | .CloseOverlays
@@ -3357,6 +3428,10 @@ priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
     s.chart_drag = .None
     if !(msg is .SelectChart { .. } | .MoveChart { .. } | .EndChartResize | .Builder { .. } | .ToggleMenu { .. } | .CloseOverlays | .ToggleTheme
         | .Undo | .Redo | .CaretSeen { .. } | .TriggerSave | .FileSaved { .. }) { s.selected_chart_id = .None }
+    s.image_drag = .None
+    if !(msg is .SelectImage { .. } | .MoveImage { .. } | .EndImageResize | .ToggleMenu { .. } | .CloseOverlays | .ToggleTheme
+        | .Undo | .Redo | .CaretSeen { .. } | .TriggerSave | .FileSaved { .. } | .TriggerInsertImage | .FileError { .. }) { s.selected_image_id = .None }
+    if !(msg is .EndImageResize) { s.image_resize = .None }
     if !(msg is .CommitEdit { .. } | .StartEdit | .StartEditWithChar { .. } | .EditFormulaField { .. } | .UpdateFormulaInput { .. }
         | .PickFormulaCell { .. } | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CycleFormulaRef | .MoveSuggestion { .. }
         | .AcceptSuggestion { .. } | .CloseSuggestions | .CaretSeen { .. } | .InsertToday | .CancelEdit) { s.tab_start_col = .None }
@@ -3498,6 +3573,10 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
     if msg is .OverscanFetched { .. } {
         // Nothing to see of it until the next scroll
         if move msg is .OverscanFetched { key, view } { remote_take_prefetch(mut s, key, move view) }
+        return .None
+    }
+    if msg is .ImagesUploaded { .. } {
+        if move msg is .ImagesUploaded { textures } { s.image_textures = move textures }
         return .None
     }
     if msg is .CaretSeen { anchor, caret, in_bar } && s.editing {
@@ -3752,7 +3831,7 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
                 let done = "Deleted ${app_count(count.to_u64(), "row")} from row ${r0 + 1}"
                 if s.remote.live {
                     remote_structure(mut s, .DeleteRows { sheet_id: remote_sheet_id(s), row: .Some(r0), count: .Some(count) }, move done)
-                } else {
+                } else if !app_is_barred(mut s, .DeleteRows) {
                     let _ = engine.workbook_delete_rows(mut s.wb, sheet, r0, count)
                     s.status_msg = move done
                 }
@@ -3768,7 +3847,7 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
                 let done = "Deleted ${app_count(count.to_u64(), "column")} from column ${engine.col_index_to_letters(c0)}"
                 if s.remote.live {
                     remote_structure(mut s, .DeleteCols { sheet_id: remote_sheet_id(s), col: .Some(remote_col(c0)), count: .Some(count) }, move done)
-                } else {
+                } else if !app_is_barred(mut s, .DeleteCols) {
                     let _ = engine.workbook_delete_cols(mut s.wb, sheet, c0, count)
                     s.status_msg = move done
                 }
@@ -3851,6 +3930,14 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .DragChartCorner { chart_id, start_x, start_y, x, y } => app_drag_chart_corner(mut s, chart_id, (start_x, start_y), (x, y))
         .EndChartResize => app_end_chart_resize(mut s)
         .DragChart { chart_id, dx, dy } => { s.chart_drag = .Some(ChartDrag { id: chart_id, dx, dy }) }
+        .TriggerInsertImage => { return .RequestImageDialog }
+        .InsertImage { name, mime, bytes, width, height } => app_insert_image(mut s, name, mime, move bytes, width, height)
+        .SelectImage { image_id } => { s.selected_image_id = .Some(move image_id) }
+        .RemoveImage { image_id } => app_remove_image(mut s, image_id)
+        .MoveImage { image_id, anchor_row, anchor_col, offset_x, offset_y } => app_move_image(mut s, image_id, anchor_row, anchor_col, offset_x, offset_y)
+        .DragImage { image_id, dx, dy } => { s.image_drag = .Some(ImageDrag { id: move image_id, dx, dy }) }
+        .DragImageCorner { image_id, dx, dy } => app_drag_image_corner(mut s, image_id, dx, dy)
+        .EndImageResize => app_end_image_resize(mut s)
         .RefreshActivePivots => app_refresh_pivots(mut s)
         .ToggleValidationDropdown => app_toggle_dropdown(mut s)
         .PickValidationOption { value } => app_pick_option(mut s, move value)
@@ -3902,6 +3989,16 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .SetFillRgb { rgb } => app_format_selection(mut s, .FillRgb { rgb: app_rgb(rgb) })
         .SetTextRgb { rgb } => app_format_selection(mut s, .TextRgb { rgb: app_rgb(rgb) })
         .StepFontSize { bigger } => app_step_font_size(mut s, bigger)
+        .SetFontFamily { name } => {
+            let id: u16 = if name.is_empty() { 0 } else { engine.workbook_intern_font_family(mut s.wb, name) }
+            app_format_selection(mut s, .FontFamily { id })
+        }
+        .StepIndent { more } => app_step_indent(mut s, more)
+        .SetRotation { degrees } => app_format_selection(mut s, .Rotation { degrees })
+        .ToggleLocked => {
+            let on = !active_format(s).locked
+            app_format_selection(mut s, .Locked { on })
+        }
         .OpenColorPicker { target } => app_open_color_picker(mut s, target)
         .UpdateColorHex { text } => {
             s.color_picker.hex_input = move text
@@ -4091,7 +4188,7 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             return app_after_save(mut s)
         }
         .FileError { msg } => { s.status_msg = move msg }
-        .ServerNews { .. } | .OverscanFetched { .. } | .MenuPoint { .. } | .MenuAimDrop | .MenuAimTimer { .. } => {}
+        .ServerNews { .. } | .OverscanFetched { .. } | .ImagesUploaded { .. } | .MenuPoint { .. } | .MenuAimDrop | .MenuAimTimer { .. } => {}
         .ServerDocOpened { client, doc_id, created, note } => app_replace_with_server_doc(mut s, client, doc_id, created, note)
     }
     .None

@@ -162,7 +162,7 @@ static int32_t run_dialog(int save, const uint16_t *filter, const uint16_t *defa
     return utf16_to_utf8(path, PATH_CAP, out_path, out_cap);
 }
 
-// Both dialogs return the byte length of the chosen path, 0 when the user cancelled, or a negative error.
+// All dialogs return the byte length of the chosen path, 0 when the user cancelled, or a negative error.
 
 int32_t bs_win_open_file(const uint8_t *title, size_t title_len, uint8_t *out_path, size_t out_cap) {
     static const uint16_t filter[] =
@@ -171,6 +171,12 @@ int32_t bs_win_open_file(const uint8_t *title, size_t title_len, uint8_t *out_pa
         u"Blood Snapshot (*.pswb)\0*.pswb\0"
         u"CSV (*.csv)\0*.csv\0"
         u"All Files (*.*)\0*.*\0";
+    return run_dialog(0, filter, NULL, title, title_len, NULL, 0, OFN_FILEMUSTEXIST, out_path, out_cap);
+}
+
+int32_t bs_win_open_image(const uint8_t *title, size_t title_len, uint8_t *out_path, size_t out_cap) {
+    static const uint16_t filter[] =
+        u"Images (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif\0";
     return run_dialog(0, filter, NULL, title, title_len, NULL, 0, OFN_FILEMUSTEXIST, out_path, out_cap);
 }
 

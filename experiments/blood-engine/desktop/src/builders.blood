@@ -242,6 +242,8 @@ pub struct ChartEditorState {
     pub categories_input: str = ""
     /// As `chart_series_text` writes them
     pub series_spec_input: str = ""
+    /// Title of the axis at the right
+    pub y2_axis_input: str = ""
     pub error: Option<str> = .None
 }
 
@@ -252,8 +254,39 @@ pub fn chart_editor_from_spec(spec: engine.SheetChart) -> ChartEditorState {
         open: true, chart_id: spec.id, kind: spec.kind, title_input: spec.title.clone(),
         x_axis_input: spec.x_axis_title.clone(), y_axis_input: spec.y_axis_title.clone(),
         show_legend: spec.show_legend, show_data_labels: spec.show_data_labels, width_px: spec.width_px, height_px: spec.height_px,
-        categories_input: spec.categories_ref.clone(), series_spec_input: chart_series_text(spec.series),
+        categories_input: spec.categories_ref.clone(), series_spec_input: chart_series_text(spec.series), y2_axis_input: spec.y2_axis_title.clone(),
     }
+}
+
+/// The editor with another kind of chart. Combined, the last of several series becomes a line, unless the
+/// series say already how each is drawn.
+pub fn chart_editor_set_kind(st: ChartEditorState, kind: engine.ChartKind) -> ChartEditorState {
+    let next = st.clone()
+    next.kind = kind
+    if kind != .Combo { return next }
+    let Result.Ok(series) = chart_series_parse(st.series_spec_input) else { return next }
+    if series.len() < 2 { return next }
+    for i in 0..series.len() { if series[i].kind.is_some() { return next } }
+    chart_editor_set_series(next, series.len() - 1, .Some(.Line), false)
+}
+
+/// How one of the series is drawn, if `kind` says so, and it moves to the other axis if `swap_axis`. Does
+/// nothing while the field of the series cannot be read.
+pub fn chart_editor_set_series(st: ChartEditorState, index: u64, kind: Option<engine.ChartKind>, swap_axis: bool) -> ChartEditorState {
+    let next = st.clone()
+    let Result.Ok(series) = chart_series_parse(st.series_spec_input) else { return next }
+    if index >= series.len() { return next }
+    let changed: Vec<engine.ChartSeries> = Vec.new()
+    for i in 0..series.len() {
+        let one = series[i].clone()
+        if i == index {
+            if kind.is_some() { one.kind = kind }
+            if swap_axis { one.secondary_axis = !one.secondary_axis }
+        }
+        changed.push(move one)
+    }
+    next.series_spec_input = chart_series_text(changed)
+    next
 }
 
 pub fn chart_kind_cycle(kind: engine.ChartKind) -> engine.ChartKind {
@@ -266,7 +299,7 @@ pub fn chart_kind_cycle(kind: engine.ChartKind) -> engine.ChartKind {
         .Area => .Pie
         .Pie => .Donut
         .Donut => .Scatter
-        .Scatter => .Column
+        .Scatter => .Combo
         .Combo => .Column
     }
 }
@@ -283,7 +316,7 @@ pub fn chart_editor_apply_to_spec(st: ChartEditorState, base: engine.SheetChart)
     .Ok(engine.SheetChart {
         kind: st.kind, title: st.title_input.trim().clone(), x_axis_title: st.x_axis_input.trim().clone(), y_axis_title: st.y_axis_input.trim().clone(),
         show_legend: st.show_legend, show_data_labels: st.show_data_labels, width_px, height_px,
-        categories_ref: st.categories_input.trim().clone(), series: move series, ..base.clone()
+        categories_ref: st.categories_input.trim().clone(), series: move series, y2_axis_title: st.y2_axis_input.trim().clone(), ..base.clone()
     })
 }
 
@@ -319,8 +352,8 @@ pub fn chart_resize_move(st: ChartResizeState, x: f32, y: f32, zoom_pct: u16) ->
 }
 
 // Series are written like for the command line: `<range>`, `<name>=<range>` or `<name>=<range>@#RRGGBB`,
-// with `;` or a line break between them. Names that would not read back the same stand in double quotes,
-// with quotes inside doubled.
+// each also with `:line` or another kind and `:secondary` behind it, and with `;` or a line break between
+// them. Names that would not read back the same stand in double quotes, with quotes inside doubled.
 
 pub fn chart_series_text(series: Vec<engine.ChartSeries>) -> str {
     std.text.join([series_entry_text(s) for s in series], "; ")
@@ -332,7 +365,24 @@ priv fn series_entry_text(s: engine.ChartSeries) -> str {
         .Some(rgb) => "@${protocol.format_hex_rgb(rgb)}"
         .None => ""
     }
-    "$name${s.values_ref}$color"
+    let kind = if s.kind is .Some(own) { ":${protocol.chart_kind_name(own)}" } else { "" }
+    "$name${s.values_ref}$color$kind${if s.secondary_axis { ":secondary" } else { "" }}"
+}
+
+/// Takes `:line`, `:secondary` and the like off the end.
+priv fn take_series_marks(mut body: str, mut kind: Option<engine.ChartKind>, mut secondary: bool) {
+    while true {
+        let colon: Option<u64> = .None
+        for i in 0..body.len() { if body.byte(i) == 58 { colon = .Some(i) } }
+        let .Some(at) = colon else { return }
+        let word = std.text.lower(body[at + 1..body.len()].trim())
+        if word == "secondary" {
+            secondary = true
+        } else if word != "bar" && protocol.series_kind_from_name(word).is_some() {
+            kind = protocol.series_kind_from_name(word)
+        } else { return }
+        body = body[0..at].trim().clone()
+    }
 }
 
 priv fn series_name_text(name: str) -> str {
@@ -389,6 +439,8 @@ priv fn series_name_read(text: str) -> str {
 
 priv fn series_entry_read(name: str, text: str, number: u64) -> Result<engine.ChartSeries, str> {
     let body = text.trim().clone()
+    let (kind, secondary_axis): (Option<engine.ChartKind>, bool) = (.None, false)
+    take_series_marks(mut body, mut kind, mut secondary_axis)
     let color_rgb: Option<u32> = .None
     let mark: Option<u64> = .None
     for i in 0..body.len() { if body[i..body.len()].starts_with("@#") { mark = .Some(i) } }
@@ -398,10 +450,11 @@ priv fn series_entry_read(name: str, text: str, number: u64) -> Result<engine.Ch
         if !tail.contains("!") && !tail.contains("]") {
             color_rgb = .Some(color_picker_parse_hex(tail) ?? return .Err("\"$tail\" is not a color such as #2563EB"))
             body = body[0..at].trim().clone()
+            take_series_marks(mut body, mut kind, mut secondary_axis)
         }
     }
     if body.is_empty() { return .Err("Series $number has no range") }
-    .Ok(engine.ChartSeries { name: name.clone(), values_ref: move body, color_rgb })
+    .Ok(engine.ChartSeries { name: name.clone(), values_ref: move body, color_rgb, kind, secondary_axis })
 }
 
 // ── Names ───────────────────────────────────────────────────────────────────
@@ -459,6 +512,17 @@ pub const CF_NOT_BLANK: u8 = 3
 pub const CF_FORMULA: u8 = 4
 pub const CF_COLOR_SCALE: u8 = 5
 pub const CF_DATA_BAR: u8 = 6
+pub const CF_ICON_SET: u8 = 7
+
+/// What the dialog calls the sets of icons, for `CfEditorState.icons_idx`.
+pub const ICON_SETS: [(str, engine.IconSetKind); 6] = [
+    ("3 Arrows", .Arrows3), ("3 Traffic Lights", .TrafficLights3), ("3 Flags", .Flags3), ("3 Symbols", .Symbols3), ("4 Arrows", .Arrows4), ("5 Quarters", .Quarters5),
+]
+
+pub fn icon_set_label(kind: engine.IconSetKind) -> str {
+    for (label, known) in ICON_SETS { if known == kind { return label.clone() } }
+    "Icon set"
+}
 
 /// A color scale goes from `text_hex`, or white if that is blank, to `fill_hex`; a data bar has `fill_hex`.
 @derive(Eq)
@@ -475,6 +539,12 @@ pub struct CfEditorState {
     pub fill_hex: str = "#D6F4E5"
     pub text_hex: str = ""
     pub bold: bool = false
+    /// Of `ICON_SETS`
+    pub icons_idx: u8 = 0
+    /// The best icon goes to the lowest values
+    pub reverse: bool = false
+    /// Whether the values stand beside the icons
+    pub show_value: bool = true
     pub error: Option<str> = .None
 }
 
@@ -491,6 +561,11 @@ priv fn cf_color(text: str) -> Result<Option<u32>, str> {
 /// Priority 0 has the engine put the rule after all others.
 pub fn cf_editor_build_rule(st: CfEditorState) -> Result<engine.CondFormatRule, str> {
     let (r0, c0, r1, c1) = dialog_range(st.range_input)?
+    if st.kind_idx == CF_ICON_SET {
+        if st.icons_idx.to_u64() >= ICON_SETS.len() { return .Err("Choose a set of icons") }
+        let icons = ICON_SETS[st.icons_idx.to_u64()].1
+        return .Ok(engine.CondFormatRule { r0, c0, r1, c1, priority: 0, kind: .IconSet { kind: icons, reverse: st.reverse, show_value: st.show_value } })
+    }
     let fill = cf_color(st.fill_hex)?
     let ink = cf_color(st.text_hex)?
     if st.kind_idx == CF_COLOR_SCALE || st.kind_idx == CF_DATA_BAR {
@@ -536,7 +611,9 @@ pub fn cf_rule_summary(rule: engine.CondFormatRule) -> str {
             "color scale ${protocol.format_hex_rgb(min_rgb)} to ${protocol.format_hex_rgb(mid_rgb)} to ${protocol.format_hex_rgb(max_rgb)}"
         }
         .DataBar { rgb } => "data bar ${protocol.format_hex_rgb(rgb)}"
-        .IconSet { .. } => "icon set"
+        .IconSet { kind, reverse, show_value, .. } => {
+            "icon set ${icon_set_label(kind)}${if reverse { ", reversed" } else { "" }}${if show_value { "" } else { ", without values" }}"
+        }
     }
     "${range_ref_label(rule.r0, rule.c0, rule.r1, rule.c1)}: $what"
 }

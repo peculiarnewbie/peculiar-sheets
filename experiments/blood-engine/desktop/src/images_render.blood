@@ -1,0 +1,442 @@
+/// Pictures that lie over the cells: reading and editing them, drawing, and the textures they are drawn from.
+///
+/// A picture is known by its id only on its sheet. Textures go by a stamp instead, which a picture gets when its
+/// file is first read, and keeps as long as the file stays the same.
+namespace desktop
+
+/// A new picture is made no larger than this, and keeps its proportions.
+const IMAGE_FIT_W: f32 = 480.0
+const IMAGE_FIT_H: f32 = 360.0
+const IMAGE_MIN_SIDE: f32 = 12.0
+const IMAGE_MAX_SIDE: f32 = 20000.0
+/// Longest side of a texture. Larger pictures are scaled down for it; the file stays as it is.
+const TEXTURE_MAX_SIDE: u32 = 2048
+const IMAGE_BUTTON: f32 = 20.0
+const IMAGE_HANDLE: f32 = 9.0
+
+/// A picture being dragged, this far from its place on screen.
+@derive(Eq)
+pub struct ImageDrag { pub id: str, pub dx: f32, pub dy: f32 }
+
+/// A picture whose corner is being dragged, with the size it has by now.
+@derive(Eq)
+pub struct ImageResize { pub id: str, pub width_px: f32, pub height_px: f32 }
+
+/// What the window has uploaded for the picture with this stamp. `image` is none if the file cannot be shown.
+@derive(Copy, Eq)
+pub struct ImageTexture { pub stamp: u64, pub image: ui.ImageId, pub w: u32, pub h: u32 }
+
+// ── Reading ─────────────────────────────────────────────────────────────────
+
+/// The pictures of the active sheet. Like the charts, they are read once for every revision.
+priv fn app_read_images(mut s: DesktopApp) needs { protocol.Transport } {
+    let now = (s.active_sheet, s.revision)
+    if s.images_at == .Some(now) { return }
+    let images: Vec<engine.SheetImage> = Vec.new()
+    if s.remote.live {
+        if s.remote.lost.is_some() { return }
+        let .Some(at) = remote_sheet_at(s, s.active_sheet) else { return }
+        if s.remote.sheets[at].image_count > 0 {
+            match s.remote.client.sheet_images(s.remote.doc_id, s.active_sheet.raw) {
+                .Ok(got) => for i in 0..got.images.len() {
+                    if move protocol.image_from_dto(got.images[i]) is .Ok(image) { images.push(move image) }
+                }
+                .Err(reason) => {
+                    s.status_msg = "Cannot read the pictures: $reason"
+                    return
+                }
+            }
+        }
+    } else {
+        images = engine.workbook_sheet_images(s.wb, s.active_sheet)
+    }
+    let stamps: Vec<u64> = Vec.with_capacity(images.len())
+    for i in 0..images.len() {
+        let known: Option<u64> = .None
+        for k in 0..s.images.len() { if s.images[k].id == images[i].id && s.images[k].bytes == images[i].bytes { known = .Some(s.image_stamps[k]) } }
+        if known.is_none() {
+            s.image_stamp = s.image_stamp + 1
+            known = .Some(s.image_stamp)
+        }
+        stamps.push(known ?? 0)
+    }
+    if s.image_inserted {
+        // A new one lies over the others
+        s.image_inserted = false
+        if !images.is_empty() { s.selected_image_id = .Some(images[images.len() - 1].id.clone()) }
+    }
+    s.images = move images
+    s.image_stamps = move stamps
+    s.images_at = .Some(now)
+}
+
+priv fn image_at(s: DesktopApp, id: str) -> Option<u64> {
+    for i in 0..s.images.len() { if s.images[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// The selected picture, if it is on this sheet.
+pub fn app_selected_image(s: DesktopApp) -> Option<str> {
+    let .Some(id) = s.selected_image_id else { return .None }
+    if image_at(s, id).is_some() { .Some(id.clone()) } else { .None }
+}
+
+// ── Inserting ───────────────────────────────────────────────────────────────
+
+/// Read the file of a picture and give the message that puts it on the sheet, or says why not.
+pub fn read_image_file(path: str) -> AppMsg needs { std.sys.Fs } {
+    let name = path_file_name(path)
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => { return .FileError { msg: "Cannot open $name: ${io_error_text(kind)}" } }
+    }
+    let .Some(mime) = protocol.image_mime(bytes.view_of(), name) else { return .FileError { msg: "Cannot insert $name: it is no PNG, JPEG, WebP, BMP or GIF picture" } }
+    match image_pixels(bytes.view_of()) {
+        .Ok(got) => .InsertImage { name, mime: move mime, bytes, width: got.w, height: got.h }
+        .Err(reason) => .FileError { msg: "Cannot insert $name: $reason" }
+    }
+}
+
+pub fn image_pixels(bytes: [u8]) -> Result<image.Image, str> {
+    try { .Ok(image.decode(bytes, image.Caps.default())?) } catch {
+        image.Error.Malformed => .Err("the file is damaged or no picture")
+        image.Error.Unsupported => .Err("this type of picture cannot be shown")
+        image.Error.PixelLimit { w, h } => .Err("$w × $h pixels are too many")
+    }
+}
+
+/// Size in which a picture of this many pixels is inserted.
+pub fn image_fit(w: u32, h: u32) -> (f32, f32) {
+    let (fw, fh) = (std.num.max<f32>(w.to_f32(), 1.0), std.num.max<f32>(h.to_f32(), 1.0))
+    let scale = std.num.min<f32>(std.num.min<f32>(IMAGE_FIT_W / fw, IMAGE_FIT_H / fh), 1.0)
+    (std.num.max<f32>(std.f32.round(fw * scale), 1.0), std.num.max<f32>(std.f32.round(fh * scale), 1.0))
+}
+
+priv fn app_insert_image(mut s: DesktopApp, name: str, mime: str, move bytes: Vec<u8>, width: u32, height: u32) needs { protocol.Transport } {
+    let (row, col) = app_active_cell(s)
+    let (width_px, height_px) = image_fit(width, height)
+    let done = "Inserted $name at ${cell_ref_label(row, col)}"
+    if s.remote.live {
+        let op = protocol.PatchOp.AddImage {
+            sheet_id: remote_sheet_id(s), name: .Some(name.clone()), mime: .Some(mime.clone()), bytes_b64: protocol.bytes_to_b64(bytes.view_of()),
+            anchor_col: .Some(remote_col(col)), anchor_row: .Some(row), width_px: .Some(width_px), height_px: .Some(height_px),
+        }
+        s.image_inserted = remote_edit(mut s, [move op], done.clone(), done)
+        return
+    }
+    let before = s.wb.revision
+    let added = engine.workbook_add_image(mut s.wb, s.active_sheet, engine.SheetImage {
+        id: "", name: name.clone(), mime: mime.clone(), bytes: move bytes, anchor_col: col, anchor_row: row, width_px, height_px,
+    })
+    let result: Result<engine.ChangeSet, str> = match move added {
+        .Ok((_, cs)) => .Ok(move cs)
+        .Err(e) => .Err(e.message.clone())
+    }
+    s.image_inserted = app_note_edit(mut s, before, result, done, done)
+}
+
+// ── Editing ─────────────────────────────────────────────────────────────────
+
+priv fn app_remove_image(mut s: DesktopApp, id: str) needs { protocol.Transport } {
+    let (done, same) = ("Removed the picture", "The picture is gone already")
+    if s.remote.live {
+        let _ = remote_edit(mut s, [.RemoveImage { sheet_id: remote_sheet_id(s), image_id: id.clone() }], done, same)
+        return
+    }
+    let before = s.wb.revision
+    let result: Result<engine.ChangeSet, str> = match move engine.workbook_remove_image(mut s.wb, s.active_sheet, id) {
+        .Ok(cs) => .Ok(move cs)
+        .Err(_) => .Err(same.clone())
+    }
+    let _ = app_note_edit(mut s, before, result, done, same)
+}
+
+/// Gives the picture a new place or size. Its file is not sent again.
+priv fn app_place_image(mut s: DesktopApp, next: engine.SheetImage, done: str, same: str) needs { protocol.Transport } {
+    if s.remote.live {
+        let op = protocol.PatchOp.UpdateImage {
+            sheet_id: remote_sheet_id(s), image_id: next.id.clone(), anchor_col: .Some(remote_col(next.anchor_col)), anchor_row: .Some(next.anchor_row),
+            offset_x: .Some(next.offset_x), offset_y: .Some(next.offset_y), width_px: .Some(next.width_px), height_px: .Some(next.height_px),
+        }
+        let _ = remote_edit(mut s, [move op], done.clone(), same)
+        return
+    }
+    let before = s.wb.revision
+    let result: Result<engine.ChangeSet, str> = match move engine.workbook_update_image(mut s.wb, s.active_sheet, next) {
+        .Ok(cs) => .Ok(move cs)
+        .Err(e) => .Err(e.message.clone())
+    }
+    let _ = app_note_edit(mut s, before, result, done, same)
+}
+
+priv fn app_move_image(mut s: DesktopApp, id: str, row: u32, col: u32, offset_x: f32, offset_y: f32) needs { protocol.Transport } {
+    let .Some(i) = image_at(s, id) else {
+        s.status_msg = "The picture is gone already"
+        return
+    }
+    let label = cell_ref_label(row, col)
+    let next = engine.SheetImage { anchor_row: row, anchor_col: col, offset_x, offset_y, ..s.images[i].clone() }
+    app_place_image(mut s, next, "Moved the picture to $label", "The picture is at $label already")
+}
+
+/// The corner of a picture was dragged this far on screen. It keeps its proportions.
+priv fn app_drag_image_corner(mut s: DesktopApp, id: str, dx: f32, dy: f32) {
+    let .Some(i) = image_at(s, id) else { return }
+    let (w, h) = (s.images[i].width_px, s.images[i].height_px)
+    let (width_px, height_px) = image_resized(w, h, unzoom_px(dx, s.zoom_pct), unzoom_px(dy, s.zoom_pct))
+    s.image_resize = .Some(ImageResize { id: id.clone(), width_px, height_px })
+}
+
+/// The side that was dragged further leads.
+pub fn image_resized(w: f32, h: f32, dx: f32, dy: f32) -> (f32, f32) {
+    let (by_w, by_h) = ((w + dx) / w, (h + dy) / h)
+    let scale = if std.f32.abs(by_w - 1.0) >= std.f32.abs(by_h - 1.0) { by_w } else { by_h }
+    let (short, long) = (std.num.min<f32>(w, h), std.num.max<f32>(w, h))
+    // One that is smaller already may stay so
+    scale = std.num.max<f32>(scale, std.num.min<f32>(IMAGE_MIN_SIDE / short, 1.0))
+    scale = std.num.min<f32>(scale, std.num.max<f32>(IMAGE_MAX_SIDE / long, 1.0))
+    (std.num.max<f32>(std.f32.round(w * scale), 1.0), std.num.max<f32>(std.f32.round(h * scale), 1.0))
+}
+
+priv fn app_end_image_resize(mut s: DesktopApp) needs { protocol.Transport } {
+    let .Some(st) = std.mem.replace(mut s.image_resize, .None) else { return }
+    let .Some(i) = image_at(s, st.id) else {
+        s.status_msg = "The picture is gone already"
+        return
+    }
+    let next = engine.SheetImage { width_px: st.width_px, height_px: st.height_px, ..s.images[i].clone() }
+    let size = "${format_stat_num(st.width_px.to_f64())} × ${format_stat_num(st.height_px.to_f64())}"
+    app_place_image(mut s, next, "Resized the picture to $size", "The picture has that size already")
+}
+
+// ── Placing ─────────────────────────────────────────────────────────────────
+
+/// Size on screen, also while the corner is being dragged.
+priv fn image_size(s: DesktopApp, i: u64) -> (f32, f32) {
+    let (w, h) = (s.images[i].width_px, s.images[i].height_px)
+    if s.image_resize is .Some(st) { if st.id == s.images[i].id { w = st.width_px; h = st.height_px } }
+    (std.num.max<f32>(app_zoomed(s, w), 1.0), std.num.max<f32>(app_zoomed(s, h), 1.0))
+}
+
+/// None if the picture is scrolled away; more than one if frozen rows or columns cut through it.
+priv fn image_parts(s: DesktopApp, i: u64) -> Vec<CardPart> {
+    let out: Vec<CardPart> = Vec.new()
+    let (w, h) = image_size(s, i)
+    let (left_by, top_by) = (zoom_px(s.images[i].offset_x, s.zoom_pct), zoom_px(s.images[i].offset_y, s.zoom_pct))
+    if s.image_drag is .Some(d) {
+        if d.id == s.images[i].id {
+            left_by = left_by + d.dx
+            top_by = top_by + d.dy
+        }
+    }
+    let cols = pane_runs(APP_GUTTER_W, grid_cols_left(s), grid_w(s), s.scroll_col)
+    let rows = pane_runs(COL_HEADER_H, grid_rows_top(s), grid_h(s), s.scroll_row)
+    let pane: u64 = 0
+    for cr in cols {
+        let reach_x = std.num.max<f32>(cr.end - cr.at, w) + std.f32.abs(left_by)
+        let x = std.f32.round(cr.at + index_distance(cr.first, s.images[i].anchor_col, reach_x, { c => app_col_width(s, c) }) + left_by)
+        for rr in rows {
+            let reach_y = std.num.max<f32>(rr.end - rr.at, h) + std.f32.abs(top_by)
+            let y = std.f32.round(rr.at + index_distance(rr.first, s.images[i].anchor_row, reach_y, { r => app_row_height(s, r) }) + top_by)
+            let (left, top) = (std.num.max<f32>(x, cr.at), std.num.max<f32>(y, rr.at))
+            let (right, bottom) = (std.num.min<f32>(x + w, cr.end), std.num.min<f32>(y + h, rr.end))
+            if right > left && bottom > top {
+                out.push(CardPart { card: ui.Rect { x, y, w, h }, shown: ui.Rect { x: left, y: top, w: right - left, h: bottom - top }, pane })
+            }
+            pane = pane + 1
+        }
+    }
+    out
+}
+
+/// The row or column that lies `by` after the start of `from`, and how far into it that is.
+priv fn walk_cells(from: u32, by: f32, count: u32, size: |u32| -> f32) -> (u32, f32) {
+    let (i, rest) = (from, by)
+    while rest < 0.0 && i > 0 {
+        i = i - 1
+        rest = rest + size(i)
+    }
+    while i + 1 < count && rest >= size(i) {
+        rest = rest - size(i)
+        i = i + 1
+    }
+    (i, std.num.max<f32>(rest, 0.0))
+}
+
+/// Where a picture lands that is dropped with its corner at this point of the grid.
+priv fn image_drop_msg(s: DesktopApp, i: u64, card: ui.Rect, dx: f32, dy: f32) -> AppMsg {
+    let (col, left) = match grid_col_at(s, card.x) {
+        .Some((col, left, _)) => (col, card.x - left)
+        // The corner is out of sight, so count from where it was
+        .None => walk_cells(s.images[i].anchor_col, zoom_px(s.images[i].offset_x, s.zoom_pct) + dx, engine.MAX_REF_COLS.to_u32(), { c => app_col_width(s, c) })
+    }
+    let (row, top) = match grid_row_at(s, card.y) {
+        .Some((row, top, _)) => (row, card.y - top)
+        .None => walk_cells(s.images[i].anchor_row, zoom_px(s.images[i].offset_y, s.zoom_pct) + dy, s.total_rows, { r => app_row_height(s, r) })
+    }
+    .MoveImage {
+        image_id: s.images[i].id.clone(), anchor_row: row, anchor_col: col,
+        offset_x: std.f32.round(unzoom_px(left, s.zoom_pct)), offset_y: std.f32.round(unzoom_px(top, s.zoom_pct)),
+    }
+}
+
+priv fn image_drag_msg(s: DesktopApp, i: u64, card: ui.Rect, e: ui.DragEvent) -> Option<AppMsg> {
+    let id = s.images[i].id.clone()
+    let (dx, dy) = (e.x - e.start_x, e.y - e.start_y)
+    let (right, bottom) = (e.rect.x + e.rect.w, e.rect.y + e.rect.h)
+    let grip = std.num.min<f32>(GRIP, std.num.min<f32>(e.rect.w, e.rect.h) / 2.0)
+    let corner = s.image_resize.is_some() || (s.image_drag.is_none() && e.start_x >= right - grip && e.start_y >= bottom - grip)
+    match e.kind {
+        .Start => .Some(.SelectImage { image_id: id })
+        .Move => .Some(if corner { .DragImageCorner { image_id: id, dx, dy } } else { .DragImage { image_id: id, dx, dy } })
+        .End => {
+            if s.image_resize.is_some() { return .Some(.EndImageResize) }
+            // A press without a drag is not a move
+            if s.image_drag.is_none() { return .None }
+            .Some(image_drop_msg(s, i, card, dx, dy))
+        }
+        .Cancel => .Some(.CloseOverlays)
+    }
+}
+
+// ── Drawing ─────────────────────────────────────────────────────────────────
+
+pub fn images_id() -> ui.Id { app_id().child("images") }
+
+/// Of the part of the picture that lies in the scrolling cells while nothing is frozen.
+pub fn image_card_id(id: str) -> ui.Id { images_id().child("image_${id}_0").child("clip").child("down").child("across").child("card") }
+
+/// Places of the pictures in `s.images`, the lowest first. The selected one lies over the others.
+priv fn image_order(s: DesktopApp) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(s.images.len())
+    let top: Option<u64> = if s.selected_image_id is .Some(id) { image_at(s, id) } else { .None }
+    for i in 0..s.images.len() { if top != .Some(i) { out.push(i) } }
+    if top is .Some(i) { out.push(i) }
+    out
+}
+
+/// Over the grid and below the charts, in the same boxes as those, see `draw_charts`.
+priv fn draw_images(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let clip = v.style(ui.Style { clip_children: true, snap_children: true })
+    v.stack("images", ui.Box { h: .Fill }) { mut v =>
+        for i in image_order(s) {
+            for part in image_parts(s, i) {
+                let (all, seen) = (part.card, part.shown)
+                v.col("image_${s.images[i].id}_${part.pane}", ui.Box { h: .Fill, pad: ui.Insets { left: seen.x, top: seen.y + grid_top(s) } }) { mut v =>
+                    v.col("clip", ui.Box { w: .Fixed(seen.w), h: .Fixed(seen.h), style: clip }) { mut v =>
+                        v.col("down", ui.Box { w: .Fixed(all.x + all.w - seen.x), h: .Fixed(all.y + all.h - seen.y), justify: .End }) { mut v =>
+                            v.row("across", ui.Box { w: .Fixed(all.x + all.w - seen.x), h: .Fixed(all.h), justify: .End }) { mut v =>
+                                draw_image_card(s, p, i, all, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn image_texture(s: DesktopApp, stamp: u64) -> Option<ImageTexture> {
+    for t in s.image_textures { if t.stamp == stamp { return .Some(t) } }
+    .None
+}
+
+priv fn draw_image_card(s: DesktopApp, p: Palette, i: u64, at: ui.Rect, mut v: ui.View<AppMsg>) {
+    let id = s.images[i].id.clone()
+    let on = s.selected_image_id == .Some(id.clone())
+    let name = if s.images[i].name.is_empty() { "Picture" } else { s.images[i].name.clone() }
+    v.stack("card", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h) }) { mut v =>
+        let texture = image_texture(s, s.image_stamps[i])
+        if texture is .Some(t) && !t.image.is_none() {
+            v.image("picture", ui.Size { w: at.w, h: at.h }, t.image)
+        } else {
+            draw_missing_image(p, name, texture.is_some(), at, mut v)
+        }
+        if on { draw_image_frame(p, id, name, at, mut v) }
+    }
+    v.on_drag { e => image_drag_msg(s, i, at, e) }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e => image_input(e) }
+    v.describe_image("Picture $name${if on { ", selected" } else { "" }}")
+}
+
+/// The wheel scrolls and zooms the sheet under a picture as it does beside it.
+priv fn image_input(move e: ui.InputEvent) -> ui.Reply<AppMsg> {
+    match e.kind {
+        .Wheel { dy, precise, .. } if e.mods.cmd || e.mods.ctrl => if dy == 0.0 { .Take } else { .Send(.ZoomQueued { dy, precise }) }
+        .Wheel { dx, dy, precise } => queue_wheel(e, dx, dy, precise, e.mods.shift)
+        _ => .Pass
+    }
+}
+
+/// In place of a picture that is not uploaded yet, or that cannot be: only then it says its name.
+priv fn draw_missing_image(p: Palette, name: str, failed: bool, at: ui.Rect, mut v: ui.View<AppMsg>) {
+    let box = v.style(ui.Style { bg: .Some(p.raised), border: .Some(p.outline), border_w: 1.0 })
+    let label = ink(mut v, p.muted, font_text(LABEL_PT))
+    v.col("missing", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), style: box, align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+        if !failed || at.w < 24.0 || at.h < 24.0 { return }
+        draw_icon(mut v, "icon", .Image, p.muted)
+        if at.h >= 48.0 && at.w >= 48.0 { v.text("name", fit_text(name, font_text(LABEL_PT), at.w - 12.0, mut v), label) }
+    }
+}
+
+/// Over the selected picture: its outline, the corner to drag, and the button that removes it.
+priv fn draw_image_frame(p: Palette, id: str, name: str, at: ui.Rect, mut v: ui.View<AppMsg>) {
+    let edge = v.style(ui.Style { border: .Some(p.accent), border_w: 2.0 })
+    v.col("edge", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), style: edge }) { mut _ => }
+    let side = std.num.min<f32>(IMAGE_HANDLE, std.num.min<f32>(at.w, at.h))
+    v.col("corner", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), align: .End, justify: .End }) { mut v =>
+        let knob = v.style(ui.Style { bg: .Some(p.accent), border: .Some(p.raised), border_w: 1.0 })
+        v.row("handle", ui.Box { w: .Fixed(side), h: .Fixed(side), style: knob }) { mut _ => }
+    }
+    // A small picture would be all button; Delete removes that
+    if at.w < 2.0 * IMAGE_BUTTON || at.h < 2.0 * IMAGE_BUTTON { return }
+    v.col("tools", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), align: .End, pad: ui.Insets { right: 5.0, top: 5.0 } }) { mut v =>
+        let look = v.style(ui.Style { bg: .Some(p.raised), border: .Some(p.outline), border_w: 1.0, ..quiet_button(p, p.text) })
+        let cross = ink(mut v, p.text, ui.Font.sized(9.0, FACE_ICONS))
+        v.row("remove", ui.Box { w: .Fixed(IMAGE_BUTTON), h: .Fixed(IMAGE_BUTTON), style: look, align: .Center, justify: .Center }) { mut v => v.text("mark", ICON_CLOSE, cross) }
+        v.on_click(.RemoveImage { image_id: id.clone() })
+        v.describe_label("Remove the picture $name")
+    }
+}
+
+// ── Textures ────────────────────────────────────────────────────────────────
+
+/// Stamps of the pictures that have no texture yet, and the textures that nothing shows any more.
+pub fn image_texture_work(s: DesktopApp) -> (Vec<u64>, Vec<ImageTexture>) {
+    let missing: Vec<u64> = [stamp for stamp in s.image_stamps if image_texture(s, stamp).is_none()]
+    let stale: Vec<ImageTexture> = [t for t in s.image_textures if !s.image_stamps.contains(t.stamp)]
+    (move missing, move stale)
+}
+
+/// The pixels to upload, scaled down if they are more than a texture should have.
+pub fn image_texels(bytes: [u8]) -> Result<image.Image, str> {
+    let full = image_pixels(bytes)?
+    let long = std.num.max<u32>(full.w, full.h)
+    if long <= TEXTURE_MAX_SIDE { return .Ok(move full) }
+    let scale = TEXTURE_MAX_SIDE.to_f64() / long.to_f64()
+    let w = std.num.max<u32>(std.f64.round(full.w.to_f64() * scale).to_u32(), 1)
+    let h = std.num.max<u32>(std.f64.round(full.h.to_f64() * scale).to_u32(), 1)
+    try { .Ok(image.resize(full, w, h)?) } catch { _ => .Err("the picture cannot be scaled down") }
+}
+
+/// Uploads what the sheet shows and frees what it no longer does. Gives the message with the textures there are
+/// then, if that changed anything.
+priv fn sync_image_textures(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, s: DesktopApp) -> Option<AppMsg> needs { ui.WindowHost } {
+    let (missing, stale) = image_texture_work(s)
+    if missing.is_empty() && stale.is_empty() { return .None }
+    let textures: Vec<ImageTexture> = [t for t in s.image_textures if s.image_stamps.contains(t.stamp)]
+    for i in 0..s.images.len() {
+        let stamp = s.image_stamps[i]
+        if !missing.contains(stamp) { continue }
+        // One that cannot be shown is not tried again
+        let next = ImageTexture { stamp, image: ui.ImageId.none(), w: 0, h: 0 }
+        if move image_texels(s.images[i].bytes.view_of()) is .Ok(got) {
+            next.w = got.w
+            next.h = got.h
+            let open = runner.with_window(ui.app.MAIN) { mut w => next.image = w.upload_image(got.pixels.view_of(), got.w.to_u64(), got.h.to_u64()) }
+            if !open { return .None }
+        }
+        textures.push(next)
+    }
+    let _ = runner.with_window(ui.app.MAIN) { mut w => for t in stale { w.release_image(t.image) } }
+    .Some(.ImagesUploaded { textures: move textures })
+}

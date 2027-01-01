@@ -1,0 +1,660 @@
+/// Fonts, indents, turned text, colors of number formats, rich text, icon sets, combined charts, pictures and
+/// protected sheets: in a local document, and against the real server. The helpers are those of the other test files.
+namespace desktop
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+/// A stretch of text painted onto a node, as the scene has it.
+priv struct Painted { text: str, x: f32, y: f32, pt: f32, rgb: [u8; 3], face: u8 }
+
+priv fn painted(r: Rig, id: ui.Id) -> Vec<Painted> {
+    let out: Vec<Painted> = Vec.new()
+    let .Some(node) = r.scene.slab.v.decl.find(id) else { return out }
+    for t in r.scene.slab.v.decl.paint_texts {
+        if t.node.to_u64() != node.to_u64() { continue }
+        let bytes = r.scene.slab.v.decl.bytes.view_of()[t.byte_off.to_u64()..(t.byte_off + t.byte_len).to_u64()]
+        let text = match try std.text.from_utf8_slice(bytes) {
+            .Ok(good) => move good
+            .Err(_) => "?"
+        }
+        out.push(Painted { text: move text, x: t.x, y: t.y, pt: t.size_pt, rgb: t.rgb, face: t.face })
+    }
+    out
+}
+
+priv fn cell_part(row: u64, col: u64, key: str) -> ui.Id { cell_id(row, col).child(key) }
+
+priv fn left_of(r: Rig, id: ui.Id) -> f32 { if r.scene.rect_of(id) is .Some(b) { b.x } else { -1000.0 } }
+
+priv fn seen_cell(r: Rig, row: u32, col: u32) -> Option<engine.ViewportCell> {
+    for line in r.st.app.rows {
+        if line.row != row { continue }
+        for i in 0..line.cells.len() { if line.cells[i].col == col { return .Some(line.cells[i].clone()) } }
+    }
+    .None
+}
+
+/// Gives a cell a number format of its own, as a file could have it.
+priv fn set_code(mut r: Rig, row: u32, col: u32, code: str) {
+    let id = engine.workbook_intern_num_fmt(mut r.st.app.wb, code)
+    let fmt = engine.CellFormat { custom_num_fmt_id: id, ..format_at(r, row, col) }
+    let _ = engine.workbook_set_cell_formats(mut r.st.app.wb, r.st.app.active_sheet, [engine.CellFormatEdit { row, col, fmt }])
+    send(mut r, .CloseOverlays)
+}
+
+priv fn add_icons(mut r: Rig, r1: u32, kind: engine.IconSetKind, reverse: bool, show_value: bool) {
+    let rule = engine.CondFormatRule { r0: 0, c0: 0, r1, c1: 0, priority: 1, kind: .IconSet { kind, reverse, show_value } }
+    assert engine.workbook_add_cond_format(mut r.st.app.wb, r.st.app.active_sheet, rule).is_ok()
+    send(mut r, .CloseOverlays)
+}
+
+/// The file of a picture of one color, and of another in its top left pixel.
+priv fn png_file(w: u32, h: u32, shade: u8) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for i in 0..w.to_u64() * h.to_u64() { for b in [if i == 0 { 255u8 } else { shade }, 120, 40, 255] { pixels.push(b) } }
+    match try image.png_encode(image.Image { w, h, pixels: move pixels }) {
+        .Ok(bytes) => move bytes
+        .Err(_) => Vec.new()
+    }
+}
+
+/// What `sync_image_textures` does, with numbers in place of uploads.
+priv fn upload_all(mut r: Rig) {
+    let (missing, stale) = image_texture_work(r.st.app)
+    if missing.is_empty() && stale.is_empty() { return }
+    let textures: Vec<ImageTexture> = [t for t in r.st.app.image_textures if r.st.app.image_stamps.contains(t.stamp)]
+    for stamp in missing { textures.push(ImageTexture { stamp, image: ui.ImageId { raw: stamp.to_u32() }, w: 8, h: 8 }) }
+    r.st.app.image_textures = move textures
+}
+
+priv fn image_part(id: str, key: str) -> ui.Id { image_card_id(id).child(key) }
+
+priv fn middle(r: Rig, id: ui.Id) -> (f32, f32) {
+    match r.scene.rect_of(id) {
+        .Some(b) => (b.x + b.w / 2.0, b.y + b.h / 2.0)
+        .None => (-1.0, -1.0)
+    }
+}
+
+/// Inside the corner that resizes.
+priv fn corner(r: Rig, id: ui.Id) -> (f32, f32) {
+    match r.scene.rect_of(id) {
+        .Some(b) => (b.x + b.w - 4.0, b.y + b.h - 4.0)
+        .None => (-1.0, -1.0)
+    }
+}
+
+priv fn local_images(r: Rig) -> Vec<engine.SheetImage> { engine.workbook_sheet_images(r.st.app.wb, r.st.app.active_sheet) }
+
+// ── Fonts, Indents & Turned Text ────────────────────────────────────────────
+
+test "wave3a: every font has faces of its own on both systems, and a cell is drawn with its font" {
+    for windows in [true, false] {
+        let specs = font_family_specs(windows)
+        assert specs.len() == FONT_FAMILIES.len() * FAMILY_FACES.to_u64()
+        for i in 0..specs.len() { assert !specs[i].is_empty() }
+    }
+    assert font_family_index("georgia") == .Some(2) && font_family_index("Wingdings").is_none()
+    let r = blank()
+    enter(mut r, "iiiiii")
+    pick_cell(mut r, 0, 0)
+    for i in 0..FONT_FAMILIES.len() {
+        choose(mut r, "Format", "font_$i")
+        let f = format_at(r, 0, 0)
+        assert engine.workbook_get_font_family(r.st.app.wb, f.font_family_id) == .Some(FONT_FAMILIES[i].clone())
+        assert cell_family(r.st.app, f) == .Some(i.to_u8()) && drawn(r, 0, 0).contains("iiiiii")
+        send(mut r, .ToggleMenu { menu: .Format })
+        for e in open_menu_entries(r.st.app) { if e.key == "font_family" { assert e.sub[entry_index(e.sub, "font_$i") ?? 0].checked } }
+        send(mut r, .CloseOverlays)
+    }
+    choose(mut r, "Format", "font_default")
+    assert format_at(r, 0, 0).font_family_id == 0 && cell_family(r.st.app, format_at(r, 0, 0)).is_none()
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert cell_family(r.st.app, format_at(r, 0, 0)) == .Some((FONT_FAMILIES.len() - 1).to_u8())
+}
+
+test "wave3a: an indent moves text from the side it is aligned to, and grows with the zoom" {
+    let r = blank()
+    enter(mut r, "text")
+    enter(mut r, "12")
+    let (text, number) = (left_of(r, cell_part(0, 0, "value")), left_of(r, cell_part(1, 0, "value")))
+    select(mut r, 0, 0, 1, 0)
+    choose(mut r, "Format", "indent_more")
+    choose(mut r, "Format", "indent_more")
+    assert format_at(r, 0, 0).indent == 2 && format_at(r, 1, 0).indent == 2
+    assert left_of(r, cell_part(0, 0, "value")) == text + 20.0
+    let .Some(c) = seen_cell(r, 1, 0) else { assert false; return }
+    assert text_insets(r.st.app, c, 100.0) == (0.0, 20.0) && left_of(r, cell_part(1, 0, "value")) <= number
+    send(mut r, .SetZoom { pct: 200 })
+    assert text_insets(r.st.app, c, 200.0) == (0.0, 40.0)
+    for _ in 0..3u32 { choose(mut r, "Format", "indent_less") }
+    assert format_at(r, 0, 0).indent == 0
+}
+
+test "wave3a: stacked text has one letter a line, and angled text goes up or down" {
+    let r = blank()
+    enter(mut r, "ABC")
+    send(mut r, .SelectCell { row: 0, col: 0, extend: false })
+    send(mut r, .StartRowResize { row: 0, y: 0.0 })
+    send(mut r, .UpdateRowResize { y: 80.0 })
+    send(mut r, .EndRowResize)
+    choose(mut r, "Format", "turn_stacked")
+    assert format_at(r, 0, 0).rotation == 255
+    let letters = painted(r, cell_part(0, 0, "value"))
+    assert letters.len() == 3 && letters[0].text == "A" && letters[2].text == "C"
+    assert letters[0].y < letters[1].y && letters[1].y < letters[2].y && std.f32.abs(letters[0].x - letters[2].x) < 6.0
+    for (key, degrees, up) in [("turn_up", 45i16, true), ("turn_down", -45i16, false), ("turn_up_90", 90i16, true), ("turn_down_90", -90i16, false)] {
+        choose(mut r, "Format", key)
+        assert format_at(r, 0, 0).rotation == degrees
+        let turned = painted(r, cell_part(0, 0, "value"))
+        assert turned.len() == 3 && (turned[2].y < turned[0].y) == up
+        assert drawn(r, 0, 0).contains("ABC")
+    }
+    // A low row has the mark and the text on one line
+    send(mut r, .StartRowResize { row: 0, y: 0.0 })
+    send(mut r, .UpdateRowResize { y: -80.0 })
+    send(mut r, .EndRowResize)
+    choose(mut r, "Format", "turn_up")
+    assert is_drawn(r, cell_part(0, 0, "turned")) && drawn(r, 0, 0).contains("ABC")
+    choose(mut r, "Format", "turn_none")
+    assert format_at(r, 0, 0).rotation == 0 && !is_drawn(r, cell_part(0, 0, "turned"))
+}
+
+// ── Display Colors & Rich Text ──────────────────────────────────────────────
+
+test "wave3a: [Red] of a number format is legible in both themes and on fills" {
+    let r = blank()
+    enter(mut r, "-1250")
+    enter(mut r, "1250")
+    for row in 0..2u32 { set_code(mut r, row, 0, "$$#,##0.00_);[Red]($$#,##0.00)") }
+    assert drawn(r, 0, 0).contains("($$1,250.00)")
+    let (Option.Some(loss), Option.Some(gain)) = (seen_cell(r, 0, 0), seen_cell(r, 1, 0)) else { assert false; return }
+    assert loss.display_color == .Some(0xDC2626) && gain.display_color.is_none()
+    for mode in [ThemeMode.Dark, .Light] {
+        let p = palette(mode)
+        let ink = cell_color(p, loss)
+        assert ink.r > ink.g && ink.r > ink.b && contrast(ink, p.canvas) >= 4.0
+        assert cell_color(p, gain) == plain_ink(p, gain.fmt)
+        for fill in [0x101010u32, 0x1F2937, 0xFFFFFF, 0xFDE68A, 0x7F1D1D] {
+            let on = engine.ViewportCell { fmt: engine.CellFormat { fill_rgb: .Some(fill), ..loss.fmt }, ..loss.clone() }
+            assert contrast(cell_color(p, on), ui.Color.from_rgb(fill, 1.0)) >= 4.0
+        }
+        // A color that the user gave comes first
+        let own = engine.ViewportCell { fmt: engine.CellFormat { text_rgb: .Some(0x00FF00), ..loss.fmt }, ..loss.clone() }
+        assert cell_color(p, own) == ui.Color.from_rgb(0x00FF00, 1.0)
+    }
+}
+
+test "wave3a: runs of rich text are painted one after the other in one node" {
+    let r = blank()
+    enter(mut r, "plain")
+    let before = r.scene.slab.v.decl.len()
+    let runs: Vec<engine.RichTextRun> = [
+        engine.RichTextRun { text: "Big ", bold: .Some(true), font_size: .Some(16) },
+        engine.RichTextRun { text: "red ", color_rgb: .Some(0xFF0000), italic: .Some(true) },
+        engine.RichTextRun { text: "rest" },
+    ]
+    assert engine.workbook_set_rich_text(mut r.st.app.wb, r.st.app.active_sheet, 0, 0, runs).is_ok()
+    send(mut r, .CloseOverlays)
+    let got = painted(r, cell_part(0, 0, "value"))
+    assert got.len() == 3 && got[0].text == "Big " && got[1].text == "red " && got[2].text == "rest"
+    assert got[0].x < got[1].x && got[1].x < got[2].x && got[0].pt > got[2].pt
+    assert got[1].rgb != got[2].rgb && got[0].face != got[1].face && got[0].rgb == got[2].rgb
+    assert drawn(r, 0, 0).contains("Big red rest") && r.scene.slab.v.decl.len() == before
+    // Typing something else makes it plain again
+    pick_cell(mut r, 0, 0)
+    enter(mut r, "other")
+    assert painted(r, cell_part(0, 0, "value")).is_empty() && drawn(r, 0, 0).contains("other")
+}
+
+// ── Icon Sets ───────────────────────────────────────────────────────────────
+
+test "wave3a: each icon set is drawn beside the numbers, or instead of them" {
+    for (label, kind) in ICON_SETS {
+        let n = engine.icon_set_len(kind).to_u32()
+        let r = blank()
+        for i in 0..n { enter(mut r, "${i * 10}") }
+        add_icons(mut r, n - 1, kind, false, true)
+        assert !label.is_empty()
+        for i in 0..n {
+            let .Some(c) = seen_cell(r, i, 0) else { assert false; return }
+            assert c.cf_icon == .Some((kind, i.to_u8()))
+            let (Option.Some(icon), Option.Some(text)) = (r.scene.rect_of(cell_part(i.to_u64(), 0, "cf_icon")), r.scene.rect_of(cell_part(i.to_u64(), 0, "value"))) else { assert false; return }
+            assert icon.w == 14.0 && text.x >= icon.x + icon.w && drawn(r, i.to_u64(), 0).contains("${i * 10}")
+        }
+        let _ = engine.workbook_clear_cond_formats(mut r.st.app.wb, r.st.app.active_sheet)
+        add_icons(mut r, n - 1, kind, true, false)
+        assert is_drawn(r, cell_part(0, 0, "cf_icon")) && !is_drawn(r, cell_part(0, 0, "value"))
+        let .Some(first) = seen_cell(r, 0, 0) else { assert false; return }
+        assert first.cf_icon == .Some((kind, (n - 1).to_u8())) && first.cf_hide_value
+    }
+}
+
+test "wave3a: the dialog of conditional formats makes an icon set" {
+    let r = blank()
+    fill(mut r, 0, 0, ["1", "5", "9"])
+    select(mut r, 0, 0, 2, 0)
+    choose(mut r, "Format", "cond_manage")
+    order(mut r, .CfKind { idx: CF_ICON_SET })
+    assert fits(r) && is_drawn(r, builder_body_id().child("reverse")) && is_drawn(r, builder_body_id().child("show_value"))
+    order(mut r, .CfIcons { idx: 1 })
+    act(mut r, builder_body_id().child("reverse"))
+    act(mut r, builder_body_id().child("show_value"))
+    confirm(mut r)
+    assert app_builder_error(r.st.app).is_none() && r.st.app.cond_format_count == 1
+    let list = app_cond_format_list(r.st.app)
+    assert list[0].contains("3 Traffic Lights") && list[0].contains("reversed") && list[0].contains("without values")
+    press(mut r, .Escape)
+    let .Some(c) = seen_cell(r, 0, 0) else { assert false; return }
+    assert c.cf_icon == .Some((engine.IconSetKind.TrafficLights3, 2u8)) && c.cf_hide_value && !is_drawn(r, cell_part(0, 0, "value"))
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert r.st.app.cond_format_count == 0 && is_drawn(r, cell_part(0, 0, "value"))
+}
+
+// ── Combined Charts ─────────────────────────────────────────────────────────
+
+priv fn combined() -> engine.EvaluatedChart {
+    let c = two_series(.Combo, [.Some(12000.0), .Some(15000.0), .Some(9000.0)], [.Some(0.12), .Some(0.18), .Some(0.09)])
+    c.series[0].kind = .Column
+    c.series[1].kind = .Line
+    c.series[1].secondary_axis = true
+    c.has_secondary_axis = true
+    c.y2_min = 0.0
+    c.y2_max = 0.2
+    c.y2_axis_title = "Margin"
+    c
+}
+
+test "wave3a: a combined chart has columns below its line, and a second axis at the right" {
+    let r = blank()
+    show_chart(mut r, combined())
+    let plot = plot_id(1)
+    let decl = r.scene.slab.v.decl
+    let (Option.Some(bars), Option.Some(line)) = (decl.find(plot.child("bars_0")), decl.find(plot.child("line_1"))) else { assert false; return }
+    assert bars.to_u64() < line.to_u64() && is_drawn(r, card_part(1, "body").child("titles").child("title_right"))
+    let c = combined()
+    let (Option.Some(left), Option.Some(right)) = (combined_axis(c, false, 5.0), combined_axis(c, true, 5.0)) else { assert false; return }
+    assert left.hi >= 15000.0 && right.hi >= 0.18 && right.hi <= 0.5
+    // Without the second axis there is none at the right
+    let plain = combined()
+    plain.series[1].secondary_axis = false
+    plain.has_secondary_axis = false
+    plain.y2_axis_title = ""
+    show_chart(mut r, plain.clone())
+    assert is_drawn(r, plot_id(1).child("line_1")) && !is_drawn(r, card_part(1, "body").child("titles").child("title_right"))
+    assert combined_axis(plain, true, 5.0).is_none()
+}
+
+test "wave3a: a combined chart comes from the menu and is changed in the editor" {
+    let r = blank()
+    fill(mut r, 0, 0, ["Month|Sales|Margin", "Jan|12000|0.12", "Feb|15000|0.18", "Mar|9000|0.09"])
+    pick_cell(mut r, 0, 0)
+    choose(mut r, "Insert", "chart_combo")
+    assert r.st.app.charts.len() == 1
+    let c = r.st.app.charts[0].clone()
+    assert c.kind == .Combo && c.has_secondary_axis && c.series[0].kind == .Column && c.series[1].kind == .Line && c.series[1].secondary_axis
+    order(mut r, .OpenChart { chart_id: c.id })
+    assert fits(r) && is_drawn(r, part("series_0", "column")) && is_drawn(r, part("series_1", "axis"))
+    act(mut r, part("series_0", "area"))
+    type_in(mut r, .ChartY2, "Share")
+    confirm(mut r)
+    let now = r.st.app.charts[0].clone()
+    assert open_kind(r).is_none() && now.series[0].kind == .Area && now.y2_axis_title == "Share" && now.series[1].secondary_axis
+    order(mut r, .OpenChart { chart_id: c.id })
+    act(mut r, part("series_1", "axis"))
+    confirm(mut r)
+    assert !r.st.app.charts[0].has_secondary_axis && undo_count(mut r) >= 3 && r.st.app.charts.is_empty()
+}
+
+// ── Pictures ────────────────────────────────────────────────────────────────
+
+test "wave3a: a picture is chosen, read and put at the active cell" {
+    provide { std.sys.MemFs, FileDialogHost.Memory } {
+        assert (try std.sys.Fs.write("/logo.png", png_file(120, 60, 200))).is_ok()
+        assert (try std.sys.Fs.write("/broken.png", [0x89, 0x50, 0x4E, 0x47, 1, 2, 3])).is_ok()
+        assert (try std.sys.Fs.write("/notes.txt", [65u8, 66])).is_ok()
+        let r = blank()
+        pick_cell(mut r, 2, 1)
+        choose(mut r, "Insert", "image")
+        assert r.st.last_effect == .RequestImageDialog
+        // Cancelled, damaged, and no picture at all
+        assert run_file_effect(r.st.app, r.st.last_effect).is_none()
+        for (path, reason) in [("/broken.png", "damaged"), ("/notes.txt", "no PNG"), ("/gone.png", "not found")] {
+            FileDialogCtrl.push_reply(.Ok(.Some(path.clone())))
+            if run_file_effect(r.st.app, .RequestImageDialog) is .Some(.FileError { msg }) { assert msg.contains(reason) } else { assert false }
+        }
+        FileDialogCtrl.push_reply(.Ok(.Some("/logo.png")))
+        if move run_file_effect(r.st.app, .RequestImageDialog) is .Some(msg) { send(mut r, move msg) }
+        let asked: FileDialogCall = .OpenImage { title: "Insert Image" }
+        assert FileDialogCtrl.calls()[0] == asked && said(r) == "Inserted logo.png at B3"
+        let there = local_images(r)
+        assert there.len() == 1 && there[0].id == "img_1" && there[0].mime == "image/png"
+        assert (there[0].anchor_row, there[0].anchor_col, there[0].width_px, there[0].height_px) == (2u32, 1u32, 120.0f32, 60.0f32)
+        // It is selected, and lies in the corner of its cell
+        let (Option.Some(card), Option.Some(cell)) = (r.scene.rect_of(image_card_id("img_1")), r.scene.rect_of(cell_id(2, 1))) else { assert false; return }
+        assert card.x == cell.x && card.y == cell.y && card.w == 120.0 && is_drawn(r, image_part("img_1", "edge"))
+        assert !is_drawn(r, image_part("img_1", "picture"))
+        upload_all(mut r)
+        frame(mut r)
+        send(mut r, .CloseOverlays)
+        assert is_drawn(r, image_part("img_1", "picture")) && r.scene.slab.v.decl.images.len() == 1
+        press_ctrl(mut r, .Char { ch: 'z' })
+        assert r.st.app.images.is_empty() && !is_drawn(r, image_card_id("img_1"))
+    }
+}
+
+priv fn put_image(mut r: Rig, w: u32, h: u32) {
+    send(mut r, .InsertImage { name: "a.png", mime: "image/png", bytes: png_file(w, h, 90), width: w, height: h })
+}
+
+test "wave3a: a picture is selected, dragged, resized and removed, each as one undo step" {
+    let r = blank()
+    put_image(mut r, 200, 100)
+    pick_cell(mut r, 8, 5)
+    assert !is_drawn(r, image_part("img_1", "edge"))
+    let card = image_card_id("img_1")
+    click(mut r, middle(r, card))
+    assert app_selected_image(r.st.app) == .Some("img_1") && is_drawn(r, image_part("img_1", "corner")) && label(r) == "F9"
+
+    let from = middle(r, card)
+    let .Some(before) = r.scene.rect_of(card) else { assert false; return }
+    input(mut r, .Down { x: from.0, y: from.1 })
+    input(mut r, .Move { x: from.0 + 130.0, y: from.1 + 47.0 })
+    let .Some(held) = r.scene.rect_of(card) else { assert false; return }
+    assert held.x == before.x + 130.0 && held.y == before.y + 47.0 && local_images(r)[0].anchor_col == 0
+    input(mut r, .Up { x: from.0 + 130.0, y: from.1 + 47.0 })
+    let .Some(moved) = r.scene.rect_of(card) else { assert false; return }
+    assert moved.x == held.x && moved.y == held.y && said(r).starts_with("Moved the picture to ")
+    assert local_images(r)[0].anchor_col > 0 && local_images(r)[0].anchor_row > 0
+
+    // The corner keeps the proportions
+    let grip = corner(r, card)
+    drag(mut r, grip, (grip.0 + 100.0, grip.1 + 10.0))
+    assert (local_images(r)[0].width_px, local_images(r)[0].height_px) == (300.0f32, 150.0f32) && said(r).contains("300 × 150")
+    assert app_selected_image(r.st.app).is_some()
+    press(mut r, .Delete)
+    assert local_images(r).is_empty() && said(r) == "Removed the picture"
+    for (w, col) in [(300.0f32, true), (200.0f32, true), (200.0f32, false)] {
+        press_ctrl(mut r, .Char { ch: 'z' })
+        assert local_images(r).len() == 1 && local_images(r)[0].width_px == w && (local_images(r)[0].anchor_col > 0) == col
+    }
+    click(mut r, middle(r, card))
+    act(mut r, image_part("img_1", "tools").child("remove"))
+    assert r.st.app.images.is_empty()
+}
+
+test "wave3a: Delete clears cells again once the picture is not selected, and Escape lets go of it" {
+    let r = blank()
+    enter(mut r, "5")
+    pick_cell(mut r, 4, 3)
+    put_image(mut r, 50, 50)
+    assert app_selected_image(r.st.app).is_some()
+    press(mut r, .Escape)
+    assert app_selected_image(r.st.app).is_none()
+    pick_cell(mut r, 0, 0)
+    press(mut r, .Delete)
+    assert value(r, 0, 0) == "" && local_images(r).len() == 1
+}
+
+test "wave3a: pictures scroll and zoom with their cells, and frozen panes cut them" {
+    let r = blank()
+    pick_cell(mut r, 2, 2)
+    put_image(mut r, 400, 300)
+    let .Some(first) = r.scene.rect_of(image_card_id("img_1")) else { assert false; return }
+    send(mut r, .ScrollRows { delta: 3 })
+    assert image_parts(r.st.app, 0).len() == 1 && image_parts(r.st.app, 0)[0].shown.y == COL_HEADER_H && image_parts(r.st.app, 0)[0].card.y < COL_HEADER_H
+    send(mut r, .ScrollRows { delta: 300 })
+    assert image_parts(r.st.app, 0).is_empty() && !is_drawn(r, image_card_id("img_1"))
+    send(mut r, .ScrollRows { delta: -303 })
+    send(mut r, .SetZoom { pct: 50 })
+    let .Some(half) = r.scene.rect_of(image_card_id("img_1")) else { assert false; return }
+    assert half.w == first.w / 2.0 && half.h == first.h / 2.0
+    send(mut r, .SetZoom { pct: 100 })
+    send(mut r, .SetFreeze { rows: 4, cols: 0 })
+    send(mut r, .ScrollRows { delta: 1 })
+    assert image_parts(r.st.app, 0).len() == 2
+}
+
+test "wave3a: a picture dragged past the corner of the sheet stays on it" {
+    let r = blank()
+    put_image(mut r, 120, 80)
+    let from = middle(r, image_card_id("img_1"))
+    drag(mut r, from, (from.0 - 55.0, from.1 - 35.0))
+    let at = local_images(r)[0].clone()
+    assert (at.anchor_row, at.anchor_col, at.offset_x, at.offset_y) == (0u32, 0u32, 0.0f32, 0.0f32)
+    assert walk_cells(3, -250.0, 10, { _ => 100.0 }) == (0, 50.0) && walk_cells(3, 250.0, 10, { _ => 100.0 }) == (5, 50.0) && walk_cells(0, -5.0, 10, { _ => 100.0 }) == (0, 0.0)
+    assert walk_cells(8, 900.0, 10, { _ => 100.0 }).0 == 9
+}
+
+test "wave3a: sizes of pictures, and textures that come and go with them" {
+    assert image_fit(4000, 1000) == (480.0, 120.0) && image_fit(10, 20) == (10.0, 20.0) && image_fit(1000, 4000) == (90.0, 360.0)
+    assert image_resized(200.0, 100.0, 100.0, 0.0) == (300.0, 150.0) && image_resized(200.0, 100.0, 0.0, 100.0) == (400.0, 200.0)
+    let (w, h) = image_resized(200.0, 100.0, -500.0, -500.0)
+    assert h >= 12.0 && w == 2.0 * h
+    if image_texels(png_file(3000, 30, 7).view_of()) is .Ok(got) { assert got.w == TEXTURE_MAX_SIDE && got.h == 20 && got.pixels.len() == 2048 * 20 * 4 } else { assert false }
+    assert image_texels([1u8, 2, 3]).is_err()
+
+    let r = blank()
+    put_image(mut r, 30, 30)
+    let (missing, stale) = image_texture_work(r.st.app)
+    assert missing.len() == 1 && stale.is_empty()
+    upload_all(mut r)
+    assert image_texture_work(r.st.app).0.is_empty()
+    // Moving it, or an edit elsewhere, uploads nothing again
+    send(mut r, .MoveImage { image_id: "img_1", anchor_row: 3, anchor_col: 3, offset_x: 4.0, offset_y: 5.0 })
+    enter(mut r, "1")
+    assert image_texture_work(r.st.app).0.is_empty() && image_texture_work(r.st.app).1.is_empty()
+    // On another sheet it is not needed, and for another document neither
+    send(mut r, .AddSheet)
+    assert r.st.app.images.is_empty() && image_texture_work(r.st.app).1.len() == 1
+    send(mut r, .SwitchSheet { sheet: r.st.app.tabs[0].id })
+    upload_all(mut r)
+    let held = r.st.app.image_textures[0]
+    send(mut r, .FileLoaded { loaded: LoadedWorkbook { wb: engine.workbook_new(), path: "/b.xlsx", summary: "Opened b.xlsx" } })
+    assert image_texture_work(r.st.app).1 == [held]
+}
+
+// ── Protection ──────────────────────────────────────────────────────────────
+
+test "wave3a: a protected sheet refuses locked cells, takes the others, and is unprotected with its password" {
+    let r = blank()
+    enter(mut r, "keep")
+    enter(mut r, "free")
+    pick_cell(mut r, 1, 0)
+    assert format_at(r, 1, 0).locked
+    choose(mut r, "Format", "lock")
+    assert !format_at(r, 1, 0).locked
+
+    choose(mut r, "Data", "protect")
+    assert open_kind(r) == .Some(.Protect) && fits(r)
+    type_in(mut r, .ProtectPassword, "secret")
+    act(mut r, builder_body_id().child("allow_2"))
+    confirm(mut r)
+    let p = app_sheet_protection(r.st.app)
+    assert open_kind(r).is_none() && p.enabled && p.allow_format_cells && !p.allow_sort && is_drawn(r, tabs_id().child("tab").index(0).child("lock"))
+
+    pick_cell(mut r, 0, 0)
+    enter(mut r, "no")
+    assert value(r, 0, 0) == "keep" && said(r) == "Sheet 'Sheet1' is protected; cell A1 is locked" && is_protection_problem(said(r))
+    press(mut r, .Escape)
+    press(mut r, .Delete)
+    assert value(r, 0, 0) == "keep" && is_protection_problem(said(r))
+    put(mut r, 1, 0, "yes")
+    assert value(r, 1, 0) == "yes"
+    send(mut r, .InsertRow)
+    assert value(r, 1, 0) == "yes" && said(r).contains("inserting rows is not allowed")
+    pick_cell(mut r, 0, 0)
+    send(mut r, .ToggleBold)
+    assert format_at(r, 0, 0).bold
+    // The lock itself is fixed meanwhile
+    send(mut r, .ToggleMenu { menu: .Format })
+    for e in open_menu_entries(r.st.app) { if e.key == "lock" { assert e.checked && !e.enabled } }
+    send(mut r, .CloseOverlays)
+
+    choose(mut r, "Data", "protect")
+    confirm(mut r)
+    assert complains(r, "password")
+    type_in(mut r, .ProtectPassword, "wrong")
+    confirm(mut r)
+    assert open_kind(r) == .Some(.Protect) && app_is_protected(r.st.app)
+    type_in(mut r, .ProtectPassword, "secret")
+    confirm(mut r)
+    assert open_kind(r).is_none() && !app_is_protected(r.st.app) && !is_drawn(r, tabs_id().child("tab").index(0).child("lock"))
+    put(mut r, 0, 0, "now")
+    assert value(r, 0, 0) == "now"
+}
+
+test "wave3a: without a password, Enter on the open dialog does not take the protection away" {
+    let r = blank()
+    choose(mut r, "Data", "protect")
+    confirm(mut r)
+    assert app_is_protected(r.st.app)
+    choose(mut r, "Data", "protect")
+    assert !is_drawn(r, part("protect_password", "field")) && fits(r)
+    press(mut r, .Enter)
+    assert app_is_protected(r.st.app) && open_kind(r).is_none()
+    choose(mut r, "Data", "protect")
+    confirm(mut r)
+    assert !app_is_protected(r.st.app)
+}
+
+// ── On the Server ───────────────────────────────────────────────────────────
+
+test "wave3a: live, formats, rich text, icons and combined charts reach the document and come back" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("wave3a-look")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        live_enter(mut r, "text")
+        live_pick(mut r, 0, 0)
+        live_send(mut r, .SetFontFamily { name: "Georgia" })
+        live_send(mut r, .StepIndent { more: true })
+        let .Some(c) = seen_cell(r, 0, 0) else { assert false; return }
+        assert cell_family(r.st.app, c.fmt) == .Some(2) && c.fmt.indent == 1
+        live_send(mut r, .SetRotation { degrees: 255 })
+        assert seen_cell(r, 0, 0) is .Some(turned) && turned.fmt.rotation == 255
+        live_send(mut r, .ToggleLocked)
+        assert seen_cell(r, 0, 0) is .Some(open) && !open.fmt.locked
+
+        let _ = agent_does(who, doc, "Rich", [
+            .SetRichText { cell: .Some("B1"), runs: [
+                protocol.RichTextRunDto { text: "Bold", bold: .Some(true) }, protocol.RichTextRunDto { text: " red", color_rgb: .Some("#FF0000") },
+            ] },
+            agent_sets("C1", "-5"), agent_sets("D1", "1"), agent_sets("D2", "5"), agent_sets("D3", "9"),
+            .SetFormat { range: "C1", custom_num_fmt: .Some("0;[Red](0)") },
+        ])
+        live_send(mut r, .ServerNews { events: Vec.new(), lost: .None })
+        let runs = painted(r, cell_part(0, 1, "value"))
+        assert runs.len() == 2 && runs[0].text == "Bold" && runs[1].rgb != runs[0].rgb
+        assert seen_cell(r, 0, 2) is .Some(loss) && loss.display_color == .Some(0xDC2626)
+
+        live_send(mut r, .SelectCell { row: 0, col: 3, extend: false })
+        live_send(mut r, .SelectCell { row: 2, col: 3, extend: true })
+        live_tell(mut r, .Open { kind: .CondFormat })
+        live_tell(mut r, .CfKind { idx: CF_ICON_SET })
+        live_tell(mut r, .CfReverse)
+        live_tell(mut r, .Apply)
+        live_tell(mut r, .Close)
+        assert r.st.app.cond_format_count == 1 && seen_cell(r, 0, 3) is .Some(low) && low.cf_icon == .Some((engine.IconSetKind.Arrows3, 2u8))
+        assert is_drawn(r, cell_part(0, 3, "cf_icon")) && is_drawn(r, cell_part(0, 3, "value"))
+
+        let _ = agent_does(who, doc, "Revenue", [
+            agent_sets("F1", "Month"), agent_sets("G1", "Sales"), agent_sets("H1", "Margin"), agent_sets("F2", "Jan"), agent_sets("G2", "12000"), agent_sets("H2", "0.12"),
+            agent_sets("F3", "Feb"), agent_sets("G3", "15000"), agent_sets("H3", "0.18"),
+        ])
+        live_send(mut r, .ServerNews { events: Vec.new(), lost: .None })
+        live_pick(mut r, 1, 6)
+        live_send(mut r, .InsertChartFromSelection { kind: .Combo })
+        assert r.st.app.charts.len() == 1
+        let chart = r.st.app.charts[0].clone()
+        assert chart.kind == .Combo && chart.has_secondary_axis && chart.series[1].kind == .Line && is_drawn(r, plot_id(chart.id).child("line_1"))
+        live_tell(mut r, .OpenChart { chart_id: chart.id })
+        live_type(mut r, .ChartY2, "Share")
+        live_tell(mut r, .ChartSeriesKind { index: 0, kind: .Area })
+        live_tell(mut r, .Apply)
+        assert r.st.app.charts[0].y2_axis_title == "Share" && r.st.app.charts[0].series[0].kind == .Area
+        assert stop_server(move srv)
+    }
+}
+
+test "wave3a: live, pictures are inserted, moved, resized and removed, and those of an agent appear" {
+    provide { std.sys.Host, protocol.Transport.Live, FileDialogHost.Memory } {
+        let srv = start_server("wave3a-images")?
+        let who = srv.client.clone()
+        let path = std.path.join(srv.dir, "photo.png")
+        assert (try std.sys.Fs.write(path, png_file(64, 32, 10))).is_ok()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        live_pick(mut r, 1, 1)
+        FileDialogCtrl.push_reply(.Ok(.Some(path.clone())))
+        live_send(mut r, .TriggerInsertImage)
+        live_effect(mut r)
+        assert r.st.app.images.len() == 1 && said(r) == "Inserted photo.png at B2" && app_selected_image(r.st.app) == .Some("img_1")
+        assert is_drawn(r, image_card_id("img_1")) && r.st.app.images[0].bytes.len() > 50
+        let sheet = r.st.app.active_sheet.raw
+        let stamp = r.st.app.image_stamps[0]
+
+        let from = middle(r, image_card_id("img_1"))
+        live_input(mut r, .Down { x: from.0, y: from.1 })
+        live_input(mut r, .Move { x: from.0 + 150.0, y: from.1 + 60.0 })
+        live_input(mut r, .Up { x: from.0 + 150.0, y: from.1 + 60.0 })
+        let grip = corner(r, image_card_id("img_1"))
+        live_input(mut r, .Down { x: grip.0, y: grip.1 })
+        live_input(mut r, .Move { x: grip.0 + 64.0, y: grip.1 })
+        live_input(mut r, .Up { x: grip.0 + 64.0, y: grip.1 })
+        if who.list_images(doc, sheet) is .Ok(got) {
+            assert got.images.len() == 1 && got.images[0].anchor_col > 1 && got.images[0].anchor_row > 1
+            assert (got.images[0].width_px, got.images[0].height_px) == (128.0f32, 64.0f32)
+        } else { assert false }
+        assert r.st.app.image_stamps == [stamp]
+        // Scrolling reads nothing again
+        let read_at = r.st.app.images_at
+        live_send(mut r, .ScrollRows { delta: 2 })
+        assert r.st.app.images_at == read_at
+        live_send(mut r, .ScrollRows { delta: -2 })
+        live_input(mut r, .Key { key: .Delete })
+        assert r.st.app.images.is_empty()
+        live_ctrl(mut r, 'z')
+        assert r.st.app.images.len() == 1
+
+        let _ = agent_does(who, doc, "Logo", [.AddImage { name: .Some("logo.png"), bytes_b64: protocol.bytes_to_b64(png_file(20, 20, 99).view_of()), cell: .Some("E5") }])
+        live_send(mut r, .ServerNews { events: Vec.new(), lost: .None })
+        assert r.st.app.images.len() == 2 && is_drawn(r, image_card_id(r.st.app.images[1].id))
+        assert stop_server(move srv)
+    }
+}
+
+test "wave3a: live, a protected sheet refuses an edit in red, takes an unlocked cell, and is unprotected" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("wave3a-protect")?
+        let r = live_rig(new_doc(srv.client, "blank"))
+        live_enter(mut r, "keep")
+        live_pick(mut r, 1, 0)
+        live_send(mut r, .ToggleLocked)
+        live_tell(mut r, .Open { kind: .Protect })
+        live_type(mut r, .ProtectPassword, "secret")
+        live_tell(mut r, .ProtectAllow { index: 0 })
+        live_tell(mut r, .Apply)
+        let p = app_sheet_protection(r.st.app)
+        assert p.enabled && p.allow_sort && !p.allow_filter && !p.password_hash.is_empty() && is_drawn(r, tabs_id().child("tab").index(0).child("lock"))
+        live_pick(mut r, 0, 0)
+        live_enter(mut r, "no")
+        assert is_protection_problem(said(r)) && said(r).contains("cell A1 is locked")
+        live_send(mut r, .CancelEdit)
+        live_pick(mut r, 1, 0)
+        live_enter(mut r, "yes")
+        assert live_cell(r, 0, 0).text == "keep" && live_cell(r, 1, 0).text == "yes"
+        live_tell(mut r, .Open { kind: .Protect })
+        live_type(mut r, .ProtectPassword, "wrong")
+        live_tell(mut r, .Apply)
+        assert app_builder_error(r.st.app).is_some() && app_is_protected(r.st.app)
+        live_type(mut r, .ProtectPassword, "secret")
+        live_tell(mut r, .Apply)
+        assert !app_is_protected(r.st.app)
+        live_pick(mut r, 0, 0)
+        live_enter(mut r, "now")
+        assert live_cell(r, 0, 0).text == "now"
+        assert stop_server(move srv)
+    }
+}

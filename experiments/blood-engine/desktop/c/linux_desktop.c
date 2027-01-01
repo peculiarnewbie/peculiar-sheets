@@ -142,7 +142,7 @@ static int32_t give_path(const char *path, size_t len, uint8_t *out_path, size_t
     return (int32_t)len;
 }
 
-// Both dialogs return the byte length of the chosen path, 0 when the user cancelled, or a negative error.
+// All dialogs return the byte length of the chosen path, 0 when the user cancelled, or a negative error.
 
 int32_t bs_win_open_file(const uint8_t *title, size_t title_len, uint8_t *out_path, size_t out_cap) {
     char title_arg[TITLE_CAP];
@@ -156,6 +156,20 @@ int32_t bs_win_open_file(const uint8_t *title, size_t title_len, uint8_t *out_pa
         "--file-filter=Blood Snapshot | *.pswb",
         "--file-filter=CSV | *.csv",
         "--file-filter=All Files | *",
+        NULL,
+    };
+    rc = run_dialog(argv, path, sizeof(path));
+    return rc <= 0 ? rc : give_path(path, (size_t)rc, out_path, out_cap);
+}
+
+int32_t bs_win_open_image(const uint8_t *title, size_t title_len, uint8_t *out_path, size_t out_cap) {
+    char title_arg[TITLE_CAP];
+    char path[PATH_CAP];
+    int32_t rc = make_arg("--title=", title, title_len, title_arg, sizeof(title_arg));
+    if (rc < 0) return rc;
+    const char *const argv[] = {
+        "zenity", "--file-selection", title_arg,
+        "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.bmp *.gif",
         NULL,
     };
     rc = run_dialog(argv, path, sizeof(path));

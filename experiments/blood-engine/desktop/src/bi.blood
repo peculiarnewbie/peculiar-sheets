@@ -7,6 +7,9 @@ const CHART_SCAN_ROWS: u32 = 500
 /// Size of a new chart, that of the engine and the server.
 const CHART_W: f32 = 480.0
 const CHART_H: f32 = 280.0
+/// The line of a new combined chart gets an axis of its own if its values are this many times larger or
+/// smaller than those of the columns.
+const SECOND_AXIS_RATIO: f64 = 5.0
 /// Names of series that the title of a new chart lists.
 const MAX_TITLE_NAMES: u64 = 3
 
@@ -69,9 +72,12 @@ priv fn remote_chart(d: protocol.EvaluatedChartDto) -> Option<engine.EvaluatedCh
         id: d.id, kind, title: d.title.clone(), categories: d.categories.clone(),
         series: [engine.EvaluatedSeries {
             name: d.series[i].name.clone(), color_rgb: protocol.parse_hex_rgb(d.series[i].color_rgb) ?? 0x2563EB, values: d.series[i].values.clone(),
+            kind: if d.series[i].kind is .Some(name) { protocol.series_kind_from_name(name) ?? kind } else if kind == .Combo { .Column } else { kind },
+            secondary_axis: d.series[i].secondary_axis,
         } for i in 0..d.series.len()],
         anchor_col: d.anchor_col, anchor_row: d.anchor_row, width_px: d.width_px, height_px: d.height_px, show_legend: d.show_legend,
         x_axis_title: d.x_axis_title.clone(), y_axis_title: d.y_axis_title.clone(), show_data_labels: d.show_data_labels,
+        y2_axis_title: d.y2_axis_title.clone(), has_secondary_axis: d.has_secondary_axis, y2_min: d.y2_min, y2_max: d.y2_max,
     })
 }
 
@@ -276,6 +282,13 @@ priv fn app_plan_chart(s: DesktopApp, kind: engine.ChartKind) -> Result<engine.S
         if kind is .Pie | .Donut { break }
     }
     if series.is_empty() { return .Err("The selected cells have no numbers to chart") }
+    // Columns, and the last one is a line over them
+    if kind == .Combo && series.len() > 1 {
+        let last = series.len() - 1
+        for i in 0..last { series[i].kind = .Some(.Column) }
+        series[last].kind = .Some(.Line)
+        series[last].secondary_axis = needs_second_axis(s, series)?
+    }
 
     let title = chart_title(names)
     if named && c1 > c0 && !title.is_empty() && sort_at(sorts, 0, 0) == .Text { title = "$title by ${app_text_at(s, r0, c0)?}" }
@@ -284,6 +297,35 @@ priv fn app_plan_chart(s: DesktopApp, kind: engine.ChartKind) -> Result<engine.S
         id: 0, kind, title: move title, categories_ref: if c1 > c0 { range_ref_label(top, c0, r1, c0) } else { "" }, series: move series,
         anchor_col, anchor_row: free_chart_row(s, r0, anchor_col), width_px: CHART_W.to_f64(), height_px: CHART_H.to_f64(),
     })
+}
+
+/// Whether the last of the series would look flat beside the others, or they beside it. Looks at the first
+/// rows only.
+priv fn needs_second_axis(s: DesktopApp, series: Vec<engine.ChartSeries>) -> Result<bool, str> needs { protocol.Transport } {
+    let (others, own) = (0.0f64, 0.0f64)
+    for i in 0..series.len() {
+        let .Some((r0, c0, r1, _)) = parse_goto_range(series[i].values_ref) else { continue }
+        let top = app_column_peak(s, r0, std.num.min<u32>(r1, r0 + CHART_SCAN_ROWS - 1), c0)?
+        if i + 1 < series.len() { others = std.num.max<f64>(others, top) } else { own = top }
+    }
+    .Ok(others > 0.0 && own > 0.0 && (own / others >= SECOND_AXIS_RATIO || others / own >= SECOND_AXIS_RATIO))
+}
+
+/// How far the numbers of a column go from zero.
+priv fn app_column_peak(s: DesktopApp, r0: u32, r1: u32, col: u32) -> Result<f64, str> needs { protocol.Transport } {
+    let most = 0.0
+    if s.remote.live {
+        let part = s.remote.client.read_range(s.remote.doc_id, protocol.ReadRangeReq {
+            sheet: .Some(remote_sheet_name(s, s.active_sheet)), range: .Some(range_ref_label(r0, col, r1, col)), max_rows: .Some(CHART_SCAN_ROWS),
+        })?
+        for i in 0..part.rows.len() {
+            if part.rows[i].is_empty() { continue }
+            if remote_fill_cell(part.rows[i][0]).number is .Some(x) { most = std.num.max<f64>(most, std.f64.abs(x)) }
+        }
+        return .Ok(most)
+    }
+    for row in r0..=r1 { if local_fill_cell(s, row, col).number is .Some(x) { if std.f64.is_finite(x) { most = std.num.max<f64>(most, std.f64.abs(x)) } } }
+    .Ok(most)
 }
 
 priv fn sort_at(sorts: Vec<Vec<CellSort>>, row: u64, col: u32) -> CellSort {
@@ -351,6 +393,7 @@ priv fn app_insert_chart(mut s: DesktopApp, kind: engine.ChartKind) needs { prot
                     anchor_col: .Some(remote_col(d.anchor_col)), anchor_row: .Some(d.anchor_row),
                     width_px: .Some(d.width_px), height_px: .Some(d.height_px), show_legend: .Some(d.show_legend),
                     x_axis_title: d.x_axis_title.clone(), y_axis_title: d.y_axis_title.clone(), show_data_labels: d.show_data_labels,
+                    y2_axis_title: d.y2_axis_title.clone(),
                 }
                 let _ = remote_edit(mut s, [move op], done.clone(), done)
                 return

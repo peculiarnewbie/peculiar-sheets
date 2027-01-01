@@ -19,6 +19,8 @@ const LABEL_PT: f32 = 10.5
 const LABEL_H: f32 = 14.0
 const LABEL_GAP: f32 = 6.0
 const AXIS_TITLE_H: f32 = 16.0
+/// Marks of the second axis beside the plot
+const AXIS_TICK: f32 = 4.0
 /// Side of the corner that resizes a chart
 const GRIP: f32 = 16.0
 /// Of all stacked bars of a chart
@@ -398,6 +400,11 @@ priv fn grouped(digits: str) -> str {
 /// The axis of the values of some series. Bars and areas begin at zero; lines do unless their values are
 /// so close together that they would look flat.
 priv fn value_axis(c: engine.EvaluatedChart, parts: f64) -> Option<Axis> {
+    axis_for(value_ends(c)?, is_stacked(c.kind), c.kind is .Line | .Scatter, c.show_data_labels, parts)
+}
+
+/// Lowest and highest place of the values of some series, which for stacked ones are the ends of the stacks.
+priv fn value_ends(c: engine.EvaluatedChart) -> Option<(f64, f64)> {
     let range: Option<(f64, f64)> = .None
     let stacked = is_stacked(c.kind)
     let count = if stacked { category_count(c) } else { chart_series_count(c) }
@@ -408,16 +415,54 @@ priv fn value_axis(c: engine.EvaluatedChart, parts: f64) -> Option<Axis> {
             .None => .Some((a, b))
         }
     }
-    let .Some((lo, hi)) = range else { return .None }
+    range
+}
+
+/// `floats` if nothing stands on zero.
+priv fn axis_for(ends: (f64, f64), stacked: bool, floats: bool, labeled: bool, parts: f64) -> Option<Axis> {
+    let (lo, hi) = ends
     let size = std.num.max<f64>(std.f64.abs(lo), std.f64.abs(hi))
     // Values stand beyond the ends of what they are for
-    if c.show_data_labels && !stacked {
+    if labeled && !stacked {
         let room = 0.08 * (std.num.max<f64>(hi, 0.0) - std.num.min<f64>(lo, 0.0))
         if hi > 0.0 { hi = hi + room }
         if lo < 0.0 { lo = lo - room }
     }
-    let close = (c.kind == .Line || c.kind == .Scatter) && hi > lo && hi - lo < 0.4 * size
+    let close = floats && hi > lo && hi - lo < 0.4 * size
     .Some(if close { axis_over(lo, hi, parts) } else { axis_over(std.num.min<f64>(lo, 0.0), std.num.max<f64>(hi, 0.0), parts) })
+}
+
+/// Whether the series of a chart can differ in how they are drawn or measured.
+priv fn is_combined(c: engine.EvaluatedChart) -> bool { c.kind == .Combo || (c.has_secondary_axis && engine.chart_kind_has_second_axis(c.kind)) }
+
+/// Places of the series that are drawn as `kind`.
+priv fn series_of_kind(c: engine.EvaluatedChart, kind: engine.ChartKind) -> Vec<u64> { [i for i in 0..chart_series_count(c) if c.series[i].kind == kind] }
+
+/// A chart of `kind` with only some of the series.
+priv fn chart_part(c: engine.EvaluatedChart, kind: engine.ChartKind, which: Vec<u64>) -> engine.EvaluatedChart {
+    engine.EvaluatedChart { kind, series: [c.series[i].clone() for i in which], ..c.clone() }
+}
+
+/// The left or the right axis of a combined chart. `.None` if it has nothing to measure.
+priv fn combined_axis(c: engine.EvaluatedChart, right: bool, parts: f64) -> Option<Axis> {
+    let range: Option<(f64, f64)> = .None
+    let (stacked, floats) = (false, true)
+    let kinds: [engine.ChartKind; 4] = [.Column, .StackedColumn, .Area, .Line]
+    for kind in kinds {
+        let own = [i for i in series_of_kind(c, kind) if c.series[i].secondary_axis == right]
+        if own.is_empty() { continue }
+        let .Some((a, b)) = value_ends(chart_part(c, kind, own)) else { continue }
+        if kind == .StackedColumn { stacked = true }
+        if kind != .Line { floats = false }
+        range = match range {
+            .Some((lo, hi)) => .Some((std.num.min<f64>(lo, a), std.num.max<f64>(hi, b)))
+            .None => .Some((a, b))
+        }
+    }
+    let ends = range?
+    // The same for plain values, but the chart knows it of all its series
+    if right && !stacked && c.y2_max >= c.y2_min { ends = (std.num.min<f64>(ends.0, c.y2_min), std.num.max<f64>(ends.1, c.y2_max)) }
+    axis_for(ends, stacked, floats, c.show_data_labels, parts)
 }
 
 priv fn is_stacked(kind: engine.ChartKind) -> bool { kind is .StackedColumn | .StackedBar }
@@ -717,7 +762,11 @@ priv fn draw_chart_body(p: Palette, c: engine.EvaluatedChart, w: f32, h: f32, mu
     let flat = is_flat(c.kind)
     let legend = has_legend(c) && h - LEGEND_H >= MIN_PLOT
     let plot_h = if legend { h - LEGEND_H } else { h }
-    let Option.Some(a) = value_axis(c, std.f64.clamp((if flat { w / 80.0 } else { plot_h / 40.0 }).to_f64(), 2.0, 6.0)) else {
+    let parts = std.f64.clamp((if flat { w / 80.0 } else { plot_h / 40.0 }).to_f64(), 2.0, 6.0)
+    let combined = is_combined(c)
+    let second: Option<Axis> = if combined { combined_axis(c, true, parts) } else { .None }
+    let first: Option<Axis> = if combined { combined_axis(c, false, parts) } else { value_axis(c, parts) }
+    if first.is_none() && second.is_none() {
         draw_no_data(p, w, plot_h, mut v)
         if legend { draw_legend_row(p, c, w, mut v) }
         return
@@ -727,12 +776,20 @@ priv fn draw_chart_body(p: Palette, c: engine.EvaluatedChart, w: f32, h: f32, mu
     // `ui` does not turn text on Windows, so the title of the left axis is above it
     let below = !bottom.is_empty() && plot_h - AXIS_TITLE_H >= MIN_PLOT
     if below { plot_h = plot_h - AXIS_TITLE_H }
-    let above = !left.is_empty() && plot_h - AXIS_TITLE_H >= MIN_PLOT
+    let right = if second.is_some() { c.y2_axis_title.trim() } else { "" }
+    let above = !(left.is_empty() && right.is_empty()) && plot_h - AXIS_TITLE_H >= MIN_PLOT
     if above {
         plot_h = plot_h - AXIS_TITLE_H
-        draw_axis_title(p, "title_left", left, w, .Left, mut v)
+        if right.is_empty() { draw_axis_title(p, "title_left", left, w, .Left, mut v) } else {
+            v.row("titles", ui.Box { w: .Fixed(w), h: .Fixed(AXIS_TITLE_H) }) { mut v =>
+                draw_axis_title(p, "title_left", left, w / 2.0, .Left, mut v)
+                draw_axis_title(p, "title_right", right, w / 2.0, .Right, mut v)
+            }
+        }
     }
-    draw_plot(p, c, a, w, plot_h, mut v)
+    if combined {
+        v.stack("plot", ui.Box { w: .Fixed(w), h: .Fixed(plot_h) }) { mut v => draw_combined_plot(p, c, first, second, w, plot_h, mut v) }
+    } else if first is .Some(a) { draw_plot(p, c, a, w, plot_h, mut v) }
     if below { draw_axis_title(p, "title_bottom", bottom, w, .Center, mut v) }
     if legend { draw_legend_row(p, c, w, mut v) }
 }
@@ -773,7 +830,10 @@ priv fn draw_legend_row(p: Palette, c: engine.EvaluatedChart, w: f32, mut v: ui.
     v.row("legend", ui.Box { w: .Fixed(w), h: .Fixed(LEGEND_H) }) { mut v =>
         let x = std.num.max<f32>((w - total) / 2.0, 0.0)
         for i in 0..names.len() {
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: LEGEND_H - 11.0, w: 9.0, h: 9.0 }, fill: ui.Color.from_rgb(c.series[i].color_rgb, 1.0), radius: 2.0 })
+            // Beside columns, a line has a line for its mark
+            let thin = c.kind == .Combo && c.series[i].kind == .Line
+            let mark = if thin { ui.Rect { x, y: LEGEND_H - 8.0, w: 10.0, h: 3.0 } } else { ui.Rect { x, y: LEGEND_H - 11.0, w: 9.0, h: 9.0 } }
+            let _ = v.paint_rect(ui.PaintRect { at: mark, fill: ui.Color.from_rgb(c.series[i].color_rgb, 1.0), radius: if thin { 1.0 } else { 2.0 } })
             paint_label(mut v, names[i].0, x + 14.0, LEGEND_H - 6.5, names[i].1, .Left, p.muted)
             x = x + 14.0 + names[i].1 + 14.0
         }
@@ -857,11 +917,11 @@ priv fn block_labels(p: Palette, blocks: Vec<Block>, stacked: bool, flat: bool, 
 /// Of ticks that are `room` apart, every how many get a label of that `size`.
 priv fn label_every(size: f32, room: f32) -> u64 { std.num.max<u64>(std.f32.floor(std.f32.clamp(size / std.num.max<f32>(room, 0.1), 0.0, 1000.0) + 0.999).to_u64(), 1) }
 
-/// Lines across and their values at the left. Gives the inner rectangle.
-priv fn paint_value_axis(p: Palette, a: Axis, w: f32, h: f32, mut v: ui.View<AppMsg>) -> ui.Rect {
+/// Lines across and their values at the left. Gives the inner rectangle, which leaves `right` free beside it.
+priv fn paint_value_axis(p: Palette, a: Axis, w: f32, h: f32, mut v: ui.View<AppMsg>, right: f32 = 4.0) -> ui.Rect {
     let labels: Vec<str> = [axis_label(a, axis_tick(a, i)) for i in 0..=axis_count(a)]
     let left = std.num.min<f32>(label_width(labels, mut v) + 2.0, w * 0.4) + LABEL_GAP
-    let r = ui.Rect { x: left, y: LABEL_H / 2.0, w: w - left - 4.0, h: h - LABEL_H * 1.5 - LABEL_GAP }
+    let r = ui.Rect { x: left, y: LABEL_H / 2.0, w: w - left - right, h: h - LABEL_H * 1.5 - LABEL_GAP }
     let every = label_every(LABEL_H - 2.0, r.h / axis_count(a).to_f32())
     for i in 0..labels.len() {
         let y = r.y + r.h * (1.0 - share(axis_tick(a, i), a.lo, a.hi))
@@ -869,6 +929,62 @@ priv fn paint_value_axis(p: Palette, a: Axis, w: f32, h: f32, mut v: ui.View<App
         let _ = paint_block(mut v, r.x, std.f32.round(y), r.w, 1.0, if axis_tick(a, i) == 0.0 { p.freeze_line } else { p.grid_line })
     }
     r
+}
+
+/// Width of the second axis with its values.
+priv fn right_axis_w(a: Axis, w: f32, mut v: ui.View<AppMsg>) -> f32 {
+    std.num.min<f32>(label_width([axis_label(a, axis_tick(a, i)) for i in 0..=axis_count(a)], mut v) + 2.0, w * 0.3) + LABEL_GAP + AXIS_TICK
+}
+
+/// The second axis: a line at the right of the plot `r`, with a tick and a value for each step. Lines across
+/// belong to the left one; where there is none, `across` has them here.
+priv fn paint_right_axis(p: Palette, a: Axis, r: ui.Rect, room: f32, across: bool, mut v: ui.View<AppMsg>) {
+    let x = std.f32.round(r.x + r.w)
+    let every = label_every(LABEL_H - 2.0, r.h / axis_count(a).to_f32())
+    for i in 0..=axis_count(a) {
+        let y = r.y + r.h * (1.0 - share(axis_tick(a, i), a.lo, a.hi))
+        if across { let _ = paint_block(mut v, r.x, std.f32.round(y), r.w, 1.0, if axis_tick(a, i) == 0.0 { p.freeze_line } else { p.grid_line }) }
+        if i % every != 0 { continue }
+        let _ = paint_block(mut v, x, std.f32.round(y), AXIS_TICK, 1.0, p.freeze_line)
+        paint_label(mut v, axis_label(a, axis_tick(a, i)), x + AXIS_TICK + LABEL_GAP / 2.0, y, room - AXIS_TICK - LABEL_GAP / 2.0, .Left, p.muted)
+    }
+    let _ = paint_block(mut v, x, r.y, 1.0, r.h, p.freeze_line)
+}
+
+/// Columns, areas and lines in one plot, in this order, so that no line is behind a column. Each series is
+/// measured on its own axis.
+priv fn draw_combined_plot(p: Palette, c: engine.EvaluatedChart, first: Option<Axis>, second: Option<Axis>, w: f32, h: f32, mut v: ui.View<AppMsg>) {
+    let Option.Some(any) = (if first.is_some() { first } else { second }) else { return }
+    let room = if second is .Some(b) { right_axis_w(b, w, mut v) } else { 4.0 }
+    let r = if first is .Some(a) { paint_value_axis(p, a, w, h, mut v, room) } else {
+        ui.Rect { x: 4.0, y: LABEL_H / 2.0, w: w - 4.0 - room, h: h - LABEL_H * 1.5 - LABEL_GAP }
+    }
+    if r.w < 8.0 || r.h < 8.0 { return }
+    if second is .Some(b) { paint_right_axis(p, b, r, room, first.is_none(), mut v) }
+    paint_category_axis(p, c, r, h, mut v)
+
+    let labels: Vec<DataLabel> = Vec.new()
+    let blocks: Vec<Block> = Vec.new()
+    for right in [false, true] {
+        let stacks = [i for i in series_of_kind(c, .StackedColumn) if c.series[i].secondary_axis == right]
+        if stacks.is_empty() { continue }
+        let made = stacked_blocks(chart_part(c, .StackedColumn, stacks), (if right { second } else { first }) ?? any, r, false)
+        if c.show_data_labels { for one in move block_labels(p, made, true, false, mut v) { labels.push(move one) } }
+        for b in made { blocks.push(b) }
+    }
+    let columns = series_of_kind(c, .Column)
+    if !columns.is_empty() {
+        // Side by side also if they are measured on different axes
+        let made = bar_blocks(chart_part(c, .Column, columns), first ?? any, r, false, second)
+        if c.show_data_labels { for one in move block_labels(p, made, false, false, mut v) { labels.push(move one) } }
+        for b in made { blocks.push(b) }
+    }
+    draw_blocks(blocks, w, h, mut v)
+    let kinds: [engine.ChartKind; 2] = [.Area, .Line]
+    for kind in kinds {
+        for i in series_of_kind(c, kind) { draw_line_series(p, c, i, kind, (if c.series[i].secondary_axis { second } else { first }) ?? any, r, w, h, mut labels, mut v) }
+    }
+    draw_data_labels(labels, w, h, mut v)
 }
 
 /// Names below the `count` places of the categories, as many as there is room for.
@@ -896,43 +1012,48 @@ priv fn draw_upright_plot(p: Palette, c: engine.EvaluatedChart, a: Axis, w: f32,
     paint_category_axis(p, c, r, h, mut v)
     if c.kind is .Column | .StackedColumn { return draw_bars(p, c, a, r, w, h, mut v) }
 
+    let labels: Vec<DataLabel> = Vec.new()
+    for i in 0..chart_series_count(c) { draw_line_series(p, c, i, c.kind, a, r, w, h, mut labels, mut v) }
+    draw_data_labels(labels, w, h, mut v)
+}
+
+/// One series as a line, or as an area below one. Its values are added to `labels` if the chart shows them.
+priv fn draw_line_series(
+    p: Palette, c: engine.EvaluatedChart, i: u64, kind: engine.ChartKind, a: Axis, r: ui.Rect, w: f32, h: f32, mut labels: Vec<DataLabel>, mut v: ui.View<AppMsg>,
+) {
     let slot = r.w / category_count(c).to_f32()
     let base = r.y + r.h * (1.0 - share(std.f64.clamp(0.0, a.lo, a.hi), a.lo, a.hi))
-    let labels: Vec<DataLabel> = Vec.new()
-    for i in 0..chart_series_count(c) {
-        let color = ui.Color.from_rgb(c.series[i].color_rgb, 1.0)
-        if c.show_data_labels && c.series[i].values.len() <= MAX_DOTTED_POINTS {
-            for n in 0..c.series[i].values.len() {
-                let .Some(x) = c.series[i].values[n] else { continue }
-                if !std.f64.is_finite(x) { continue }
-                labels.push(free_label(p, data_text(x), r.x + slot * (n.to_f32() + 0.5), r.y + r.h * (1.0 - share(x, a.lo, a.hi)) - LABEL_H / 2.0 - 6.0))
-            }
+    let color = ui.Color.from_rgb(c.series[i].color_rgb, 1.0)
+    if c.show_data_labels && c.series[i].values.len() <= MAX_DOTTED_POINTS {
+        for n in 0..c.series[i].values.len() {
+            let .Some(x) = c.series[i].values[n] else { continue }
+            if !std.f64.is_finite(x) { continue }
+            labels.push(free_label(p, data_text(x), r.x + slot * (n.to_f32() + 0.5), r.y + r.h * (1.0 - share(x, a.lo, a.hi)) - LABEL_H / 2.0 - 6.0))
         }
-        let points = line_points(c.series[i].values, { n => r.x + slot * (n.to_f32() + 0.5) }, { x => r.y + r.h * (1.0 - share(x, a.lo, a.hi)) })
-        if c.kind == .Area {
-            for part in 0..(points.len() + AREA_PARTS_PER_CANVAS - 1) / AREA_PARTS_PER_CANVAS {
-                let from = part * AREA_PARTS_PER_CANVAS
-                v.canvas_static("area_${i}_$part", ui.Size { w, h }) { mut ctx =>
-                    ctx.set_alpha(0.25)
-                    for k in from..std.num.min<u64>(from + AREA_PARTS_PER_CANVAS, points.len() - 1) {
-                        if points[k] is .Some(pa) && points[k + 1] is .Some(pb) { fill_below(mut ctx, pa, pb, base, color) }
-                    }
-                }
-            }
-        }
-        let dots = c.kind == .Line && points.len() <= MAX_DOTTED_POINTS
-        v.canvas_static("line_$i", ui.Size { w, h }) { mut ctx =>
-            stroke_points(mut ctx, points, ui.canvas.StrokeStyle { width: 2.0, ink: color, caps: ui.CAP_ROUND })
-            if dots {
-                for at in points {
-                    let .Some(pt) = at else { continue }
-                    fill_disc(mut ctx, pt, 5.0, p.raised)
-                    fill_disc(mut ctx, pt, 3.5, color)
+    }
+    let points = line_points(c.series[i].values, { n => r.x + slot * (n.to_f32() + 0.5) }, { x => r.y + r.h * (1.0 - share(x, a.lo, a.hi)) })
+    if kind == .Area {
+        for part in 0..(points.len() + AREA_PARTS_PER_CANVAS - 1) / AREA_PARTS_PER_CANVAS {
+            let from = part * AREA_PARTS_PER_CANVAS
+            v.canvas_static("area_${i}_$part", ui.Size { w, h }) { mut ctx =>
+                ctx.set_alpha(0.25)
+                for k in from..std.num.min<u64>(from + AREA_PARTS_PER_CANVAS, points.len() - 1) {
+                    if points[k] is .Some(pa) && points[k + 1] is .Some(pb) { fill_below(mut ctx, pa, pb, base, color) }
                 }
             }
         }
     }
-    draw_data_labels(labels, w, h, mut v)
+    let dots = kind == .Line && points.len() <= MAX_DOTTED_POINTS
+    v.canvas_static("line_$i", ui.Size { w, h }) { mut ctx =>
+        stroke_points(mut ctx, points, ui.canvas.StrokeStyle { width: 2.0, ink: color, caps: ui.CAP_ROUND })
+        if dots {
+            for at in points {
+                let .Some(pt) = at else { continue }
+                fill_disc(mut ctx, pt, 5.0, p.raised)
+                fill_disc(mut ctx, pt, 3.5, color)
+            }
+        }
+    }
 }
 
 /// The bars of a chart of columns or bars, and their values if it shows those.
@@ -989,8 +1110,9 @@ priv fn stacked_blocks(c: engine.EvaluatedChart, a: Axis, r: ui.Rect, flat: bool
     out
 }
 
-/// The bars of all series, side by side within each category: upright, or `flat` from the left.
-priv fn bar_blocks(c: engine.EvaluatedChart, a: Axis, r: ui.Rect, flat: bool) -> Vec<Block> {
+/// The bars of all series, side by side within each category: upright, or `flat` from the left. Those on
+/// the secondary axis are measured by `second`, if it is given.
+priv fn bar_blocks(c: engine.EvaluatedChart, first: Axis, r: ui.Rect, flat: bool, second: Option<Axis> = .None) -> Vec<Block> {
     let out: Vec<Block> = Vec.new()
     let series = chart_series_count(c)
     let run = if flat { r.h } else { r.w }
@@ -1003,11 +1125,12 @@ priv fn bar_blocks(c: engine.EvaluatedChart, a: Axis, r: ui.Rect, flat: bool) ->
     // Whole pixels, so that all bars and gaps are as wide as each other
     if thick >= 2.0 { thick = std.f32.floor(thick) }
     let band = thick * series.to_f32() + gap * (series - 1).to_f32()
-    let zero = share(std.f64.clamp(0.0, a.lo, a.hi), a.lo, a.hi)
     for i in 0..places {
         for k in 0..series {
             let .Some(x) = peak(c.series[k].values, i * size, size) else { continue }
             if x == 0.0 { continue }
+            let a = if c.series[k].secondary_axis { second ?? first } else { first }
+            let zero = share(std.f64.clamp(0.0, a.lo, a.hi), a.lo, a.hi)
             let end = share(x, a.lo, a.hi)
             let (from, to) = (std.num.min<f32>(zero, end), std.num.max<f32>(zero, end))
             let side = std.f32.round((if flat { r.y } else { r.x }) + slot * i.to_f32() + (slot - band) / 2.0) + (thick + gap) * k.to_f32()

@@ -1,0 +1,138 @@
+/// Protected sheets: the dialog that protects a sheet or takes its protection away, and what the window says
+/// when a protection forbids something. The engine refuses many edits without a word, so edits of the
+/// workbook in this process are checked here first. The server says itself why it refuses one.
+namespace desktop
+
+// ── What Is Allowed ─────────────────────────────────────────────────────────
+
+/// What a protection can allow as a whole, in the order of `PROTECT_LABELS`.
+@derive(Copy, Eq)
+pub enum ProtectedAct { Sort, Filter, FormatCells, InsertRows, DeleteRows, InsertCols, DeleteCols }
+
+/// The protection of the active sheet, not `enabled` if it has none. Of one on the server, the hash only
+/// says whether there is a password.
+pub fn app_sheet_protection(s: DesktopApp) -> engine.SheetProtection {
+    if !s.remote.live { return engine.workbook_sheet_protection(s.wb, s.active_sheet) }
+    let .Some(at) = remote_sheet_at(s, s.active_sheet) else { return engine.SheetProtection {} }
+    let d = s.remote.sheets[at].protection
+    engine.SheetProtection {
+        enabled: d.enabled, password_hash: if d.has_password { "set" } else { "" }, allow_sort: d.allow_sort, allow_filter: d.allow_filter,
+        allow_format_cells: d.allow_format_cells, allow_insert_rows: d.allow_insert_rows, allow_delete_rows: d.allow_delete_rows,
+        allow_insert_cols: d.allow_insert_cols, allow_delete_cols: d.allow_delete_cols,
+    }
+}
+
+pub fn app_is_protected(s: DesktopApp) -> bool { app_sheet_protection(s).enabled }
+
+/// Why something cannot be done on the active sheet of this process, in the words of the engine.
+pub fn app_act_problem(s: DesktopApp, act: ProtectedAct) -> Option<str> {
+    if s.remote.live { return .None }
+    let p = engine.workbook_sheet_protection(s.wb, s.active_sheet)
+    if !p.enabled { return .None }
+    let (allowed, what) = match act {
+        .Sort => (p.allow_sort, "sorting")
+        .Filter => (p.allow_filter, "filtering")
+        .FormatCells => (p.allow_format_cells, "formatting cells")
+        .InsertRows => (p.allow_insert_rows, "inserting rows")
+        .DeleteRows => (p.allow_delete_rows, "deleting rows")
+        .InsertCols => (p.allow_insert_cols, "inserting columns")
+        .DeleteCols => (p.allow_delete_cols, "deleting columns")
+    }
+    if allowed { .None } else { .Some("Sheet '${app_active_sheet_name(s)}' is protected; $what is not allowed") }
+}
+
+/// Why cells of the active sheet of this process cannot be edited.
+pub fn app_locked_problem(s: DesktopApp, r0: u32, c0: u32, r1: u32, c1: u32) -> Option<str> {
+    if s.remote.live { return .None }
+    .Some(engine.workbook_edit_problem(s.wb, s.active_sheet, r0, c0, r1, c1)?.message.clone())
+}
+
+/// Says so in the status bar if something is not allowed.
+priv fn app_is_barred(mut s: DesktopApp, act: ProtectedAct) -> bool {
+    let .Some(reason) = app_act_problem(s, act) else { return false }
+    s.status_msg = reason.clone()
+    true
+}
+
+/// The same for editing cells.
+priv fn app_is_locked(mut s: DesktopApp, r0: u32, c0: u32, r1: u32, c1: u32) -> bool {
+    let .Some(reason) = app_locked_problem(s, r0, c0, r1, c1) else { return false }
+    s.status_msg = reason.clone()
+    true
+}
+
+/// For `size` rows and columns from a cell on.
+priv fn app_is_locked_at(mut s: DesktopApp, row: u32, col: u32, size: (u64, u64)) -> bool {
+    let last_row = std.num.min<u64>(row.to_u64() + std.num.max<u64>(size.0, 1), engine.MAX_REF_ROWS) - 1
+    let last_col = std.num.min<u64>(col.to_u64() + std.num.max<u64>(size.1, 1), engine.MAX_REF_COLS) - 1
+    app_is_locked(mut s, row, col, last_row.to_u32(), last_col.to_u32())
+}
+
+/// Whether a message says that a protection forbids something: `Sheet 'Data' is protected; cell A1 is
+/// locked`, also with something before it.
+pub fn is_protection_problem(text: str) -> bool {
+    text.contains("is protected;") && (text.ends_with("is locked") || text.ends_with("is not allowed"))
+}
+
+// ── The Dialog ──────────────────────────────────────────────────────────────
+
+/// In the order of `ProtectedAct`.
+pub const PROTECT_LABELS: [str; 7] = [
+    "Allow Sort", "Allow Filter", "Allow Format Cells", "Allow Insert Rows", "Allow Delete Rows", "Allow Insert Columns", "Allow Delete Columns",
+]
+
+/// It protects the sheet, or takes the protection away if `is_protected`.
+@derive(Eq)
+pub struct ProtectDialogState {
+    pub open: bool = false
+    pub sheet_name: str = ""
+    pub is_protected: bool = false
+    pub needs_password: bool = false
+    pub password: str = ""
+    /// One for each of `PROTECT_LABELS`
+    pub allow: Vec<bool> = []
+    pub error: Option<str> = .None
+}
+
+pub fn protect_dialog_closed() -> ProtectDialogState { ProtectDialogState {} }
+
+pub fn protect_dialog_open(sheet_name: str, p: engine.SheetProtection) -> ProtectDialogState {
+    ProtectDialogState {
+        open: true, sheet_name: sheet_name.clone(), is_protected: p.enabled, needs_password: p.enabled && !p.password_hash.is_empty(),
+        allow: [false for _ in 0..PROTECT_LABELS.len()],
+    }
+}
+
+/// Whether the dialog has a field for a password.
+pub fn ProtectDialogState.takes_password(st: ProtectDialogState) -> bool { !st.is_protected || st.needs_password }
+
+priv fn apply_protect(mut s: DesktopApp) -> Result<str, str> needs { protocol.Transport } {
+    let st = s.builders.protect.clone()
+    let password: Option<str> = if st.password.is_empty() { .None } else { .Some(st.password.clone()) }
+    if st.is_protected { return apply_unprotect(mut s, st.needs_password, password) }
+    let a = st.allow.clone()
+    let (done, same) = ("Protected the sheet ${app_active_sheet_name(s)}", "The sheet is protected like this already")
+    if s.remote.live {
+        let op = protocol.PatchOp.ProtectSheet {
+            sheet_id: remote_sheet_id(s), password, allow_sort: a[0], allow_filter: a[1], allow_format_cells: a[2],
+            allow_insert_rows: a[3], allow_delete_rows: a[4], allow_insert_cols: a[5], allow_delete_cols: a[6],
+        }
+        return remote_done(mut s, [move op], done, same)
+    }
+    let before = s.wb.revision
+    let result = engine.workbook_protect_sheet(mut s.wb, s.active_sheet, engine.SheetProtection {
+        enabled: true, password_hash: engine.protection_password_hash(st.password), allow_sort: a[0], allow_filter: a[1], allow_format_cells: a[2],
+        allow_insert_rows: a[3], allow_delete_rows: a[4], allow_insert_cols: a[5], allow_delete_cols: a[6],
+    })
+    if result is .Err(e) { return .Err(e.message.clone()) }
+    .Ok(if s.wb.revision == before { same } else { done })
+}
+
+priv fn apply_unprotect(mut s: DesktopApp, needs_password: bool, password: Option<str>) -> Result<str, str> needs { protocol.Transport } {
+    if needs_password && password.is_none() { return .Err("Give the password") }
+    let (done, same) = ("The sheet ${app_active_sheet_name(s)} is no longer protected", "The sheet is not protected")
+    if s.remote.live { return remote_done(mut s, [.UnprotectSheet { sheet_id: remote_sheet_id(s), password: password.clone() }], done, same) }
+    let before = s.wb.revision
+    if engine.workbook_unprotect_sheet(mut s.wb, s.active_sheet, password) is .Err(e) { return .Err(e.message.clone()) }
+    .Ok(if s.wb.revision == before { same } else { done })
+}
