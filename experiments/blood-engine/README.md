@@ -40,16 +40,17 @@ Beside them, `ts/` has the WebAssembly client and the adapters for `peculiar-she
 
 ### Files
 
-- **`.xlsx`**: read and written, with formats, merges, tables, filters, conditional formats, validations, links, comments, charts and pivot tables. Pivot tables are written as OOXML (ECMA-376) parts. What the engine does not know, such as the theme, pictures and page setup, is kept and saved again. It does not follow edits: a picture stays at its row and column.
-- **`.pswb`**: a binary snapshot of the workbook
-- **CSV**: one sheet, without formats
+- **`.xlsx`**: read and written, with formats (fonts, rich text runs, indent, rotation, conditional number-format colors and fractions), merges, tables, filters, conditional formats (including icon sets), validations, links, comments, sheet protection, embedded images, charts (including combo dual-axis charts) and OOXML (ECMA-376) pivot tables. Unknown parts such as themes and page setup are kept and saved again.
+- **`.ods`**: OpenDocument Spreadsheet reader (sheets, typed cells, OpenFormula → A1 translation, merges, styles, hidden rows/cols/sheets, notes, links, AutoFilter, freeze panes)
+- **`.pswb`**: a binary snapshot of the workbook (v10, also used for atomic autosave crash recovery)
+- **CSV / TSV**: configurable import (auto-delimiter, UTF-8 / Windows-1252 / Latin-1, skip rows, typed parsing, live preview) and export
 - **PDF**: export only
 
 ## The Programs
 
 - **Desktop app**: a native window, drawn with Direct3D 12 on Windows, and with Vulkan through `wgpu-native` on Linux, including Wayland. It opens its document in the server, so edits by an agent show up in the window and share its undo history. Cells that an agent has just changed are marked for a moment. Without a server it works alone.
 - **`ps_server`**: started by the app or the command line when needed.
-- **`ps_cli`**: `inspect`, `read`, `set`, `eval`, `audit`, `convert` and more; see `ps_cli --help`. `ps_cli mcp` is an MCP server with 15 tools:
+- **`ps_cli`**: `inspect`, `read`, `set`, `eval`, `audit`, `convert`, `protect`, `image` and more; see `ps_cli --help`. `ps_cli mcp` is an MCP server with 16 tools:
 
   ```powershell
   claude mcp add sheets -- "C:\path\to\ps_cli.exe" mcp
@@ -93,13 +94,13 @@ The WebAssembly build takes `--target wasm32-unknown-unknown --emit cdylib`, and
 
 | Member | Tests | What they cover |
 | --- | ---: | --- |
-| `engine` | 529 | Functions, structure, files, undo, and random edits |
-| `desktop` | 468 | The app's own drawing and input code without a window, and live mode against a real `ps_server` |
-| `server` | 62 | HTTP API, MCP, and edits from several clients at once |
-| `cli` | 53 | Commands, options and output |
-| `protocol` | 28 | Encoding, and finding the server |
+| `engine` | 601 | Functions, structure, files (`.xlsx`, `.ods`, `.pswb`, CSV, PDF), undo, and 42 fuzz tests |
+| `desktop` | 535 | The app's own drawing and input code without a window, and live mode against a real `ps_server` |
+| `server` | 70 | HTTP API, MCP, recovery, protection, images, and concurrent clients |
+| `cli` | 61 | Commands, options and output |
+| `protocol` | 34 | Encoding, imports, recovery, and finding the server |
 | `ffi` | 13 | The binary interface |
-| **Total** | **1,153** | |
+| **Total** | **1,314** | |
 
 All of them passed on Windows on 2027-01-02. The desktop tests use no GPU, so they do not show that the real window draws correctly. `ts/` has 63 more tests for Bun, which need the packages of this repository installed and `out/ps_engine.wasm`.
 
