@@ -1,0 +1,124 @@
+/// Selecting several ranges with Ctrl. The active one is that of `app_selection`, and what works on one
+/// range only takes that; formats, clearing and the statistics take all of them.
+namespace desktop
+
+pub fn app_primary_range(s: DesktopApp) -> SelRange {
+    let (r0, r1, c0, c1) = app_selection(s)
+    SelRange { r0, c0, r1, c1 }
+}
+
+/// The active range, then the others.
+pub fn app_all_ranges(s: DesktopApp) -> Vec<SelRange> { multi_sel_all(app_primary_range(s), s.extra_selections) }
+
+/// Addresses of all selected ranges, as in the name box.
+pub fn app_selection_refs(s: DesktopApp) -> str {
+    if s.extra_selections.is_empty() { app_selection_label(s) } else { multi_sel_format_refs(app_primary_range(s), s.extra_selections) }
+}
+
+/// Ranges that the status bar names one by one
+const TITLE_RANGES: u64 = 3
+
+/// The same for a sentence, which many addresses would make too long.
+pub fn app_selection_title(s: DesktopApp) -> str {
+    let n = app_all_ranges(s).len()
+    if n > TITLE_RANGES { "$n ranges" } else { app_selection_refs(s) }
+}
+
+/// Keep the other ranges inside the sheet, which may have become smaller.
+priv fn app_clamp_extras(mut s: DesktopApp, last_row: u32, last_col: u32) {
+    if s.extra_selections.is_empty() { return }
+    let kept: Vec<SelRange> = Vec.new()
+    for r in s.extra_selections {
+        if r.r0 > last_row || r.c0 > last_col { continue }
+        kept.push(SelRange { r1: std.num.min<u32>(r.r1, last_row), c1: std.num.min<u32>(r.c1, last_col), ..r })
+    }
+    s.extra_selections = move kept
+}
+
+/// What a press selects: a cell or its merge, or a whole column or row.
+priv fn pressed_range(s: DesktopApp, at: AddPress) -> SelRange {
+    match at.kind {
+        .Cells => match app_merge_at(s, at.row, at.col) {
+            .Some(m) => SelRange { r0: m.r0, c0: m.c0, r1: m.r1, c1: m.c1 }
+            .None => SelRange { r0: at.row, c0: at.col, r1: at.row, c1: at.col }
+        }
+        .Cols => SelRange { r0: 0, c0: at.col, r1: std.u32.saturating_sub(s.total_rows, 1), c1: at.col }
+        .Rows => SelRange { r0: at.row, c0: 0, r1: at.row, c1: s.display_col_count - 1 }
+    }
+}
+
+priv fn app_set_ranges(mut s: DesktopApp, active: SelRange, move extras: Vec<SelRange>) {
+    s.sel_pin = .None
+    s.anchor_row = active.r0
+    s.anchor_col = active.c0
+    s.focus_row = active.r1
+    s.focus_col = active.c1
+    s.extra_selections = move extras
+}
+
+priv fn app_add_selection(mut s: DesktopApp, at: AddPress) needs { protocol.Transport } {
+    let next = pressed_range(s, at)
+    let (active, extras) = multi_sel_toggle_range(app_primary_range(s), s.extra_selections, next)
+    app_set_ranges(mut s, active, move extras)
+    app_sync_sheet(mut s)
+    // It was taken out, and a drag has nothing to stretch
+    if active != next { return }
+    s.add_press = .Some(at)
+    if at.kind != .Cols && next.r0 == next.r1 { app_reveal_row(mut s, next.r0) }
+    if at.kind != .Rows && next.c0 == next.c1 { app_reveal_col(mut s, next.c0) }
+}
+
+priv fn menu_is_for(s: DesktopApp, r: SelRange, row: u32, col: u32, target: ContextTarget) -> bool {
+    let whole = (r.r0, r.r1, r.c0, r.c1)
+    match target {
+        .Cell => sel_has(r, row, col)
+        .Rows => sel_has_all_cols(s, whole) && row >= r.r0 && row <= r.r1
+        .Cols => sel_has_all_rows(s, whole) && col >= r.c0 && col <= r.c1
+        .Sheet { .. } => true
+    }
+}
+
+/// Make the other range that a context menu opens on the active one.
+priv fn app_make_primary(mut s: DesktopApp, row: u32, col: u32, target: ContextTarget) {
+    let now = app_primary_range(s)
+    if s.extra_selections.is_empty() { return }
+    if menu_is_for(s, now, row, col, target) { return }
+    for r in s.extra_selections.clone() {
+        if !menu_is_for(s, r, row, col, target) { continue }
+        let (active, extras) = multi_sel_add_range(now, s.extra_selections, r)
+        return app_set_ranges(mut s, active, move extras)
+    }
+}
+
+// ── References ──────────────────────────────────────────────────────────────
+
+/// Whether the byte at `at` of a formula is inside parentheses, where a comma separates arguments.
+priv fn formula_in_call(text: str, at: u64) -> bool {
+    let depth: u64 = 0
+    let quote: u8 = 0
+    for i in 0..std.num.min<u64>(at, text.len()) {
+        let b = text.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 34 || b == 39 { quote = b } else if b == 40 { depth = depth + 1 } else if b == 41 { depth = std.u64.saturating_sub(depth, 1) }
+    }
+    depth > 0
+}
+
+/// A reference after the one just put into the formula. Outside of a call, where a list of references
+/// is no formula, it takes the place of that.
+priv fn app_pick_another(mut s: DesktopApp, at: AddPress) needs { protocol.Transport } {
+    if !app_picks_refs(s) { return }
+    if s.formula_pick.active && formula_in_call(s.formula_input, s.formula_pick.token_start) {
+        let end = s.formula_pick.token_end
+        let (text, caret) = fa_splice(s.formula_input, end, end, ", ")
+        app_set_formula(mut s, text, caret)
+        s.formula_pick = formula_pick_inactive()
+    }
+    s.add_press = .Some(at)
+    match at.kind {
+        .Cells => app_pick_ref(mut s, at.row, at.col, false)
+        .Cols => app_pick_lines(mut s, .Cols, at.col, false)
+        .Rows => app_pick_lines(mut s, .Rows, at.row, false)
+    }
+}

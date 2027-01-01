@@ -115,6 +115,10 @@ pub enum PendingDiscardAction {
     NewBlank
     OpenFile
     LoadSample50k
+    /// What the open dialog says
+    ImportCsv
+    /// The first of `recovered`
+    Recover
     /// Give up a document of this process for one on the server.
     Reconnect
 }
@@ -147,6 +151,16 @@ pub enum AppEffect {
     RequestPasteFromOsClipboard
     /// Pick and load a file, then send `AppMsg.FileLoaded` or `AppMsg.FileError`.
     RequestOpenDialog
+    /// Pick a text file, then send `AppMsg.CsvPicked` or `AppMsg.FileError`.
+    RequestImportCsvDialog
+    /// Import that file as the new document, then send what opening one does.
+    ImportCsv { path: str, options: protocol.CsvImportOptionsDto }
+    /// Keep a copy of the unsaved changes, with `autosave_now`.
+    SaveRecovery
+    /// Open the copy `entry`, then send `AppMsg.Recovered`, `AppMsg.ServerDocOpened` or `AppMsg.FileError`.
+    RestoreRecovery { entry: RecoveryEntry }
+    /// Delete it, and send `AppMsg.FileError` if that fails.
+    DiscardRecovery { entry: RecoveryEntry }
     /// Pick and read a picture, then send `AppMsg.InsertImage` or `AppMsg.FileError`.
     RequestImageDialog
     /// Pick a path and save there, then send `AppMsg.FileSaved` or `AppMsg.FileError`.
@@ -482,7 +496,33 @@ pub struct DesktopApp {
     /// Who made the change that Undo would take back: `"you"`, someone else, or `""` if that is not known.
     pub last_edit_actor: str = ""
     pub agent_edits_since_save: u32 = 0
+
+    /// Ranges that are selected besides the one of `app_selection`, from oldest to newest.
+    pub extra_selections: Vec<SelRange> = []
+    /// What a press with Ctrl has begun on, while the button is down.
+    pub add_press: Option<AddPress> = .None
+
+    /// Where the copies for after a crash go, if there is a place for them. Only for a document of this
+    /// process: the server makes those of its own.
+    pub state_dir: Option<str> = .None
+    /// Names the copy of this document, which exists if `recovery_saved`.
+    pub recovery_id: str = ""
+    pub recovery_saved: bool = false
+    /// Copies that are not needed any more, for `recovery_tidy` to delete.
+    pub recovery_stale: Vec<str> = []
+    /// The timer that is under way, and the revision of the last copy.
+    pub autosave_gen: u64 = 0
+    pub autosave_waiting: bool = false
+    pub autosave_revision: u64 = 0
+    /// What a crash has left, newest first. The banner offers the first one.
+    pub recovered: Vec<RecoveryEntry> = []
+    /// The one of these that is being opened.
+    pub recovering: Option<str> = .None
 }
+
+/// The cell, column or row under a press that adds to the selection or to a formula.
+@derive(Copy, Eq)
+pub struct AddPress { pub kind: PickKind, pub row: u32, pub col: u32 }
 
 /// Part of the cells that an agent has changed, corners included.
 @derive(Copy, Eq, Show)
@@ -537,6 +577,8 @@ pub enum AppMsg {
 
     // Selection
     SelectCell { row: u32, col: u32, extend: bool }
+    /// A press with Ctrl: select this as well, or take it out again if it is selected by itself.
+    AddSelection { at: AddPress }
     /// A drag left the grid: extend the selection to this cell, and go on by so much until it returns or ends.
     DragEdge { row: u32, col: u32, drow: i32, dcol: i32 }
     AutoScrollTick { gen: u64 }
@@ -559,6 +601,8 @@ pub enum AppMsg {
     /// What a text field reports, in the formula bar or in the cell.
     EditFormulaField { change: ui.FieldChange, in_bar: bool }
     /// Put a reference to this cell into the formula, or with `extend` stretch the one put there last.
+    /// A press with Ctrl: a reference to this after the one that was just put into the formula.
+    PickFormulaAdd { at: AddPress }
     PickFormulaCell { row: u32, col: u32, extend: bool }
     /// The same for whole columns and rows, from their headers.
     PickFormulaCols { col: u32, extend: bool }
@@ -893,6 +937,18 @@ pub enum AppMsg {
     TriggerExportPdf
     PdfExported { path: str, bytes: u64 }
     FileLoaded { loaded: LoadedWorkbook }
+    TriggerImportCsv
+    /// Show the dialog for a text file. `bytes` is empty if the server reads it.
+    CsvPicked { path: str, bytes: Vec<u8> }
+
+    // Recovery
+    AutosaveTick { gen: u64 }
+    /// What was found at the start of the window
+    RecoveryFound { entries: Vec<RecoveryEntry> }
+    RecoverUnsaved
+    DiscardUnsaved
+    Recovered { entry: RecoveryEntry, wb: engine.Workbook }
+
     /// `warnings` say what the file could not keep
     FileSaved { path: str, msg: str, warnings: Vec<str> = [] }
     FileError { msg: str }
@@ -902,8 +958,8 @@ pub enum AppMsg {
     /// What `prefetch_worker` has read ahead, or why it could not.
     OverscanFetched { key: PrefetchKey, view: Result<protocol.ViewportResp, str> }
     ServerNews { events: Vec<protocol.DocEvent>, lost: Option<str> }
-    /// `created` is false if the document was opened from a file.
-    ServerDocOpened { client: protocol.Client, doc_id: str, created: bool, note: str }
+    /// `created` is false if the document was opened from a file. `warnings` say what of that could not be read.
+    ServerDocOpened { client: protocol.Client, doc_id: str, created: bool, note: str, warnings: Vec<str> = [] }
 }
 
 // ── Constructors ────────────────────────────────────────────────────────────
@@ -1062,8 +1118,8 @@ pub fn desktop_app_new_blank() -> DesktopApp {
 }
 
 pub fn desktop_app_from_loaded(move loaded: LoadedWorkbook) -> DesktopApp {
-    let LoadedWorkbook { wb, path, summary } = move loaded
-    let status = opened_status(summary, engine.workbook_xlsx_dropped_features(wb))
+    let LoadedWorkbook { wb, path, summary, dropped_warnings } = move loaded
+    let status = saved_status(opened_status(summary, engine.workbook_xlsx_dropped_features(wb)), dropped_warnings)
     app_from_workbook(move wb, .Some(move path), move status)
 }
 
@@ -1073,7 +1129,7 @@ pub fn opened_status(summary: str, dropped: Vec<str>) -> str {
     "$summary (note: ${live_note_text("saving drops unsupported Excel features: ${std.text.join(dropped, ", ")}")})"
 }
 
-/// The status line of a save, with what the file could not keep.
+/// The status line of a save, with what the file could not keep, or of opening one, with what was not read.
 pub fn saved_status(msg: str, warnings: Vec<str>) -> str {
     if warnings.is_empty() { return msg.clone() }
     "$msg (note: ${live_note_text(std.text.join(warnings, "; "))})"
@@ -1216,6 +1272,7 @@ pub fn app_is_selected(s: DesktopApp, row: u32, col: u32) -> bool {
     row >= r0 && row <= r1 && col >= c0 && col <= c1
 }
 
+/// The address of the active range.
 pub fn app_selection_label(s: DesktopApp) -> str {
     let (r0, r1, c0, c1) = app_selection(s)
     range_ref_label(r0, c0, r1, c1)
@@ -1315,7 +1372,7 @@ pub fn app_refresh(mut s: DesktopApp) { provide { NoServer } { app_refresh_all(m
 /// Bring every cache in line with the document, after clamping the selection and scroll position.
 pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
     app_sync_sheet(mut s)
-    if !s.name_box_editing { s.name_box_input = app_selection_label(s) }
+    if !s.name_box_editing { s.name_box_input = app_selection_refs(s) }
     if s.remote.live {
         app_refresh_viewport(mut s)
         s.tabs = [SheetTabInfo {
@@ -1336,7 +1393,9 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
     s.tabs = move tabs
 
     let (r0, r1, c0, c1) = app_selection(s)
-    s.sel_stats = compute_selection_stats(s.wb, s.active_sheet, r0, r1, c0, c1)
+    s.sel_stats = if s.extra_selections.is_empty() { compute_selection_stats(s.wb, s.active_sheet, r0, r1, c0, c1) } else {
+        multi_sel_stats_local(s.wb, s.active_sheet, app_primary_range(s), s.extra_selections)
+    }
     s.can_undo = engine.workbook_can_undo(s.wb)
     s.can_redo = engine.workbook_can_redo(s.wb)
     if !s.editing {
@@ -1366,6 +1425,7 @@ priv fn app_sync_sheet(mut s: DesktopApp) {
     s.focus_row = std.num.min<u32>(s.focus_row, last_row)
     s.anchor_col = std.num.min<u32>(s.anchor_col, last_col)
     s.focus_col = std.num.min<u32>(s.focus_col, last_col)
+    app_clamp_extras(mut s, last_row, last_col)
 }
 
 priv fn app_note_freeze(mut s: DesktopApp, rows: u32, cols: u32) {
@@ -1733,7 +1793,10 @@ priv fn app_extend_selection(mut s: DesktopApp, drow: i64, dcol: i64) needs { pr
 /// Whole columns or rows: the view follows only the header that was clicked.
 priv fn app_select_col(mut s: DesktopApp, col: u32, extend: bool) {
     s.sel_pin = .None
-    if !extend { s.anchor_col = col }
+    if !extend {
+        s.anchor_col = col
+        s.extra_selections = []
+    }
     s.focus_col = col
     s.anchor_row = 0
     s.focus_row = std.u32.saturating_sub(s.total_rows, 1)
@@ -1743,7 +1806,10 @@ priv fn app_select_col(mut s: DesktopApp, col: u32, extend: bool) {
 
 priv fn app_select_row(mut s: DesktopApp, row: u32, extend: bool) needs { protocol.Transport } {
     s.sel_pin = .None
-    if !extend { s.anchor_row = row }
+    if !extend {
+        s.anchor_row = row
+        s.extra_selections = []
+    }
     s.focus_row = row
     s.anchor_col = 0
     s.focus_col = s.display_col_count - 1
@@ -1753,6 +1819,7 @@ priv fn app_select_row(mut s: DesktopApp, row: u32, extend: bool) needs { protoc
 
 priv fn app_select_all(mut s: DesktopApp) {
     s.sel_pin = .None
+    s.extra_selections = []
     s.anchor_row = 0
     s.anchor_col = 0
     s.focus_row = std.u32.saturating_sub(s.total_rows, 1)
@@ -1774,7 +1841,7 @@ priv fn app_commit_name_box(mut s: DesktopApp) needs { protocol.Transport } {
     if !s.name_box_editing { return }
     s.name_box_editing = false
     let text = s.name_box_input.trim()
-    if text.is_empty() || text == app_selection_label(s) { return }
+    if text.is_empty() || text == app_selection_refs(s) { return }
     s.status_msg = if app_goto(mut s, text) {
         "Went to ${app_selection_label(s)}"
     } else {
@@ -1964,30 +2031,33 @@ priv fn app_is_blank(s: DesktopApp, sheet: engine.SheetId, row: u32, col: u32) -
 
 priv fn app_clear_commands(s: DesktopApp) -> Vec<engine.Command> {
     let cmds: Vec<engine.Command> = Vec.new()
-    let (r0, r1, c0, c1) = app_selection(s)
-    for row in r0..=r1 {
-        // Nobody would see that these are gone
-        if s.hidden_rows.contains(row) { continue }
-        for col in c0..=c1 {
-            if app_is_blank(s, s.active_sheet, row, col) { continue }
-            cmds.push(.SetCell { sheet: s.active_sheet, row, col, input: .Empty })
+    for r in multi_sel_rects(app_primary_range(s), s.extra_selections) {
+        for row in r.r0..=r.r1 {
+            // Nobody would see that these are gone
+            if s.hidden_rows.contains(row) { continue }
+            for col in r.c0..=r.c1 {
+                if app_is_blank(s, s.active_sheet, row, col) { continue }
+                cmds.push(.SetCell { sheet: s.active_sheet, row, col, input: .Empty })
+            }
         }
     }
     cmds
 }
 
-/// `remote_clear`, without the hidden rows.
+/// The same on the server, in one edit.
 priv fn app_clear_remote(mut s: DesktopApp) needs { protocol.Transport } {
-    let (r0, r1, c0, c1) = app_selection(s)
-    let runs = shown_runs(r0, r1, s.hidden_rows)
-    if runs.len() == 1 && runs[0] == (r0, r1) { return remote_clear(mut s) }
-    if runs.is_empty() {
+    let ops: Vec<protocol.PatchOp> = Vec.new()
+    let all_shown = true
+    for r in multi_sel_rects(app_primary_range(s), s.extra_selections) {
+        let runs = shown_runs(r.r0, r.r1, s.hidden_rows)
+        if runs != [(r.r0, r.r1)] { all_shown = false }
+        for (first, last) in runs { ops.push(.ClearRange { sheet_id: remote_sheet_id(s), range: range_ref_label(first, r.c0, last, r.c1) }) }
+    }
+    if ops.is_empty() {
         s.status_msg = "Nothing to clear"
         return
     }
-    let ops: Vec<protocol.PatchOp> = Vec.with_capacity(runs.len())
-    for (first, last) in runs { ops.push(.ClearRange { sheet_id: remote_sheet_id(s), range: range_ref_label(first, c0, last, c1) }) }
-    let _ = remote_edit(mut s, move ops, "Cleared the visible rows of ${app_selection_label(s)}", "Nothing to clear")
+    let _ = remote_edit(mut s, move ops, "Cleared ${if all_shown { "" } else { "the visible rows of " }}${app_selection_title(s)}", "Nothing to clear")
 }
 
 /// The stretches of a span that are not hidden, as first and last index.
@@ -2003,11 +2073,11 @@ priv fn shown_runs(first: u32, last: u32, hidden: Set<u32>) -> Vec<(u32, u32)> {
 
 priv fn app_clear_selection(mut s: DesktopApp) needs { protocol.Transport } {
     if s.remote.live { return app_clear_remote(mut s) }
-    let (r0, r1, c0, c1) = app_selection(s)
-    if app_is_locked(mut s, r0, c0, r1, c1) { return }
+    let ranges = app_all_ranges(s)
+    for r in ranges { if app_is_locked(mut s, r.r0, r.c0, r.r1, r.c1) { return } }
     let cmds = app_clear_commands(s)
     s.status_msg = "Cleared ${app_count(cmds.len(), "cell")}"
-    app_keep_clip_in(mut s, r0, c0, r1, c1)
+    for r in ranges { app_keep_clip_in(mut s, r.r0, r.c0, r.r1, r.c1) }
     let _ = engine.workbook_apply_batch(mut s.wb, move cmds)
 }
 
@@ -2031,7 +2101,7 @@ priv fn app_copy(mut s: DesktopApp, cut: bool) -> AppEffect needs { protocol.Tra
     s.clip_cut_bounds = if cut { .Some((s.active_sheet, r0, r1, c0, c1)) } else { .None }
     app_note_clip(mut s, r0, c0, r1, c1)
     s.clip_shown = .Some((s.active_sheet, r0, r1, c0, c1))
-    s.status_msg = "${if cut { "Cut" } else { "Copied" }} ${app_selection_label(s)}"
+    s.status_msg = "${if cut { "Cut" } else { "Copied" }} ${app_selection_label(s)}${if s.extra_selections.is_empty() { "" } else { ", the active range only" }}"
     .CopyToOsClipboard { text: s.clip_tsv.clone() }
 }
 
@@ -2100,13 +2170,12 @@ priv fn border_preset_from_name(name: str) -> Option<BorderPreset> {
     }
 }
 
-/// Edges of the selection that a cell lies on.
+/// Edges of a range that a cell lies on.
 @derive(Copy)
 priv struct CellEdges { top: bool, right: bool, bottom: bool, left: bool }
 
-priv fn app_edges(s: DesktopApp, row: u32, col: u32) -> CellEdges {
-    let (r0, r1, c0, c1) = app_selection(s)
-    CellEdges { top: row == r0, right: col == c1, bottom: row == r1, left: col == c0 }
+priv fn range_edges(r: SelRange, row: u32, col: u32) -> CellEdges {
+    CellEdges { top: row == r.r0, right: col == r.c1, bottom: row == r.r1, left: col == r.c0 }
 }
 
 priv fn app_patch_borders(old: engine.CellBorders, preset: BorderPreset, at: CellEdges) -> engine.CellBorders {
@@ -2171,19 +2240,31 @@ priv fn app_own_format(s: DesktopApp, row: u32, col: u32, want: engine.CellForma
     engine.CellFormat { align: if numeric { .Right } else { .Left }, ..want }
 }
 
-/// One undo step. Whole columns change their column format, and the cells in them that have a format
-/// of their own, as do the first and last cells for lines there; any other selection changes cell by cell.
+/// All selected ranges, in one undo step.
 priv fn app_format_selection(mut s: DesktopApp, patch: FormatPatch) needs { protocol.Transport } {
     if s.remote.live { return remote_format_selection(mut s, patch) }
     if app_is_barred(mut s, .FormatCells) { return }
-    let (r0, r1, c0, c1) = app_selection(s)
-    let sheet = s.active_sheet
     let before = s.wb.revision
-    let edits: Vec<engine.CellFormatEdit> = Vec.new()
     engine.history_begin_group(mut s.wb.history)
-    if app_selects_whole_cols(s) {
+    // One after the other, so that where two overlap the second adds to what the first has done
+    for r in app_all_ranges(s) { app_format_range(mut s, r, patch) }
+    engine.history_end_group(mut s.wb.history)
+    s.status_msg = if s.wb.revision == before {
+        "${app_selection_title(s)} already ${if s.extra_selections.is_empty() { "has" } else { "have" }} this format"
+    } else {
+        "Formatted ${app_selection_title(s)}"
+    }
+}
+
+/// Whole columns change their column format, and the cells in them that have a format of their own, as do
+/// the first and last cells for lines there; any other range changes cell by cell.
+priv fn app_format_range(mut s: DesktopApp, r: SelRange, patch: FormatPatch) {
+    let SelRange { r0, c0, r1, c1 } = r
+    let sheet = s.active_sheet
+    let edits: Vec<engine.CellFormatEdit> = Vec.new()
+    if sel_has_all_rows(s, (r0, r1, c0, c1)) {
         for col in c0..=c1 {
-            let at = CellEdges { top: false, bottom: false, ..app_edges(s, r0, col) }
+            let at = CellEdges { top: false, bottom: false, ..range_edges(r, r0, col) }
             let fmt = app_patch_format(engine.workbook_get_col_format(s.wb, sheet, col), patch, at)
             let _ = engine.workbook_set_col_format(mut s.wb, sheet, col, fmt)
         }
@@ -2192,13 +2273,13 @@ priv fn app_format_selection(mut s: DesktopApp, patch: FormatPatch) needs { prot
             if c.col < c0 || c.col > c1 { continue }
             let own = s.wb.styles[c.style.to_u64()]
             let col_fmt = engine.workbook_get_col_format(s.wb, sheet, c.col)
-            let fmt = app_own_format(s, c.row, c.col, app_patch_format(own, patch, app_edges(s, c.row, c.col)), col_fmt)
+            let fmt = app_own_format(s, c.row, c.col, app_patch_format(own, patch, range_edges(r, c.row, c.col)), col_fmt)
             edits.push(engine.CellFormatEdit { row: c.row, col: c.col, fmt })
         }
         if patch is .Borders { preset: .Outer | .Top | .Bottom } {
             for row in [r0, r1] {
                 for col in c0..=c1 {
-                    let want = app_patch_format(engine.workbook_get_cell_format(s.wb, sheet, row, col), patch, app_edges(s, row, col))
+                    let want = app_patch_format(engine.workbook_get_cell_format(s.wb, sheet, row, col), patch, range_edges(r, row, col))
                     app_push_format(s, mut edits, row, col, want)
                 }
             }
@@ -2206,18 +2287,12 @@ priv fn app_format_selection(mut s: DesktopApp, patch: FormatPatch) needs { prot
     } else {
         for row in r0..=r1 {
             for col in c0..=c1 {
-                let want = app_patch_format(engine.workbook_get_cell_format(s.wb, sheet, row, col), patch, app_edges(s, row, col))
+                let want = app_patch_format(engine.workbook_get_cell_format(s.wb, sheet, row, col), patch, range_edges(r, row, col))
                 app_push_format(s, mut edits, row, col, want)
             }
         }
     }
     let _ = engine.workbook_set_cell_formats(mut s.wb, sheet, move edits)
-    engine.history_end_group(mut s.wb.history)
-    s.status_msg = if s.wb.revision == before {
-        "${app_selection_label(s)} already has this format"
-    } else {
-        "Formatted ${app_selection_label(s)}"
-    }
 }
 
 // ── Number Formats by Code ──────────────────────────────────────────────────
@@ -3038,6 +3113,14 @@ priv fn app_replace(mut s: DesktopApp, move next: DesktopApp) needs { protocol.T
     next.images_at = .None
     next.images = Vec.new()
     next.image_stamps = Vec.new()
+    // The copy of what is left now would otherwise be offered as if this had crashed
+    next.recovery_stale = s.recovery_stale.clone()
+    if s.recovery_saved { next.recovery_stale.push(s.recovery_id.clone()) }
+    next.state_dir = s.state_dir.clone()
+    next.recovery_id = s.recovery_id.clone()
+    next.autosave_gen = s.autosave_gen + 1
+    // The server and this process each have their own copies
+    if next.remote.live == s.remote.live { next.recovered = s.recovered.clone() }
     // Pasting from the previous document still works, as plain text
     s = move next
     app_start_clock(mut s)
@@ -3045,7 +3128,7 @@ priv fn app_replace(mut s: DesktopApp, move next: DesktopApp) needs { protocol.T
 }
 
 /// Show another document of the server. The one shown before stays open there if others may need it.
-priv fn app_replace_with_server_doc(mut s: DesktopApp, client: protocol.Client, doc_id: str, created: bool, note: str) needs { protocol.Transport } {
+priv fn app_replace_with_server_doc(mut s: DesktopApp, client: protocol.Client, doc_id: str, created: bool, note: str, warnings: Vec<str>) needs { protocol.Transport } {
     match move desktop_app_attach_remote(client, doc_id) {
         .Ok(next) => {
             if s.remote.doc_id != doc_id { remote_leave(s) }
@@ -3054,7 +3137,10 @@ priv fn app_replace_with_server_doc(mut s: DesktopApp, client: protocol.Client, 
                 next.status_msg = note.clone()
                 next.remote.agent_status = note.clone()
             }
+            next.status_msg = saved_status(next.status_msg, warnings)
+            let recovered = s.recovering.clone()
             app_replace(mut s, move next)
+            app_drop_recovering(mut s, recovered)
         }
         .Err(reason) => { s.status_msg = "Cannot open the document: $reason" }
     }
@@ -3070,11 +3156,16 @@ priv fn app_leave_document(mut s: DesktopApp, action: PendingDiscardAction) -> A
 
 priv fn app_run_action(mut s: DesktopApp, action: PendingDiscardAction) -> AppEffect needs { protocol.Transport } {
     match action {
-        .CloseWindow => { return .QuitApp }
+        .CloseWindow => {
+            app_forget_copy(mut s)
+            return .QuitApp
+        }
         .OpenFile => { return .RequestOpenDialog }
         .NewBlank if s.remote.live => { return .OpenServerDoc { mode: "blank", note: "" } }
         .LoadSample50k if s.remote.live => { return .OpenServerDoc { mode: "sample_50k", note: "" } }
         .Reconnect => { return .Reconnect }
+        .ImportCsv => { return app_import_csv(s) }
+        .Recover => { return app_recover_first(mut s) }
         .NewBlank => app_replace(mut s, desktop_app_new_blank())
         .LoadSample50k => app_replace(mut s, desktop_app_new_sample_50k())
     }
@@ -3104,6 +3195,7 @@ priv fn app_save(mut s: DesktopApp) -> AppEffect needs { protocol.Transport } {
         if !app_csv_would_lose_data(s) { return .SaveToCurrentPath { path: move path } }
         s.status_msg = "CSV cannot keep formulas or more than one sheet: save as a workbook"
     }
+    if path_has_ext(path, ".ods") { s.status_msg = "An .ods file can be opened, but not written: save as .xlsx" }
     .RequestSaveDialog
 }
 
@@ -3274,7 +3366,7 @@ priv fn app_auto_scroll(mut s: DesktopApp, gen: u64) needs { protocol.Transport 
     app_refresh_viewport(mut s)
     app_find_spills(mut s)
     // The statistics follow when the drag ends
-    if !s.name_box_editing { s.name_box_input = app_selection_label(s) }
+    if !s.name_box_editing { s.name_box_input = app_selection_refs(s) }
 }
 
 // ── Row Groups & Rules ──────────────────────────────────────────────────────
@@ -3352,7 +3444,7 @@ priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
             | .DragImage { .. } | .DragImageCorner { .. } | .ImagesUploaded { .. }
             | .StepZoom { .. } | .SetZoom { .. } | .HoverMenu { .. } | .MenuHighlight { .. } | .OpenSubmenu { .. } | .CloseSubmenu | .ScrollMenu { .. }
             | .MenuPoint { .. } | .MenuAimDrop | .MenuAimTimer { .. } | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. } => .View
-        .EditFormulaField { .. } | .PickFormulaCell { .. } | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CycleFormulaRef
+        .EditFormulaField { .. } | .PickFormulaCell { .. } | .PickFormulaAdd { .. } | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CycleFormulaRef
             | .CaretSeen { .. } | .ClearClip | .EditFindField { .. }
             | .MoveSuggestion { .. } | .AcceptSuggestion { .. } | .CloseSuggestions
             | .TogglePasteTranspose | .UpdateColorHex { .. }
@@ -3365,9 +3457,9 @@ priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
             | .ToggleFilterValue { .. } | .FilterSelectAll | .FilterSelectNone
             | .UpdateFilterSearch { .. } | .SetFilterMode { .. } | .SetFilterOp { .. } | .UpdateFilterValue { .. } | .PickValidationOption { .. }
             | .UpdateNoteInput { .. } | .CancelNote | .UpdateLinkInput { .. } | .CancelLink
-            | .FileError { .. } | .ServerNews { .. } | .StopAutoScroll => .KeepsEdit
+            | .FileError { .. } | .ServerNews { .. } | .StopAutoScroll | .RecoveryFound { .. } | .DiscardUnsaved => .KeepsEdit
         .NewBlank | .LoadSample50k | .TriggerOpen | .RequestCloseWindow
-            | .ConfirmSaveAndContinue | .ConfirmDiscardAndContinue | .CancelConfirm
+            | .ConfirmSaveAndContinue | .ConfirmDiscardAndContinue | .CancelConfirm | .RecoverUnsaved | .Recovered { .. }
             | .FileLoaded { .. } | .FileSaved { .. } | .ServerDocOpened { .. } => .Document
         _ => .CommitsEdit
     }
@@ -3378,10 +3470,10 @@ priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
 priv fn app_spares_clip(msg: AppMsg) -> bool {
     match msg {
         .Resized { .. } | .Wheel { .. } | .FlushWheel | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
-            | .DragEdge { .. } | .StopAutoScroll | .SelectCell { .. } | .MoveCursor { .. } | .Home { .. } | .End { .. } | .Page { .. } | .JumpCursor { .. }
+            | .DragEdge { .. } | .StopAutoScroll | .SelectCell { .. } | .AddSelection { .. } | .MoveCursor { .. } | .Home { .. } | .End { .. } | .Page { .. } | .JumpCursor { .. }
             | .SelectCol { .. } | .SelectRow { .. } | .SelectAll | .UpdateNameBox { .. } | .CommitNameBox | .CancelNameBox | .FocusNameBox => true
         // `app_write_typed` writes what was typed
-        .StartEdit | .StartEditWithChar { .. } | .UpdateFormulaInput { .. } | .EditFormulaField { .. } | .PickFormulaCell { .. }
+        .StartEdit | .StartEditWithChar { .. } | .UpdateFormulaInput { .. } | .EditFormulaField { .. } | .PickFormulaCell { .. } | .PickFormulaAdd { .. }
             | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CaretSeen { .. } | .ClearClip | .SelectChart { .. }
             | .SelectImage { .. } | .TriggerInsertImage | .ImagesUploaded { .. }
             | .CycleFormulaRef | .MoveSuggestion { .. } | .AcceptSuggestion { .. } | .CloseSuggestions
@@ -3400,7 +3492,7 @@ priv fn app_spares_clip(msg: AppMsg) -> bool {
             | .ToggleFind | .UpdateFindInput { .. } | .EditFindField { .. } | .RunFindOrGoto | .FindPrev | .CloseFind
             | .ToggleReplace | .UpdateReplaceInput { .. } | .ToggleReplaceOption { .. } => true
         .TriggerSave | .TriggerSaveAs | .TriggerSaveSnapshot | .TriggerExportCsv | .TriggerExportPdf
-            | .PdfExported { .. } | .FileSaved { .. } | .FileError { .. } => true
+            | .PdfExported { .. } | .FileSaved { .. } | .FileError { .. } | .RecoveryFound { .. } | .DiscardUnsaved => true
         _ => false
     }
 }
@@ -3415,13 +3507,17 @@ priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
     // `ApplyFilterPopup` needs what is checked, and closes the popup itself
     if !(msg is .Resized { .. } | .OpenFilterPopup { .. } | .ToggleFilterValue { .. } | .FilterSelectAll | .FilterSelectNone
         | .UpdateFilterSearch { .. } | .SetFilterMode { .. } | .SetFilterOp { .. } | .UpdateFilterValue { .. } | .ApplyFilterPopup) { close_filter_popup(mut s) }
-    if !(msg is .Resized { .. } | .Builder { .. }) && app_open_builder(s).is_some() { s.builders = builders_closed() }
+    // The question about unsaved changes comes between the dialog and the import
+    let asks = s.builders.csv.open && msg is .ConfirmSaveAndContinue | .ConfirmDiscardAndContinue | .CancelConfirm | .FileSaved { .. } | .FileError { .. }
+    if !(msg is .Resized { .. } | .Builder { .. }) && !asks && app_open_builder(s).is_some() { s.builders = builders_closed() }
     if !(msg is .Resized { .. } | .ToggleValidationDropdown) { s.validation_dropdown_open = false }
     if msg is .CloseOverlays | .CancelEdit { s.comment_popup_open = false }
     if !(msg is .Resized { .. } | .TogglePasteTranspose) { s.paste_special_open = false }
     if !(msg is .Resized { .. } | .UpdateColorHex { .. } | .ApplyColorHex | .PickColor { .. }) { s.color_picker = color_picker_closed() }
     if view_only { return }
     if !(msg is .DragEdge { .. }) { s.auto_scroll = .None }
+    if !(msg is .DragEdge { .. } | .SelectCell { extend: true, .. } | .SelectCol { extend: true, .. } | .SelectRow { extend: true, .. }
+        | .PickFormulaCell { extend: true, .. } | .PickFormulaCols { extend: true, .. } | .PickFormulaRows { extend: true, .. }) { s.add_press = .None }
     if !(msg is .MoveSuggestion { .. } | .AcceptSuggestion { .. }) { s.autocomplete = formula_autocomplete_closed() }
     if !(msg is .UpdateNameBox { .. } | .CommitNameBox) { s.name_box_editing = false }
     if !(msg is .UpdateFillDrag { .. } | .EndFillDrag) { s.fill_drag_active = false }
@@ -3433,7 +3529,7 @@ priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
         | .Undo | .Redo | .CaretSeen { .. } | .TriggerSave | .FileSaved { .. } | .TriggerInsertImage | .FileError { .. }) { s.selected_image_id = .None }
     if !(msg is .EndImageResize) { s.image_resize = .None }
     if !(msg is .CommitEdit { .. } | .StartEdit | .StartEditWithChar { .. } | .EditFormulaField { .. } | .UpdateFormulaInput { .. }
-        | .PickFormulaCell { .. } | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CycleFormulaRef | .MoveSuggestion { .. }
+        | .PickFormulaCell { .. } | .PickFormulaAdd { .. } | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CycleFormulaRef | .MoveSuggestion { .. }
         | .AcceptSuggestion { .. } | .CloseSuggestions | .CaretSeen { .. } | .InsertToday | .CancelEdit) { s.tab_start_col = .None }
     if !(msg is .EndChartResize) { s.chart_resize = .None }
     if !(msg is .EndColResize) { s.resizing_col = .None }
@@ -3442,6 +3538,7 @@ priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
     if !(msg is .FileSaved { .. }) { s.after_save_action = .None }
     // Nor may changes be forgotten that were given up for a file that was then not opened
     if !(msg is .ServerDocOpened { .. }) { s.remote.discard = false }
+    if !(msg is .ServerDocOpened { .. } | .Recovered { .. }) { s.recovering = .None }
 }
 
 pub fn app_menu_open(s: DesktopApp) -> bool { s.open_menu != .None || s.context_menu.is_some() }
@@ -3548,7 +3645,7 @@ priv fn app_hover_tip(mut s: DesktopApp, tip: Option<GridTip>) {
 
 /// Messages that move the cursor and change no cell, unless they commit an edit.
 priv fn app_moves_cursor(msg: AppMsg) -> bool {
-    msg is .SelectCell { .. } | .DragEdge { .. } | .StopAutoScroll | .MoveCursor { .. } | .Home { .. } | .End { .. } | .Page { .. } | .JumpCursor { .. }
+    msg is .SelectCell { .. } | .AddSelection { .. } | .DragEdge { .. } | .StopAutoScroll | .MoveCursor { .. } | .Home { .. } | .End { .. } | .Page { .. } | .JumpCursor { .. }
         | .SelectCol { .. } | .SelectRow { .. } | .SelectAll
 }
 
@@ -3563,6 +3660,7 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
         let sheet_before = s.active_sheet
         let effect = app_server_news(mut s, events, lost)
         if s.active_sheet != sheet_before {
+            s.extra_selections = []
             s.rename_open = false
             tab_reveal(mut s, s.active_sheet)
         }
@@ -3594,6 +3692,8 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
         app_auto_scroll(mut s, gen)
         return .None
     }
+    // Nor is this any of the user's business
+    if msg is .AutosaveTick { gen } { return app_autosave_tick(mut s, gen) }
     if msg is .FlushWheel && !app_wheel_pending(s) { return .None }
     s.tooltip = tooltip_hide(s.tooltip)
     s.grid_tip = .None
@@ -3628,6 +3728,7 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
     let places_tab = msg is .MoveSheet { .. } | .Undo | .Redo
     let tab_before = tab_index(s, sheet_before)
     let effect = app_dispatch(mut s, move msg)
+    if s.active_sheet != sheet_before { s.extra_selections = [] }
     match kind {
         .Document => app_refresh_all(mut s)
         // Not worth a row or a column yet, or at the end of the sheet
@@ -3644,7 +3745,10 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
         }
     }
     if !(kind is .View) { app_refresh_hits(mut s) }
-    if !s.unsaved { s.agent_edits_since_save = 0 }
+    if !s.unsaved {
+        s.agent_edits_since_save = 0
+        app_forget_copy(mut s)
+    }
     if s.active_sheet != sheet_before || to_tab || (places_tab && tab_index(s, sheet_before) != tab_before) {
         // A tab that was clicked stays where it is
         if !by_tab || !tab_is_drawn(s, s.active_sheet) { tab_reveal(mut s, s.active_sheet) }
@@ -3679,6 +3783,7 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         }
 
         .SelectCell { row, col, extend } => app_select(mut s, row, col, extend)
+        .AddSelection { at } => app_add_selection(mut s, at)
         .DragEdge { row, col, drow, dcol } => {
             app_select(mut s, row, col, true)
             app_start_auto_scroll(mut s, drow, dcol)
@@ -3743,6 +3848,7 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         }
         .EditFormulaField { change, in_bar } => app_edit_field(mut s, change, in_bar)
         .PickFormulaCell { row, col, extend } => app_pick_ref(mut s, row, col, extend)
+        .PickFormulaAdd { at } => app_pick_another(mut s, at)
         .PickFormulaCols { col, extend } => app_pick_lines(mut s, .Cols, col, extend)
         .PickFormulaRows { row, extend } => app_pick_lines(mut s, .Rows, row, extend)
         .PointFormula { drow, dcol, extend } => app_point(mut s, drow, dcol, extend)
@@ -3795,6 +3901,7 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         }
         // Enter in the form would add the same rule again and again
         .Builder { msg: .Apply } if app_repeats_cond_format(s) => set_builder_error(mut s, .Some("This sheet has that rule already"))
+        .Builder { msg: .Apply } if s.builders.csv.open => { return app_leave_document(mut s, .ImportCsv) }
         .Builder { msg } => app_builder_msg(mut s, move msg)
 
         // While typing, Undo takes back the typing
@@ -4075,6 +4182,8 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .OpenContextMenu { x, y, row, col, target } => {
             app_close_menus(mut s)
             s.context_menu = .Some(ContextMenuState { x, y, row, col, target })
+            // What the menu does to one range only, it does to the one that it was opened on
+            app_make_primary(mut s, row, col, target)
             match target {
                 // Not `app_select`, which could scroll the cell away from under the menu
                 .Cell => { if !app_is_selected(s, row, col) { app_put_cursor(mut s, row, col) } }
@@ -4125,7 +4234,7 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .ShowChange { revision } => remote_show_change(mut s, revision)
         .UndoChange { revision } => remote_undo_change(mut s, revision)
         .OpenServerDocument { doc_id } => {
-            if doc_id != s.remote.doc_id { app_replace_with_server_doc(mut s, s.remote.client.clone(), doc_id, false, "") }
+            if doc_id != s.remote.doc_id { app_replace_with_server_doc(mut s, s.remote.client.clone(), doc_id, false, "", []) }
         }
         .Reconnect => { return app_reconnect(mut s) }
         .DocumentLost => { s.confirm_action = .Some(.Reopen { path: s.file_path.clone() }) }
@@ -4187,9 +4296,19 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             app_file_saved(mut s, move path, move msg, warnings)
             return app_after_save(mut s)
         }
-        .FileError { msg } => { s.status_msg = move msg }
+        .FileError { msg } => {
+            if s.builders.csv.open { set_builder_error(mut s, .Some(msg.clone())) }
+            s.status_msg = move msg
+        }
+        .TriggerImportCsv => { return .RequestImportCsvDialog }
+        .CsvPicked { path, bytes } => app_open_csv_import(mut s, path, move bytes)
+        .RecoveryFound { entries } => { s.recovered = move entries }
+        .RecoverUnsaved => { if !s.recovered.is_empty() { return app_leave_document(mut s, .Recover) } }
+        .DiscardUnsaved => { return app_discard_first(mut s) }
+        .Recovered { entry, wb } => app_take_recovered(mut s, entry, move wb)
+        .AutosaveTick { .. } => {}
         .ServerNews { .. } | .OverscanFetched { .. } | .ImagesUploaded { .. } | .MenuPoint { .. } | .MenuAimDrop | .MenuAimTimer { .. } => {}
-        .ServerDocOpened { client, doc_id, created, note } => app_replace_with_server_doc(mut s, client, doc_id, created, note)
+        .ServerDocOpened { client, doc_id, created, note, warnings } => app_replace_with_server_doc(mut s, client, doc_id, created, note, warnings)
     }
     .None
 }

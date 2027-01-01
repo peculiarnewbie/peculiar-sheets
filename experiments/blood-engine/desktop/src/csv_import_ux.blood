@@ -1,0 +1,157 @@
+/// The Import CSV dialog: how a text file is read, with a preview of its first rows that follows every
+/// choice. The server reads the file itself; for a document of this process the dialog holds its bytes.
+namespace desktop
+
+/// Labels and names for the server, in the order of the buttons.
+pub const CSV_DELIMITERS: [(str, str); 5] = [("Auto", "auto"), ("Comma (,)", "comma"), ("Semicolon (;)", "semicolon"), ("Tab", "tab"), ("Pipe (|)", "pipe")]
+pub const CSV_ENCODINGS: [(str, str); 4] = [("Auto", "auto"), ("UTF-8", "utf8"), ("Windows-1252", "win1252"), ("Latin-1", "latin1")]
+
+const CSV_PREVIEW_ROWS: u32 = 10
+/// Columns of the preview that are side by side
+const CSV_PREVIEW_COLS: u64 = 6
+const CSV_MAX_SKIP: u32 = 1000
+const CSV_PREVIEW_ROW_H: f32 = 22.0
+
+pub struct CsvImportState {
+    pub open: bool = false
+    pub error: Option<str> = .None
+    pub path: str = ""
+    bytes: Vec<u8> = []
+    pub options: protocol.CsvImportOptionsDto = protocol.CsvImportOptionsDto {}
+    pub preview: Option<protocol.CsvPreviewDto> = .None
+    /// First column of the preview that is shown
+    pub first_col: u64 = 0
+}
+
+pub fn csv_import_closed() -> CsvImportState { CsvImportState {} }
+
+priv fn app_open_csv_import(mut s: DesktopApp, path: str, move bytes: Vec<u8>) needs { protocol.Transport } {
+    s.builders = builders_closed()
+    s.builders.csv = CsvImportState { open: true, path: path.clone(), bytes: move bytes }
+    csv_import_preview(mut s)
+}
+
+/// The first rows as the options read them now, or why there are none.
+priv fn csv_import_preview(mut s: DesktopApp) needs { protocol.Transport } {
+    let read = if s.remote.live {
+        s.remote.client.preview_csv(protocol.CsvPreviewReq {
+            path: .Some(s.builders.csv.path.clone()), options: s.builders.csv.options.clone(), max_rows: CSV_PREVIEW_ROWS,
+        })
+    } else { csv_local_preview(s.builders.csv) }
+    match read {
+        .Ok(found) => {
+            s.builders.csv.error = .None
+            s.builders.csv.first_col = std.num.min<u64>(s.builders.csv.first_col, last_page(found.col_count.to_u64()))
+            s.builders.csv.preview = .Some(found.clone())
+        }
+        .Err(reason) => {
+            s.builders.csv.error = .Some(reason.clone())
+            s.builders.csv.preview = .None
+        }
+    }
+}
+
+priv fn csv_local_preview(st: CsvImportState) -> Result<protocol.CsvPreviewDto, str> {
+    let options = csv_options_for(st.options, st.path)?
+    .Ok(protocol.csv_preview_to_dto(engine.csv_preview_bytes(st.bytes.view_of(), options, CSV_PREVIEW_ROWS)))
+}
+
+priv fn last_page(cols: u64) -> u64 { if cols == 0 { 0 } else { (cols - 1) / CSV_PREVIEW_COLS * CSV_PREVIEW_COLS } }
+
+/// A press in the dialog that is not one of its two buttons.
+priv fn csv_import_change(mut s: DesktopApp, msg: BuilderMsg) needs { protocol.Transport } {
+    if !s.builders.csv.open { return }
+    let was = s.builders.csv.options.clone()
+    match msg {
+        .CsvDelimiter { index } => { if index < CSV_DELIMITERS.len() { s.builders.csv.options.delimiter = CSV_DELIMITERS[index].1.clone() } }
+        .CsvEncoding { index } => { if index < CSV_ENCODINGS.len() { s.builders.csv.options.encoding = CSV_ENCODINGS[index].1.clone() } }
+        .CsvSkip { more } => {
+            let n = was.skip_rows
+            s.builders.csv.options.skip_rows = if more { std.num.min<u32>(n + 1, CSV_MAX_SKIP) } else { std.u32.saturating_sub(n, 1) }
+        }
+        .CsvHeader => { s.builders.csv.options.has_header = !was.has_header }
+        .CsvTyped => { s.builders.csv.options.typed_values = !was.typed_values }
+        .CsvTrim => { s.builders.csv.options.trim_spaces = !was.trim_spaces }
+        .CsvColumns { on } => {
+            let cols = if s.builders.csv.preview is .Some(found) { found.col_count.to_u64() } else { 0 }
+            let at = s.builders.csv.first_col
+            s.builders.csv.first_col = if on { std.num.min<u64>(at + CSV_PREVIEW_COLS, last_page(cols)) } else { std.u64.saturating_sub(at, CSV_PREVIEW_COLS) }
+        }
+        _ => {}
+    }
+    if s.builders.csv.options != was { csv_import_preview(mut s) }
+}
+
+/// What the Import button does, once the current document may go.
+priv fn app_import_csv(s: DesktopApp) -> AppEffect {
+    if !s.builders.csv.open { return .None }
+    .ImportCsv { path: s.builders.csv.path.clone(), options: s.builders.csv.options.clone() }
+}
+
+// ── Drawing ─────────────────────────────────────────────────────────────────
+
+priv fn named_at(list: [(str, str)], name: str) -> u64 {
+    for i in 0..list.len() { if list[i].1 == name { return i } }
+    0
+}
+
+/// Such as "Detected: Semicolon (;) · Windows-1252 · 4 cols".
+pub fn csv_detected_text(found: protocol.CsvPreviewDto) -> str {
+    let delimiter = CSV_DELIMITERS[named_at(CSV_DELIMITERS, found.detected_delimiter)].0
+    let encoding = CSV_ENCODINGS[named_at(CSV_ENCODINGS, found.detected_encoding)].0
+    "Detected: $delimiter · $encoding · ${app_count(found.col_count.to_u64(), "col")}"
+}
+
+priv fn draw_csv_form(s: DesktopApp, mut v: ui.View<AppMsg>, l: DialogLooks) {
+    let st = s.builders.csv
+    let strong = ink(mut v, l.p.text, font_semibold(UI_FONT_PT))
+    v.row("file", ui.Box { h: .Fixed(DIALOG_LIST_H), align: .Center, gap: 12.0 }) { mut v =>
+        let font = font_semibold(UI_FONT_PT)
+        v.text("name", fit_text(path_file_name(st.path), font, l.w * 0.45, mut v), strong)
+        let found = if st.preview is .Some(p) { csv_detected_text(p) } else { "The file could not be read" }
+        v.text_box("detected", fit_text(found, font_text(11.0), l.w * 0.52, mut v), .Fill, .Hug, l.muted)
+    }
+    draw_choices(mut v, l, "delimiter", "Delimiter", [d.0.clone() for d in CSV_DELIMITERS], 5, named_at(CSV_DELIMITERS, st.options.delimiter)) { i => .CsvDelimiter { index: i } }
+    draw_choices(mut v, l, "encoding", "Encoding", [e.0.clone() for e in CSV_ENCODINGS], 4, named_at(CSV_ENCODINGS, st.options.encoding)) { i => .CsvEncoding { index: i } }
+    v.row("options", dialog_line()) { mut v =>
+        draw_caption(mut v, l, "Options")
+        let w = (l.w - DIALOG_CAPTION_W - 3.0 * DIALOG_GAP) / 3.0
+        draw_choice(mut v, l, "header", "Header row", w, st.options.has_header, .CsvHeader)
+        draw_choice(mut v, l, "typed", "Parse dates/numbers/%/$$", w, st.options.typed_values, .CsvTyped)
+        draw_choice(mut v, l, "trim", "Trim spaces", w, st.options.trim_spaces, .CsvTrim)
+    }
+    v.row("skip", dialog_line()) { mut v =>
+        draw_caption(mut v, l, "Skip rows")
+        draw_action(mut v, l, "less", "−", "Skip one row less", 28.0, .CsvSkip { more: false })
+        v.text_box("count", "${st.options.skip_rows}", .Fixed(36.0), .Hug, l.text)
+        draw_action(mut v, l, "more", "+", "Skip one row more", 28.0, .CsvSkip { more: true })
+        v.space()
+        if st.preview is .Some(found) && found.col_count.to_u64() > CSV_PREVIEW_COLS {
+            let last = std.num.min<u64>(st.first_col + CSV_PREVIEW_COLS, found.col_count.to_u64())
+            draw_action(mut v, l, "cols_back", "‹", "Columns before these", 28.0, .CsvColumns { on: false })
+            v.text("cols", "Columns ${st.first_col + 1} to $last of ${found.col_count}", l.muted)
+            draw_action(mut v, l, "cols_on", "›", "Columns after these", 28.0, .CsvColumns { on: true })
+        }
+    }
+    let .Some(found) = st.preview else { return }
+    if found.rows.is_empty() { return draw_note(mut v, l, "empty", "There are no rows to import") }
+    let shown = std.num.min<u64>(std.num.max<u64>(found.col_count.to_u64(), 1) - st.first_col, CSV_PREVIEW_COLS)
+    let w = l.w / shown.to_f32()
+    let head = v.style(ui.Style { bg: .Some(l.p.header), border: .Some(l.p.grid_line), border_w: 1.0, pad: ui.Insets.xy(6.0, 0.0), clip_children: true })
+    v.col("preview", ui.Box {}) { mut v =>
+        for i in 0..found.rows.len() {
+            let titles = i == 0 && st.options.has_header
+            let font = if titles { font_semibold(11.5) } else { font_text(11.5) }
+            let look = ink(mut v, l.p.text, font)
+            v.row("row_$i", ui.Box { h: .Fixed(CSV_PREVIEW_ROW_H) }) { mut v =>
+                for k in 0..shown {
+                    let at = st.first_col + k
+                    let text = if at < found.rows[i].len() { found.rows[i][at].replace("\n", " ") } else { "" }
+                    v.row("cell_$k", ui.Box { w: .Fixed(w), h: .Fill, style: if titles { head } else { l.cell }, align: .Center }) { mut v =>
+                        v.text_box("text", fit_text(text, font, w - 14.0, mut v), .Fill, .Hug, look)
+                    }
+                }
+            }
+        }
+    }
+}

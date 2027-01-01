@@ -166,10 +166,18 @@ static int32_t run_dialog(int save, const uint16_t *filter, const uint16_t *defa
 
 int32_t bs_win_open_file(const uint8_t *title, size_t title_len, uint8_t *out_path, size_t out_cap) {
     static const uint16_t filter[] =
-        u"Spreadsheets (*.xlsx;*.pswb;*.csv)\0*.xlsx;*.pswb;*.csv\0"
+        u"Spreadsheets (*.xlsx;*.ods;*.pswb;*.csv)\0*.xlsx;*.ods;*.pswb;*.csv\0"
         u"Excel Workbook (*.xlsx)\0*.xlsx\0"
+        u"OpenDocument Spreadsheet (*.ods)\0*.ods\0"
         u"Blood Snapshot (*.pswb)\0*.pswb\0"
         u"CSV (*.csv)\0*.csv\0"
+        u"All Files (*.*)\0*.*\0";
+    return run_dialog(0, filter, NULL, title, title_len, NULL, 0, OFN_FILEMUSTEXIST, out_path, out_cap);
+}
+
+int32_t bs_win_open_csv(const uint8_t *title, size_t title_len, uint8_t *out_path, size_t out_cap) {
+    static const uint16_t filter[] =
+        u"Text Files (*.csv;*.tsv;*.txt)\0*.csv;*.tsv;*.txt\0"
         u"All Files (*.*)\0*.*\0";
     return run_dialog(0, filter, NULL, title, title_len, NULL, 0, OFN_FILEMUSTEXIST, out_path, out_cap);
 }

@@ -7,6 +7,8 @@ pub struct LoadedWorkbook {
     pub path: str
     /// One line for the status bar.
     pub summary: str
+    /// What of the file could not be read, one sentence each
+    pub dropped_warnings: Vec<str> = []
 }
 
 /// Size of a new sheet. An imported file gets at least this much room.
@@ -52,7 +54,7 @@ priv fn io_error_text(kind: std.sys.IoKind) -> str {
 
 // ── Load & Save ─────────────────────────────────────────────────────────────
 
-/// Open an `.xlsx` or `.pswb` workbook, or import any other file as delimited text. The result has
+/// Open an `.xlsx`, `.ods` or `.pswb` workbook, or import any other file as delimited text. The result has
 /// no undo history, so the first Undo cannot empty it.
 pub fn load_workbook_file(path: str) -> Result<LoadedWorkbook, str> needs { std.sys.Fs } {
     let name = path_file_name(path)
@@ -84,6 +86,21 @@ pub fn load_workbook_file(path: str) -> Result<LoadedWorkbook, str> needs { std.
         }
     }
 
+    if path_has_ext(path, ".ods") {
+        let bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind, .. } => { return .Err("Cannot open $name: ${io_error_text(kind)}") }
+        }
+        return match move engine.workbook_from_ods_bytes(bytes.view_of()) {
+            .Ok((wb, report)) => {
+                pad_sheets(mut wb)
+                engine.history_clear(mut wb.history)
+                let summary = "Opened $name (${wb.sheets.len()} sheets)"
+                .Ok(LoadedWorkbook { wb: move wb, path: path.clone(), summary: move summary, dropped_warnings: report.warnings.clone() })
+            }
+            .Err(reason) => .Err("Cannot open $name: $reason")
+        }
+    }
+
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind, .. } => { return .Err("Cannot open $name: ${io_error_text(kind)}") }
         std.Malformed { .. } => { return .Err("Cannot open $name: it is not UTF-8 text") }
@@ -96,6 +113,34 @@ pub fn load_workbook_file(path: str) -> Result<LoadedWorkbook, str> needs { std.
     let _ = engine.workbook_import_csv(mut wb, sheet, if tabbed { tsv_to_csv(text) } else { move text })
     engine.history_clear(mut wb.history)
     .Ok(LoadedWorkbook { wb: move wb, path: path.clone(), summary: "Imported $name" })
+}
+
+/// Whether a file is opened as a workbook, and not read as delimited text.
+pub fn is_workbook_path(path: str) -> bool { path_has_ext(path, ".xlsx") || path_has_ext(path, ".pswb") || path_has_ext(path, ".ods") }
+
+/// Import delimited text in a way of the user's choice.
+pub fn import_csv_file(path: str, options: protocol.CsvImportOptionsDto) -> Result<LoadedWorkbook, str> needs { std.sys.Fs } {
+    let name = path_file_name(path)
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => { return .Err("Cannot open $name: ${io_error_text(kind)}") }
+    }
+    let chosen = csv_options_for(options, path)?
+    match move engine.workbook_from_csv_bytes_with_options(bytes.view_of(), chosen) {
+        .Ok(wb) => {
+            pad_sheets(mut wb)
+            engine.history_clear(mut wb.history)
+            .Ok(LoadedWorkbook { wb: move wb, path: path.clone(), summary: "Imported $name" })
+        }
+        .Err(reason) => .Err("Cannot open $name: $reason")
+    }
+}
+
+/// As the server reads them: what the name of the file says goes before a guess.
+priv fn csv_options_for(options: protocol.CsvImportOptionsDto, path: str) -> Result<engine.CsvImportOptions, str> {
+    let named = options.clone()
+    if named.sheet_name.trim().is_empty() { named.sheet_name = path_file_stem(path) }
+    if named.delimiter == "auto" && path_has_ext(path, ".tsv") { named.delimiter = "tab" }
+    protocol.csv_options_from_dto(named)
 }
 
 /// Give every sheet at least `NEW_SHEET_ROWS` rows; an `.xlsx` file only has its used range. Writing
@@ -199,6 +244,8 @@ pub fn SaveKind.ext(kind: SaveKind) -> str {
 pub service FileDialogHost {
     fn open_file(title: str) -> Option<str> fails { FileDialogError }
     fn open_image(title: str) -> Option<str> fails { FileDialogError }
+    /// `.csv`, `.tsv` or `.txt`
+    fn open_csv(title: str) -> Option<str> fails { FileDialogError }
     fn save_file(title: str, suggested: str, kind: SaveKind) -> Option<str> fails { FileDialogError }
 }
 
@@ -208,6 +255,10 @@ pub fn pick_open_file() -> Option<str> needs { FileDialogHost } fails { FileDial
 
 pub fn pick_open_image_file() -> Option<str> needs { FileDialogHost } fails { FileDialogError } {
     FileDialogHost.open_image("Insert Image")?
+}
+
+pub fn pick_import_csv_file() -> Option<str> needs { FileDialogHost } fails { FileDialogError } {
+    FileDialogHost.open_csv("Import CSV")?
 }
 
 pub fn pick_save_workbook_file(suggested: str) -> Option<str> needs { FileDialogHost } fails { FileDialogError } {
@@ -232,6 +283,7 @@ pub fn pick_export_pdf_file(suggested: str) -> Option<str> needs { FileDialogHos
 pub extern service WinFileDialogs {
     fn open_file(title: [u8], mut out_path: [u8]) -> i32 = "bs_win_open_file"
     fn open_image(title: [u8], mut out_path: [u8]) -> i32 = "bs_win_open_image"
+    fn open_csv(title: [u8], mut out_path: [u8]) -> i32 = "bs_win_open_csv"
     /// `kind` is 0 for `.xlsx`, 1 for `.pswb`, 2 for `.csv`, 3 for `.pdf`.
     fn save_file(title: [u8], default_name: [u8], kind: i32, mut out_path: [u8]) -> i32 = "bs_win_save_file"
 }
@@ -265,6 +317,12 @@ pub layer FileDialogHost.Live: FileDialogHost needs { WinFileDialogs } {
         dialog_answer(status, path)?
     }
 
+    fn open_csv(title: str) -> Option<str> fails { FileDialogError } {
+        let path = dialog_buffer()
+        let status = WinFileDialogs.open_csv(std.bytes.of_str(title).view_of(), mut path)
+        dialog_answer(status, path)?
+    }
+
     fn save_file(title: str, suggested: str, kind: SaveKind) -> Option<str> fails { FileDialogError } {
         let path = dialog_buffer()
         let native_kind: i32 = match kind {
@@ -284,6 +342,7 @@ pub layer FileDialogHost.Live: FileDialogHost needs { WinFileDialogs } {
 pub enum FileDialogCall {
     Open { title: str }
     OpenImage { title: str }
+    OpenCsv { title: str }
     Save { title: str, suggested: str, kind: SaveKind }
 }
 
@@ -321,6 +380,14 @@ pub layer FileDialogHost.Memory: FileDialogHost, FileDialogCtrl {
     fn open_image(title: str) -> Option<str> fails { FileDialogError } {
         let reply = state.with_mutex { mut st =>
             st.calls.push(.OpenImage { title: title.clone() })
+            st.replies.try_remove(0)
+        }
+        dialog_scripted(move reply)?
+    }
+
+    fn open_csv(title: str) -> Option<str> fails { FileDialogError } {
+        let reply = state.with_mutex { mut st =>
+            st.calls.push(.OpenCsv { title: title.clone() })
             st.replies.try_remove(0)
         }
         dialog_scripted(move reply)?

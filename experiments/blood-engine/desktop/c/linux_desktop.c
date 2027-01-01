@@ -151,10 +151,26 @@ int32_t bs_win_open_file(const uint8_t *title, size_t title_len, uint8_t *out_pa
     if (rc < 0) return rc;
     const char *const argv[] = {
         "zenity", "--file-selection", title_arg,
-        "--file-filter=Spreadsheets | *.xlsx *.pswb *.csv",
+        "--file-filter=Spreadsheets | *.xlsx *.ods *.pswb *.csv",
         "--file-filter=Excel Workbook | *.xlsx",
+        "--file-filter=OpenDocument Spreadsheet | *.ods",
         "--file-filter=Blood Snapshot | *.pswb",
         "--file-filter=CSV | *.csv",
+        "--file-filter=All Files | *",
+        NULL,
+    };
+    rc = run_dialog(argv, path, sizeof(path));
+    return rc <= 0 ? rc : give_path(path, (size_t)rc, out_path, out_cap);
+}
+
+int32_t bs_win_open_csv(const uint8_t *title, size_t title_len, uint8_t *out_path, size_t out_cap) {
+    char title_arg[TITLE_CAP];
+    char path[PATH_CAP];
+    int32_t rc = make_arg("--title=", title, title_len, title_arg, sizeof(title_arg));
+    if (rc < 0) return rc;
+    const char *const argv[] = {
+        "zenity", "--file-selection", title_arg,
+        "--file-filter=Text Files | *.csv *.tsv *.txt",
         "--file-filter=All Files | *",
         NULL,
     };

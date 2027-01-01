@@ -622,12 +622,7 @@ priv fn remote_read_view(mut s: DesktopApp, last: bool) -> bool needs { protocol
 priv fn remote_refresh_selection(mut s: DesktopApp) needs { protocol.Transport } {
     if s.remote.lost.is_some() { return }
     let sheet = s.active_sheet.raw
-    let (r0, r1, c0, c1) = app_selection(s)
-    if s.remote.client.selection_stats(s.remote.doc_id, protocol.SelectionStatsReq { sheet, r0, r1, c0, c1 }) is .Ok(st) {
-        s.sel_stats = SelectionStats {
-            count: st.count, num_count: st.num_count, sum: st.sum, avg: st.avg, min: st.min, max: st.max, capped: st.capped,
-        }
-    }
+    if remote_selection_stats(s) is .Some(st) { s.sel_stats = st }
     let (row, col) = app_active_cell(s)
     let at = protocol.CellInputReq { sheet, row, col }
     if s.remote.client.cell_input(s.remote.doc_id, at) is .Ok(cell) {
@@ -649,6 +644,24 @@ priv fn remote_refresh_selection(mut s: DesktopApp) needs { protocol.Transport }
             } for i in 0..found.refs.len()]
         }
     }
+}
+
+/// Of all selected ranges together, each cell once. `.None` if the server does not answer for all of them.
+priv fn remote_selection_stats(s: DesktopApp) -> Option<SelectionStats> needs { protocol.Transport } {
+    let all = SelectionStats { count: 0, num_count: 0, sum: 0.0, avg: 0.0, min: 0.0, max: 0.0, capped: false }
+    for r in multi_sel_rects(app_primary_range(s), s.extra_selections) {
+        let req = protocol.SelectionStatsReq { sheet: s.active_sheet.raw, r0: r.r0, r1: r.r1, c0: r.c0, c1: r.c1 }
+        let st = s.remote.client.selection_stats(s.remote.doc_id, req).ok()?
+        all.count = all.count + st.count
+        all.capped = all.capped || st.capped
+        if st.num_count == 0 { continue }
+        if all.num_count == 0 || st.min < all.min { all.min = st.min }
+        if all.num_count == 0 || st.max > all.max { all.max = st.max }
+        all.num_count = all.num_count + st.num_count
+        all.sum = all.sum + st.sum
+    }
+    if all.num_count > 0 { all.avg = all.sum / all.num_count.to_f64() }
+    .Some(all)
 }
 
 // ── News from the Server ────────────────────────────────────────────────────
@@ -1007,11 +1020,10 @@ priv fn remote_sheet_id(s: DesktopApp) -> Option<u32> { .Some(s.active_sheet.raw
 
 priv fn remote_col(col: u32) -> protocol.ColRef { protocol.ColRef { index: col } }
 
-/// The selection as the server reads it: `A:C` for whole columns, which get a column format.
-priv fn remote_format_range(s: DesktopApp) -> str {
-    let (r0, r1, c0, c1) = app_selection(s)
-    if app_selects_whole_cols(s) { return "${engine.col_index_to_letters(c0)}:${engine.col_index_to_letters(c1)}" }
-    range_ref_label(r0, c0, r1, c1)
+/// A selected range as the server reads it: `A:C` for whole columns, which get a column format.
+priv fn remote_format_range(s: DesktopApp, r: SelRange) -> str {
+    if sel_has_all_rows(s, (r.r0, r.r1, r.c0, r.c1)) { return "${engine.col_index_to_letters(r.c0)}:${engine.col_index_to_letters(r.c1)}" }
+    range_ref_label(r.r0, r.c0, r.r1, r.c1)
 }
 
 /// False when the server did not take the text, as when a validation forbids it. It is then still being edited, so it is not lost.
@@ -1031,11 +1043,6 @@ priv fn remote_commit(mut s: DesktopApp) -> bool needs { protocol.Transport } {
     s.status_msg = "Set $label: ${app_count(out.cells, "cell")} updated"
     if problem is .Some(reason) { s.status_msg = "Note: $reason" }
     true
-}
-
-priv fn remote_clear(mut s: DesktopApp) needs { protocol.Transport } {
-    let label = app_selection_label(s)
-    let _ = remote_edit(mut s, [.ClearRange { sheet_id: remote_sheet_id(s), range: label.clone() }], "Cleared $label", "Nothing to clear")
 }
 
 /// A range as text, like `encode_range_tsv`: sheet, first row, last row, first column, last column.
@@ -1114,10 +1121,17 @@ priv fn remote_border_preset(preset: BorderPreset) -> str {
     }
 }
 
+/// All selected ranges in one edit, so that one Undo takes it back.
 priv fn remote_format_selection(mut s: DesktopApp, patch: FormatPatch) needs { protocol.Transport } {
+    let ops: Vec<protocol.PatchOp> = [remote_format_op(s, r, patch) for r in app_all_ranges(s)]
+    let label = app_selection_title(s)
+    let _ = remote_edit(mut s, move ops, "Formatted $label", "$label already ${if s.extra_selections.is_empty() { "has" } else { "have" }} this format")
+}
+
+priv fn remote_format_op(s: DesktopApp, r: SelRange, patch: FormatPatch) -> protocol.PatchOp {
     let sheet_id = remote_sheet_id(s)
-    let range = remote_format_range(s)
-    let op: protocol.PatchOp = match patch {
+    let range = remote_format_range(s, r)
+    match patch {
         .Num { fmt } => .SetFormat { sheet_id, range, num_fmt: .Some(protocol.num_fmt_name(fmt)) }
         .NumCode { id } => .SetFormat { sheet_id, range, custom_num_fmt: .Some(engine.workbook_get_num_fmt_code(s.wb, id) ?? "") }
         .Bold { on } => .SetFormat { sheet_id, range, bold: .Some(on) }
@@ -1139,8 +1153,6 @@ priv fn remote_format_selection(mut s: DesktopApp, patch: FormatPatch) needs { p
         .Borders { preset } => .SetFormat { sheet_id, range, border_preset: .Some(remote_border_preset(preset)) }
         .Clear => .SetFormat { sheet_id, range, clear: true }
     }
-    let label = app_selection_label(s)
-    let _ = remote_edit(mut s, [move op], "Formatted $label", "$label already has this format")
 }
 
 priv fn remote_sort(mut s: DesktopApp, ascending: bool) needs { protocol.Transport } {
@@ -1316,7 +1328,7 @@ pub fn remote_open(s: DesktopApp, client: protocol.Client, req: protocol.OpenDoc
         }
     }
     match answer {
-        .Ok(got) => .ServerDocOpened { client: client.clone(), doc_id: got.doc.doc_id.clone(), created, note: note.clone() }
+        .Ok(got) => .ServerDocOpened { client: client.clone(), doc_id: got.doc.doc_id.clone(), created, note: note.clone(), warnings: got.warnings.clone() }
         .Err(reason) => .FileError { msg: reason.clone() }
     }
 }
@@ -1330,9 +1342,29 @@ pub fn run_server_effect(s: DesktopApp, effect: AppEffect, client: protocol.Clie
     if effect is .ReopenServerDoc { path, note } {
         return .Some(remote_open(s, client, protocol.OpenDocReq { mode: if path.is_some() { "file" } else { "blank" }, path: path.clone(), reuse_existing: true }, note))
     }
+    if effect is .ImportCsv { path, options } {
+        // Always read, even if the file is open already: then it was read in another way
+        let req = protocol.OpenDocReq { mode: "file", path: .Some(path.clone()), reuse_existing: false, csv_options: .Some(options.clone()) }
+        return .Some(remote_open(s, client, req, ""))
+    }
+    if effect is .RestoreRecovery { entry } {
+        return match client.restore_recovery(entry.id) {
+            .Ok(got) => .Some(.ServerDocOpened {
+                client: client.clone(), doc_id: got.doc.doc_id.clone(), created: false, note: recovered_status(entry), warnings: got.warnings.clone(),
+            })
+            .Err(reason) => .Some(.FileError { msg: "Cannot recover ${entry.title}: $reason" })
+        }
+    }
+    if effect is .DiscardRecovery { entry } {
+        return if client.discard_recovery(entry.id) is .Err(reason) { .Some(.FileError { msg: "Cannot discard ${entry.title}: $reason" }) } else { .None }
+    }
     match pick_file_job(s, effect) {
         .None => .None
         .Some(.Err(msg)) => .Some(.FileError { msg: msg.clone() })
+        .Some(.Ok(.Csv { path })) => {
+            let full: str = std.path.resolve(path) ?? return .Some(.FileError { msg: "Cannot find the file $path" })
+            .Some(.CsvPicked { path: full, bytes: [] })
+        }
         .Some(.Ok(.Save { path })) => .Some(remote_save_to(s, path))
         .Some(.Ok(.Pdf { path })) => .Some(remote_export_pdf(s, std.path.resolve(path) ?? path.clone()))
         .Some(.Ok(.Image { path })) => .Some(read_image_file(path))

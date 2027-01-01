@@ -1,0 +1,127 @@
+/// Copies of unsaved changes for after a crash, see `recovery.blood`, and the banner that offers what one
+/// has left. A document of this process is copied here; the server copies its own.
+namespace desktop
+
+/// From an edit to the copy that has it. Edits in between are in the same copy, so this is also the most
+/// that a crash can take.
+pub const AUTOSAVE_MS: i64 = 30000
+/// Older copies are deleted when the window starts
+pub const RECOVERY_KEEP_MS: u64 = 604800000
+pub const RECOVERY_H: f32 = 34.0
+
+// ── Copies ──────────────────────────────────────────────────────────────────
+
+/// Whether the last copy lacks something and no timer is under way that will see to it.
+priv fn app_autosave_due(s: DesktopApp) -> bool {
+    !s.remote.live && s.unsaved && !s.autosave_waiting && s.state_dir.is_some() && s.wb.revision != s.autosave_revision
+}
+
+priv fn app_autosave_tick(mut s: DesktopApp, gen: u64) -> AppEffect {
+    // Of a document that was left since
+    if gen != s.autosave_gen { return .None }
+    s.autosave_waiting = false
+    if app_autosave_due(s) { .SaveRecovery } else { .None }
+}
+
+/// Carries out `AppEffect.SaveRecovery`. A failure only shows in the status bar; the next edit tries again.
+pub fn autosave_now(mut s: DesktopApp, now_ms: u64) needs { std.sys.Fs } {
+    let .Some(dir) = s.state_dir else { return }
+    let path: str = s.file_path.clone() ?? ""
+    let saved = recovery_save_local(dir, s.recovery_id, document_name(s), path, now_ms, s.wb)
+    match saved {
+        .Ok(_) => {
+            s.recovery_saved = true
+            s.autosave_revision = s.wb.revision
+        }
+        .Err(reason) => { s.status_msg = reason.clone() }
+    }
+}
+
+/// The document was saved or given up, and its copy is for nothing.
+priv fn app_forget_copy(mut s: DesktopApp) {
+    if !s.recovery_saved { return }
+    s.recovery_saved = false
+    s.recovery_stale.push(s.recovery_id.clone())
+}
+
+/// Deletes the copies that are not needed any more. For after each turn of the window, and before it closes.
+pub fn recovery_tidy(mut s: DesktopApp) needs { std.sys.Fs } {
+    if s.recovery_stale.is_empty() { return }
+    let stale = std.mem.replace(mut s.recovery_stale, [])
+    let .Some(dir) = s.state_dir else { return }
+    for id in stale { if recovery_clear(dir, id) is .Err(reason) { s.status_msg = reason.clone() } }
+}
+
+// ── After a Crash ───────────────────────────────────────────────────────────
+
+/// What a crash has left, newest first. What the server still has open is not lost.
+pub fn find_recovered(s: DesktopApp, now_ms: u64) -> Vec<RecoveryEntry> needs { std.sys.Fs, protocol.Transport } {
+    if s.remote.live {
+        let .Ok(found) = s.remote.client.list_recovery() else { return [] }
+        return [RecoveryEntry {
+            id: e.id.clone(), title: e.title.clone(), original_path: e.original_path.clone() ?? "", saved_at_ms: e.saved_at_ms, snapshot_path: "",
+        } for e in found.entries if !e.is_open]
+    }
+    let .Some(dir) = s.state_dir else { return [] }
+    let _ = recovery_prune_old(dir, now_ms, RECOVERY_KEEP_MS)
+    recovery_list(dir)
+}
+
+priv fn recovered_status(entry: RecoveryEntry) -> str { "Recovered the unsaved changes of ${entry.title}: save to keep them" }
+
+priv fn app_recover_first(mut s: DesktopApp) -> AppEffect {
+    if s.recovered.is_empty() { return .None }
+    let entry = s.recovered[0].clone()
+    s.recovering = .Some(entry.id.clone())
+    .RestoreRecovery { entry }
+}
+
+priv fn app_discard_first(mut s: DesktopApp) -> AppEffect {
+    let .Some(entry) = s.recovered.try_remove(0) else { return .None }
+    s.status_msg = "Discarded the unsaved changes of ${entry.title}"
+    .DiscardRecovery { entry }
+}
+
+/// The server has opened the copy as a document.
+priv fn app_drop_recovering(mut s: DesktopApp, id: Option<str>) {
+    let .Some(done) = id else { return }
+    s.recovered = [e.clone() for e in s.recovered if e.id != done]
+}
+
+/// Show what was recovered, with its changes still unsaved. The copy now belongs to this document, so it
+/// stays until that is saved or given up, and another crash loses nothing either.
+priv fn app_take_recovered(mut s: DesktopApp, entry: RecoveryEntry, move wb: engine.Workbook) needs { protocol.Transport } {
+    let path: Option<str> = if entry.original_path.is_empty() { .None } else { .Some(entry.original_path.clone()) }
+    app_replace(mut s, app_from_workbook(move wb, path, recovered_status(entry)))
+    app_drop_recovering(mut s, .Some(entry.id.clone()))
+    s.unsaved = true
+    s.recovery_id = entry.id.clone()
+    s.recovery_saved = true
+    s.autosave_revision = s.wb.revision
+}
+
+// ── The Banner ──────────────────────────────────────────────────────────────
+
+pub fn recovery_banner_id() -> ui.Id { main_id().child("recovery") }
+
+priv fn draw_recovery_banner(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let title = s.recovered[0].title
+    let more = s.recovered.len() - 1
+    let bar = bar_box(mut v, RECOVERY_H, ui.Color.over_srgb(p.ribbon, p.accent, 0.14))
+    let font = font_text(UI_FONT_PT)
+    let text = ink(mut v, p.text, font)
+    let muted = ink(mut v, p.muted, font)
+    let l = pill_looks(p)
+    let plain = ui.Style { border: .Some(p.outline), border_w: 1.0, ..l.plain }
+    v.row("recovery", ui.Box { gap: 8.0, ..bar }) { mut v =>
+        paint_bottom_line(mut v, s.window_w, p.divider)
+        draw_icon(mut v, "icon", .Info, p.accent)
+        // Room for the buttons and how many more there are, in the narrowest window as well
+        let name = fit_text(title, font, std.num.max<f32>(s.window_w - 480.0, 80.0), mut v)
+        v.text("ask", "Recover unsaved changes from '$name'?", text)
+        draw_pill(mut v, "recover", "Recover", "Recover the unsaved changes of $title", 76.0, primary_button(p, plain), font_semibold(UI_FONT_PT), .RecoverUnsaved)
+        draw_pill(mut v, "discard", "Discard", "Discard the unsaved changes of $title", 76.0, plain, font, .DiscardUnsaved)
+        if more > 0 { v.text("more", "+$more more", muted) }
+    }
+    v.describe_label("Recover unsaved changes from '$title'?")
+}

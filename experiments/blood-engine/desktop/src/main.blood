@@ -174,10 +174,10 @@ priv fn focus_target_for(msg: AppMsg) -> FocusTarget {
             | .ScrollTabs { .. } | .WheelTabs { .. } | .CopyText { .. } | .Reconnect | .DocumentLost
             | .UpdateNoteInput { .. } | .UpdateLinkInput { .. }
             | .UpdateFilterSearch { .. } | .UpdateFilterValue { .. }
-            | .DragChart { .. } | .DragChartCorner { .. } | .DragImage { .. } | .DragImageCorner { .. } | .ImagesUploaded { .. } | .UpdateNameBox { .. } | .ApplyPaste { .. } | .FileSaved { .. } | .FileError { .. } | .ServerNews { .. } => .Keep
+            | .DragChart { .. } | .DragChartCorner { .. } | .DragImage { .. } | .DragImageCorner { .. } | .ImagesUploaded { .. } | .UpdateNameBox { .. } | .ApplyPaste { .. } | .FileSaved { .. } | .FileError { .. } | .ServerNews { .. } | .RecoveryFound { .. } => .Keep
         .FocusNameBox => .NameBox
         .OpenPasteSpecial => .Paste
-        .PickFormulaCell { .. } | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CycleFormulaRef | .AcceptSuggestion { .. } => .Editor
+        .PickFormulaCell { .. } | .PickFormulaAdd { .. } | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CycleFormulaRef | .AcceptSuggestion { .. } => .Editor
         .ToggleFind => .Find
         .ToggleReplace => .Replace
         .OpenColorPicker { .. } | .ApplyColorHex => .Color
@@ -189,6 +189,7 @@ priv fn focus_target_for(msg: AppMsg) -> FocusTarget {
         // The button that was pressed is gone after these
         .Builder { msg: .Open { .. } | .OpenChart { .. } | .NameSelect { .. } | .NameDelete { .. } | .CfRemove { .. } | .DvRemove { .. } | .SortRemove { .. } } => .Dialog
         .Builder { .. } => .DialogKeep
+        .CsvPicked { .. } | .ConfirmSaveAndContinue | .ConfirmDiscardAndContinue | .CancelConfirm => .Dialog
         _ => .Grid
     }
 }
@@ -229,7 +230,7 @@ pub fn app_update_live(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<Ap
         return .None
     }
     // It may come while the user does anything, and is none of it
-    if msg is .OverscanFetched { .. } | .ImagesUploaded { .. } { return app_apply(mut s, move msg) }
+    if msg is .OverscanFetched { .. } | .ImagesUploaded { .. } | .AutosaveTick { .. } { return app_apply(mut s, move msg) }
     // Noted down for later, or for the next frame
     if app_only_notes(msg) {
         let in_menu = app_moves_in_menu(msg)
@@ -277,6 +278,12 @@ pub fn app_update_live(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<Ap
     if s.agent_highlight_due {
         s.agent_highlight_due = false
         cmds.after(std.time.millis(AGENT_HIGHLIGHT_MS), .ClearAgentHighlight { gen: s.agent_highlight_gen })
+    }
+
+    if app_autosave_due(s) {
+        s.autosave_waiting = true
+        s.autosave_gen = s.autosave_gen + 1
+        cmds.after(std.time.millis(AUTOSAVE_MS), .AutosaveTick { gen: s.autosave_gen })
     }
 
     if s.confirm_action.is_some() {
@@ -403,6 +410,7 @@ priv fn grid_h(s: DesktopApp) -> f32 { s.window_h - APP_CHROME_H + COL_HEADER_H 
 /// Bars that are only there at times.
 priv fn extra_bars_h(s: DesktopApp) -> f32 {
     (if s.find_open { FIND_H } else { 0.0 }) + (if s.find_open && s.replace_open { FIND_H } else { 0.0 }) + (if s.note_editor_open || s.link_editor_open { FIND_H } else { 0.0 })
+        + (if s.recovered.is_empty() { 0.0 } else { RECOVERY_H })
 }
 
 /// The state counts these bars as outside the window.
@@ -757,6 +765,24 @@ priv fn picks_header(s: DesktopApp, zone: GridZone, extend: bool) -> Option<AppM
     }
 }
 
+/// What a press with Ctrl adds, and the other way round.
+priv fn press_of(zone: GridZone) -> Option<AddPress> {
+    match zone {
+        .ColHeader { col } => .Some(AddPress { kind: .Cols, row: 0, col })
+        .RowHeader { row } => .Some(AddPress { kind: .Rows, row, col: 0 })
+        .Cell { row, col } => .Some(AddPress { kind: .Cells, row, col })
+        _ => .None
+    }
+}
+
+priv fn press_zone(at: AddPress) -> GridZone {
+    match at.kind {
+        .Cells => .Cell { row: at.row, col: at.col }
+        .Cols => .ColHeader { col: at.col }
+        .Rows => .RowHeader { row: at.row }
+    }
+}
+
 /// Whether a cell, given by the first one of its merge, has a link.
 priv fn cell_has_link(s: DesktopApp, row: u32, col: u32) -> bool { shown_cell(s, row, col) is .Some(c) && c.has_hyperlink }
 
@@ -845,10 +871,18 @@ priv fn grid_input(s: DesktopApp, move e: ui.InputEvent) -> ui.Reply<AppMsg> {
     match e.kind {
         .Wheel { dy, precise, .. } if e.mods.cmd || e.mods.ctrl => if dy == 0.0 { .Take } else { .Send(.ZoomQueued { dy, precise }) }
         .Wheel { dx, dy, precise } => queue_wheel(e, dx, dy, precise, e.mods.shift)
-        .Move => hover_grid(s, e.x, e.y)
+        .Move => if s.add_press is .Some(at) {
+            match move grid_drag_move(s, press_zone(at), e.x, e.y) {
+                .Some(msg) => .Send(msg)
+                .None => .Take
+            }
+        } else { hover_grid(s, e.x, e.y) }
+        .Up { .. } | .Cancel => if s.add_press.is_some() { .Send(.StopAutoScroll) } else { .Pass }
+        .Leave if s.add_press.is_some() => .Take
         .Leave => if s.cursor == .Default && s.grid_tip.is_none() { .Pass } else { .Send(.HoverGrid { cursor: .Default, tip: .None }) }
         .Down { button: .Right, .. } => grid_right_press(s, e)
-        // A plain press goes on to `grid_drag`, which knows about neither Shift nor double clicks
+        // A plain press goes on to `grid_drag`, which knows about neither Shift, Ctrl nor double clicks. One
+        // with Ctrl is answered here, and the moves and the release after it come here as well.
         .Down { button: .Left, clicks } => {
             if header_mark_at(s, e.x, e.y) is .Some(mark) { return .Send(mark.msg()) }
             let zone = grid_zone_at(s, e.x, e.y)
@@ -856,6 +890,8 @@ priv fn grid_input(s: DesktopApp, move e: ui.InputEvent) -> ui.Reply<AppMsg> {
             if zone is .ListButton { return .Send(.ToggleValidationDropdown) }
             if zone is .ColEdge { col } && clicks >= 2 { return .Send(.AutoFitCol { col }) }
             if zone is .FillHandle && clicks >= 2 { return .Send(.FillBeside) }
+            let adds = (e.mods.cmd || e.mods.ctrl) && !e.mods.shift
+            if adds && press_of(zone) is .Some(at) && (picks_cell(s, zone).is_some() || picks_header(s, zone, false).is_some()) { return .Send(.PickFormulaAdd { at }) }
             if picks_cell(s, zone) is .Some((row, col)) {
                 // Without Shift, `grid_drag` begins the reference
                 return if e.mods.shift { .Send(.PickFormulaCell { row, col, extend: true }) } else { .Pass }
@@ -864,6 +900,8 @@ priv fn grid_input(s: DesktopApp, move e: ui.InputEvent) -> ui.Reply<AppMsg> {
             if zone is .Cell { row, col } && (e.mods.cmd || e.mods.ctrl) && !s.editing && cell_has_link(s, row, col) {
                 return .Send(.FollowLinkAt { row, col })
             }
+            let edits_it = zone is .Cell { row, col } && app_edits_here(s) && (row, col) == app_active_cell(s)
+            if adds && !edits_it && press_of(zone) is .Some(at) { return .Send(.AddSelection { at }) }
             if zone is .Cell { row, col } && (row, col) == app_active_cell(s) {
                 if app_edits_here(s) { return .Pass }
                 if clicks >= 2 && !e.mods.shift { return .Send(.StartEdit) }
@@ -1192,6 +1230,8 @@ priv fn confirm_reason(action: PendingDiscardAction) -> str {
         .NewBlank => "before starting a new workbook"
         .OpenFile => "before opening another file"
         .LoadSample50k => "before opening the sample"
+        .ImportCsv => "before importing another file"
+        .Recover => "before recovering the other document"
         .Reconnect => "before going on with the server"
     }
 }
@@ -1443,6 +1483,11 @@ priv fn span_sides(at: CellSpan, r0: u32, r1: u32, c0: u32, c1: u32) -> Sides {
 
 priv fn span_overlaps(at: CellSpan, r0: u32, r1: u32, c0: u32, c1: u32) -> bool { at.r0 <= r1 && at.r1 >= r0 && at.c0 <= c1 && at.c1 >= c0 }
 
+priv fn span_in_extras(s: DesktopApp, at: CellSpan) -> bool {
+    for r in s.extra_selections { if span_overlaps(at, r.r0, r.r1, r.c0, r.c1) { return true } }
+    false
+}
+
 /// Background of a cell and the marks below its borders, from back to front.
 /// `tint` is the background of a cell without a fill of its own, if it has one.
 priv fn paint_cell(
@@ -1453,7 +1498,7 @@ priv fn paint_cell(
     let own = format_fill(p, c.fmt)
     let fill = if own.is_some() { own } else { tint }
     let (r0, r1, c0, c1) = l.sel
-    let washed = span_overlaps(at, r0, r1, c0, c1) && !l.is_active(at)
+    let washed = (span_overlaps(at, r0, r1, c0, c1) || span_in_extras(s, at)) && !l.is_active(at)
     // Tints are mixed here: blending on the GPU works in linear light, which is glaring on dark
     let base = fill ?? p.canvas
     let bg = if !washed { base } else if fill.is_some() { ui.Color.over_srgb(base, p.accent, 0.25) } else { p.selection }
@@ -1489,8 +1534,17 @@ priv fn paint_borders(mut v: ui.View<AppMsg>, b: ui.Rect, lines: engine.CellBord
     paint_border(mut v, b, .Left, lines.left, ink)
 }
 
+/// Around the ranges that are selected besides the active one.
+const EXTRA_OUTLINE: f32 = 1.0
+
 /// Outline of the selection or the editor, and the fill handle, over the borders.
 priv fn paint_outline(s: DesktopApp, p: Palette, l: GridLooks, at: CellSpan, w: f32, h: f32, mut v: ui.View<AppMsg>) {
+    for r in s.extra_selections {
+        if !span_overlaps(at, r.r0, r.r1, r.c0, r.c1) { continue }
+        let (top, bottom) = shown_ends(r.r0, r.r1, s.hidden_rows)
+        let (left, right) = shown_ends(r.c0, r.c1, s.hidden_cols)
+        paint_sides(mut v, w, h, EXTRA_OUTLINE, p.accent, span_sides(at, top, bottom, left, right))
+    }
     let (r0, r1, c0, c1) = l.shown
     if l.is_active(at) && app_edits_here(s) {
         paint_sides(mut v, w, h, 2.0, p.accent, Sides {})
@@ -1935,6 +1989,16 @@ priv fn paint_header(p: Palette, w: f32, h: f32, on: bool, below: bool, mut v: u
     let _ = v.paint_rect(ui.PaintRect { at: line, fill: p.accent })
 }
 
+priv fn col_in_extras(s: DesktopApp, col: u32) -> bool {
+    for r in s.extra_selections { if col >= r.c0 && col <= r.c1 { return true } }
+    false
+}
+
+priv fn row_in_extras(s: DesktopApp, row: u32) -> bool {
+    for r in s.extra_selections { if row >= r.r0 && row <= r.r1 { return true } }
+    false
+}
+
 priv fn draw_col_headers(s: DesktopApp, p: Palette, l: GridLooks, mut v: ui.View<AppMsg>) {
     let (_, _, c0, c1) = app_selection(s)
     let all = app_selects_whole_cols(s) && app_selects_whole_rows(s)
@@ -1960,7 +2024,7 @@ priv fn draw_col_headers(s: DesktopApp, p: Palette, l: GridLooks, mut v: ui.View
             v.text("mark", "#", if all { l.letter_on } else { l.letter })
         }
         v.describe_label("Select all")
-        for col in app_drawn_cols(s) { draw_col_header(s, p, l, col, col >= c0 && col <= c1, mut v) }
+        for col in app_drawn_cols(s) { draw_col_header(s, p, l, col, (col >= c0 && col <= c1) || col_in_extras(s, col), mut v) }
     }
 }
 
@@ -2015,7 +2079,7 @@ priv fn draw_grid_row(
 ) {
     let row = rows[i].row
     let (r0, r1, _, _) = app_selection(s)
-    let on = row >= r0 && row <= r1
+    let on = (row >= r0 && row <= r1) || row_in_extras(s, row)
     let full_h = rows[i].height.to_f32()
     let last_frozen = ends_frozen_rows(s, row)
     let h = if last_frozen { full_h - FREEZE_LINE } else { full_h }
@@ -2062,9 +2126,9 @@ priv fn draw_grid(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
             }
         }
         v.on_drag { e => grid_drag(s, e) }
-        let mask = ui.InputMask.of(.Down).with(.Wheel).with(.Key).with(.Text).with(.Move).with(.Leave)
+        let mask = ui.InputMask.of(.Down).with(.Up).with(.Cancel).with(.Wheel).with(.Key).with(.Text).with(.Move).with(.Leave)
         v.on_input_masked(mask) { move e => grid_input(s, move e) }
-        v.describe_label("Sheet ${app_active_sheet_name(s)}, ${app_selection_label(s)}")
+        v.describe_label("Sheet ${app_active_sheet_name(s)}, ${app_selection_refs(s)}")
         draw_vscroll(s, p, mut v)
     }
 }
@@ -2209,6 +2273,7 @@ pub fn draw(s: DesktopApp, mut v: ui.View<AppMsg>) {
             draw_menu_bar(s, p, mut v)
             draw_ribbon(s, p, mut v)
             draw_formula_bar(s, p, mut v)
+            if !s.recovered.is_empty() { draw_recovery_banner(s, p, mut v) }
             if s.find_open { draw_find(s, p, mut v) }
             if s.find_open && s.replace_open { draw_replace(s, p, mut v) }
             if s.note_editor_open || s.link_editor_open { draw_meta_bar(s, p, mut v) }
@@ -2255,7 +2320,7 @@ pub fn draw(s: DesktopApp, mut v: ui.View<AppMsg>) {
 // ── Effects ─────────────────────────────────────────────────────────────────
 
 /// What a file dialog led to.
-pub enum FileJob { Load { path: str }, Save { path: str }, Pdf { path: str }, Image { path: str } }
+pub enum FileJob { Load { path: str }, Save { path: str }, Pdf { path: str }, Image { path: str }, Csv { path: str } }
 
 /// Ask for the path that an effect needs. `.None` means the user cancelled, or the effect has nothing
 /// to do with files.
@@ -2269,6 +2334,11 @@ priv fn pick_file_job(s: DesktopApp, effect: AppEffect) -> Option<Result<FileJob
             .RequestImageDialog => {
                 let .Some(path) = pick_open_image_file()? else { return .None }
                 .Some(.Ok(.Image { path }))
+            }
+            .RequestImportCsvDialog => {
+                let .Some(path) = pick_import_csv_file()? else { return .None }
+                if is_workbook_path(path) { return .Some(.Err("${path_file_name(path)} is a workbook, not a text file: use Open")) }
+                .Some(.Ok(.Csv { path }))
             }
             .RequestSaveDialog => {
                 let .Some(path) = pick_save_workbook_file(app_suggested_file_name(s, ".xlsx"))? else { return .None }
@@ -2306,9 +2376,31 @@ priv fn pick_file_job(s: DesktopApp, effect: AppEffect) -> Option<Result<FileJob
 /// Run a file effect on a document in this process and give the message that reports it.
 /// `run_server_effect` is for one on the server.
 pub fn run_file_effect(s: DesktopApp, effect: AppEffect) -> Option<AppMsg> needs { FileDialogHost, std.sys.Fs } {
+    if effect is .ImportCsv { path, options } {
+        return match move import_csv_file(path, options) {
+            .Ok(loaded) => .Some(.FileLoaded { loaded: move loaded })
+            .Err(msg) => .Some(.FileError { msg })
+        }
+    }
+    if effect is .RestoreRecovery { entry } {
+        return match move recovery_load_workbook(entry) {
+            .Ok(wb) => .Some(.Recovered { entry: entry.clone(), wb: move wb })
+            .Err(msg) => .Some(.FileError { msg })
+        }
+    }
+    if effect is .DiscardRecovery { entry } {
+        let .Some(dir) = s.state_dir else { return .None }
+        return if recovery_clear(dir, entry.id) is .Err(msg) { .Some(.FileError { msg: msg.clone() }) } else { .None }
+    }
     match move pick_file_job(s, effect) {
         .None => .None
         .Some(.Err(msg)) => .Some(.FileError { msg })
+        .Some(.Ok(.Csv { path })) => {
+            let bytes = try { std.sys.Fs.read(path)? } catch {
+                std.sys.IoError { kind, .. } => { return .Some(.FileError { msg: "Cannot open ${path_file_name(path)}: ${io_error_text(kind)}" }) }
+            }
+            .Some(.CsvPicked { path, bytes: move bytes })
+        }
         .Some(.Ok(.Save { path })) => .Some(save_to(s, path))
         .Some(.Ok(.Pdf { path })) => .Some(export_pdf_to(s, path))
         .Some(.Ok(.Image { path })) => .Some(read_image_file(path))
@@ -2462,6 +2554,7 @@ priv fn boot_opened(client: protocol.Client, answer: Result<protocol.OpenDocResp
         .Ok(got) => {
             let app = desktop_app_attach_remote(client, got.doc.doc_id)?
             app.remote.created_here = created
+            app.status_msg = saved_status(app.status_msg, got.warnings)
             .Ok(move app)
         }
     }
@@ -2554,6 +2647,8 @@ priv fn pump_window(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, mut host: Ap
             started = true
             // Nothing has the focus in a new window, and typing should reach the active cell
             tell(mut runner, mut host, .CancelEdit)
+            let left = find_recovered(host.app, wall_ms())
+            if !left.is_empty() { tell(mut runner, mut host, .RecoveryFound { entries: move left }) }
         }
         if move runner_news(mut runner, host.app) is .Some(news) { tell(mut runner, mut host, move news) }
         // All wheel events of this turn at once, for the next frame
@@ -2572,7 +2667,11 @@ priv fn pump_window(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, mut host: Ap
             for effect in effects {
                 let reply: Option<AppMsg> = .None
                 match effect {
-                    .QuitApp => { return .Quit { status: 0 } }
+                    .QuitApp => {
+                        recovery_tidy(mut host.app)
+                        return .Quit { status: 0 }
+                    }
+                    .SaveRecovery => autosave_now(mut host.app, wall_ms())
                     .CopyToOsClipboard { text } => {
                         let copied = false
                         let _ = runner.with_window(ui.app.MAIN) { mut w => copied = w.clipboard_write(text) }
@@ -2593,6 +2692,7 @@ priv fn pump_window(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, mut host: Ap
                 if move reply is .Some(msg) { tell(mut runner, mut host, move msg) }
             }
         }
+        recovery_tidy(mut host.app)
         if move sync_image_textures(mut runner, host.app) is .Some(uploaded) { tell(mut runner, mut host, move uploaded) }
         // The same document on a server with another address needs a new watcher as well
         if host.app.remote.doc_id != doc_id || host.app.remote.client.base_url != url || host.app.remote.client.token != token { return .Switched }
@@ -2610,6 +2710,9 @@ priv fn runner_news(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, s: DesktopAp
     move news
 }
 
+/// Milliseconds since 1970, UTC.
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max<i64>(std.sys.Clock.wall().ns, 0).to_u64() / 1000000 }
+
 /// Send the app a message that does not come from the window.
 priv fn tell(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, mut host: AppHost, move msg: AppMsg) needs { ui.WindowHost, protocol.Transport, std.sys.Clock } {
     let _ = runner.send(mut host, ui.app.MAIN, move msg) { mut h, move msg, mut cmds => host_update(mut h, move msg, mut cmds) }
@@ -2618,7 +2721,7 @@ priv fn tell(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, mut host: AppHost, 
 /// The server to open a document on: the current one, or a new one if that is gone.
 priv fn reachable_client(s: DesktopApp, effect: AppEffect) -> protocol.Client
     needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if !(effect is .OpenServerDoc { .. } | .ReopenServerDoc { .. } | .RequestOpenDialog) || s.remote.client.ping().is_ok() { return s.remote.client.clone() }
+    if !(effect is .OpenServerDoc { .. } | .ReopenServerDoc { .. } | .RequestOpenDialog | .ImportCsv { .. } | .RestoreRecovery { .. }) || s.remote.client.ping().is_ok() { return s.remote.client.clone() }
     // If that fails as well, opening with the old address reports it
     connect_server().ok() ?? s.remote.client.clone()
 }
@@ -2647,6 +2750,8 @@ pub fn main() -> u8 {
             }
         }
         app.cli_path = find_cli()
+        app.state_dir = protocol.state_dir()
+        app.recovery_id = "window-${wall_ms()}-${std.sys.Process.pid()}"
         run_window(move app)
     }
 }
