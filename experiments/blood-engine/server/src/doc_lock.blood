@@ -1,0 +1,106 @@
+/// The lock around an open document: any number of readers at once, or one writer.
+namespace server
+
+/// More than requests that can run at once. A writer takes all of them.
+const READERS: u64 = 1024
+
+/// Blood has no lock that lends its value to several readers, so this one keeps the document in a
+/// `Shared`. Readers borrow it from there. A writer, which waits until it is the only one left,
+/// takes it out and puts it back.
+///
+/// Whoever wants in passes `gate`. A writer stays in the gate until the readers before it are done,
+/// so later readers queue behind it and cannot keep it waiting forever. Neither turn may be begun
+/// within another one with the same document.
+pub struct DocLock {
+    gate: std.sync.Semaphore
+    permits: std.sync.Semaphore
+    /// `.None` only while a writer has the document
+    held: std.sync.Mutex<Option<std.sync.Shared<DocSession>>>
+}
+
+pub fn DocLock.new(move d: DocSession) -> DocLock {
+    refresh_row_metrics(mut d.wb)
+    DocLock {
+        gate: std.sync.Semaphore.new(1),
+        permits: std.sync.Semaphore.new(READERS),
+        held: std.sync.Mutex.new<Option<std.sync.Shared<DocSession>>>(.Some(std.sync.Shared.new<DocSession>(move d))),
+    }
+}
+
+/// Frees the document. Nobody may use the lock any more.
+pub fn DocLock.release(move l: DocLock) {
+    let DocLock { held, .. } = move l
+    if move std.sync.Mutex.into_inner<Option<std.sync.Shared<DocSession>>>(move held) is .Some(shared) {
+        std.sync.Shared.release<DocSession>(move shared)
+    }
+}
+
+/// Looks at the document, along with other readers.
+@inline
+pub fn DocLock.read<R>(l: DocLock, look: |DocSession| -> R) -> R {
+    std.sync.Semaphore.acquire(l.gate, 1)
+    std.sync.Semaphore.acquire(l.permits, 1)
+    std.sync.Semaphore.release(l.gate, 1)
+    let shared = l.share()
+    let out = std.sync.Shared.with<DocSession, R>(shared) { d => look(d) }
+    // First the handle, as a writer with all permits expects to have the only one
+    std.sync.Shared.release<DocSession>(move shared)
+    std.sync.Semaphore.release(l.permits, 1)
+    out
+}
+
+priv fn DocLock.share(l: DocLock) -> std.sync.Shared<DocSession> {
+    std.sync.Mutex.with<Option<std.sync.Shared<DocSession>>, std.sync.Shared<DocSession>>(l.held) { mut held =>
+        match held {
+            .Some(shared) => shared.share()
+            .None => {
+                // Never: a writer has all permits
+                assert false
+                l.share()
+            }
+        }
+    }
+}
+
+/// Changes the document, alone.
+@inline
+pub fn DocLock.write<R>(l: DocLock, change: |mut DocSession| -> R) -> R {
+    std.sync.Semaphore.acquire(l.gate, 1)
+    std.sync.Semaphore.acquire(l.permits, READERS)
+    let d = l.take()
+    let out = change(mut d)
+    // Readers cannot do so
+    refresh_row_metrics(mut d.wb)
+    l.put(move d)
+    std.sync.Semaphore.release(l.permits, READERS)
+    std.sync.Semaphore.release(l.gate, 1)
+    out
+}
+
+priv fn DocLock.take(l: DocLock) -> DocSession {
+    let held = std.sync.Mutex.with<Option<std.sync.Shared<DocSession>>, Option<std.sync.Shared<DocSession>>>(l.held) { mut h =>
+        std.mem.replace<Option<std.sync.Shared<DocSession>>>(mut h, .None)
+    }
+    // Anything else than a document that nobody reads means that the permits went wrong
+    match move held {
+        .Some(shared) => match move std.sync.Shared.try_unwrap<DocSession>(move shared) {
+            .Ok(d) => move d
+            .Err(busy) => {
+                std.sync.Shared.release<DocSession>(move busy)
+                assert false
+                l.take()
+            }
+        }
+        .None => {
+            assert false
+            l.take()
+        }
+    }
+}
+
+priv fn DocLock.put(l: DocLock, move d: DocSession) {
+    let shared: Option<std.sync.Shared<DocSession>> = .Some(std.sync.Shared.new<DocSession>(move d))
+    std.sync.Mutex.with<Option<std.sync.Shared<DocSession>>, ()>(l.held) { mut h => std.mem.swap(mut h, mut shared) }
+    // What was there is `.None`
+    if move shared is .Some(old) { std.sync.Shared.release<DocSession>(move old) }
+}

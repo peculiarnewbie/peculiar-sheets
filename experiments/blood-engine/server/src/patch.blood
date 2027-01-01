@@ -20,12 +20,21 @@ priv struct SuggestedFormat {
     code: Option<str>
 }
 
+/// Columns that were inserted or deleted.
+@derive(Copy)
+priv struct ColMove {
+    sheet: engine.SheetId
+    at: u32
+    count: u32
+    insert: bool
+}
+
 /// What the edits of a patch have done so far.
 pub struct PatchRun {
     pub dirty: Set<engine.StableCellKey>
     pub structural: bool = false
-    /// Errors shown before the patch. Column edits move the keys along.
-    pub errors_before: Map<engine.StableCellKey, engine.CellError>
+    /// Columns inserted and deleted so far, which changes the keys of cells
+    col_moves: Vec<ColMove> = []
     /// Cell writes not made yet: consecutive ones recalculate together
     pub pending: Vec<engine.CellWriteOp>
     /// Formats for cells among `pending` that have none
@@ -37,7 +46,7 @@ pub struct PatchRun {
 }
 
 pub fn PatchRun.new() -> PatchRun {
-    PatchRun { dirty: Set.new(), errors_before: Map.new(), pending: Vec.new() }
+    PatchRun { dirty: Set.new(), pending: Vec.new() }
 }
 
 pub fn PatchRun.note(mut run: PatchRun, cs: engine.ChangeSet) {
@@ -57,28 +66,23 @@ priv fn PatchRun.type_in(mut run: PatchRun, sheet: engine.SheetId, row: u32, col
 }
 
 /// Keep the keys collected so far on their cells while columns move.
-priv fn PatchRun.shift_cols(mut run: PatchRun, sheet: engine.SheetId, at: u32, count: u32, insert: bool) {
+priv fn PatchRun.shift_cols(mut run: PatchRun, m: ColMove) {
     let dirty: Set<engine.StableCellKey> = Set.new()
     for key in run.dirty.items_view() {
-        if shifted_key(key, sheet, at, count, insert) is .Some(moved) { let _ = dirty.insert(moved) }
+        if shifted_key(key, m) is .Some(moved) { let _ = dirty.insert(moved) }
     }
     run.dirty = move dirty
-    let errors: Map<engine.StableCellKey, engine.CellError> = Map.new()
-    for key in run.errors_before.keys_view() {
-        let .Some(err) = run.errors_before.lookup(key) else { continue }
-        if shifted_key(key, sheet, at, count, insert) is .Some(moved) { errors.insert(moved, err) }
-    }
-    run.errors_before = move errors
+    run.col_moves.push(m)
 }
 
-priv fn shifted_key(key: engine.StableCellKey, sheet: engine.SheetId, at: u32, count: u32, insert: bool) -> Option<engine.StableCellKey> {
-    if key.sheet != sheet || key.col < at { return .Some(key) }
-    if insert { return .Some(engine.StableCellKey { col: key.col + count, ..key }) }
-    if key.col - at < count { return .None }
-    .Some(engine.StableCellKey { col: key.col - count, ..key })
+priv fn shifted_key(key: engine.StableCellKey, m: ColMove) -> Option<engine.StableCellKey> {
+    if key.sheet != m.sheet || key.col < m.at { return .Some(key) }
+    if m.insert { return .Some(engine.StableCellKey { col: key.col + m.count, ..key }) }
+    if key.col - m.at < m.count { return .None }
+    .Some(engine.StableCellKey { col: key.col - m.count, ..key })
 }
 
-/// Formulas that show an error.
+/// Formulas that show an error, found by looking at all.
 pub fn collect_errors(wb: engine.Workbook) -> Map<engine.StableCellKey, engine.CellError> {
     let out: Map<engine.StableCellKey, engine.CellError> = Map.new()
     for key in wb.formulas.keys_view() {
@@ -97,25 +101,16 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
         .Some(text) => text.clone()
         .None => describe_ops(req.ops)
     }
-    if req.dry_run {
-        let copy = doc_copy(d)?
-        let run = PatchRun.new()
-        run.enforce = req.enforce_validation
-        run.errors_before = collect_errors(copy.wb)
-        apply_ops(mut copy, req.ops, mut run)?
-        let resp = patch_response(copy, run, new_errors(copy.wb, run.errors_before), with_replaced(req, summary, run), true)
-        resp.can_undo = doc_can_undo(d)
-        resp.can_redo = doc_can_redo(d)
-        return resp
-    }
-
     // Adding and deleting sheets is not in the engine's history, so those need the whole workbook
     let whole = false
     for i in 0..req.ops.len() { if req.ops[i] is .AddSheet { .. } | .DeleteSheet { .. } { whole = true } }
+    if req.dry_run {
+        // Nor does undo bring back random numbers and the time that cells show
+        return if whole || !d.wb.volatile_formulas.is_empty() { try_on_copy(d, req, summary)? } else { try_in_place(mut d, req, summary)? }
+    }
     let snapshot: Vec<u8> = if whole { engine.workbook_save_snapshot(d.wb) } else { Vec.new() }
     let run = PatchRun.new()
     run.enforce = req.enforce_validation
-    run.errors_before = collect_errors(d.wb)
 
     // The patch records into an empty history, which then becomes one step of the real one
     let undo = std.mem.replace(mut d.wb.history.undo_stack, Vec.new())
@@ -137,6 +132,8 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
         } else {
             while engine.workbook_undo(mut d.wb) is .Some(_) {}
         }
+        // The cells are as before, but volatile formulas were drawn again
+        if !d.wb.volatile_formulas.is_empty() { d.known_errors = collect_errors(d.wb) }
         d.wb.history.undo_stack = move undo
         d.wb.history.redo_stack = move redo
         d.wb.history.max_entries = max_entries
@@ -150,8 +147,8 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
     d.wb.history.max_entries = max_entries
     if whole {
         // Undo goes back to the copy, so the single steps are of no use
-        push_checkpoint(mut d.past, Checkpoint { snapshot: move snapshot, undo: move undo, redo: [], active_sheet: active })
         d.future.clear()
+        doc_push_checkpoint(mut d, Checkpoint { snapshot: move snapshot, undo: move undo, redo: [], active_sheet: active }, false)
     } else if entries.is_empty() {
         d.wb.history.undo_stack = move undo
         d.wb.history.redo_stack = move redo
@@ -167,7 +164,59 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
         d.unsaved = true
         doc_commit(mut d, if req.actor.is_empty() { "agent" } else { req.actor.clone() }, summary, run.structural, run.dirty.len())
     }
-    patch_response(d, run, new_errors(d.wb, run.errors_before), summary, false)
+    let errors = doc_take_errors(mut d, run)
+    patch_response(d, run, errors, summary, false)
+}
+
+/// Tries a patch on a copy of the document, which costs as much time and memory as loading it.
+priv fn try_on_copy(d: DocSession, req: protocol.PatchReq, summary: str) -> protocol.PatchResp fails { ApiError } {
+    let copy = doc_copy(d)?
+    copy.known_errors = collect_errors(copy.wb)
+    let run = PatchRun.new()
+    run.enforce = req.enforce_validation
+    apply_ops(mut copy, req.ops, mut run)?
+    let resp = patch_response(copy, run, new_errors(copy, run), with_replaced(req, summary, run), true)
+    resp.can_undo = doc_can_undo(d)
+    resp.can_redo = doc_can_redo(d)
+    resp
+}
+
+/// Tries a patch on the document itself and takes it back. Only for patches that undo reverts, and
+/// for workbooks without volatile formulas.
+priv fn try_in_place(mut d: DocSession, req: protocol.PatchReq, summary: str) -> protocol.PatchResp fails { ApiError } {
+    let (can_undo, can_redo) = (doc_can_undo(d), doc_can_redo(d))
+    let undo = std.mem.replace(mut d.wb.history.undo_stack, Vec.new())
+    let redo = std.mem.replace(mut d.wb.history.redo_stack, Vec.new())
+    let max_entries = d.wb.history.max_entries
+    d.wb.history.max_entries = std.u64.MAX
+    let active = d.active_sheet
+    let (revision, rng_state) = (d.wb.revision, d.wb.rng_state)
+    let (next_chart, next_pivot) = (d.wb.next_chart_id, d.wb.next_pivot_id)
+    let widths = [d.wb.sheets[i].col_count for i in 0..d.wb.sheets.len()]
+
+    let run = PatchRun.new()
+    run.enforce = req.enforce_validation
+    let tried: Result<protocol.PatchResp, ApiError> = try {
+        apply_ops(mut d, req.ops, mut run)?
+        patch_response(d, run, new_errors(d, run), with_replaced(req, summary, run), true)
+    }
+
+    while engine.workbook_undo(mut d.wb) is .Some(_) {}
+    d.wb.history.undo_stack = move undo
+    d.wb.history.redo_stack = move redo
+    d.wb.history.max_entries = max_entries
+    d.active_sheet = active
+    // What undo leaves as it is: counters, and columns that writing beyond the sheet has added
+    d.wb.revision = revision
+    d.wb.rng_state = rng_state
+    d.wb.next_chart_id = next_chart
+    d.wb.next_pivot_id = next_pivot
+    for i in 0..widths.len() { d.wb.sheets[i].col_count = widths[i] }
+
+    let resp = (move tried)?
+    resp.can_undo = can_undo
+    resp.can_redo = can_redo
+    resp
 }
 
 /// A summary made up for the patch also says how many cells were replaced.
@@ -184,16 +233,16 @@ priv fn with_replaced(req: protocol.PatchReq, summary: str, run: PatchRun) -> st
 /// save, as the formulas stay the same.
 pub fn doc_recalc(mut d: DocSession, actor: str) -> protocol.PatchResp {
     let run = PatchRun.new()
-    run.errors_before = collect_errors(d.wb)
     let cs = engine.workbook_recalc_volatile(mut d.wb)
     run.note(cs)
     let changed = run.structural || run.dirty.len() > 0
     let summary = if changed { "Recalculated" } else { "Nothing to recalculate" }
     if changed { doc_commit(mut d, if actor.is_empty() { "agent" } else { actor.clone() }, summary, run.structural, run.dirty.len()) }
-    patch_response(d, run, new_errors(d.wb, run.errors_before), summary, false)
+    let errors = doc_take_errors(mut d, run)
+    patch_response(d, run, errors, summary, false)
 }
 
-/// A document of its own to try things on. It has no history.
+/// A document of its own to try things on. It has no history and knows of no errors.
 pub fn doc_copy(d: DocSession) -> DocSession fails { ApiError } {
     DocSession {
         doc_id: d.doc_id.clone(),
@@ -203,20 +252,67 @@ pub fn doc_copy(d: DocSession) -> DocSession fails { ApiError } {
         revision: d.revision,
         unsaved: d.unsaved,
         active_sheet: d.active_sheet,
+        known_errors: Map.new(),
         last_actor: d.last_actor.clone(),
         last_summary: d.last_summary.clone(),
     }
 }
 
-priv fn new_errors(wb: engine.Workbook, before: Map<engine.StableCellKey, engine.CellError>) -> Vec<protocol.AuditItemDto> {
-    let now = collect_errors(wb)
+/// Whether the edits may have moved or deleted formulas, rather than only changed cells in place.
+priv fn PatchRun.moved_cells(run: PatchRun) -> bool { run.structural || !run.col_moves.is_empty() }
+
+priv fn formula_error(wb: engine.Workbook, key: engine.StableCellKey) -> Option<engine.CellError> {
+    if wb.formulas.get_view(key) is .Some(rec) { if rec.cached is .Err { err } { return .Some(err) } }
+    .None
+}
+
+/// Errors that the edits of a run have brought, as `d.known_errors` still has those from before.
+/// Every cell that came to show something else is in `run.dirty`, so without moves no other counts.
+priv fn new_errors(d: DocSession, run: PatchRun) -> Vec<protocol.AuditItemDto> {
+    if run.moved_cells() { return new_errors_in(d, run, collect_errors(d.wb)) }
     let out: Vec<protocol.AuditItemDto> = Vec.new()
-    for key in now.keys_view() {
-        if before.lookup(key) == now.lookup(key) { continue }
-        let .Some(row) = engine.workbook_get_physical_row(wb, key.sheet, key.row_id) else { continue }
-        out.push(audit_item(wb, key.sheet, row, key.col))
+    for key in run.dirty.items_view() {
+        let now = formula_error(d.wb, key)
+        if now.is_none() || now == d.known_errors.lookup(key) { continue }
+        push_error(d.wb, key, mut out)
     }
     sort_audit(mut out)
+    out
+}
+
+/// The same with all errors there are `now`.
+priv fn new_errors_in(d: DocSession, run: PatchRun, now: Map<engine.StableCellKey, engine.CellError>) -> Vec<protocol.AuditItemDto> {
+    let before: Map<engine.StableCellKey, engine.CellError> = Map.new()
+    for key in d.known_errors.keys_view() {
+        let at: Option<engine.StableCellKey> = .Some(key)
+        for m in run.col_moves { if at is .Some(k) { at = shifted_key(k, m) } }
+        if at is .Some(moved) { if d.known_errors.lookup(key) is .Some(err) { before.insert(moved, err) } }
+    }
+    let out: Vec<protocol.AuditItemDto> = Vec.new()
+    for key in now.keys_view() { if before.lookup(key) != now.lookup(key) { push_error(d.wb, key, mut out) } }
+    sort_audit(mut out)
+    out
+}
+
+priv fn push_error(wb: engine.Workbook, key: engine.StableCellKey, mut out: Vec<protocol.AuditItemDto>) {
+    if engine.workbook_get_physical_row(wb, key.sheet, key.row_id) is .Some(row) { out.push(audit_item(wb, key.sheet, row, key.col)) }
+}
+
+/// The errors that the edits of a run have brought, which the document knows from then on.
+pub fn doc_take_errors(mut d: DocSession, run: PatchRun) -> Vec<protocol.AuditItemDto> {
+    if run.moved_cells() {
+        let now = collect_errors(d.wb)
+        let out = new_errors_in(d, run, now)
+        d.known_errors = move now
+        return out
+    }
+    let out = new_errors(d, run)
+    for key in run.dirty.items_view() {
+        match formula_error(d.wb, key) {
+            .Some(err) => d.known_errors.insert(key, err)
+            .None => { let _ = d.known_errors.remove(key) }
+        }
+    }
     out
 }
 
@@ -464,7 +560,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
             let (sid, at, n) = resolve_cols(d, sheet, sheet_id, col_of(col), range, count)?
             let total = engine.workbook_sheet_col_count(d.wb, sid)
             if total.to_u64() + n.to_u64() > MAX_COLS.to_u64() { fail bad_request("the sheet would have more than $MAX_COLS columns") }
-            run.shift_cols(sid, std.num.min<u32>(at, total), n, true)
+            run.shift_cols(ColMove { sheet: sid, at: std.num.min<u32>(at, total), count: n, insert: true })
             let cs = engine.workbook_insert_cols(mut d.wb, sid, at, n)
             run.note(cs)
         }
@@ -474,7 +570,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
             if at >= total { fail bad_request("the sheet has only $total columns") }
             let actual = std.num.min<u32>(n, total - at)
             if actual == total { fail bad_request("a sheet keeps at least one column") }
-            run.shift_cols(sid, at, actual, false)
+            run.shift_cols(ColMove { sheet: sid, at, count: actual, insert: false })
             let cs = engine.workbook_delete_cols(mut d.wb, sid, at, actual)
             run.note(cs)
         }

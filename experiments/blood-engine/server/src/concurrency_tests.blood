@@ -1,0 +1,439 @@
+/// Errors kept in step, trials that leave nothing behind, checkpoints, copying as text, and readers
+/// that do not wait for each other.
+namespace server
+
+// ── Errors ──────────────────────────────────────────────────────────────────
+
+/// The cells of `new_errors`, such as `A1,B2`.
+priv fn error_cells(resp: protocol.PatchResp) -> str {
+    assert resp.new_error_count == resp.new_errors.len()
+    std.text.join([resp.new_errors[i].a1.clone() for i in 0..resp.new_errors.len()], ",")
+}
+
+test "errors: only those that a patch brings are reported" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        assert error_cells(patch(st, "[{\"op\":\"set_table\",\"rows\":[[1,0],[\"=A1/B1\",\"=A2+1\"],[\"=A1+1\",2]]}]")?) == "A2,B2"
+        // Old errors stay quiet, whether or not their cells are calculated again
+        assert error_cells(patch(st, "[{\"op\":\"set_cell\",\"cell\":\"D9\",\"value\":1}]")?) == ""
+        assert error_cells(patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":5}]")?) == ""
+        // Another error in the same cell counts as new
+        assert error_cells(patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A2\",\"value\":\"=NA()\"}]")?) == "A2,B2"
+        assert error_cells(patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A2\",\"value\":\"=A1/B1\"}]")?) == "A2,B2"
+        // Repaired, and broken again
+        assert error_cells(patch(st, "[{\"op\":\"set_cell\",\"cell\":\"B1\",\"value\":1}]")?) == "" && peek(st, 0)?.known_errors.is_empty()
+        assert error_cells(patch(st, "[{\"op\":\"set_cell\",\"cell\":\"B1\",\"value\":0}]")?) == "A2,B2"
+        // A formula that is overwritten
+        assert error_cells(patch(st, "[{\"op\":\"set_cell\",\"cell\":\"B2\",\"value\":3}]")?) == "" && peek(st, 0)?.known_errors.len() == 1
+        // A refused patch
+        assert refusal(st, "[{\"op\":\"set_cell\",\"cell\":\"C5\",\"value\":\"=1/0\"},{\"op\":\"clear_range\",\"range\":\"?\"}]") != ""
+        assert peek(st, 0)?.known_errors.len() == 1
+    }
+}
+
+test "errors: moved, deleted, undone and redone" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, "[{\"op\":\"set_table\",\"rows\":[[\"=1/0\",7,\"=B1*2\"],[2,\"=NA()\",\"=B2\"]]}]")?
+        assert peek(st, 0)?.known_errors.len() == 3
+        // `knows_errors` also runs after each of these
+        for op in ["{\"op\":\"insert_rows\",\"row\":0,\"count\":2}", "{\"op\":\"insert_cols\",\"col\":\"A\",\"count\":3}", "{\"op\":\"sort_col\",\"col\":\"D\",\"has_header\":false}"] {
+            assert error_cells(patch(st, "[$op]")?) == "" && peek(st, 0)?.known_errors.len() == 3
+        }
+        for _ in 0..3 { let _ = step(st, "a", true)? }
+        // Columns move within one patch, which also brings an error
+        assert error_cells(patch(st, "[{\"op\":\"insert_cols\",\"col\":\"B\"},{\"op\":\"set_cell\",\"cell\":\"B1\",\"value\":\"=1/0\"},{\"op\":\"insert_cols\",\"col\":\"A\"}]")?) == "C1"
+        let _ = step(st, "a", true)?
+        // `C1` and `C2` lose what they refer to
+        assert error_cells(patch(st, "[{\"op\":\"delete_cols\",\"col\":\"B\"}]")?) == "B1,B2"
+        let _ = step(st, "a", true)?
+        assert peek(st, 0)?.known_errors.len() == 3
+        let _ = step(st, "a", false)?
+        assert peek(st, 0)?.known_errors.len() == 3
+        let _ = step(st, "a", true)?
+        // Across a checkpoint
+        let _ = patch(st, "[{\"op\":\"add_sheet\",\"name\":\"Two\"},{\"op\":\"set_cell\",\"cell\":\"Two!A1\",\"value\":\"=1/0\"}]")?
+        assert peek(st, 0)?.known_errors.len() == 4
+        assert error_cells(patch(st, "[{\"op\":\"set_cell\",\"cell\":\"E1\",\"value\":\"=Two!B1\"}]")?) == ""
+        assert error_cells(patch(st, "[{\"op\":\"delete_sheet\",\"sheet\":\"Two\"}]")?) == "E1"
+        for undo in [true, true, true, false, false, false, true] { let _ = step(st, "a", undo)? }
+        assert peek(st, 0)?.known_errors.len() == 4
+    }
+}
+
+test "errors: random numbers, spilled arrays and recalculation" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        // Shows an error about every other time
+        let _ = patch(st, "[{\"op\":\"set_table\",\"rows\":[[\"=1/(RAND()>0.5)\",\"=A1\",\"=SEQUENCE(3)\"]]}]")?
+        for i in 0u64..20 {
+            let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"E1\",\"value\":$i}]")?
+            assert refusal(st, "[{\"op\":\"set_cell\",\"cell\":\"E1\",\"value\":1},{\"op\":\"clear_range\",\"range\":\"?\"}]") != ""
+            assert knows_errors(peek(st, 0)?)
+        }
+        // The array is blocked, then free again
+        let blocked = error_cells(patch(st, "[{\"op\":\"set_cell\",\"cell\":\"C2\",\"value\":1}]")?)
+        assert std.text.contains(blocked, "C1")
+        assert !std.text.contains(error_cells(patch(st, "[{\"op\":\"clear_range\",\"range\":\"C2\"}]")?), "C1")
+        let entry = st.find(st.list().docs[0].doc_id)?
+        defer drop_entry(move entry)
+        let fine = std.sync.Shared.with<DocEntry, bool>(entry) { e => e.session.write<bool> { mut d =>
+            for _ in 0..20 {
+                let _ = doc_recalc(mut d, "a")
+                if !knows_errors(d) { return false }
+            }
+            true
+        } }
+        assert fine
+    }
+}
+
+// ── Trials ──────────────────────────────────────────────────────────────────
+
+/// Everything there is to see of the first document.
+priv fn everything(st: ServerStore) -> str fails { ApiError } {
+    let d = peek(st, 0)?
+    let sheets = [engine.workbook_export_csv_raw(d.wb, d.wb.sheets[i].id) for i in 0..d.wb.sheets.len()]
+    let counts = "${d.wb.revision} ${d.wb.rng_state} ${d.wb.history.undo_stack.len()} ${d.wb.history.redo_stack.len()} ${d.wb.history.max_entries}"
+    let kept = "${d.past.len()} ${d.future.len()} ${d.known_errors.len()} ${d.wb.next_chart_id} ${d.wb.next_pivot_id}"
+    "${std.json.encode(doc_state(d))} ${std.json.encode(doc_audit(d))} ${std.text.join(sheets, "|")} $counts $kept"
+}
+
+test "dry run: every kind of edit is taken back" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let id = blank(st)?
+        let _ = patch(st, """
+            [{"op":"set_table","rows":[["Name","N","R"],["b",2,"=1/B2"],["a",0,"=1/B3"],["c",5,"=1/B4"]]},
+             {"op":"add_table","name":"Parts","range":"A1:C4"},{"op":"set_name","name":"Rate","formula":"=2"}]
+            """)?
+        let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"F1\",\"value\":\"x\"}]")?
+        let _ = step(st, "a", true)?
+        let before = everything(st)?
+        let revision = peek(st, 0)?.revision
+        assert doc_can_undo(peek(st, 0)?) && doc_can_redo(peek(st, 0)?)
+        let edits = [
+            "{\"op\":\"set_cell\",\"cell\":\"B2\",\"value\":0}", "{\"op\":\"set_cell\",\"cell\":\"ZZ2000\",\"value\":\"$$1.50\"}",
+            "{\"op\":\"insert_rows\",\"row\":1,\"count\":3}", "{\"op\":\"delete_rows\",\"row\":1,\"count\":2}",
+            "{\"op\":\"insert_cols\",\"col\":\"B\"}", "{\"op\":\"delete_cols\",\"col\":\"B\"}", "{\"op\":\"sort_col\",\"col\":\"A\"}",
+            "{\"op\":\"set_row_height\",\"row\":2,\"height\":60}", "{\"op\":\"set_col_width\",\"col\":\"A\",\"width\":60}",
+            "{\"op\":\"set_format\",\"range\":\"A1:C2\",\"bold\":true}", "{\"op\":\"set_freeze\",\"rows\":2}",
+            "{\"op\":\"merge_cells\",\"range\":\"E1:F2\"}", "{\"op\":\"set_rows_hidden\",\"range\":\"2:3\",\"hidden\":true}",
+            "{\"op\":\"rename_sheet\",\"new_name\":\"Other\"}", "{\"op\":\"set_name\",\"name\":\"Rate\",\"formula\":\"=3\"}",
+            "{\"op\":\"replace_all\",\"query\":\"a\",\"replacement\":\"z\"}", "{\"op\":\"remove_table\",\"name\":\"Parts\"}",
+            "{\"op\":\"add_chart\",\"chart_kind\":\"column\",\"series\":[{\"values_ref\":\"B2:B4\"}]}",
+            "{\"op\":\"set_cell\",\"cell\":\"E1\",\"value\":\"=SEQUENCE(1500,40)\"}", "{\"op\":\"set_comment\",\"cell\":\"A1\",\"text\":\"hi\"}",
+            "{\"op\":\"add_sheet\",\"name\":\"New\"}", "{\"op\":\"set_cell\",\"cell\":\"G1\",\"value\":\"=RAND()\"}",
+        ]
+        let wrong: Vec<str> = []
+        for op in edits {
+            let tried: Result<protocol.PatchResp, ApiError> = try dry(st, "[$op]")
+            let fine = tried is .Ok(resp) && resp.dry_run && resp.revision == revision && resp.can_undo && resp.can_redo
+            if !fine || everything(st)? != before || !knows_errors(peek(st, 0)?) { wrong.push(op.clone()) }
+        }
+        assert wrong == []
+        assert error_cells(dry(st, "[${edits[0]}]")?) == "C2"
+        // The same answer as for the real thing, but for what the revision and history say
+        for at in [0u64, 2, 4, 5] {
+            let op = edits[at].clone()
+            let tried = dry(st, "[$op]")?
+            let done = patch(st, "[$op]")?
+            assert tried.dirty_count == done.dirty_count && tried.new_errors == done.new_errors && tried.structural_changed == done.structural_changed
+            let _ = step(st, "a", true)?
+        }
+        // One that is refused half way
+        let kept = everything(st)?
+        assert (try dry(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":1},{\"op\":\"insert_cols\",\"col\":\"A\"},{\"op\":\"clear_range\",\"range\":\"?\"}]")).is_err()
+        assert everything(st)? == kept && knows_errors(peek(st, 0)?)
+        assert st.event_after(id, peek(st, 0)?.revision)?.is_none()
+    }
+}
+
+test "dry run: random numbers stay as they are" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"=RAND()\"}]")?
+        let before = everything(st)?
+        let _ = dry(st, "[{\"op\":\"set_cell\",\"cell\":\"B1\",\"value\":1}]")?
+        assert everything(st)? == before
+    }
+}
+
+// ── Checkpoints ─────────────────────────────────────────────────────────────
+
+priv fn sized(bytes: u64) -> Checkpoint {
+    Checkpoint { snapshot: Vec.filled(bytes, 0), undo: [], redo: [], active_sheet: engine.SheetId { raw: 1 } }
+}
+
+priv fn sizes(list: Vec<Checkpoint>) -> Vec<u64> { [list[i].snapshot.len() for i in 0..list.len()] }
+
+test "checkpoints: those furthest away go first, and the newest stays" {
+    let past: Vec<Checkpoint> = [sized(10), sized(20), sized(30)]
+    let future: Vec<Checkpoint> = []
+    trim_checkpoints(mut past, mut future, false, 60)
+    assert sizes(past) == [10, 20, 30]
+    trim_checkpoints(mut past, mut future, false, 55)
+    assert sizes(past) == [20, 30]
+    trim_checkpoints(mut past, mut future, false, 5)
+    assert sizes(past) == [30]
+    // Both lists count, and the newest may be in either
+    future = [sized(40), sized(50)]
+    trim_checkpoints(mut past, mut future, true, 100)
+    assert sizes(past).len() + sizes(future).len() == 2 && sizes(future)[future.len() - 1] == 50
+    trim_checkpoints(mut past, mut future, true, 1)
+    assert past.is_empty() && sizes(future) == [50]
+    past = [sized(7)]
+    trim_checkpoints(mut past, mut future, false, 1)
+    assert sizes(past) == [7] && future.is_empty()
+    for _ in 0..20 { past.push(sized(1)) }
+    trim_checkpoints(mut past, mut future, false, 1000)
+    assert past.len() == MAX_CHECKPOINTS
+}
+
+test "checkpoints: a large workbook keeps few" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        // Text that makes each copy about 12 MB
+        let rows = ["[\"${"0123456789abcdef".repeat(64)}$i\"]" for i in 0u64..12000]
+        let _ = patch(st, "[{\"op\":\"set_table\",\"rows\":[${std.text.join(rows, ",")}]}]")?
+        for i in 0..5 { let _ = patch(st, "[{\"op\":\"add_sheet\",\"name\":\"N$i\"}]")? }
+        let d = peek(st, 0)?
+        assert d.past[0].snapshot.len() > 8000000 && d.past.len() >= 2 && d.past.len() < 5
+        assert checkpoint_bytes(d.past) + checkpoint_bytes(d.future) <= MAX_CHECKPOINT_BYTES
+        let _ = step(st, "a", true)?
+        let _ = step(st, "a", false)?
+        let after = peek(st, 0)?
+        assert after.wb.sheets.len() == 6 && checkpoint_bytes(after.past) + checkpoint_bytes(after.future) <= MAX_CHECKPOINT_BYTES
+    }
+}
+
+// ── Text for the Clipboard ──────────────────────────────────────────────────
+
+test "range_tsv: formulas, values, quotes and bounds" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, """
+            [{"op":"set_table","rows":[["a\\tb","say \\"x\\"","\\"q\\""],["two\\nlines",1.5,"=B2*2"],["",true,"=SEQUENCE(2)"]]},
+             {"op":"set_format","range":"B2","num_fmt":"currency"},{"op":"add_sheet","name":"It's"},{"op":"set_cell","sheet":"It's","cell":"A1","value":"there"}]
+            """)?
+        let d = peek(st, 0)?
+        let all = doc_range_tsv(d, protocol.RangeTsvReq { range: "A1:C4" })?
+        assert all.rows == 4 && all.cols == 3
+        assert all.tsv == "\"a\tb\"\tsay \"x\"\t\"\"\"q\"\"\"\n\"two\nlines\"\t1.5\t=B2*2\n\tTRUE\t=SEQUENCE(2)\n\t\t2"
+        // It reads back as the same cells
+        let rows = protocol.parse_tsv_rows(all.tsv)
+        assert rows.len() == 4 && rows[0] == ["a\tb", "say \"x\"", "\"q\""] && rows[1][0] == "two\nlines"
+        // Whole columns end with the used range, others with the sheet
+        assert doc_range_tsv(d, protocol.RangeTsvReq { range: "B:B" })?.rows == 4
+        let edge = doc_range_tsv(d, protocol.RangeTsvReq { range: "Z999:AC2000" })?
+        assert edge.rows == 2 && edge.cols == 1
+        assert doc_range_tsv(d, protocol.RangeTsvReq { range: "A5000" })? == protocol.RangeTsvResp { tsv: "", rows: 0, cols: 0 }
+        // Any of the three ways to name a sheet
+        let other = d.wb.sheets[1].id.raw
+        assert doc_range_tsv(d, protocol.RangeTsvReq { range: "A1", sheet_id: .Some(other) })?.tsv == "there"
+        assert doc_range_tsv(d, protocol.RangeTsvReq { range: "A1", sheet: .Some("It's") })?.tsv == "there"
+        assert doc_range_tsv(d, protocol.RangeTsvReq { range: "'It''s'!A1" })?.tsv == "there"
+        for bad in ["", "?", "A1:B2:C3", "XFE1", "A9999999"] { assert (try doc_range_tsv(d, protocol.RangeTsvReq { range: bad.clone() })).is_err() }
+        assert (try doc_range_tsv(d, protocol.RangeTsvReq { range: "A1", sheet_id: .Some(99) })).is_err()
+        let _ = patch(st, "[{\"op\":\"insert_rows\",\"row\":5,\"count\":99000}]")?
+        let much: Result<protocol.RangeTsvResp, ApiError> = try doc_range_tsv(peek(st, 0)?, protocol.RangeTsvReq { range: "A1:Z100000" })
+        let .Err(e) = much else { assert false; return }
+        assert e.status == 400 && std.text.contains(e.message, "$MAX_EDIT_CELLS")
+    }
+}
+
+// ── Readers ─────────────────────────────────────────────────────────────────
+
+test "viewport: readers see resized, moved, hidden and frozen rows as the engine gives them" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let sheet = peek(st, 0)?.active_sheet.raw
+        let req = protocol.ViewportReq { sheet, start_row: 2, row_count: 20, start_col: 1, col_count: 6, include_frozen_panes: true }
+        // `look` compares both ways to read
+        for op in [
+            "{\"op\":\"set_table\",\"rows\":[[3,\"=1/0\",\"x\"],[1,2,\"=SPARKLINE(A1:B2)\"],[\"=SEQUENCE(3,2)\"]]}",
+            "{\"op\":\"set_row_height\",\"row\":4,\"height\":70}", "{\"op\":\"insert_rows\",\"row\":1,\"count\":2}",
+            "{\"op\":\"delete_rows\",\"row\":0}", "{\"op\":\"set_freeze\",\"rows\":3,\"cols\":2}", "{\"op\":\"set_rows_hidden\",\"range\":\"4:5\",\"hidden\":true}",
+            "{\"op\":\"set_hyperlink\",\"cell\":\"C4\",\"url\":\"https://example.com\"}", "{\"op\":\"set_comment\",\"cell\":\"B4\",\"text\":\"n\"}",
+            "{\"op\":\"set_format\",\"range\":\"B:B\",\"bold\":true}",
+        ] {
+            let _ = patch(st, "[$op]")?
+            let _ = look(st, req)?
+            assert doc_view(peek(st, 0)?, req)?.is_some()
+        }
+        for _ in 0..9 {
+            let _ = step(st, "a", true)?
+            let _ = look(st, req)?
+        }
+        // Conditional formats are for the engine
+        let _ = patch(st, "[{\"op\":\"add_cond_format\",\"range\":\"A1:A9\",\"rule_kind\":\"data_bar\",\"bar_rgb\":\"#FF0000\"}]")?
+        assert doc_view(peek(st, 0)?, req)?.is_none()
+        let _ = look(st, req)?
+    }
+}
+
+test "lock: readers share, and a writer is alone and gets its turn" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let lock = DocLock.new(peek(st, 0)?)
+        defer lock.release()
+        let both = std.sync.Latch.new(2)
+        let written = std.sync.Atomic.new<bool>(false)
+        let held = std.sync.Atomic.new<bool>(false)
+        let (met, early) = scope {
+            let first = fork { lock.read<bool> { _d =>
+                both.count_down()
+                // Each waits for the other one to be inside
+                both.wait_timeout(std.time.millis(5000))
+            } }
+            let second = lock.read<bool> { _d =>
+                both.count_down()
+                both.wait_timeout(std.time.millis(5000))
+            }
+            let first_met = std.tasks.Task.join_ok<bool>(move first)
+            let met = first_met && second
+            // Readers that never let go at once: the writer still gets in
+            let stop = std.sync.Atomic.new<bool>(false)
+            let early = scope {
+                let a = fork { read_until(lock, stop, held) }
+                let b = fork { read_until(lock, stop, held) }
+                std.sys.Clock.sleep(std.time.millis(20))
+                lock.write<()> { mut d =>
+                    held.store(true, .SeqCst)
+                    d.revision = 77
+                    std.sys.Clock.sleep(std.time.millis(20))
+                    held.store(false, .SeqCst)
+                }
+                written.store(true, .SeqCst)
+                stop.store(true, .SeqCst)
+                let (by_a, by_b) = (std.tasks.Task.join_ok<bool>(move a), std.tasks.Task.join_ok<bool>(move b))
+                by_a || by_b
+            }
+            (met, early)
+        }
+        assert met && !early && written.load(.SeqCst)
+        assert lock.read<u64>({ d => d.revision }) == 77
+    }
+}
+
+/// Whether the document could ever be read while it was written.
+priv fn read_until(lock: DocLock, stop: std.sync.Atomic<bool>, held: std.sync.Atomic<bool>) -> bool needs { std.sys.Clock } {
+    let seen = false
+    while !stop.load(.SeqCst) {
+        let overlapped = lock.read<bool> { _d =>
+            let before = held.load(.SeqCst)
+            std.sys.Clock.sleep(std.time.millis(1))
+            before || held.load(.SeqCst)
+        }
+        if overlapped { seen = true }
+    }
+    seen
+}
+
+/// Reads a document in every way while another client saves the same one, and counts the rounds that
+/// ended before the save did.
+priv fn read_during_save(base: str, path: str) -> Result<(u64, u64), str> needs { protocol.Transport, std.tasks.Tasks, std.sys.Clock } {
+    let client = protocol.Client.new(base, TEST_TOKEN)
+    let id = client.open_doc(protocol.OpenDocReq { mode: "sample_50k" })?.doc.doc_id.clone()
+    let sheet = client.doc_state(id)?.sheets[0].id
+    let rounds: u64 = 0
+    let save_ns: u64 = 0
+    for _ in 0..3 {
+        let over = std.sync.Atomic.new<bool>(false)
+        let (during, saved) = scope {
+            let saver = fork {
+                let start = std.sys.Clock.now()
+                let saved = protocol.Client.new(base, TEST_TOKEN).save(id, protocol.SaveReq { path: .Some(path.clone()) })
+                let took = std.sys.Clock.now() - start
+                over.store(true, .SeqCst)
+                let out: Result<u64, str> = match saved { .Ok(_) => .Ok(took), .Err(reason) => .Err(reason.clone()) }
+                out
+            }
+            std.sys.Clock.sleep(std.time.millis(3))
+            let during: Result<u64, str> = .Ok(0)
+            while !over.load(.SeqCst) {
+                let read = read_all_ways(client, id, sheet)
+                if over.load(.SeqCst) { break }
+                match (during, read) {
+                    (.Ok(n), .Ok(_)) => { during = .Ok(n + 1) }
+                    (_, .Err(reason)) => { during = .Err(reason.clone()); break }
+                    _ => ()
+                }
+            }
+            (during, std.tasks.Task.join<Result<u64, str>, std.tasks.NoError>(move saver).ok() ?? .Err("the save crashed"))
+        }
+        rounds = rounds + during?
+        save_ns = save_ns + saved?
+    }
+    .Ok((rounds, save_ns))
+}
+
+priv fn read_all_ways(client: protocol.Client, id: str, sheet: u32) -> Result<(), str> needs { protocol.Transport } {
+    if client.viewport(id, protocol.ViewportReq { sheet, row_count: 40, col_count: 8 })?.rows.len() != 40 { return .Err("viewport") }
+    if client.read_range(id, protocol.ReadRangeReq { range: .Some("A1:C9") })?.row_count != 9 { return .Err("read") }
+    if client.range_tsv(id, protocol.RangeTsvReq { range: "A1:C9" })?.rows != 9 { return .Err("range_tsv") }
+    if client.find(id, protocol.FindReq { query: "ID", max_results: .Some(1) })?.matches.len() != 1 { return .Err("find") }
+    .Ok(())
+}
+
+test "http: a document can be read while it is saved" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(temp, "blood-sheets-readers-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = std.path.join(dir, "a.xlsx")
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(0)?
+        defer handle.release()
+        let base = "http://127.0.0.1:${srv.port()}"
+        let state = HttpState.new(TEST_TOKEN, "t", 42)
+        let (ran, outcome) = scope {
+            let clients = fork {
+                let outcome = read_during_save(base, path)
+                let copied = copy_over_http(base)
+                let _ = protocol.Client.new(base, TEST_TOKEN).shutdown()
+                let out: Result<(u64, u64), str> = match copied { .Ok(_) => outcome, .Err(reason) => .Err(reason.clone()) }
+                out
+            }
+            let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
+            (ran, std.tasks.Task.join<Result<(u64, u64), str>, std.tasks.NoError>(move clients).ok() ?? .Err("the client crashed"))
+        }
+        release_state(move state)
+        assert ran
+        let (rounds, save_ns): (u64, u64) = match outcome {
+            .Ok(seen) => seen
+            .Err(reason) => { std.sys.Stdio.eprintln(reason); (0, 0) }
+        }
+        std.sys.Stdio.eprintln("$rounds rounds of reads during 3 saves of ${save_ns / 3000000} ms each")
+        // With one turn at a time there would be at most one per save
+        assert rounds > 6
+    }
+}
+
+priv fn copy_over_http(base: str) -> Result<(), str> needs { protocol.Transport } {
+    let client = protocol.Client.new(base, TEST_TOKEN)
+    let doc = client.open_doc(protocol.OpenDocReq { mode: "blank" })?.doc
+    let _ = edit(client, doc.doc_id, "{\"op\":\"set_table\",\"rows\":[[1,\"=A1+1\"],[\"a\\tb\",\"\\\"q\"]]}")?
+    let got = client.range_tsv(doc.doc_id, protocol.RangeTsvReq { range: "A1:B2", sheet_id: .Some(doc.active_sheet) })?
+    if got != (protocol.RangeTsvResp { tsv: "1\t=A1+1\n\"a\tb\"\t\"\"\"q\"", rows: 2, cols: 2 }) { return .Err("copied ${got.tsv}") }
+    if client.range_tsv(doc.doc_id, protocol.RangeTsvReq { range: "nowhere" }).is_ok() { return .Err("a bad range was taken") }
+    if client.range_tsv("doc_none", protocol.RangeTsvReq { range: "A1" }).is_ok() { return .Err("a document that is not there was read") }
+    .Ok(())
+}

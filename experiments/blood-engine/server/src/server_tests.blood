@@ -10,15 +10,25 @@ priv fn blank(st: ServerStore) -> str needs { std.sys.Fs, std.sys.Clock } fails 
 priv fn peek(st: ServerStore, at: u64) -> DocSession fails { ApiError } {
     let entry = st.find(st.list().docs[at].doc_id)?
     defer drop_entry(move entry)
-    std.sync.Shared.with<DocEntry, DocSession>(entry) { e => std.sync.Mutex.with<DocSession, DocSession>(e.session) { mut d => d.clone() } }
+    std.sync.Shared.with<DocEntry, DocSession>(entry) { e => e.session.read<DocSession> { d => d.clone() } }
+}
+
+/// Whether the errors kept with the document are those that it shows. Every patch of these tests is
+/// followed by this.
+priv fn knows_errors(d: DocSession) -> bool {
+    let all = collect_errors(d.wb)
+    for key in all.keys_view() { if d.known_errors.lookup(key) != all.lookup(key) { return false } }
+    all.len() == d.known_errors.len()
 }
 
 priv fn patch_entry(e: DocEntry, req: protocol.PatchReq) -> protocol.PatchResp fails { ApiError } {
-    std.sync.Mutex.with<DocSession, protocol.PatchResp>(e.session) { mut d =>
+    let done = e.session.write<Result<protocol.PatchResp, ApiError>> { mut d =>
         let done: Result<protocol.PatchResp, ApiError> = try doc_patch(mut d, req)
         doc_leave(mut d, e.feed)
-        (move done)?
+        assert knows_errors(d)
+        move done
     }
+    (move done)?
 }
 
 /// Patches the first document.
@@ -30,11 +40,13 @@ priv fn patch_first(st: ServerStore, req: protocol.PatchReq) -> protocol.PatchRe
 }
 
 priv fn step_entry(e: DocEntry, actor: str, undo: bool) -> protocol.PatchResp fails { ApiError } {
-    std.sync.Mutex.with<DocSession, protocol.PatchResp>(e.session) { mut d =>
-        let done = doc_undo_redo(mut d, actor, undo)?
+    let done = e.session.write<Result<protocol.PatchResp, ApiError>> { mut d =>
+        let done: Result<protocol.PatchResp, ApiError> = try doc_undo_redo(mut d, actor, undo)
         doc_leave(mut d, e.feed)
-        done
+        assert knows_errors(d)
+        move done
     }
+    (move done)?
 }
 
 /// Undo or redo in the first document.
@@ -47,13 +59,16 @@ priv fn step(st: ServerStore, actor: str, undo: bool) -> protocol.PatchResp fail
 
 priv fn look(st: ServerStore, req: protocol.ViewportReq) -> protocol.ViewportResp fails { ApiError } {
     let d = peek(st, 0)?
-    doc_viewport(mut d, req)?
+    let seen = doc_viewport(mut d, req)?
+    // Readers get the same without a turn of their own
+    if doc_view(peek(st, 0)?, req)? is .Some(same) { assert std.json.encode(same) == std.json.encode(seen) }
+    seen
 }
 
 priv fn activate(st: ServerStore, sheet: engine.SheetId) fails { ApiError } {
     let entry = st.find(st.list().docs[0].doc_id)?
     defer drop_entry(move entry)
-    std.sync.Shared.with<DocEntry, ()>(entry) { e => std.sync.Mutex.with<DocSession, ()>(e.session) { mut d => d.active_sheet = sheet } }
+    std.sync.Shared.with<DocEntry, ()>(entry) { e => e.session.write<()> { mut d => d.active_sheet = sheet } }
 }
 
 /// Patches the first document, with the ops as JSON.

@@ -2,7 +2,7 @@
 ///
 /// A thread may take these locks in this order only, and any of them may be left out:
 ///   1. `DocEntry.saving`, for a whole save with its disk access
-///   2. `DocEntry.session`, for work on the workbook
+///   2. `DocEntry.session`, for work on the workbook: one turn that changes it, or many that read it
 ///   3. `ServerStore.registry`, for a look at which documents there are
 ///   4. `DocEntry.feed`, for a look at what happened to one
 /// The last two are never held during work on a workbook or a file, so the thread that answers
@@ -32,6 +32,8 @@ const MAX_EVENTS: u64 = 256
 const MAX_CLOSED: u64 = 64
 /// Undo steps across an added or deleted sheet, each of which keeps a copy of the workbook.
 const MAX_CHECKPOINTS: u64 = 8
+/// Size of their copies, for undo and redo together. The newest is kept whatever its size.
+const MAX_CHECKPOINT_BYTES: u64 = 33554432
 
 /// The workbook on the other side of a change that the engine cannot undo, with the undo and redo
 /// steps that belong to it.
@@ -51,6 +53,9 @@ pub struct DocSession {
     pub revision: u64
     pub unsaved: bool
     pub active_sheet: engine.SheetId
+    /// Formulas that show an error. Edits keep it in step with the workbook, as looking through all
+    /// formulas takes long; see `doc_take_errors`.
+    pub known_errors: Map<engine.StableCellKey, engine.CellError>
     pub last_actor: str
     pub last_summary: str
     /// Undo beyond the first step of the engine's history, and redo beyond its last
@@ -69,7 +74,7 @@ pub struct DocFeed {
 
 pub struct DocEntry {
     pub saving: std.sync.Mutex<()>
-    pub session: std.sync.Mutex<DocSession>
+    pub session: DocLock
     pub feed: std.sync.Mutex<DocFeed>
 }
 
@@ -122,7 +127,7 @@ pub fn drop_entry(move entry: std.sync.Shared<DocEntry>) {
     std.sync.Shared.release_with<DocEntry>(move entry) { move e =>
         let DocEntry { saving, session, feed } = move e
         std.sync.Mutex.into_inner<()>(move saving)
-        let _ = std.sync.Mutex.into_inner<DocSession>(move session)
+        (move session).release()
         let _ = std.sync.Mutex.into_inner<DocFeed>(move feed)
     }
 }
@@ -137,7 +142,7 @@ pub fn ServerStore.find(st: ServerStore, doc_id: str) -> std.sync.Shared<DocEntr
     }
 }
 
-/// Starts a turn with a document, whose `session` is locked. It may have been closed in the meantime.
+/// Starts a turn with a document, in a turn of its `session`. It may have been closed in the meantime.
 pub fn doc_enter(d: DocSession) fails { ApiError } {
     if d.closed { fail no_document(d.doc_id) }
 }
@@ -246,6 +251,7 @@ priv fn ServerStore.add(st: ServerStore, move loaded: LoadedWorkbook, path: Opti
         reg.next_doc - 1
     }
     protocol.start_clock(mut wb, number)
+    let errors = collect_errors(wb)
     let session = DocSession {
         doc_id: "doc_${st.seed}_$number",
         wb: move wb,
@@ -254,6 +260,7 @@ priv fn ServerStore.add(st: ServerStore, move loaded: LoadedWorkbook, path: Opti
         revision: 1,
         unsaved: false,
         active_sheet: first,
+        known_errors: move errors,
         last_actor: "",
         last_summary: move summary,
     }
@@ -264,7 +271,7 @@ priv fn ServerStore.add(st: ServerStore, move loaded: LoadedWorkbook, path: Opti
         key: key.clone(),
         entry: std.sync.Shared.new<DocEntry>(DocEntry {
             saving: std.sync.Mutex.new<()>(()),
-            session: std.sync.Mutex.new<DocSession>(move session),
+            session: DocLock.new(move session),
             feed: std.sync.Mutex.new<DocFeed>(DocFeed { summary: own.clone() }),
         }),
     })
@@ -420,11 +427,14 @@ pub fn ServerStore.close(st: ServerStore, doc_id: str, actor: str) fails { ApiEr
 }
 
 priv fn ServerStore.close_entry(st: ServerStore, e: DocEntry, actor: str) fails { ApiError } {
-    std.sync.Mutex.with<DocSession, ()>(e.session) { mut d =>
-        doc_enter(d)?
-        st.forget(mut d, actor)
-        doc_leave(mut d, e.feed)
+    let done = e.session.write<Result<(), ApiError>> { mut d =>
+        try {
+            doc_enter(d)?
+            st.forget(mut d, actor)
+            doc_leave(mut d, e.feed)
+        }
     }
+    done?
 }
 
 priv fn ServerStore.forget(st: ServerStore, mut d: DocSession, actor: str) {
@@ -498,9 +508,28 @@ pub fn first_visible_sheet(wb: engine.Workbook) -> engine.SheetId {
     wb.sheets[0].id
 }
 
-pub fn push_checkpoint(mut list: Vec<Checkpoint>, move cp: Checkpoint) {
-    if list.len() >= MAX_CHECKPOINTS { let _ = try list.remove(0) }
-    list.push(move cp)
+/// Keep a checkpoint to undo to, or with `ahead` one to redo to, and forget those that are too many.
+pub fn doc_push_checkpoint(mut d: DocSession, move cp: Checkpoint, ahead: bool) {
+    if ahead { d.future.push(move cp) } else { d.past.push(move cp) }
+    trim_checkpoints(mut d.past, mut d.future, ahead, MAX_CHECKPOINT_BYTES)
+}
+
+/// Forgets checkpoints, those furthest away first. The newest, at the end of `future` if `ahead` and
+/// of `past` if not, always stays.
+pub fn trim_checkpoints(mut past: Vec<Checkpoint>, mut future: Vec<Checkpoint>, ahead: bool, max_bytes: u64) {
+    while past.len() > MAX_CHECKPOINTS { let _ = try past.remove(0) }
+    while future.len() > MAX_CHECKPOINTS { let _ = try future.remove(0) }
+    while past.len() + future.len() > 1 && checkpoint_bytes(past) + checkpoint_bytes(future) > max_bytes {
+        let spare_past = if ahead { past.len() } else { past.len() - 1 }
+        let spare_future = if ahead { future.len() - 1 } else { future.len() }
+        if spare_past >= spare_future { let _ = try past.remove(0) } else { let _ = try future.remove(0) }
+    }
+}
+
+pub fn checkpoint_bytes(list: Vec<Checkpoint>) -> u64 {
+    let total: u64 = 0
+    for i in 0..list.len() { total = total + list[i].snapshot.len() }
+    total
 }
 
 /// Revert or repeat the last change, whoever made it.
@@ -516,7 +545,7 @@ pub fn doc_undo_redo(mut d: DocSession, actor: str, undo: bool) -> protocol.Patc
         match move popped {
             .Some(cp) => {
                 let back = doc_swap_checkpoint(mut d, move cp)?
-                if undo { push_checkpoint(mut d.future, move back) } else { push_checkpoint(mut d.past, move back) }
+                doc_push_checkpoint(mut d, move back, undo)
                 run.structural = true
             }
             .None => { done = false }
@@ -529,6 +558,7 @@ pub fn doc_undo_redo(mut d: DocSession, actor: str, undo: bool) -> protocol.Patc
         (false, false) => "Nothing to redo"
     }
     if done {
+        d.known_errors = collect_errors(d.wb)
         d.unsaved = true
         doc_commit(mut d, actor, summary, run.structural, run.dirty.len())
     }
@@ -548,7 +578,7 @@ priv struct SavePlan {
     own: bool
 }
 
-/// The document is only locked while its bytes are made, not while they go to the disk.
+/// The document can be read while its bytes are made, and also changed while they go to the disk.
 pub fn ServerStore.save(st: ServerStore, doc_id: str, req: protocol.SaveReq) -> protocol.SaveResp
     needs { std.sys.Fs } fails { ApiError } {
     let entry = st.find(doc_id)?
@@ -563,30 +593,38 @@ pub fn ServerStore.save(st: ServerStore, doc_id: str, req: protocol.SaveReq) -> 
 
 priv fn ServerStore.save_entry(st: ServerStore, e: DocEntry, given: Option<str>, active_sheet: Option<u32>) -> protocol.SaveResp
     needs { std.sys.Fs } fails { ApiError } {
-    let plan = std.sync.Mutex.with<DocSession, SavePlan>(e.session) { mut d =>
-        doc_enter(d)?
-        st.plan_save(d, given, active_sheet)?
+    let planned = e.session.read<Result<SavePlan, ApiError>> { d =>
+        try {
+            doc_enter(d)?
+            st.plan_save(d, given, active_sheet)?
+        }
     }
+    let plan = (move planned)?
     let written = write_workbook_file(plan.path, plan.bytes.view_of())
-    std.sync.Mutex.with<DocSession, protocol.SaveResp>(e.session) { mut d =>
-        std.sync.Mutex.with<DocRegistry, ()>(st.registry) { mut reg => reg.settle(d.doc_id, written is .Ok(_)) }
-        let msg: str = match written {
-            .Ok(line) => line.clone()
-            .Err(reason) => { fail ApiError { status: 422, code: "cannot_save", message: reason.clone() } }
-        }
-        if active_sheet is .Some(raw) { d.active_sheet = engine.SheetId { raw } }
-        // A hidden sheet can be exported, but not be looked at
-        doc_fix_active(mut d)
-        if plan.own {
-            d.title = path_file_name(plan.path)
-            d.path = .Some(plan.path.clone())
-            // Changes made during the save are not in the file
-            if d.revision == plan.revision { d.unsaved = false }
-            doc_commit(mut d, if d.last_actor.is_empty() { "server" } else { d.last_actor.clone() }, msg, false, 0)
-        }
-        doc_leave(mut d, e.feed)
-        protocol.SaveResp { path: plan.path.clone(), msg, unsaved: d.unsaved, revision: d.revision }
+    let done = e.session.write<Result<protocol.SaveResp, ApiError>> { mut d => try st.finish_save(mut d, e.feed, plan, written, active_sheet) }
+    (move done)?
+}
+
+priv fn ServerStore.finish_save(
+    st: ServerStore, mut d: DocSession, feed: std.sync.Mutex<DocFeed>, plan: SavePlan, written: Result<str, str>, active_sheet: Option<u32>,
+) -> protocol.SaveResp fails { ApiError } {
+    std.sync.Mutex.with<DocRegistry, ()>(st.registry) { mut reg => reg.settle(d.doc_id, written is .Ok(_)) }
+    let msg: str = match written {
+        .Ok(line) => line.clone()
+        .Err(reason) => { fail ApiError { status: 422, code: "cannot_save", message: reason.clone() } }
     }
+    if active_sheet is .Some(raw) { d.active_sheet = engine.SheetId { raw } }
+    // A hidden sheet can be exported, but not be looked at
+    doc_fix_active(mut d)
+    if plan.own {
+        d.title = path_file_name(plan.path)
+        d.path = .Some(plan.path.clone())
+        // Changes made during the save are not in the file
+        if d.revision == plan.revision { d.unsaved = false }
+        doc_commit(mut d, if d.last_actor.is_empty() { "server" } else { d.last_actor.clone() }, msg, false, 0)
+    }
+    doc_leave(mut d, feed)
+    protocol.SaveResp { path: plan.path.clone(), msg, unsaved: d.unsaved, revision: d.revision }
 }
 
 priv fn ServerStore.plan_save(st: ServerStore, d: DocSession, given: Option<str>, active_sheet: Option<u32>) -> SavePlan fails { ApiError } {
@@ -622,7 +660,7 @@ priv fn ServerStore.plan_save(st: ServerStore, d: DocSession, given: Option<str>
 
 // ── PDF ─────────────────────────────────────────────────────────────────────
 
-/// Write a sheet as PDF. The document is only locked while the bytes are made, and stays as it is.
+/// Write a sheet as PDF. The document stays as it is, and can be read while the bytes are made.
 pub fn ServerStore.export_pdf(st: ServerStore, doc_id: str, req: protocol.ExportPdfReq) -> protocol.ExportPdfResp
     needs { std.sys.Fs } fails { ApiError } {
     let entry = st.find(doc_id)?
@@ -639,12 +677,15 @@ pub fn ServerStore.export_pdf(st: ServerStore, doc_id: str, req: protocol.Export
 
 /// The PDF and the name of its sheet.
 priv fn pdf_of(e: DocEntry, req: protocol.ExportPdfReq) -> (Vec<u8>, str) fails { ApiError } {
-    std.sync.Mutex.with<DocSession, (Vec<u8>, str)>(e.session) { mut d =>
-        doc_enter(d)?
-        let sheet = resolve_sheet(d, req.sheet, req.sheet_id)?
-        match move engine.workbook_export_pdf(d.wb, sheet) {
-            .Ok(bytes) => (move bytes, sheet_name(d.wb, sheet))
-            .Err(reason) => { fail ApiError { status: 422, code: "cannot_export", message: "cannot export the sheet: $reason" } }
+    let made = e.session.read<Result<(Vec<u8>, str), ApiError>> { d =>
+        try {
+            doc_enter(d)?
+            let sheet = resolve_sheet(d, req.sheet, req.sheet_id)?
+            match move engine.workbook_export_pdf(d.wb, sheet) {
+                .Ok(bytes) => (move bytes, sheet_name(d.wb, sheet))
+                .Err(reason) => { fail ApiError { status: 422, code: "cannot_export", message: "cannot export the sheet: $reason" } }
+            }
         }
     }
+    (move made)?
 }

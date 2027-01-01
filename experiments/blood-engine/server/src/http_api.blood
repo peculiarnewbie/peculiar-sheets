@@ -31,6 +31,7 @@ const ROUTE_CELL_META: u32 = 24
 const ROUTE_CHARTS: u32 = 25
 const ROUTE_RECALC: u32 = 26
 const ROUTE_EXPORT_PDF: u32 = 27
+const ROUTE_RANGE_TSV: u32 = 28
 
 const DEFAULT_POLL_MS: u64 = 25000
 const MAX_POLL_MS: u64 = 300000
@@ -39,9 +40,9 @@ const STREAM_PING_MS: u64 = 15000
 /// A pasted table can be large.
 pub const MAX_BODY_BYTES: u64 = 67108864
 
-/// Requests that run at once. All may wait for the same document, so this is not about processors;
-/// the threads sleep while there is nothing to do.
-const WORKERS: u64 = 32
+/// Requests that run at once. Those that read a document do not wait for each other, so a few are
+/// enough. Each thread costs memory for as long as the server runs.
+const WORKERS: u64 = 8
 /// Requests that run or wait for a worker, before others are refused with 503.
 const MAX_IN_FLIGHT: u64 = 1024
 const MAX_ANSWER_BYTES: u64 = 1073741824
@@ -181,23 +182,56 @@ priv fn call_api(st: ServerStore, route: u32, doc_id: str, body: str) -> str nee
 }
 
 priv fn call_api_on(e: DocEntry, route: u32, body: str) -> str needs { std.sys.Clock } fails { ApiError } {
-    std.sync.Mutex.with<DocSession, str>(e.session) { mut d =>
-        doc_enter(d)?
-        // Whatever recalculates from here on is up to date
-        protocol.update_clock(mut d.wb)
-        let done: Result<str, ApiError> = try call_doc_api(mut d, route, body)
-        doc_leave(mut d, e.feed)
-        (move done)?
+    if route == ROUTE_VIEWPORT { return std.json.encode(entry_viewport(e, decode_body<protocol.ViewportReq>(body)?)?) }
+    let changes = route == ROUTE_PATCH || route == ROUTE_UNDO || route == ROUTE_REDO || route == ROUTE_RECALC || route == ROUTE_EVAL
+    if !changes {
+        let read = e.session.read<Result<str, ApiError>> { d =>
+            try {
+                doc_enter(d)?
+                read_doc_api(d, route, body)?
+            }
+        }
+        return (move read)?
     }
+    let done = e.session.write<Result<str, ApiError>> { mut d =>
+        try {
+            doc_enter(d)?
+            // Whatever recalculates from here on is up to date
+            protocol.update_clock(mut d.wb)
+            let done: Result<str, ApiError> = try change_doc_api(mut d, route, body)
+            doc_leave(mut d, e.feed)
+            (move done)?
+        }
+    }
+    (move done)?
 }
 
-priv fn call_doc_api(mut d: DocSession, route: u32, body: str) -> str fails { ApiError } {
+/// Scrolling goes on while others read the document, or save it. Only a sheet with conditional
+/// formats needs a turn of its own.
+priv fn entry_viewport(e: DocEntry, req: protocol.ViewportReq) -> protocol.ViewportResp fails { ApiError } {
+    let seen = e.session.read<Result<Option<protocol.ViewportResp>, ApiError>> { d =>
+        try {
+            doc_enter(d)?
+            doc_view(d, req)?
+        }
+    }
+    if move (move seen)? is .Some(resp) { return move resp }
+    let done = e.session.write<Result<protocol.ViewportResp, ApiError>> { mut d =>
+        try {
+            doc_enter(d)?
+            doc_viewport(mut d, req)?
+        }
+    }
+    (move done)?
+}
+
+/// Requests that leave the document as it is.
+priv fn read_doc_api(d: DocSession, route: u32, body: str) -> str fails { ApiError } {
     if route == ROUTE_STATE { return std.json.encode(doc_state(d)) }
-    if route == ROUTE_VIEWPORT { return std.json.encode(doc_viewport(mut d, decode_body<protocol.ViewportReq>(body)?)?) }
     if route == ROUTE_INSPECT { return std.json.encode(doc_inspect(d)) }
     if route == ROUTE_AUDIT { return std.json.encode(doc_audit(d)) }
     if route == ROUTE_READ { return std.json.encode(doc_read(d, decode_body<protocol.ReadRangeReq>(body)?)?) }
-    if route == ROUTE_EVAL { return std.json.encode(doc_eval(d, decode_body<protocol.EvalReq>(body)?)?) }
+    if route == ROUTE_RANGE_TSV { return std.json.encode(doc_range_tsv(d, decode_body<protocol.RangeTsvReq>(body)?)?) }
     if route == ROUTE_FIND { return std.json.encode(doc_find(d, decode_body<protocol.FindReq>(body)?)?) }
     if route == ROUTE_STATS {
         return std.json.encode(doc_selection_stats(d, decode_body<protocol.SelectionStatsReq>(body)?)?)
@@ -209,6 +243,12 @@ priv fn call_doc_api(mut d: DocSession, route: u32, body: str) -> str fails { Ap
     }
     if route == ROUTE_CELL_META { return std.json.encode(doc_cell_meta(d, decode_body<protocol.CellMetaReq>(body)?)?) }
     if route == ROUTE_CHARTS { return std.json.encode(doc_eval_charts(d, decode_body<protocol.EvalChartsReq>(body)?)?) }
+    fail not_found("there is no such address")
+}
+
+/// Requests that change the document, or calculate with the time of now.
+priv fn change_doc_api(mut d: DocSession, route: u32, body: str) -> str fails { ApiError } {
+    if route == ROUTE_EVAL { return std.json.encode(doc_eval(d, decode_body<protocol.EvalReq>(body)?)?) }
     if route == ROUTE_PATCH { return std.json.encode(doc_patch(mut d, decode_body<protocol.PatchReq>(body)?)?) }
     if route == ROUTE_UNDO || route == ROUTE_REDO {
         let req = decode_body<protocol.ActorReq>(body)?
@@ -348,6 +388,7 @@ pub layer SheetsExchange(state: std.sync.Shared<HttpState>, handle: view http.Se
         b.add_with_plan(.Get, "/v1/docs/{id}/inspect", ROUTE_INSPECT, .Worker {})?
         b.add_with_plan(.Get, "/v1/docs/{id}/audit", ROUTE_AUDIT, .Worker {})?
         b.add_with_plan(.Post, "/v1/docs/{id}/read", ROUTE_READ, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/range_tsv", ROUTE_RANGE_TSV, .Worker {})?
         b.add_with_plan(.Post, "/v1/docs/{id}/eval", ROUTE_EVAL, .Worker {})?
         b.add_with_plan(.Post, "/v1/docs/{id}/find", ROUTE_FIND, .Worker {})?
         b.add_with_plan(.Post, "/v1/docs/{id}/selection_stats", ROUTE_STATS, .Worker {})?
