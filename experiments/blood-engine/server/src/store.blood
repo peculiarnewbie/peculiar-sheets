@@ -6,7 +6,8 @@
 ///   3. `ServerStore.registry`, for a look at which documents there are
 ///   4. `DocEntry.feed`, for a look at what happened to one
 /// The last two are never held during work on a workbook or a file, so the thread that answers
-/// connections can take them at any time.
+/// connections can take them at any time. `ServerStore.recovery` is held while files are written, so only
+/// workers take it: alone, or after `DocEntry.saving`.
 namespace server
 
 /// A request that cannot be served: the HTTP status and what to tell the caller.
@@ -64,6 +65,8 @@ pub struct DocSession {
     /// Events that `doc_leave` has not passed on yet
     pub events: Vec<protocol.DocEvent> = []
     pub closed: bool = false
+    /// What of its file could not be read
+    pub warnings: Vec<str> = []
 }
 
 /// What others may know of a document without waiting for work on it.
@@ -104,15 +107,21 @@ pub struct ServerStore {
     /// Part of every document id, so that ids of an earlier server are never mistaken for new ones
     pub seed: str
     pub registry: std.sync.Mutex<DocRegistry>
+    pub recovery: std.sync.Mutex<RecoveryBook>
 }
 
-pub fn ServerStore.new(seed: str) -> ServerStore {
-    ServerStore { seed: seed.clone(), registry: std.sync.Mutex.new<DocRegistry>(DocRegistry {}) }
+/// With `state_dir`, copies of unsaved changes are kept in its folder `recovery`.
+pub fn ServerStore.new(seed: str, state_dir: Option<str> = .None) -> ServerStore {
+    ServerStore {
+        seed: seed.clone(), registry: std.sync.Mutex.new<DocRegistry>(DocRegistry {}),
+        recovery: std.sync.Mutex.new<RecoveryBook>(RecoveryBook.new(state_dir)),
+    }
 }
 
 /// Forget all documents. Nobody may use the store any more.
 pub fn ServerStore.release(move st: ServerStore) {
-    let ServerStore { registry, .. } = move st
+    let ServerStore { registry, recovery, .. } = move st
+    let _ = std.sync.Mutex.into_inner<RecoveryBook>(move recovery)
     let DocRegistry { docs, .. } = std.sync.Mutex.into_inner<DocRegistry>(move registry)
     std.Vec.drain_with<DocSlot>(move docs) { move slot => drop_slot(move slot) }
 }
@@ -222,10 +231,14 @@ pub fn ServerStore.open(st: ServerStore, req: protocol.OpenDocReq) -> protocol.O
             if req.reuse_existing {
                 let key = path_key(path)
                 let open = std.sync.Mutex.with<DocRegistry, Option<protocol.DocSummary>>(st.registry) { mut reg => reg.attach(key)? }
-                if open is .Some(doc) { return protocol.OpenDocResp { doc: doc.clone() } }
+                if open is .Some(doc) {
+                    let ignored: Vec<str> = if req.csv_options.is_some() { ["${doc.title} is open already, so it was not read again with csv_options"] } else { [] }
+                    return protocol.OpenDocResp { doc: doc.clone(), warnings: ignored }
+                }
             }
             // No lock is held while the file is read
-            match move load_workbook_file(path) {
+            if req.csv_options.is_some() && is_workbook_path(path) { fail bad_request("csv_options are only for text files such as .csv, not for ${path_file_name(path)}") }
+            match move load_workbook_file(path, req.csv_options) {
                 .Ok(loaded) => {
                     let title = path_file_name(path)
                     st.add(move loaded, .Some(path), title, req.reuse_existing)?
@@ -238,9 +251,9 @@ pub fn ServerStore.open(st: ServerStore, req: protocol.OpenDocReq) -> protocol.O
 }
 
 /// Registers a document. With `reuse`, another one that got the file open in the meantime wins.
-priv fn ServerStore.add(st: ServerStore, move loaded: LoadedWorkbook, path: Option<str>, title: str, reuse: bool) -> protocol.OpenDocResp
+pub fn ServerStore.add(st: ServerStore, move loaded: LoadedWorkbook, path: Option<str>, title: str, reuse: bool) -> protocol.OpenDocResp
     needs { std.sys.Clock } fails { ApiError } {
-    let LoadedWorkbook { wb, summary } = move loaded
+    let LoadedWorkbook { wb, summary, warnings, unsaved } = move loaded
     let first = if wb.sheets.is_empty() {
         engine.workbook_create_sheet(mut wb, "Sheet1", NEW_SHEET_ROWS, NEW_SHEET_COLS)
     } else {
@@ -258,11 +271,12 @@ priv fn ServerStore.add(st: ServerStore, move loaded: LoadedWorkbook, path: Opti
         path: path.clone(),
         title: title.clone(),
         revision: 1,
-        unsaved: false,
+        unsaved,
         active_sheet: first,
         known_errors: move errors,
         last_actor: "",
         last_summary: move summary,
+        warnings: warnings.clone(),
     }
     let own = doc_summary(session)
     let key: Option<str> = if path is .Some(p) { .Some(path_key(p)) } else { .None }
@@ -287,7 +301,9 @@ priv fn ServerStore.add(st: ServerStore, move loaded: LoadedWorkbook, path: Opti
     }
     // A workbook that lost is freed here, under no lock
     if move pending is .Some(slot) { drop_slot(move slot) }
-    protocol.OpenDocResp { doc: other? ?? own }
+    if other? is .Some(doc) { return protocol.OpenDocResp { doc: doc.clone() } }
+    st.watch_copy(own.doc_id)
+    protocol.OpenDocResp { doc: own, warnings: move warnings }
 }
 
 /// Position of the document that has a file open.
@@ -417,16 +433,16 @@ priv fn merged_event(f: DocFeed, after: u64) -> Option<protocol.DocEvent> {
 }
 
 /// Waits for a save of the document that is under way.
-pub fn ServerStore.close(st: ServerStore, doc_id: str, actor: str) fails { ApiError } {
+pub fn ServerStore.close(st: ServerStore, doc_id: str, actor: str) needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let entry = st.find(doc_id)?
     defer drop_entry(move entry)
     let done = std.sync.Shared.with<DocEntry, Result<(), ApiError>>(entry) { e =>
-        std.sync.Mutex.with<(), Result<(), ApiError>>(e.saving) { mut _s => try st.close_entry(e, actor) }
+        std.sync.Mutex.with<(), Result<(), ApiError>>(e.saving) { mut _s => try st.close_entry(e, doc_id, actor) }
     }
     done?
 }
 
-priv fn ServerStore.close_entry(st: ServerStore, e: DocEntry, actor: str) fails { ApiError } {
+priv fn ServerStore.close_entry(st: ServerStore, e: DocEntry, doc_id: str, actor: str) needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let done = e.session.write<Result<(), ApiError>> { mut d =>
         try {
             doc_enter(d)?
@@ -435,6 +451,7 @@ priv fn ServerStore.close_entry(st: ServerStore, e: DocEntry, actor: str) fails 
         }
     }
     done?
+    st.drop_copy(doc_id, true)
 }
 
 priv fn ServerStore.forget(st: ServerStore, mut d: DocSession, actor: str) {
@@ -588,6 +605,7 @@ pub fn doc_undo_redo(mut d: DocSession, actor: str, undo: bool) -> protocol.Patc
 
 /// A save between its two turns with the document.
 priv struct SavePlan {
+    doc_id: str
     path: str
     bytes: Vec<u8>
     /// Revision that `bytes` hold
@@ -601,7 +619,7 @@ priv struct SavePlan {
 
 /// The document can be read while its bytes are made, and also changed while they go to the disk.
 pub fn ServerStore.save(st: ServerStore, doc_id: str, req: protocol.SaveReq) -> protocol.SaveResp
-    needs { std.sys.Fs } fails { ApiError } {
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let entry = st.find(doc_id)?
     defer drop_entry(move entry)
     let given: Option<str> = if req.path is .Some(path) { .Some(canonical_path(path)?) } else { .None }
@@ -613,7 +631,7 @@ pub fn ServerStore.save(st: ServerStore, doc_id: str, req: protocol.SaveReq) -> 
 }
 
 priv fn ServerStore.save_entry(st: ServerStore, e: DocEntry, given: Option<str>, active_sheet: Option<u32>) -> protocol.SaveResp
-    needs { std.sys.Fs } fails { ApiError } {
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     let planned = e.session.read<Result<SavePlan, ApiError>> { d =>
         try {
             doc_enter(d)?
@@ -623,7 +641,10 @@ priv fn ServerStore.save_entry(st: ServerStore, e: DocEntry, given: Option<str>,
     let plan = (move planned)?
     let written = write_workbook_file(plan.path, plan.bytes.view_of())
     let done = e.session.write<Result<protocol.SaveResp, ApiError>> { mut d => try st.finish_save(mut d, e.feed, plan, written, active_sheet) }
-    (move done)?
+    let resp = (move done)?
+    // Changes made during the save keep their copy until the next one
+    if !resp.unsaved { st.drop_copy(plan.doc_id, false) }
+    resp
 }
 
 priv fn ServerStore.finish_save(
@@ -651,6 +672,9 @@ priv fn ServerStore.finish_save(
 priv fn ServerStore.plan_save(st: ServerStore, d: DocSession, given: Option<str>, active_sheet: Option<u32>) -> SavePlan fails { ApiError } {
     let asked: Option<str> = if given.is_some() { given.clone() } else { d.path.clone() }
     let .Some(path) = asked else { fail bad_request("the document has no file yet: give a path to save to") }
+    if given.is_none() && path_has_ext(path, ".ods") {
+        fail conflict("an .ods file can be opened, but not written: give a path ending in .xlsx or .pswb")
+    }
     if !(path_has_ext(path, ".xlsx") || path_has_ext(path, ".pswb") || path_has_ext(path, ".csv")) {
         fail bad_request("cannot save as ${path_file_name(path)}: use .xlsx, .pswb or .csv")
     }
@@ -673,7 +697,7 @@ priv fn ServerStore.plan_save(st: ServerStore, d: DocSession, given: Option<str>
     match move encode_workbook(d.wb, sheet, path) {
         .Ok(bytes) => {
             let warnings: Vec<str> = if path_has_ext(path, ".xlsx") { protocol.xlsx_save_warnings(d.wb) } else { [] }
-            SavePlan { path, bytes: move bytes, revision: d.revision, own, warnings: if warnings.is_empty() { .None } else { .Some(warnings) } }
+            SavePlan { doc_id: d.doc_id.clone(), path, bytes: move bytes, revision: d.revision, own, warnings: if warnings.is_empty() { .None } else { .Some(warnings) } }
         }
         .Err(reason) => {
             std.sync.Mutex.with<DocRegistry, ()>(st.registry) { mut reg => reg.settle(d.doc_id, false) }

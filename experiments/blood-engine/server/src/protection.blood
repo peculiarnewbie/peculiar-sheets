@@ -1,0 +1,88 @@
+/// Why an edit of a protected sheet is refused. Many functions of the engine do nothing at all on such a
+/// sheet, so the edits of a patch ask here before they use one of those.
+namespace server
+
+/// What the protection of a sheet can allow as a whole.
+@derive(Copy, Eq)
+priv enum SheetAct { Sort, Filter, Format, InsertRows, DeleteRows, InsertCols, DeleteCols }
+
+pub fn forbidden(message: str) -> ApiError { ApiError { status: 403, code: "protected", message: message.clone() } }
+
+/// The refusal for a reason that the engine gives. Protection is the only one that is not the fault of the
+/// request, and the engine tells it by nothing but the words.
+priv fn engine_refusal(reason: str) -> ApiError {
+    if reason.starts_with("Sheet '") && reason.contains("' is protected") { forbidden(reason) } else { bad_request(reason) }
+}
+
+/// Like `checked`, for functions of the engine with an error type.
+priv fn checked_edit<T>(move result: Result<T, engine.EngineError>) -> T fails { ApiError } {
+    match move result {
+        .Ok(value) => value
+        .Err(e) => { fail engine_refusal(e.message) }
+    }
+}
+
+priv fn check_act(wb: engine.Workbook, sheet: engine.SheetId, act: SheetAct) fails { ApiError } {
+    let p = engine.workbook_sheet_protection(wb, sheet)
+    if !p.enabled { return }
+    let (allowed, what) = match act {
+        .Sort => (p.allow_sort, "sorting")
+        .Filter => (p.allow_filter, "filtering")
+        .Format => (p.allow_format_cells, "formatting cells")
+        .InsertRows => (p.allow_insert_rows, "inserting rows")
+        .DeleteRows => (p.allow_delete_rows, "deleting rows")
+        .InsertCols => (p.allow_insert_cols, "inserting columns")
+        .DeleteCols => (p.allow_delete_cols, "deleting columns")
+    }
+    if !allowed { fail forbidden("Sheet '${sheet_name(wb, sheet)}' is protected; $what is not allowed") }
+}
+
+/// Refuse an edit of cells of which one is locked.
+priv fn check_unlocked(wb: engine.Workbook, a: Area) fails { ApiError } {
+    if engine.workbook_edit_problem(wb, a.sheet, a.r0, a.c0, a.r1, a.c1) is .Some(e) { fail forbidden(e.message) }
+}
+
+priv fn check_cell_unlocked(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32) fails { ApiError } {
+    check_unlocked(wb, Area { sheet, r0: row, r1: row, c0: col, c1: col })?
+}
+
+/// Formatting, of which locking and unlocking cells is not even possible where it is allowed.
+priv fn check_format(wb: engine.Workbook, sheet: engine.SheetId, f: FormatFields) fails { ApiError } {
+    check_act(wb, sheet, .Format)?
+    let locks = f.locked.is_some() || (if f.fmt is .Some(dto) { dto.locked.is_some() } else { false })
+    if locks && engine.workbook_sheet_protection(wb, sheet).enabled {
+        fail forbidden("Sheet '${sheet_name(wb, sheet)}' is protected; locking or unlocking cells is not allowed")
+    }
+}
+
+/// `replace_all` leaves locked cells out. When that is all it found, the caller should know.
+priv fn check_replaced(wb: engine.Workbook, opts: engine.ReplaceOptions) fails { ApiError } {
+    for i in 0..wb.sheets.len() {
+        let sheet = wb.sheets[i].id
+        if !wb.sheets[i].protection.enabled || (if opts.sheet is .Some(s) { s != sheet } else { wb.sheets[i].hidden }) { continue }
+        for (row, col) in protocol.find_cells(wb, sheet, opts.query, MAX_FIND.to_u64()) {
+            if engine.workbook_is_formula(wb, sheet, row, col) && !opts.in_formulas { continue }
+            let text = protocol.edit_cell_text(wb, sheet, row, col)
+            if opts.match_case && !text.contains(opts.query) { continue }
+            if opts.whole_cell && !std.text.eq_fold(text, opts.query) { continue }
+            check_cell_unlocked(wb, sheet, row, col)?
+        }
+    }
+}
+
+priv fn apply_protect(mut d: DocSession, sheet: engine.SheetId, password: Option<str>, wanted: engine.SheetProtection, mut run: PatchRun) fails { ApiError } {
+    let p = wanted.clone()
+    if password is .Some(text) { if !text.is_empty() { p.password_hash = engine.protection_password_hash(text) } }
+    let cs = checked_edit(engine.workbook_protect_sheet(mut d.wb, sheet, p))?
+    run.note(cs)
+    run.notes.push("Protected ${sheet_title(d, sheet)}")
+}
+
+priv fn apply_unprotect(mut d: DocSession, sheet: engine.SheetId, password: Option<str>, mut run: PatchRun) fails { ApiError } {
+    match move engine.workbook_unprotect_sheet(mut d.wb, sheet, password) {
+        .Ok(cs) => run.note(cs)
+        // The password is missing or wrong
+        .Err(e) => { fail forbidden(e.message) }
+    }
+    run.notes.push("Unprotected ${sheet_title(d, sheet)}")
+}

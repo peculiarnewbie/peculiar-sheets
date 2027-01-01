@@ -1,0 +1,93 @@
+/// The pictures of a sheet: listing them, and what the edits of a patch do with them.
+namespace server
+
+/// Body of `GET /v1/docs/{id}/images`. `sheet` is an id or a name, by default the active sheet; `meta` leaves
+/// the files out.
+pub fn doc_images_json(d: DocSession, sheet: Option<str>, meta: bool) -> str fails { ApiError } {
+    let id: Option<u32> = if sheet is .Some(text) { (try std.num.parse_u32(text)).ok() } else { .None }
+    let sid = resolve_sheet(d, if id.is_some() { .None } else { sheet.clone() }, id)?
+    let images = engine.workbook_sheet_images(d.wb, sid)
+    if meta {
+        return std.json.encode(protocol.SheetImageListResp {
+            revision: d.revision, sheet_id: sid.raw, images: [protocol.image_meta_to_dto(images[i]) for i in 0..images.len()],
+        })
+    }
+    std.json.encode(protocol.SheetImagesResp {
+        revision: d.revision, sheet_id: sid.raw, images: [protocol.image_to_dto(images[i]) for i in 0..images.len()],
+    })
+}
+
+pub fn image_count(wb: engine.Workbook, sheet: engine.SheetId) -> u32 {
+    let at = wb.sheet_index_by_id.lookup(sheet) ?? return 0
+    wb.sheets[at].images.len().to_u32()
+}
+
+// ── Edits ───────────────────────────────────────────────────────────────────
+
+/// The picture fields of an `add_image` or `update_image`, as sent.
+priv struct ImageFields {
+    name: Option<str>
+    mime: Option<str>
+    bytes_b64: Option<str>
+    cell: Option<str>
+    anchor_col: Option<u32>
+    anchor_row: Option<u32>
+    offset_x: Option<f32>
+    offset_y: Option<f32>
+    width_px: Option<f32>
+    height_px: Option<f32>
+}
+
+/// `old` with the fields given.
+priv fn changed_image(d: DocSession, sheet: engine.SheetId, f: ImageFields, move old: engine.SheetImage) -> engine.SheetImage fails { ApiError } {
+    let next = move old
+    if f.name is .Some(name) { next.name = name.clone() }
+    if f.bytes_b64 is .Some(text) {
+        next.bytes = checked(protocol.bytes_from_b64(text, "bytes_b64"))?
+        // Another file can be of another type
+        next.mime = protocol.image_mime(next.bytes.view_of(), next.name) ?? next.mime.clone()
+    }
+    if f.mime is .Some(mime) { next.mime = mime.clone() }
+    if next.mime.is_empty() { fail bad_request("give the mime of the picture, such as image/png") }
+    if f.cell is .Some(text) {
+        let (sid, row, col) = resolve_cell(d, .None, .Some(sheet.raw), .Some(text.clone()), .None, .None)?
+        if sid != sheet { fail bad_request("the cell \"$text\" is on another sheet than the picture") }
+        next.anchor_row = row
+        next.anchor_col = col
+    }
+    next.anchor_col = f.anchor_col ?? next.anchor_col
+    next.anchor_row = f.anchor_row ?? next.anchor_row
+    next.offset_x = f.offset_x ?? next.offset_x
+    next.offset_y = f.offset_y ?? next.offset_y
+    next.width_px = f.width_px ?? next.width_px
+    next.height_px = f.height_px ?? next.height_px
+    next
+}
+
+priv fn apply_add_image(mut d: DocSession, sheet: engine.SheetId, id: str, f: ImageFields, mut run: PatchRun) fails { ApiError } {
+    let blank = engine.SheetImage { id: id.clone(), name: "", mime: "", bytes: Vec.new(), anchor_col: 0, anchor_row: 0 }
+    let image = changed_image(d, sheet, f, move blank)?
+    let (made, cs) = checked_edit(engine.workbook_add_image(mut d.wb, sheet, image))?
+    run.note(cs)
+    run.notes.push("Added the picture $made")
+}
+
+priv fn apply_update_image(mut d: DocSession, sheet: engine.SheetId, id: str, f: ImageFields, mut run: PatchRun) fails { ApiError } {
+    let old = known_image(d, sheet, id)?
+    let image = changed_image(d, sheet, f, move old)?
+    let cs = checked_edit(engine.workbook_update_image(mut d.wb, sheet, image))?
+    run.note(cs)
+}
+
+priv fn known_image(d: DocSession, sheet: engine.SheetId, id: str) -> engine.SheetImage fails { ApiError } {
+    let images = engine.workbook_sheet_images(d.wb, sheet)
+    for i in 0..images.len() { if images[i].id == id { return images[i].clone() } }
+    let there = if images.is_empty() { "has none" } else { "has ${std.text.join([images[i].id.clone() for i in 0..images.len()], ", ")}" }
+    fail bad_request("there is no picture \"$id\" on the sheet, which $there")
+}
+
+priv fn apply_remove_image(mut d: DocSession, sheet: engine.SheetId, id: str, mut run: PatchRun) fails { ApiError } {
+    let _ = known_image(d, sheet, id)?
+    let cs = checked_edit(engine.workbook_remove_image(mut d.wb, sheet, id))?
+    run.note(cs)
+}

@@ -385,7 +385,7 @@ test "args: the series of a chart" {
 test "args: chart" {
     assert sends(["chart", "add", "line", "--series", "Revenue=Data!E2:E9@#2563EB", "--series=Data!F2:F9", "--categories", "Data!A2:A9", "--title", "T",
         "--at", "'My Report'!G3", "--width", "600", "--no-legend"], [
-        "\"op\":\"add_chart\"", "\"chart_kind\":\"line\"", "{\"name\":\"Revenue\",\"values_ref\":\"Data!E2:E9\",\"color_rgb\":\"#2563EB\"}",
+        "\"op\":\"add_chart\"", "\"chart_kind\":\"line\"", "{\"name\":\"Revenue\",\"values_ref\":\"Data!E2:E9\",\"color_rgb\":\"#2563EB\"",
         "\"values_ref\":\"Data!F2:F9\"", "\"categories_ref\":\"Data!A2:A9\"", "\"title\":\"T\"", "\"sheet\":\"My Report\"", "\"anchor_col\":6", "\"anchor_row\":2",
         "\"width_px\":600", "\"height_px\":null", "\"show_legend\":false",
     ])
@@ -1759,5 +1759,71 @@ test "daemon: sort-range, dedupe, split-text, fill-series, name, and newer chart
         let outcome = check_data_tools(rig)
         rig.finish()
         if outcome is .Err(reason) { assert reason == "" }
+    }
+}
+
+priv fn check_extras(rig: Rig) -> Result<(), str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let ods = std.path.join(rig.dir, "budget.ods")
+    let png = std.path.join(rig.dir, "dot.png")
+    let bank = std.path.join(rig.dir, "bank.csv")
+    if (try std.sys.Fs.write(ods, ex_bytes(EX_ODS))).is_err() || (try std.sys.Fs.write(png, ex_bytes(EX_PNG))).is_err() { return .Err("cannot write the files") }
+    let data = std.bytes.Bytes.new()
+    for b in std.bytes.of_str("Export\nName;Price\nCaf") { data.push_byte(b) }
+    data.push_byte(0xE9)
+    for b in std.bytes.of_str(";1,5\n007;3\n") { data.push_byte(b) }
+    if (try std.sys.Fs.write_atomic(bank, data.view_of())).is_err() { return .Err("cannot write the files") }
+
+    // .ods files, with what is missing of them on stderr
+    let opened = rig.run(["open", ods.clone()])
+    if opened.code != 0 { return .Err(opened.err.clone()) }
+    want(opened.err, "ps_cli: warning: Data validation was not imported.")?
+    same(rig.ok(["read", "A4:B4", "--csv"])?, "Total,1200\n")?
+    want(rig.ok(["inspect"])?, "Warning: Data validation")?
+    want(rig.refused(["save"])?, ".ods")?
+
+    // Protection
+    let _ = rig.ok(["format", "B2:B3", "--locked", "false", "--font", "Georgia", "--indent", "1", "--rotate", "-45"])?
+    let _ = rig.ok(["protect", "--sheet", "Budget", "--password", "s3cret", "--allow-sort"])?
+    want(rig.ok(["inspect", ods.clone()])?, "protected with a password, allows sort")?
+    want(rig.refused(["set", "A1=x"])?, "Sheet 'Budget' is protected; cell A1 is locked")?
+    let _ = rig.ok(["set", "B2=1000"])?
+    same(rig.ok(["read", "B4", "--csv"])?, "1300\n")?
+    want(rig.refused(["unprotect", "--password", "no"])?, "ps_cli: ")?
+    let _ = rig.ok(["unprotect", "--password", "s3cret"])?
+    let _ = rig.ok(["set", "A1=x"])?
+
+    // Pictures
+    same(rig.ok(["image", "list"])?, "No images.\n")?
+    want(rig.ok(["image", "add", png, "--at", "G2", "--name", "Dot", "--width", "40", "--height", "30"])?, "img_")?
+    want(rig.ok(["image", "list"])?, "| Dot | Budget!G2 | 40 x 30 | image/png |")?
+    want(rig.ok(["inspect"])?, "images: 1")?
+    let listed = rig.ok(["image", "list", "--json"])?
+    let image: str = ""
+    for part in listed.split("\"") { if part.starts_with("img_") { image = part.clone() } }
+    want(rig.refused(["image", "remove", "none"])?, image)?
+    let _ = rig.ok(["image", "remove", image])?
+    same(rig.ok(["image", "list"])?, "No images.\n")?
+
+    // A chart with two axes, and icons
+    let _ = rig.ok(["chart", "add", "--kind", "combo", "--series", "Cost=B2:B3:column", "--series", "Share=B2:B3:line:secondary", "--y2-title", "Percent"])?
+    let charts = rig.ok(["chart", "list"])?
+    want(charts, "Secondary axis: Percent")?
+    want(charts, ", line, secondary axis)")?
+    let _ = rig.ok(["cond-format", "add", "B2:B3", "--icon-set", "3traffic", "--reverse"])?
+    want(rig.ok(["inspect", "--json"])?, "\"cond_format_count\":1")?
+
+    // Text files with options
+    want(rig.ok(["open", bank.clone(), "--delimiter", "semicolon", "--encoding", "win1252", "--skip-rows", "1", "--raw-text"])?, "bank.csv")?
+    same(rig.ok(["read", bank, "A1:A3", "--csv"])?, "Name\nCafé\n007\n")
+}
+
+@timeout(ms: 60000)
+test "daemon: .ods files, protection, pictures, two axes and CSV options" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let rig = new_rig("extras")?
+        let outcome = check_extras(rig)
+        rig.finish()
+        assert outcome == .Ok(())
     }
 }

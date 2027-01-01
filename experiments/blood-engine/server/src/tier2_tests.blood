@@ -1,0 +1,319 @@
+namespace server
+
+/// A file of LibreOffice's kind: a sheet "Budget" with a sum in B4, and validations, which are not read
+const T2_ODS: str = "UEsDBBQAAAAAAAAAIQCFbDmKLgAAAC4AAAAIAAAAbWltZXR5cGVhcHBsaWNhdGlvbi92bmQub2FzaXMub3BlbmRvY3VtZW50LnNwcmVhZHNoZWV0UEsDBBQAAAAIAAAAIQAek/2+FgEAACgEAAALAAAAY29udGVudC54bWy1U89PgzAU/ldIT3qAsnHRBliCyRIPXnQ7GQ8dfUyS0kfoY27/vVWQDOMWneHSvl/f1+9r8uLFvtLeDhpboknYLAiZByZHVZptwtarpX/DFmmMRVHmIBTmbQWG/BwNudtzYGNF100YMq8fPCKM2ADfoDoMia0bkMq+AlAak9xoED2rv5O6VJIcgeVfvc/T62IjK/da1qotEBsN+A2+jQs5aD2okroFnw61Q1tqnMUPNOxJ1Ok9QRXzPnHBN4rLSO/Q0llSflb7xWYe3S/+20yhURIbdRJ2G4aMT6Z7iaim0R1NqnuFJPXfhHeFApuq1dKtTiGSp/XD1XOQzUWQRS/X7NfeZvNT5o4rLvtp8/hoN/mJRU/fAVBLAQIUABQAAAAAAAAAIQCFbDmKLgAAAC4AAAAIAAAAAAAAAAAAAACAAQAAAABtaW1ldHlwZVBLAQIUABQAAAAIAAAAIQAek/2+FgEAACgEAAALAAAAAAAAAAAAAACAAVQAAABjb250ZW50LnhtbFBLBQYAAAAAAgACAG8AAACTAQAAAAA="
+/// A red dot, 1 x 1
+const T2_PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+
+priv fn t2_bytes(text: str) -> Vec<u8> {
+    match move protocol.bytes_from_b64(text, "fixture") { .Ok(data) => move data, .Err(_) => [] }
+}
+
+/// A folder of its own. The server takes only full paths, which `MemFs` has none of on Windows.
+priv fn t2_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+    let dir = std.path.join(temp, "blood-sheets-tier2-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+/// One cell of the first sheet of the first document.
+priv fn t2_cell(st: ServerStore, row: u32, col: u32) -> protocol.ViewportCellDto fails { ApiError } {
+    let sheet = peek(st, 0)?.active_sheet
+    look(st, protocol.ViewportReq { sheet: sheet.raw, start_row: row, row_count: 1, start_col: col, col_count: 1 })?.rows[0].cells[0].clone()
+}
+
+test "store: fonts, indents, rotation and the color of a number format" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, r#"[{"op":"set_table","start":"A1","rows":[[-5],[5]]},{"op":"set_format","range":"A1:A2","custom_num_fmt":"[Green]0;[Red]-0","font_family":"Georgia","indent":2,"rotation":-45}]"#)?
+        assert t2_cell(st, 0, 0)?.display_color == .Some(0xDC2626)
+        let green = t2_cell(st, 1, 0)?
+        assert green.display_color.is_some() && green.display_color != .Some(0xDC2626)
+        let f = format_of(st, "A1")?
+        assert f.font_family == .Some("Georgia") && f.indent == .Some(2) && f.rotation == .Some(-45) && f.locked.is_none()
+        let _ = patch(st, r#"[{"op":"set_format","range":"A1:A2","font_family":"","indent":0,"rotation":255}]"#)?
+        let g = format_of(st, "A1")?
+        assert g.font_family.is_none() && g.indent.is_none() && g.rotation == .Some(255)
+        for op in [r#"{"op":"set_format","range":"A1","indent":16}"#, r#"{"op":"set_format","range":"A1","rotation":120}"#] { assert refused_with(st, op).0 == 400 }
+        let _ = patch(st, r#"[{"op":"set_format","range":"A1","num_fmt":"general","custom_num_fmt":""}]"#)?
+        assert t2_cell(st, 0, 0)?.display_color.is_none()
+    }
+}
+
+test "store: rich text, dry and with undo" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let op = r##"{"op":"set_rich_text","cell":"B2","runs":[{"text":"Net ","bold":true},{"text":"2027","color_rgb":"#DC2626"}]}"##
+        let dry = patch_first(st, decode_body<protocol.PatchReq>("{\"dry_run\":true,\"ops\":[$op]}")?)?
+        assert dry.dry_run && dry.dirty_count == 1 && t2_cell(st, 1, 1)?.rich_runs.is_empty()
+        let _ = patch(st, "[$op]")?
+        let cell = t2_cell(st, 1, 1)?
+        assert cell.display == "Net 2027" && cell.rich_runs.len() == 2
+        assert cell.rich_runs[0].bold == .Some(true) && cell.rich_runs[1].color_rgb == .Some("#DC2626")
+        let _ = step(st, "me", true)?
+        assert t2_cell(st, 1, 1)?.rich_runs.is_empty() && t2_cell(st, 1, 1)?.display == ""
+        let _ = step(st, "me", false)?
+        assert t2_cell(st, 1, 1)?.rich_runs.len() == 2
+        // Typing makes it plain
+        let _ = patch(st, r#"[{"op":"set_cell","cell":"B2","value":"x"}]"#)?
+        assert t2_cell(st, 1, 1)?.rich_runs.is_empty()
+        assert refused_with(st, r#"{"op":"set_rich_text","cell":"B2","runs":[{"text":"x","color_rgb":"red"}]}"#).0 == 400
+    }
+}
+
+test "store: icon sets" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, r#"[{"op":"set_table","start":"A1","rows":[[1],[50],[100]]},{"op":"add_cond_format","range":"A1:A3","rule_kind":"icon_set","icon_set":"3arrows"}]"#)?
+        let (low, high) = (t2_cell(st, 0, 0)?.cf_icon, t2_cell(st, 2, 0)?.cf_icon)
+        assert low is .Some(a) && high is .Some(b) && a.kind == "3arrows" && a.index != b.index
+        assert !t2_cell(st, 0, 0)?.cf_hide_value
+        let _ = patch(st, r#"[{"op":"clear_cond_formats"},{"op":"add_cond_format","range":"A1:A3","rule_kind":"icon_set","icon_set":"3arrows","reverse":true,"show_value":false}]"#)?
+        assert t2_cell(st, 0, 0)?.cf_icon == high && t2_cell(st, 2, 0)?.cf_icon == low && t2_cell(st, 0, 0)?.cf_hide_value
+        let d = peek(st, 0)?
+        let rule = sheet_rules_dto(d.wb, d.active_sheet).cond_formats[0].clone()
+        assert rule.kind == "icon_set" && rule.icon_set == .Some("3arrows") && rule.reverse && !rule.show_value
+        let (status, reason) = refused_with(st, r#"{"op":"add_cond_format","range":"A1:A3","rule_kind":"icon_set","icon_set":"9hearts"}"#)
+        assert status == 400 && reason.contains("3arrows")
+        assert refused_with(st, r#"{"op":"add_cond_format","range":"A1:A3","rule_kind":"icon_set"}"#).0 == 400
+    }
+}
+
+test "store: a protected sheet refuses edits of locked cells, and takes the others" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, r#"[{"op":"rename_sheet","sheet":"Sheet1","new_name":"Data"},{"op":"set_table","start":"A1","rows":[["b",1],["a",2]]},
+            {"op":"set_format","range":"B1:B9","locked":false},{"op":"protect_sheet","password":"s3cret"}]"#)?
+        let seen = doc_inspect(peek(st, 0)?).sheets[0].protection
+        assert seen.enabled && seen.has_password && !seen.allow_sort
+        let before = peek(st, 0)?.revision
+        let (status, reason) = refused_with(st, r#"{"op":"set_cell","cell":"A1","value":"x"}"#)
+        assert status == 403 && reason.contains("Sheet 'Data' is protected; cell A1 is locked")
+        for op in [
+            r#"{"op":"set_table","start":"A1","rows":[["x","y"]]}"#, r#"{"op":"clear_range","range":"A1:B2"}"#, r#"{"op":"paste_tsv","start":"A1","tsv":"x"}"#,
+            r#"{"op":"fill_range","range":"A1:A5"}"#, r#"{"op":"insert_rows","range":"1:1"}"#, r#"{"op":"delete_rows","range":"1:1"}"#,
+            r#"{"op":"insert_cols","range":"A:A"}"#, r#"{"op":"delete_cols","range":"A:A"}"#, r#"{"op":"sort_range","range":"A1:B2","keys":[{"col":"A"}]}"#,
+            r#"{"op":"set_format","range":"A1","bold":true}"#, r#"{"op":"set_auto_filter","range":"A1:B2"}"#, r#"{"op":"merge_cells","range":"A1:B1"}"#,
+            r#"{"op":"set_rich_text","cell":"A1","runs":[{"text":"x","bold":true}]}"#, r#"{"op":"paste_special","src_range":"B1","dest_range":"A1"}"#,
+            r#"{"op":"fill_series","range":"A1:A5","direction":"down"}"#, r#"{"op":"replace_all","query":"a","replacement":"z"}"#,
+        ] {
+            let (status, reason) = refused_with(st, op)
+            assert status == 403 && reason.contains("protected")
+        }
+        assert peek(st, 0)?.revision == before && shown(st, "A1:B2")? == "b|1/a|2"
+        // Unlocked cells can be edited, and a refused op takes the rest of its patch along
+        let _ = patch(st, r#"[{"op":"set_cell","cell":"B1","value":7}]"#)?
+        assert refused_with(st, r#"{"op":"set_cell","cell":"B1","value":8},{"op":"set_cell","cell":"A1","value":8}"#).0 == 403
+        assert shown(st, "A1:B2")? == "b|7/a|2"
+
+        assert refused_with(st, r#"{"op":"unprotect_sheet"}"#).0 == 403
+        assert refused_with(st, r#"{"op":"unprotect_sheet","password":"no"}"#).0 == 403
+        let _ = patch(st, r#"[{"op":"unprotect_sheet","password":"s3cret"},{"op":"set_cell","cell":"A1","value":"x"}]"#)?
+        assert shown(st, "A1")? == "x" && !doc_inspect(peek(st, 0)?).sheets[0].protection.enabled
+        let _ = step(st, "me", true)?
+        assert doc_inspect(peek(st, 0)?).sheets[0].protection.enabled
+
+        // What is allowed works, and the rest still does not
+        let _ = patch(st, r#"[{"op":"unprotect_sheet","password":"s3cret"},{"op":"protect_sheet","allow_sort":true,"allow_format_cells":true,"allow_insert_rows":true}]"#)?
+        let _ = patch(st, r#"[{"op":"sort_range","range":"A1:B2","keys":[{"col":"A"}],"has_header":false},{"op":"set_format","range":"A1","bold":true},{"op":"insert_rows","range":"5:5"}]"#)?
+        assert shown(st, "A1:B2")? == "a|2/b|7"
+        assert refused_with(st, r#"{"op":"delete_rows","range":"1:1"}"#).0 == 403
+        // Else formatting would be a way around the lock
+        assert refused_with(st, r#"{"op":"set_format","range":"A1","locked":false}"#).0 == 403
+    }
+}
+
+test "store: an .ods file opens with warnings, and is saved as another kind" {
+    provide { std.sys.Host } {
+        let dir = t2_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let st = ServerStore.new("t")
+        defer st.release()
+        std.sys.Fs.write("$dir/budget.ods", t2_bytes(T2_ODS))?
+        let resp = st.open(protocol.OpenDocReq { path: .Some("$dir/budget.ods") })?
+        assert resp.warnings == ["Data validation was not imported."] && !resp.doc.unsaved
+        let d = peek(st, 0)?
+        assert shown(st, "A1:B4")? == "Item|Cost/Rent|900/Food|300/Total|1200"
+        assert doc_state(d).warnings == resp.warnings && doc_inspect(d).warnings == resp.warnings
+        let _ = patch(st, r#"[{"op":"set_cell","cell":"B2","value":1000}]"#)?
+        assert shown(st, "B4")? == "1300"
+        match try st.save(resp.doc.doc_id, protocol.SaveReq {}) { .Ok(_) => assert false, .Err(e) => assert e.status == 409 && e.message.contains(".xlsx") }
+        assert !st.save(resp.doc.doc_id, protocol.SaveReq { path: .Some("$dir/budget.xlsx") })?.unsaved
+        assert std.sys.Fs.exists("$dir/budget.xlsx")?
+        std.sys.write_text("$dir/bad.ods", "no")?
+        assert (try st.open(protocol.OpenDocReq { path: .Some("$dir/bad.ods") })).is_err()
+    }
+}
+
+test "store: text files with options, and their preview" {
+    provide { std.sys.Host } {
+        let dir = t2_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let st = ServerStore.new("t")
+        defer st.release()
+        // "Exported / Name;Price / Café;12 / 007;3", with é in one byte
+        let data = std.bytes.Bytes.new()
+        for b in std.bytes.of_str("Exported\nName;Price\nCaf") { data.push_byte(b) }
+        data.push_byte(0xE9)
+        for b in std.bytes.of_str(";12\n007;3\n") { data.push_byte(b) }
+        std.sys.Fs.write_atomic("$dir/bank.csv", data.view_of())?
+        let opts = protocol.CsvImportOptionsDto { delimiter: "semicolon", encoding: "win1252", skip_rows: 1, sheet_name: "Bank" }
+        let seen = csv_preview(protocol.CsvPreviewReq { path: .Some("$dir/bank.csv"), options: opts.clone(), max_rows: 2 })?
+        assert seen.rows == [["Name", "Price"], ["Café", "12"]] && seen.col_count == 2 && seen.detected_delimiter == "semicolon" && seen.detected_encoding == "win1252"
+        let found = csv_preview(protocol.CsvPreviewReq { bytes_b64: .Some(protocol.bytes_to_b64(data.view_of())), options: protocol.CsvImportOptionsDto { skip_rows: 1 } })?
+        assert found.detected_delimiter == "semicolon" && found.rows[1][0] == "Café"
+        assert (try csv_preview(protocol.CsvPreviewReq {})).is_err()
+        assert (try csv_preview(protocol.CsvPreviewReq { path: .Some("$dir/none.csv") })).is_err()
+        assert (try csv_preview(protocol.CsvPreviewReq { path: .Some("$dir/bank.csv"), options: protocol.CsvImportOptionsDto { delimiter: "x" } })).is_err()
+
+        let _ = st.open(protocol.OpenDocReq { path: .Some("$dir/bank.csv"), csv_options: .Some(opts.clone()) })?
+        assert shown(st, "A1:B3")? == "Name|Price/Café|12/7|3" && doc_inspect(peek(st, 0)?).sheets[0].name == "Bank"
+        let _ = st.close(st.list().docs[0].doc_id, "me")?
+        let _ = st.open(protocol.OpenDocReq { path: .Some("$dir/bank.csv"), csv_options: .Some(protocol.CsvImportOptionsDto { typed_values: false, ..opts.clone() }) })?
+        assert shown(st, "A3")? == "007" && t2_cell(st, 2, 1)?.kind == "text"
+        std.sys.Fs.write("$dir/b.ods", t2_bytes(T2_ODS))?
+        assert (try st.open(protocol.OpenDocReq { path: .Some("$dir/b.ods"), csv_options: .Some(opts.clone()) })).is_err()
+    }
+}
+
+test "store: unsaved changes outlive a crash" {
+    provide { std.sys.Host } {
+        let dir = t2_dir()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let old = ServerStore.new("old", .Some(dir.clone()))
+        defer old.release()
+        let id = blank(old)?
+        // Nothing to lose yet
+        assert !old.checkpoint(id)?.saved && old.list_recovery()?.entries.is_empty()
+        let _ = patch(old, r#"[{"op":"set_cell","cell":"A1","value":"kept"}]"#)?
+        // A patch does not wait for a copy, and the first one is due after a while
+        assert old.keep_copies(false) == 0 && old.list_recovery()?.entries.is_empty()
+        assert old.checkpoint(id)?.saved && std.sys.Fs.exists("$dir/recovery/$id.pswb")?
+        let mine = old.list_recovery()?.entries
+        assert mine.len() == 1 && mine[0].doc_id == id && mine[0].is_open && mine[0].saved_at_ms > 0
+        assert (try old.restore_recovery(id)).is_err()
+        // The same revision is not written twice
+        assert old.keep_copies(true) == 0
+
+        let st = ServerStore.new("new", .Some(dir.clone()))
+        defer st.release()
+        let left = st.list_recovery()?.entries
+        assert left.len() == 1 && !left[0].is_open
+        let back = st.restore_recovery(id)?
+        assert back.doc.unsaved && back.doc.doc_id != id && shown(st, "A1")? == "kept"
+        // The document has a copy of its own in place of the old one
+        let now = st.list_recovery()?.entries
+        assert now.len() == 1 && now[0].doc_id == back.doc.doc_id && !(std.sys.Fs.exists("$dir/recovery/$id.pswb")?)
+        assert (try st.restore_recovery(id)).is_err() && (try st.discard_recovery("../x")).is_err()
+
+        // Saving and closing end it, and so does discarding
+        let _ = st.save(back.doc.doc_id, protocol.SaveReq { path: .Some("$dir/a.pswb") })?
+        assert st.list_recovery()?.entries.is_empty()
+        let _ = patch(st, r#"[{"op":"set_cell","cell":"A2","value":1}]"#)?
+        assert st.keep_copies(true) == 1
+        st.discard_recovery(back.doc.doc_id)?
+        assert st.list_recovery()?.entries.is_empty()
+        let _ = patch(st, r#"[{"op":"set_cell","cell":"A2","value":2}]"#)?
+        assert st.keep_copies(true) == 1 && st.list_recovery()?.entries.len() == 1
+        let _ = st.close(back.doc.doc_id, "me")?
+        assert st.list_recovery()?.entries.is_empty() && !(std.sys.Fs.exists("$dir/recovery/${back.doc.doc_id}.pswb")?)
+    }
+}
+
+/// Pictures, charts, text files and recovery, as a client sees them.
+priv fn t2_client(base: str, dir: str) -> Result<(), str> needs { protocol.Transport, std.sys.Fs } {
+    let client = protocol.Client.new(base, TEST_TOKEN)
+    let id = client.open_doc(protocol.OpenDocReq { mode: "blank" })?.doc.doc_id.clone()
+    let sheet = first_sheet(client, id)?.id
+
+    // Pictures
+    let added = edit(client, id, "{\"op\":\"add_image\",\"cell\":\"G2\",\"name\":\"Dot\",\"bytes_b64\":\"$T2_PNG\",\"width_px\":120}")?
+    assert added.summary.contains("img_")
+    assert first_sheet(client, id)?.image_count == 1 && client.inspect(id)?.sheets[0].image_count == 1
+    let full = client.sheet_images(id, sheet)?.images
+    assert full.len() == 1 && full[0].bytes_b64 == T2_PNG && full[0].mime == "image/png"
+    assert full[0].anchor_col == 6 && full[0].anchor_row == 1 && full[0].width_px == 120.0
+    let image = full[0].id.clone()
+    assert client.list_images(id, sheet)?.images[0].byte_count > 0
+    let _ = edit(client, id, "{\"op\":\"update_image\",\"image_id\":\"$image\",\"cell\":\"B5\",\"name\":\"Red\"}")?
+    let moved = client.list_images(id, sheet)?.images[0].clone()
+    assert moved.name == "Red" && moved.anchor_col == 1 && moved.anchor_row == 4 && moved.width_px == 120.0
+    assert mcp_tool(base, "sheets_images", "{}").contains("\"name\":\"Red\"")
+    let _ = edit(client, id, "{\"op\":\"remove_image\",\"image_id\":\"$image\"}")?
+    assert client.sheet_images(id, sheet)?.images.is_empty()
+    let _ = client.undo(id, "me")?
+    assert client.sheet_images(id, sheet)?.images.len() == 1
+    assert edit(client, id, "{\"op\":\"remove_image\",\"image_id\":\"none\"}").is_err()
+    assert edit(client, id, "{\"op\":\"add_image\",\"cell\":\"A1\",\"bytes_b64\":\"***\"}").is_err()
+    assert client.sheet_images(id, 999).is_err()
+
+    // A chart with two axes
+    let _ = edit(client, id, r#"{"op":"set_table","start":"A1","rows":[["Q1",100,0.1],["Q2",200,0.3]]},
+        {"op":"add_chart","chart_kind":"combo","y2_axis_title":"Margin","categories_ref":"A1:A2","series":[{"name":"R","values_ref":"B1:B2","kind":"column"},{"name":"M","values_ref":"C1:C2","kind":"line","secondary_axis":true}]}"#)?
+    let chart = client.eval_charts(id, sheet)?.charts[0].clone()
+    assert chart.kind == "combo" && chart.has_secondary_axis && chart.y2_axis_title == "Margin" && chart.y2_max >= 0.3 && chart.y2_max < 10.0
+    assert chart.series[0].kind == .Some("column") && !chart.series[0].secondary_axis
+    assert chart.series[1].kind == .Some("line") && chart.series[1].secondary_axis
+    let _ = edit(client, id, "{\"op\":\"update_chart\",\"chart_id\":${chart.id},\"y2_axis_title\":\"Share\"}")?
+    assert first_sheet(client, id)?.charts[0].y2_axis_title == "Share"
+
+    // A locked cell is a 403 with a code
+    let _ = edit(client, id, r#"{"op":"protect_sheet"}"#)?
+    assert first_sheet(client, id)?.protection.enabled
+    let (status, body) = raw_request(base, true, "/v1/docs/$id/patch", TEST_TOKEN, .Some(r#"{"ops":[{"op":"set_cell","cell":"A1","value":1}]}"#))
+    assert status == 403 && body.contains("\"code\":\"protected\"") && body.contains("cell A1 is locked")
+    let _ = edit(client, id, r#"{"op":"unprotect_sheet"}"#)?
+
+    let csv = client.preview_csv(protocol.CsvPreviewReq { bytes_b64: .Some(protocol.bytes_to_b64(std.bytes.of_str("a;b\n1;2\n"))) })?
+    assert csv.detected_delimiter == "semicolon" && csv.rows == [["a", "b"], ["1", "2"]]
+
+    // Copies for after a crash
+    assert client.checkpoint(id)?.saved
+    let kept = client.list_recovery()?.entries
+    assert kept.len() == 1 && kept[0].id == id && kept[0].is_open && client.restore_recovery(id).is_err()
+    let copy = std.path.join(dir, "recovery/$id.pswb")
+    assert std.sys.Fs.exists(copy) ?? false
+    let _ = client.discard_recovery(id)?
+    assert client.list_recovery()?.entries.is_empty() && client.discard_recovery(id).is_err()
+    assert !(std.sys.Fs.exists(copy) ?? true)
+
+    let listed = raw_request(base, true, "/mcp", TEST_TOKEN, .Some(r#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#)).1
+    for word in ["set_rich_text", "protect_sheet", "unprotect_sheet", "add_image", "update_image", "remove_image", "combo", "secondary_axis", "icon_set", ".ods", "csv_options", "font_family", "sheets_images"] {
+        assert listed.contains(word)
+    }
+    .Ok(())
+}
+
+test "http: pictures, two axes, protection, CSV previews and recovery" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(temp, "blood-sheets-tier2-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(0)?
+        defer handle.release()
+        let base = "http://127.0.0.1:${srv.port()}"
+        let state = HttpState.new(TEST_TOKEN, "t", 42, .Some(dir.clone()))
+        let (ran, outcome) = scope {
+            let clients = fork {
+                let outcome = t2_client(base, dir)
+                let _ = protocol.Client.new(base, TEST_TOKEN).shutdown()
+                outcome
+            }
+            let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
+            (ran, std.tasks.Task.join<Result<(), str>, std.tasks.NoError>(move clients).ok() ?? .Err("the client crashed"))
+        }
+        release_state(move state)
+        assert outcome == .Ok(())
+        assert ran
+    }
+}

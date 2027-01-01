@@ -65,6 +65,8 @@ pub fn doc_state(d: DocSession) -> protocol.DocStateResp {
             tables: objects.tables.clone(),
             charts: objects.charts.clone(),
             pivots: objects.pivots.clone(),
+            protection: protocol.protection_to_dto(s.protection),
+            image_count: s.images.len().to_u32(),
         })
     }
     protocol.DocStateResp {
@@ -72,6 +74,7 @@ pub fn doc_state(d: DocSession) -> protocol.DocStateResp {
         can_undo: doc_can_undo(d), can_redo: doc_can_redo(d),
         calc_settings: protocol.calc_settings_to_dto(engine.workbook_get_calc_settings(d.wb)),
         dropped_features: engine.workbook_xlsx_dropped_features(d.wb),
+        warnings: d.warnings.clone(),
     }
 }
 
@@ -133,7 +136,9 @@ pub fn doc_view(d: DocSession, req: protocol.ViewportReq) -> Option<protocol.Vie
     let windows = view_windows(d, req)?
     let at = d.wb.sheet_index_by_id.lookup(windows[0].sheet) ?? fail no_sheet(windows[0].sheet)
     for w in windows { if has_cond_formats(d.wb.sheets[at], w) { return .None } }
-    .Some(viewport_resp(d, windows, [read_plain_view(d.wb, d.wb.sheets[at], w) for w in windows]))
+    let slices = [read_plain_view(d.wb, d.wb.sheets[at], w) for w in windows]
+    for i in 0..slices.len() { if has_colored_text(d.wb, slices[i]) { return .None } }
+    .Some(viewport_resp(d, windows, slices))
 }
 
 /// Whether a rule covers any cell of a window. The engine leaves out all others.
@@ -144,6 +149,27 @@ priv fn has_cond_formats(s: engine.Sheet, w: ViewWindow) -> bool {
         if r0 < w.row + w.rows && w.row <= r1 && c0 < w.col + w.cols && w.col <= c1 { return true }
     }
     false
+}
+
+/// Whether a text has a number format with a color in it, which only the engine can tell.
+priv fn has_colored_text(wb: engine.Workbook, slice: engine.ViewportSlice) -> bool {
+    if wb.custom_num_fmts.is_empty() { return false }
+    for r in 0..slice.rows.len() {
+        for i in 0..slice.rows[r].cells.len() {
+            let c = slice.rows[r].cells[i]
+            if c.fmt.custom_num_fmt_id == 0 || !(c.value is .Text { .. }) { continue }
+            if (engine.workbook_get_num_fmt_code(wb, c.fmt.custom_num_fmt_id) ?? "").contains("[") { return true }
+        }
+    }
+    false
+}
+
+/// Color that the number format of a cell gives a number.
+priv fn number_color(wb: engine.Workbook, value: engine.CellValue, fmt: engine.CellFormat) -> Option<u32> {
+    if fmt.custom_num_fmt_id == 0 || !engine.cell_value_is_numeric(value) { return .None }
+    let code = engine.workbook_get_num_fmt_code(wb, fmt.custom_num_fmt_id)?
+    if !code.contains("[") { return .None }
+    engine.format_number_styled(engine.cell_value_as_f64(value)?, code).color_rgb
 }
 
 /// Which pane of a viewport a window is for.
@@ -231,11 +257,16 @@ priv fn read_plain_view(wb: engine.Workbook, s: engine.Sheet, w: ViewWindow) -> 
         for col in w.col..w.col + w.cols {
             let key = engine.CellFmtKey { row_id, col }
             let is_formula = engine.workbook_is_formula(wb, s.id, row, col)
+            let value = engine.workbook_get_value(wb, s.id, row, col)
+            let fmt = engine.sheet_get_cell_format(s, wb.styles.view_of(), row_id, col)
+            let color = number_color(wb, value, fmt)
             cells.push(engine.ViewportCell {
                 col,
-                value: engine.workbook_get_value(wb, s.id, row, col),
+                value: move value,
                 is_formula,
-                fmt: engine.sheet_get_cell_format(s, wb.styles.view_of(), row_id, col),
+                fmt,
+                display_color: color,
+                rich_runs: if s.rich_text.is_empty() { Vec.new() } else { engine.workbook_get_rich_text(wb, s.id, row, col) ?? Vec.new() },
                 has_hyperlink: !s.hyperlinks.is_empty() && s.hyperlinks.contains(key),
                 has_comment: !s.comments.is_empty() && s.comments.contains(key),
                 has_sparkline: is_formula && engine.workbook_get_sparkline(wb, s.id, row, col).is_some(),
@@ -294,6 +325,10 @@ priv fn view_cell(wb: engine.Workbook, sheet: engine.SheetId, row: u32, c: engin
         has_comment: c.has_comment,
         has_sparkline: sparkline.is_some(),
         sparkline: move sparkline,
+        display_color: c.display_color,
+        rich_runs: [protocol.rich_run_to_dto(c.rich_runs[i]) for i in 0..c.rich_runs.len()],
+        cf_icon: protocol.cf_icon_to_dto(c.cf_icon),
+        cf_hide_value: c.cf_hide_value,
     }
 }
 
@@ -353,6 +388,7 @@ pub fn doc_inspect(d: DocSession) -> protocol.InspectResp {
         defined_names: defined_names(d.wb),
         calc_settings: .Some(protocol.calc_settings_to_dto(engine.workbook_get_calc_settings(d.wb))),
         xlsx_passthrough: if passed.from_xlsx { .Some(passed) } else { .None },
+        warnings: d.warnings.clone(),
     }
 }
 
@@ -425,6 +461,8 @@ priv fn inspect_sheet(d: DocSession, sheet: engine.SheetId) -> protocol.InspectS
         table_count: engine.workbook_get_tables(d.wb, sheet).len(),
         chart_count: engine.workbook_get_charts(d.wb, sheet).len(),
         pivot_count: engine.workbook_get_pivots(d.wb, sheet).len(),
+        image_count: image_count(d.wb, sheet),
+        protection: protocol.protection_to_dto(engine.workbook_sheet_protection(d.wb, sheet)),
     }
 }
 

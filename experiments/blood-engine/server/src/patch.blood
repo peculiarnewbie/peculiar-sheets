@@ -257,6 +257,7 @@ pub fn doc_copy(d: DocSession) -> DocSession fails { ApiError } {
         known_errors: Map.new(),
         last_actor: d.last_actor.clone(),
         last_summary: d.last_summary.clone(),
+        warnings: d.warnings.clone(),
     }
 }
 
@@ -408,6 +409,12 @@ priv fn op_name(op: protocol.PatchOp) -> str {
         .FillSeries { .. } => "fill_series"
         .SetDefinedName { .. } => "set_defined_name"
         .DeleteDefinedName { .. } => "delete_defined_name"
+        .SetRichText { .. } => "set_rich_text"
+        .ProtectSheet { .. } => "protect_sheet"
+        .UnprotectSheet { .. } => "unprotect_sheet"
+        .AddImage { .. } => "add_image"
+        .UpdateImage { .. } => "update_image"
+        .RemoveImage { .. } => "remove_image"
     }
 }
 
@@ -434,15 +441,15 @@ priv fn apply_ops(mut d: DocSession, ops: Vec<protocol.PatchOp>, mut run: PatchR
             e => fail ApiError { status: e.status, code: e.code.clone(), message: "op ${i + 1} (${op_name(ops[i])}): ${e.message}" }
         }
     }
-    flush(mut d, mut run)
+    flush(mut d, mut run)?
 }
 
-priv fn flush(mut d: DocSession, mut run: PatchRun) {
+priv fn flush(mut d: DocSession, mut run: PatchRun) fails { ApiError } {
     if run.pending.is_empty() { return }
     let writes = std.mem.replace(mut run.pending, Vec.new())
     let suggested = std.mem.replace(mut run.suggested, Vec.new())
     let targets = suggested_targets(writes, suggested)
-    let cs = engine.workbook_set_cells(mut d.wb, move writes)
+    let cs = checked_edit(engine.workbook_set_cells_checked(mut d.wb, move writes))?
     run.note(cs)
     apply_suggested(mut d, suggested, targets, mut run)
 }
@@ -528,7 +535,7 @@ priv fn check_size(cells: u64) fails { ApiError } {
 
 priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fails { ApiError } {
     // Every other edit may read what the queued writes change
-    if !(op is .SetCell { .. } | .SetTable { .. }) { flush(mut d, mut run) }
+    if !(op is .SetCell { .. } | .SetTable { .. }) { flush(mut d, mut run)? }
     match op {
         .SetCalcSettings { iterative, max_iterations, max_change } => apply_calc_settings(mut d, iterative, max_iterations, max_change, mut run)?
         .SetCell { sheet, sheet_id, cell, row, col, value } => {
@@ -560,12 +567,14 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         }
         .ClearRange { sheet, sheet_id, range } => {
             let .Some(a) = clip_area(d.wb, resolve_area(d, sheet, sheet_id, range)?) else { return }
+            check_unlocked(d.wb, a)?
             for r in a.r0..=a.r1 {
                 for c in a.c0..std.num.min<u32>(a.c1 + 1, stored_width(d.wb, a.sheet, r)) { queue_clear(d, a.sheet, r, c, mut run) }
             }
         }
         .InsertRows { sheet, sheet_id, row, range, count } => {
             let (sid, at, n) = resolve_rows(d, sheet, sheet_id, row, range, count)?
+            check_act(d.wb, sid, .InsertRows)?
             if engine.workbook_sheet_row_count(d.wb, sid).to_u64() + n.to_u64() > MAX_ROWS.to_u64() {
                 fail bad_request("the sheet would have more than $MAX_ROWS rows")
             }
@@ -574,6 +583,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         }
         .DeleteRows { sheet, sheet_id, row, range, count } => {
             let (sid, at, n) = resolve_rows(d, sheet, sheet_id, row, range, count)?
+            check_act(d.wb, sid, .DeleteRows)?
             let total = engine.workbook_sheet_row_count(d.wb, sid)
             if at >= total { fail bad_request("the sheet has only $total rows") }
             let actual = std.num.min<u32>(n, total - at)
@@ -583,6 +593,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         }
         .InsertCols { sheet, sheet_id, col, range, count } => {
             let (sid, at, n) = resolve_cols(d, sheet, sheet_id, col_of(col), range, count)?
+            check_act(d.wb, sid, .InsertCols)?
             let total = engine.workbook_sheet_col_count(d.wb, sid)
             if total.to_u64() + n.to_u64() > MAX_COLS.to_u64() { fail bad_request("the sheet would have more than $MAX_COLS columns") }
             run.shift_cols(ColMove { sheet: sid, at: std.num.min<u32>(at, total), count: n, insert: true })
@@ -591,6 +602,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         }
         .DeleteCols { sheet, sheet_id, col, range, count } => {
             let (sid, at, n) = resolve_cols(d, sheet, sheet_id, col_of(col), range, count)?
+            check_act(d.wb, sid, .DeleteCols)?
             let total = engine.workbook_sheet_col_count(d.wb, sid)
             if at >= total { fail bad_request("the sheet has only $total columns") }
             let actual = std.num.min<u32>(n, total - at)
@@ -602,6 +614,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         .SortCol { sheet, sheet_id, col, ascending, skip_frozen, header_rows, has_header } => {
             let sid = resolve_sheet(d, sheet, sheet_id)?
             check_cell(0, col.index)?
+            check_act(d.wb, sid, .Sort)?
             let (frozen_rows, _) = engine.workbook_get_freeze(d.wb, sid)
             let first: u32 = header_rows ?? rows_kept(d.wb, sid, if skip_frozen { .Some(frozen_rows) } else { .None }, has_header)
             let order = protocol.build_sort_row_order_from(d.wb, sid, col.index, ascending, first)
@@ -636,33 +649,37 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
             sheet, sheet_id, range,
             fmt, num_fmt, custom_num_fmt, align, valign, wrap_text, bold, italic, underline, strikethrough,
             font_size, fill_idx, text_color_idx, fill_rgb, text_rgb, borders, border_preset, border_style,
-            border_rgb, clear,
+            border_rgb, font_family, indent, rotation, locked, clear,
         } => {
             let area = resolve_area(d, sheet, sheet_id, range)?
-            let change = FormatChange.new(mut d.wb, FormatFields {
+            let fields = FormatFields {
                 fmt: fmt.clone(), num_fmt: num_fmt.clone(), custom_num_fmt: custom_num_fmt.clone(),
                 align: align.clone(), valign: valign.clone(), wrap_text, bold, italic, underline, strikethrough,
                 font_size, fill_idx, text_color_idx, fill_rgb: fill_rgb.clone(), text_rgb: text_rgb.clone(),
                 borders: borders.clone(), border_preset: border_preset.clone(), border_style: border_style.clone(),
-                border_rgb: border_rgb.clone(), clear,
-            })?
+                border_rgb: border_rgb.clone(), font_family: font_family.clone(), indent, rotation, locked, clear,
+            }
+            check_format(d.wb, area.sheet, fields)?
+            let change = FormatChange.new(mut d.wb, fields)?
             if area.whole_cols { format_cols(mut d, area, change, true, mut run) } else { format_cells(mut d, area, change, mut run)? }
         }
         .SetColFormat {
             sheet, sheet_id, col,
             fmt, num_fmt, custom_num_fmt, align, valign, wrap_text, bold, italic, underline, strikethrough,
             font_size, fill_idx, text_color_idx, fill_rgb, text_rgb, borders, border_preset, border_style,
-            border_rgb, clear,
+            border_rgb, font_family, indent, rotation, locked, clear,
         } => {
             let sid = resolve_sheet(d, sheet, sheet_id)?
             check_cell(0, col.index)?
-            let change = FormatChange.new(mut d.wb, FormatFields {
+            let fields = FormatFields {
                 fmt: fmt.clone(), num_fmt: num_fmt.clone(), custom_num_fmt: custom_num_fmt.clone(),
                 align: align.clone(), valign: valign.clone(), wrap_text, bold, italic, underline, strikethrough,
                 font_size, fill_idx, text_color_idx, fill_rgb: fill_rgb.clone(), text_rgb: text_rgb.clone(),
                 borders: borders.clone(), border_preset: border_preset.clone(), border_style: border_style.clone(),
-                border_rgb: border_rgb.clone(), clear,
-            })?
+                border_rgb: border_rgb.clone(), font_family: font_family.clone(), indent, rotation, locked, clear,
+            }
+            check_format(d.wb, sid, fields)?
+            let change = FormatChange.new(mut d.wb, fields)?
             let last = std.u32.saturating_sub(engine.workbook_sheet_row_count(d.wb, sid), 1)
             format_cols(mut d, Area { sheet: sid, r0: 0, r1: last, c0: col.index, c1: col.index, whole_cols: true }, change, false, mut run)
         }
@@ -683,6 +700,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         }
         .UnmergeCells { sheet, sheet_id, range, r0, c0, r1, c1 } => {
             let a = resolve_block(d, sheet, sheet_id, range, r0, col_of(c0), r1, col_of(c1))?
+            check_unlocked(d.wb, a)?
             let cs = engine.workbook_unmerge_cells(mut d.wb, a.sheet, a.r0, a.c0, a.r1, a.c1)
             run.note(cs)
         }
@@ -799,10 +817,12 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         .ReplaceAll { sheet, sheet_id, query, replacement, match_case, whole_cell, in_formulas } => {
             if query.is_empty() { fail bad_request("the query is empty") }
             let only: Option<engine.SheetId> = if sheet.is_some() || sheet_id.is_some() { .Some(resolve_sheet(d, sheet, sheet_id)?) } else { .None }
-            let done = engine.workbook_replace_all(mut d.wb, engine.ReplaceOptions {
+            let opts = engine.ReplaceOptions {
                 query: query.clone(), replacement: replacement.clone(), match_case, whole_cell, in_formulas, sheet: only,
-            })
+            }
+            let done = engine.workbook_replace_all(mut d.wb, opts)
             run.note(done.changes)
+            if done.replaced_count == 0 { check_replaced(d.wb, opts)? }
             run.replaced = .Some((run.replaced ?? 0) + done.replaced_count)
         }
         .PasteSpecial { sheet, sheet_id, src_sheet, src_sheet_id, src_range, dest_range, mode, transpose } => {
@@ -819,7 +839,9 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
             } else {
                 resolve_area(d, .None, .Some(to.sheet.raw), src_range)?
             }
-            check_paste(from, to, transpose)?
+            let written = check_paste(from, to, transpose)?
+            check_unlocked(d.wb, written)?
+            if how == .Formats { check_act(d.wb, to.sheet, .Format)? }
             let cells = engine.workbook_copy_cells(d.wb, from.sheet, from.r0, from.c0, from.r1, from.c1)
             let cs = engine.workbook_paste_special(
                 mut d.wb, to.sheet, to.r0, to.c0, to.r1, to.c1, from.r0, from.c0, cells, how, transpose,
@@ -857,12 +879,14 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         .ReapplyAutoFilter { sheet, sheet_id } => {
             let sid = resolve_sheet(d, sheet, sheet_id)?
             if engine.workbook_get_auto_filter(d.wb, sid).is_none() { fail bad_request(NO_FILTER) }
+            check_act(d.wb, sid, .Filter)?
             let cs = engine.workbook_reapply_auto_filter(mut d.wb, sid)
             run.note(cs)
         }
         .AddCondFormat {
             sheet, sheet_id, range, r0, c0, r1, c1, rule_kind, rule_op, val1, val2, text, negated, formula,
             min_rgb, mid_rgb, max_rgb, bar_rgb, fill_rgb, text_rgb, bold, italic, priority, stop_if_true,
+            icon_set, reverse, show_value,
         } => {
             let a = resolve_block(d, sheet, sheet_id, range, r0, col_of(c0), r1, col_of(c1))?
             let rule = checked(protocol.cond_format_from_dto(protocol.CondFormatRuleDto {
@@ -870,6 +894,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
                 val1: text_of(val1), val2: text_of(val2), text: text.clone(), negated, formula: formula.clone(),
                 min_rgb: min_rgb.clone(), mid_rgb: mid_rgb.clone(), max_rgb: max_rgb.clone(), bar_rgb: bar_rgb.clone(),
                 fill_rgb: fill_rgb.clone(), text_rgb: text_rgb.clone(), bold, italic,
+                icon_set: icon_set.clone(), reverse, show_value,
             }))?
             let cs = checked(engine.workbook_add_cond_format(mut d.wb, a.sheet, rule))?
             run.note(cs)
@@ -879,11 +904,13 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
             let .Some(at) = index else { fail bad_request("give the index of the rule, counted from 0; clear_cond_formats removes all") }
             let count = engine.workbook_get_cond_formats(d.wb, sid).len()
             if at >= count { fail bad_request("there is no conditional format $at; the sheet has $count, counted from 0") }
+            check_act(d.wb, sid, .Format)?
             let cs = engine.workbook_remove_cond_format(mut d.wb, sid, at)
             run.note(cs)
         }
         .ClearCondFormats { sheet, sheet_id } => {
             let sid = resolve_sheet(d, sheet, sheet_id)?
+            check_act(d.wb, sid, .Format)?
             let cs = engine.workbook_clear_cond_formats(mut d.wb, sid)
             run.note(cs)
         }
@@ -903,13 +930,17 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         }
         .ClearValidations { sheet, sheet_id, range, r0, c0, r1, c1 } => {
             let a = resolve_block(d, sheet, sheet_id, range, r0, col_of(c0), r1, col_of(c1))?
+            check_unlocked(d.wb, a)?
             let cs = engine.workbook_clear_validations(mut d.wb, a.sheet, a.r0, a.c0, a.r1, a.c1)
             run.note(cs)
         }
         .RemoveValidation { sheet, sheet_id, index } => {
             let sid = resolve_sheet(d, sheet, sheet_id)?
-            let count = engine.workbook_get_validations(d.wb, sid).len()
+            let rules = engine.workbook_get_validations(d.wb, sid)
+            let count = rules.len()
             if index >= count { fail bad_request("there is no validation $index; the sheet has $count, counted from 0") }
+            let v = rules[index]
+            check_unlocked(d.wb, Area { sheet: sid, r0: v.r0, r1: v.r1, c0: v.c0, c1: v.c1 })?
             let cs = engine.workbook_remove_validation_at(mut d.wb, sid, index)
             run.note(cs)
         }
@@ -946,6 +977,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         }
         .SetHyperlink { sheet, sheet_id, cell, row, col, url, tooltip } => {
             let (sid, r, c) = resolve_stored_cell(d, sheet, sheet_id, cell, row, col_of(col))?
+            check_cell_unlocked(d.wb, sid, r, c)?
             // An empty address takes the link away
             let link = engine.CellHyperlink { url: (url.clone() ?? "").trim().clone(), tooltip: tooltip.clone() ?? "" }
             let cs = engine.workbook_set_hyperlink(mut d.wb, sid, r, c, .Some(link))
@@ -953,6 +985,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         }
         .SetComment { sheet, sheet_id, cell, row, col, text, author } => {
             let (sid, r, c) = resolve_stored_cell(d, sheet, sheet_id, cell, row, col_of(col))?
+            check_cell_unlocked(d.wb, sid, r, c)?
             let note = engine.CellComment { author: author.clone() ?? "", text: text.clone() ?? "" }
             let cs = engine.workbook_set_comment(mut d.wb, sid, r, c, .Some(note))
             run.note(cs)
@@ -980,13 +1013,14 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         }
         .AddChart {
             sheet, sheet_id, chart_kind, title, categories_ref, series, anchor_col, anchor_row, width_px, height_px, show_legend,
-            x_axis_title, y_axis_title, show_data_labels,
+            x_axis_title, y_axis_title, show_data_labels, y2_axis_title,
         } => {
             let sid = resolve_sheet(d, sheet, sheet_id)?
             let fields = ChartFields {
                 chart_kind: chart_kind.clone(), title: title.clone(), categories_ref: categories_ref.clone(), series: series.clone(),
                 anchor_col: col_of(anchor_col), anchor_row, width_px, height_px, show_legend,
                 x_axis_title: .Some(x_axis_title.clone()), y_axis_title: .Some(y_axis_title.clone()), show_data_labels: .Some(show_data_labels),
+                y2_axis_title: .Some(y2_axis_title.clone()),
             }
             let chart = changed_chart(fields, protocol.SheetChartDto {})?
             let (_, cs) = checked(engine.workbook_add_chart(mut d.wb, sid, chart))?
@@ -994,7 +1028,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         }
         .UpdateChart {
             sheet, sheet_id, chart_id, chart_kind, title, categories_ref, series, anchor_col, anchor_row, width_px, height_px, show_legend,
-            x_axis_title, y_axis_title, show_data_labels,
+            x_axis_title, y_axis_title, show_data_labels, y2_axis_title,
         } => {
             let sid = resolve_sheet(d, sheet, sheet_id)?
             let old = known_chart(d, sid, chart_id)?
@@ -1002,6 +1036,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
                 chart_kind: chart_kind.clone(), title: title.clone(), categories_ref: categories_ref.clone(), series: series.clone(),
                 anchor_col: col_of(anchor_col), anchor_row, width_px, height_px, show_legend,
                 x_axis_title: x_axis_title.clone(), y_axis_title: y_axis_title.clone(), show_data_labels,
+                y2_axis_title: y2_axis_title.clone(),
             }
             let cs = checked(engine.workbook_update_chart(mut d.wb, sid, changed_chart(fields, old)?))?
             run.note(cs)
@@ -1044,6 +1079,53 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
             let cs = engine.workbook_remove_pivot(mut d.wb, sid, id)
             run.note(cs)
         }
+        .SetRichText { sheet, sheet_id, cell, row, col, runs } => {
+            let (sid, r, c) = resolve_cell(d, sheet, sheet_id, cell, row, col_of(col))?
+            let pieces: Vec<engine.RichTextRun> = Vec.new()
+            for i in 0..runs.len() { pieces.push(checked(protocol.rich_run_from_dto(runs[i]))?) }
+            let cs = checked_edit(engine.workbook_set_rich_text(mut d.wb, sid, r, c, pieces))?
+            run.note(cs)
+        }
+        .ProtectSheet {
+            sheet, sheet_id, password, allow_sort, allow_filter, allow_format_cells,
+            allow_insert_rows, allow_delete_rows, allow_insert_cols, allow_delete_cols,
+        } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            let wanted = engine.SheetProtection {
+                enabled: true, allow_sort, allow_filter, allow_format_cells, allow_insert_rows, allow_delete_rows, allow_insert_cols, allow_delete_cols,
+            }
+            apply_protect(mut d, sid, password, wanted, mut run)?
+        }
+        .UnprotectSheet { sheet, sheet_id, password } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            apply_unprotect(mut d, sid, password, mut run)?
+        }
+        .AddImage {
+            sheet, sheet_id, image_id, name, mime, bytes_b64, cell, anchor_col, anchor_row, offset_x, offset_y, width_px, height_px,
+        } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            // The cell may name the sheet
+            if cell is .Some(text) { sid = resolve_cell(d, sheet, sheet_id, .Some(text.clone()), .None, .None)?.0 }
+            let fields = ImageFields {
+                name: name.clone(), mime: mime.clone(), bytes_b64: .Some(bytes_b64.clone()), cell: cell.clone(),
+                anchor_col: col_of(anchor_col), anchor_row, offset_x, offset_y, width_px, height_px,
+            }
+            apply_add_image(mut d, sid, image_id.clone() ?? "", fields, mut run)?
+        }
+        .UpdateImage {
+            sheet, sheet_id, image_id, name, mime, bytes_b64, cell, anchor_col, anchor_row, offset_x, offset_y, width_px, height_px,
+        } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            let fields = ImageFields {
+                name: name.clone(), mime: mime.clone(), bytes_b64: bytes_b64.clone(), cell: cell.clone(),
+                anchor_col: col_of(anchor_col), anchor_row, offset_x, offset_y, width_px, height_px,
+            }
+            apply_update_image(mut d, sid, image_id, fields, mut run)?
+        }
+        .RemoveImage { sheet, sheet_id, image_id } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            apply_remove_image(mut d, sid, image_id, mut run)?
+        }
     }
 }
 
@@ -1056,8 +1138,8 @@ priv fn rows_kept(wb: engine.Workbook, sheet: engine.SheetId, frozen: Option<u32
     if engine.workbook_detect_header_row(wb, sheet) { 1 } else { 0 }
 }
 
-/// Refuse a paste that is too large, or that would leave the sheet.
-priv fn check_paste(from: Area, to: Area, transpose: bool) fails { ApiError } {
+/// The cells that a paste writes. Refuses one that is too large, or that would leave the sheet.
+priv fn check_paste(from: Area, to: Area, transpose: bool) -> Area fails { ApiError } {
     let (down, across) = (from.r1 - from.r0 + 1, from.c1 - from.c0 + 1)
     let rows = if transpose { across } else { down }
     let cols = if transpose { down } else { across }
@@ -1074,6 +1156,7 @@ priv fn check_paste(from: Area, to: Area, transpose: bool) fails { ApiError } {
     if to.r0.to_u64() + rows.to_u64() > MAX_ROWS.to_u64() || to.c0.to_u64() + cols.to_u64() > MAX_COLS.to_u64() {
         fail bad_request("the pasted cells do not fit into the sheet")
     }
+    Area { sheet: to.sheet, r0: to.r0, r1: to.r0 + rows - 1, c0: to.c0, c1: to.c0 + cols - 1 }
 }
 
 /// The top left cell of a table; A1 if none is given.
@@ -1258,18 +1341,18 @@ priv fn apply_fill(mut d: DocSession, area: Area, source: Option<Area>, mut run:
     if from.r0 == area.r0 && from.r1 == area.r1 && (from.c1 < area.c1) {
         if from.c0 > area.c0 || from.c1.to_u64() + 1 < area.c0.to_u64() { fail bad_request("the source must start the range, or lie next to it") }
         queue(mut run, protocol.build_autofill_right_commands(d.wb, sheet, from.r0, from.r1, from.c0, from.c1, area.c1))
-        flush(mut d, mut run)
+        flush(mut d, mut run)?
         copy_formats(mut d, from, Area { c0: from.c1 + 1, ..area }, true, mut run)
         return
     }
     if from.c0 != area.c0 || from.c1 != area.c1 { fail bad_request("the source must have the columns or the rows of the range") }
     if from.r1 < area.r1 && from.r0 <= area.r0 && from.r1.to_u64() + 1 >= area.r0.to_u64() {
         queue(mut run, protocol.build_autofill_commands(d.wb, sheet, from.r0, from.r1, from.c0, from.c1, area.r1))
-        flush(mut d, mut run)
+        flush(mut d, mut run)?
         copy_formats(mut d, from, Area { r0: from.r1 + 1, ..area }, false, mut run)
     } else if from.r0 > area.r0 && from.r1 >= area.r1 && from.r0 <= area.r1 + 1 {
         queue(mut run, protocol.build_autofill_commands(d.wb, sheet, from.r0, from.r1, from.c0, from.c1, area.r0))
-        flush(mut d, mut run)
+        flush(mut d, mut run)?
         copy_formats(mut d, from, Area { r1: from.r0 - 1, ..area }, false, mut run)
     } else if !(from.r0 == area.r0 && from.r1 == area.r1) {
         fail bad_request("the source must lie at an end of the range, or next to it")
@@ -1333,6 +1416,10 @@ priv struct FormatFields {
     border_preset: Option<str>
     border_style: Option<str>
     border_rgb: Option<str>
+    font_family: Option<str>
+    indent: Option<u8>
+    rotation: Option<i16>
+    locked: Option<bool>
     clear: bool
 }
 
@@ -1340,7 +1427,8 @@ priv fn FormatFields.is_empty(f: FormatFields) -> bool {
     !f.clear && f.fmt.is_none() && f.num_fmt.is_none() && f.custom_num_fmt.is_none() && f.align.is_none() && f.valign.is_none()
         && f.wrap_text.is_none() && f.bold.is_none() && f.italic.is_none() && f.underline.is_none() && f.strikethrough.is_none()
         && f.font_size.is_none() && f.fill_idx.is_none() && f.text_color_idx.is_none() && f.fill_rgb.is_none() && f.text_rgb.is_none()
-        && f.borders.is_none() && f.border_preset.is_none()
+        && f.borders.is_none() && f.border_preset.is_none() && f.font_family.is_none() && f.indent.is_none() && f.rotation.is_none()
+        && f.locked.is_none()
 }
 
 /// Which lines a border preset draws.
@@ -1375,6 +1463,10 @@ priv struct FormatChange {
     fill_rgb: bool
     text_rgb: bool
     borders: bool
+    font_family: bool
+    indent: bool
+    rotation: bool
+    locked: bool
     preset: Option<BorderPreset>
     line: engine.BorderSide
 }
@@ -1382,14 +1474,14 @@ priv struct FormatChange {
 priv fn checked<T>(move result: Result<T, str>) -> T fails { ApiError } {
     match move result {
         .Ok(value) => value
-        .Err(reason) => { fail bad_request(reason) }
+        .Err(reason) => { fail engine_refusal(reason) }
     }
 }
 
 priv fn FormatChange.new(mut wb: engine.Workbook, f: FormatFields) -> FormatChange fails { ApiError } {
     if f.preset_missing() { fail bad_request("border_style and border_rgb need a border_preset: all, outer, top or bottom") }
     if f.is_empty() {
-        fail bad_request("nothing to change: give fmt, clear, num_fmt, custom_num_fmt, align, valign, wrap_text, bold, italic, underline, strikethrough, font_size, fill_idx, fill_rgb, text_color_idx, text_rgb, borders or border_preset")
+        fail bad_request("nothing to change: give fmt, clear, num_fmt, custom_num_fmt, align, valign, wrap_text, bold, italic, underline, strikethrough, font_size, fill_idx, fill_rgb, text_color_idx, text_rgb, borders, border_preset, font_family, indent, rotation or locked")
     }
     let no_borders = f.border_preset == .Some("none")
     let preset: Option<BorderPreset> = match f.border_preset {
@@ -1414,7 +1506,9 @@ priv fn FormatChange.new(mut wb: engine.Workbook, f: FormatFields) -> FormatChan
         fill_idx: f.fill_idx ?? 0, text_color_idx: f.text_color_idx ?? 0,
         fill_rgb: f.fill_rgb.clone(), text_rgb: f.text_rgb.clone(),
         borders: if no_borders { .None } else { f.borders.clone() },
+        font_family: f.font_family.clone(), indent: f.indent, rotation: f.rotation, locked: f.locked,
     }))?
+    if f.font_family is .Some(name) { parts.font_family_id = engine.workbook_intern_font_family(mut wb, checked(protocol.font_name(name))?) }
     let whole: Option<engine.CellFormat> = match f.fmt {
         .Some(dto) => .Some(checked(protocol.cell_format_from_dto_in(mut wb, dto))?)
         .None => if f.clear { .Some(engine.cell_format_default()) } else { .None }
@@ -1437,6 +1531,7 @@ priv fn FormatChange.new(mut wb: engine.Workbook, f: FormatFields) -> FormatChan
         fill_rgb: f.fill_idx.is_some() || f.fill_rgb.is_some(),
         text_rgb: f.text_color_idx.is_some() || f.text_rgb.is_some(),
         borders: no_borders || f.borders.is_some(),
+        font_family: f.font_family.is_some(), indent: f.indent.is_some(), rotation: f.rotation.is_some(), locked: f.locked.is_some(),
     }
 }
 
@@ -1461,6 +1556,10 @@ priv fn FormatChange.apply(f: FormatChange, old: engine.CellFormat, at: CellEdge
     if f.fill_rgb { out.fill_rgb = f.parts.fill_rgb }
     if f.text_rgb { out.text_rgb = f.parts.text_rgb }
     if f.borders { out.borders = f.parts.borders }
+    if f.font_family { out.font_family_id = f.parts.font_family_id }
+    if f.indent { out.indent = f.parts.indent }
+    if f.rotation { out.rotation = f.parts.rotation }
+    if f.locked { out.locked = f.parts.locked }
     f.draw(out, at)
 }
 

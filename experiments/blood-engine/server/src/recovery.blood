@@ -1,0 +1,253 @@
+/// Copies of documents with unsaved changes, for after a crash: `<state dir>/recovery/<doc_id>.pswb`, and a
+/// manifest that says what they are. `keep_copies` makes them in the background, so that no edit waits for
+/// one. A copy is written before the manifest names it and deleted before the manifest forgets it, so a
+/// crash in between leaves at most a file without an entry, or an entry without a file, which is not listed.
+namespace server
+
+/// Time between two copies of a document, and from its opening to the first one
+pub const COPY_EVERY_MS: u64 = 15000
+/// How often the background looks for documents that are due
+const KEEPER_TURN_MS: u64 = 250
+
+/// The latest copy of a document
+priv struct DocCopy {
+    doc_id: str
+    /// 0 when there is none
+    revision: u64
+    at_ms: u64
+}
+
+/// Guarded by `ServerStore.recovery`, as is the folder.
+pub struct RecoveryBook {
+    /// The folder; `.None` for a server that keeps no copies
+    dir: Option<str> = .None
+    copies: Vec<DocCopy> = []
+}
+
+/// The desktop program keeps copies of its own in the same folder, listed in `manifest.json`. Two programs
+/// that write one list could lose each other's entries, so the server has its own.
+const MANIFEST_NAME: str = "server_manifest.json"
+
+@derive(std.Json)
+priv struct RecoveryManifest { entries: Vec<protocol.RecoveryEntryDto> }
+
+pub fn RecoveryBook.new(state_dir: Option<str>) -> RecoveryBook {
+    RecoveryBook { dir: if state_dir is .Some(dir) { .Some(std.path.join(dir, "recovery")) } else { .None } }
+}
+
+priv fn RecoveryBook.find(b: RecoveryBook, doc_id: str) -> Option<u64> {
+    for i in 0..b.copies.len() { if b.copies[i].doc_id == doc_id { return .Some(i) } }
+    .None
+}
+
+priv fn RecoveryBook.set(mut b: RecoveryBook, doc_id: str, revision: u64, at_ms: u64) {
+    if b.find(doc_id) is .Some(at) {
+        b.copies[at].revision = revision
+        b.copies[at].at_ms = at_ms
+    } else { b.copies.push(DocCopy { doc_id: doc_id.clone(), revision, at_ms }) }
+}
+
+priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max<i64>(std.sys.Clock.wall().ns, 0).to_u64() / 1000000 }
+
+priv fn turn_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+pub fn ServerStore.keeps_copies(st: ServerStore) -> bool { std.sync.Mutex.with<RecoveryBook, bool>(st.recovery) { mut b => b.dir.is_some() } }
+
+// ── Making Copies ───────────────────────────────────────────────────────────
+
+/// What a copy is made of.
+priv struct CopyPlan { bytes: Vec<u8>, title: str, path: Option<str>, revision: u64 }
+
+/// The time of the first copy counts from here.
+pub fn ServerStore.watch_copy(st: ServerStore, doc_id: str) needs { std.sys.Clock } {
+    let now = turn_ms()
+    std.sync.Mutex.with<RecoveryBook, ()>(st.recovery) { mut b => if b.dir.is_some() { b.set(doc_id, 0, now) } }
+}
+
+/// Whether the latest copy is not of this revision, and with `due` is also old enough to be replaced.
+priv fn ServerStore.copy_wanted(st: ServerStore, doc: protocol.DocSummary, due: bool, now: u64) -> bool {
+    if !doc.unsaved { return false }
+    std.sync.Mutex.with<RecoveryBook, bool>(st.recovery) { mut b =>
+        if b.dir.is_none() { return false }
+        let at = b.find(doc.doc_id) ?? return true
+        b.copies[at].revision != doc.revision && (!due || std.u64.saturating_sub(now, b.copies[at].at_ms) >= COPY_EVERY_MS)
+    }
+}
+
+/// Copies the documents that have changed since their last copy, if that is old enough; with `all`, at any
+/// age. A copy that cannot be written is tried again in the next round. Gives how many were written.
+pub fn ServerStore.keep_copies(st: ServerStore, all: bool) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let made: u64 = 0
+    for doc in st.list().docs {
+        if !st.copy_wanted(doc, !all, turn_ms()) { continue }
+        let resp: Option<protocol.CheckpointResp> = (try st.checkpoint(doc.doc_id)).ok()
+        if resp is .Some(r) { if r.saved { made = made + 1 } }
+    }
+    made
+}
+
+/// Runs beside the server until that stops.
+pub fn ServerStore.copy_keeper(st: ServerStore) needs { std.sys.Fs, std.sys.Clock } {
+    while !st.stopping() {
+        std.sys.Clock.sleep(std.time.millis(KEEPER_TURN_MS.to_i64()))
+        let _ = st.keep_copies(false)
+    }
+}
+
+/// Keeps a copy of the unsaved changes of a document now.
+pub fn ServerStore.checkpoint(st: ServerStore, doc_id: str) -> protocol.CheckpointResp needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let entry = st.find(doc_id)?
+    defer drop_entry(move entry)
+    let done = std.sync.Shared.with<DocEntry, Result<protocol.CheckpointResp, ApiError>>(entry) { e =>
+        // Else the copy could be written after a save or close has removed it
+        std.sync.Mutex.with<(), Result<protocol.CheckpointResp, ApiError>>(e.saving) { mut _s => try st.copy_entry(e, doc_id) }
+    }
+    (move done)?
+}
+
+priv fn ServerStore.copy_entry(st: ServerStore, e: DocEntry, doc_id: str) -> protocol.CheckpointResp needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    if !st.keeps_copies() { return protocol.CheckpointResp { saved: false } }
+    let planned = e.session.read<Result<Option<CopyPlan>, ApiError>> { d =>
+        try {
+            doc_enter(d)?
+            if d.unsaved {
+                .Some(CopyPlan { bytes: engine.workbook_save_snapshot(d.wb), title: d.title.clone(), path: d.path.clone(), revision: d.revision })
+            } else { .None }
+        }
+    }
+    let .Some(plan) = move (move planned)? else { return protocol.CheckpointResp { saved: false } }
+    let at_ms = wall_ms()
+    let now = turn_ms()
+    let written = std.sync.Mutex.with<RecoveryBook, Result<(), str>>(st.recovery) { mut b =>
+        let .Some(dir) = b.dir else { return .Ok(()) }
+        // Also after a failure, so that a full disk is not tried several times a second
+        b.set(doc_id, 0, now)
+        let entry = protocol.RecoveryEntryDto { id: doc_id.clone(), doc_id: doc_id.clone(), title: plan.title.clone(), original_path: plan.path.clone(), saved_at_ms: at_ms }
+        let done = write_copy(dir, entry, plan.bytes.view_of())
+        if done.is_ok() { b.set(doc_id, plan.revision, now) }
+        done
+    }
+    if written is .Err(reason) {
+        fail ApiError { status: 500, code: "cannot_checkpoint", message: "cannot keep a copy of ${plan.title}: $reason" }
+    }
+    protocol.CheckpointResp { saved: true, saved_at_ms: at_ms }
+}
+
+/// For a document that was saved or closed.
+pub fn ServerStore.drop_copy(st: ServerStore, doc_id: str, closed: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let now = turn_ms()
+    std.sync.Mutex.with<RecoveryBook, ()>(st.recovery) { mut b =>
+        let .Some(dir) = b.dir else { return }
+        let at = b.find(doc_id) ?? return
+        // A copy whose file stays is listed again after the next start, which is better than none
+        let _ = remove_copy(dir, doc_id)
+        if closed { let _ = try b.copies.remove(at) } else { b.set(doc_id, 0, now) }
+    }
+}
+
+// ── Requests ────────────────────────────────────────────────────────────────
+
+pub fn ServerStore.list_recovery(st: ServerStore) -> protocol.RecoveryListResp needs { std.sys.Fs } fails { ApiError } {
+    let open = [doc.doc_id.clone() for doc in st.list().docs]
+    let found = std.sync.Mutex.with<RecoveryBook, Result<Vec<protocol.RecoveryEntryDto>, str>>(st.recovery) { mut b =>
+        let .Some(dir) = b.dir else { return .Ok([]) }
+        let list = read_manifest(dir)?
+        .Ok([e.clone() for e in list if std.sys.Fs.exists(copy_path(dir, e.id)) ?? false])
+    }
+    let entries: Vec<protocol.RecoveryEntryDto> = match found {
+        .Ok(list) => list.clone()
+        .Err(reason) => { fail recovery_failed(reason) }
+    }
+    for i in 0..entries.len() { entries[i].is_open = open.contains(entries[i].doc_id) }
+    entries.sort_by { a, b => if a.saved_at_ms > b.saved_at_ms { .Less } else if a.saved_at_ms < b.saved_at_ms { .Greater } else { .Equal } }
+    protocol.RecoveryListResp { entries: move entries }
+}
+
+priv fn recovery_failed(reason: str) -> ApiError { ApiError { status: 500, code: "recovery_failed", message: "cannot read the recovery folder: $reason" } }
+
+/// The entry with an id. Only ids from the manifest ever become part of a path.
+priv fn ServerStore.recovery_entry(st: ServerStore, id: str) -> protocol.RecoveryEntryDto needs { std.sys.Fs } fails { ApiError } {
+    for e in st.list_recovery()?.entries { if e.id == id { return e.clone() } }
+    fail not_found("there is no recovery copy \"$id\"")
+}
+
+/// Opens a copy as a document with unsaved changes, which gets a copy of its own in place of this one.
+pub fn ServerStore.restore_recovery(st: ServerStore, id: str) -> protocol.OpenDocResp needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+    let entry = st.recovery_entry(id)?
+    if entry.is_open { fail conflict("${entry.title} is still open as ${entry.doc_id}; there is nothing to recover") }
+    let bytes = std.sync.Mutex.with<RecoveryBook, Result<Vec<u8>, str>>(st.recovery) { mut b =>
+        try { .Ok(std.sys.Fs.read(copy_path(b.dir ?? "", id))?) } catch { std.sys.IoError { kind, .. } => .Err(io_error_text(kind)) }
+    }
+    let data: Vec<u8> = match move bytes {
+        .Ok(got) => move got
+        .Err(reason) => { fail ApiError { status: 422, code: "cannot_open", message: "Cannot recover ${entry.title}: $reason" } }
+    }
+    let wb = match move engine.workbook_load_snapshot(data.view_of()) {
+        .Ok(got) => move got
+        .Err(reason) => { fail ApiError { status: 422, code: "cannot_open", message: "Cannot recover ${entry.title}: $reason" } }
+    }
+    let resp = st.add(LoadedWorkbook { wb: move wb, summary: "Recovered ${entry.title}", unsaved: true }, entry.original_path, entry.title, false)?
+    // The old copy only goes once there is a new one
+    let kept: Option<protocol.CheckpointResp> = (try st.checkpoint(resp.doc.doc_id)).ok()
+    if kept is .Some(c) { if c.saved { let _ = try st.discard_recovery(id) } }
+    resp
+}
+
+pub fn ServerStore.discard_recovery(st: ServerStore, id: str) needs { std.sys.Fs } fails { ApiError } {
+    let _ = st.recovery_entry(id)?
+    let done = std.sync.Mutex.with<RecoveryBook, Result<(), str>>(st.recovery) { mut b =>
+        if b.find(id) is .Some(at) { b.copies[at].revision = 0 }
+        remove_copy(b.dir ?? "", id)
+    }
+    if done is .Err(reason) { fail recovery_failed(reason) }
+}
+
+// ── Files ───────────────────────────────────────────────────────────────────
+
+priv fn copy_path(dir: str, id: str) -> str { std.path.join(dir, "$id.pswb") }
+priv fn manifest_path(dir: str) -> str { std.path.join(dir, MANIFEST_NAME) }
+
+priv fn write_copy(dir: str, entry: protocol.RecoveryEntryDto, bytes: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(copy_path(dir, entry.id), bytes)?
+    } catch { std.sys.IoError { kind, .. } => { return .Err(io_error_text(kind)) } }
+    let kept = [e.clone() for e in read_manifest(dir)? if e.id != entry.id]
+    kept.push(entry.clone())
+    write_manifest(dir, move kept)
+}
+
+/// A copy that is not there is fine, too.
+priv fn remove_copy(dir: str, id: str) -> Result<(), str> needs { std.sys.Fs } {
+    let path = copy_path(dir, id)
+    try { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } } catch { std.sys.IoError { kind, .. } => { return .Err(io_error_text(kind)) } }
+    let entries = read_manifest(dir)?
+    let kept = [e.clone() for e in entries if e.id != id]
+    if kept.len() == entries.len() { return .Ok(()) }
+    write_manifest(dir, move kept)
+}
+
+/// Empty when there is none, or one that is damaged. Fails when it cannot be read now, as writing a new one
+/// would then lose the other entries.
+priv fn read_manifest(dir: str) -> Result<Vec<protocol.RecoveryEntryDto>, str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(manifest_path(dir))? } catch {
+        std.Malformed { .. } => { return .Ok([]) }
+        std.sys.IoError { kind, .. } => { return if kind is .NotFound { .Ok([]) } else { .Err(io_error_text(kind)) } }
+    }
+    let manifest: RecoveryManifest = std.json.decode<RecoveryManifest>(text) ?? return .Ok([])
+    .Ok([e.clone() for e in manifest.entries if copy_id_ok(e.id)])
+}
+
+/// Anything else could name a file outside the folder.
+priv fn copy_id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for b in std.bytes.of_str(id) {
+        if !((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95) { return false }
+    }
+    true
+}
+
+priv fn write_manifest(dir: str, move entries: Vec<protocol.RecoveryEntryDto>) -> Result<(), str> needs { std.sys.Fs } {
+    let text = std.json.encode(RecoveryManifest { entries: move entries })
+    try { .Ok(std.sys.Fs.write_atomic(manifest_path(dir), std.bytes.of_str(text))?) } catch { std.sys.IoError { kind, .. } => .Err(io_error_text(kind)) }
+}

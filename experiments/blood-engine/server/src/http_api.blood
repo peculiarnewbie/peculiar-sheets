@@ -32,6 +32,12 @@ const ROUTE_CHARTS: u32 = 25
 const ROUTE_RECALC: u32 = 26
 const ROUTE_EXPORT_PDF: u32 = 27
 const ROUTE_RANGE_TSV: u32 = 28
+const ROUTE_IMAGES: u32 = 29
+const ROUTE_CSV_PREVIEW: u32 = 30
+const ROUTE_CHECKPOINT: u32 = 31
+const ROUTE_RECOVERY: u32 = 32
+const ROUTE_RESTORE: u32 = 33
+const ROUTE_DISCARD: u32 = 34
 
 const DEFAULT_POLL_MS: u64 = 25000
 const MAX_POLL_MS: u64 = 300000
@@ -73,9 +79,10 @@ pub struct HttpState {
     pub waiting: std.sync.Mutex<FlightTable>
 }
 
-pub fn HttpState.new(token: str, seed: str, pid: u64) -> std.sync.Shared<HttpState> {
+/// `state_dir` is where copies of unsaved changes go; without it, none are kept.
+pub fn HttpState.new(token: str, seed: str, pid: u64, state_dir: Option<str> = .None) -> std.sync.Shared<HttpState> {
     std.sync.Shared.new<HttpState>(HttpState {
-        store: ServerStore.new(seed), token: token.clone(), pid, waiting: std.sync.Mutex.new<FlightTable>(FlightTable {}),
+        store: ServerStore.new(seed, state_dir), token: token.clone(), pid, waiting: std.sync.Mutex.new<FlightTable>(FlightTable {}),
     })
 }
 
@@ -119,6 +126,12 @@ pub fn decode_body<T: std.Json>(text: str) -> T fails { ApiError } {
     }
 }
 
+priv fn query_text(query: str, key: str) -> Option<str> fails { ApiError } {
+    let pairs: Vec<(str, str)> = http.parse_query_pairs(query) ?? fail bad_request("the query string cannot be read")
+    for (name, value) in pairs { if name == key { return .Some(value.clone()) } }
+    .None
+}
+
 priv fn query_number(query: str, key: str) -> Option<u64> fails { ApiError } {
     let pairs: Vec<(str, str)> = http.parse_query_pairs(query) ?? fail bad_request("the query string cannot be read")
     for (name, value) in pairs {
@@ -149,14 +162,23 @@ priv fn serve_checked(st: HttpState, asked: Asked, now_ms: u64) -> Served needs 
     let body = if asked.route == ROUTE_HEALTH {
         std.json.encode(protocol.HealthResp { ok: true, version: protocol.PROTOCOL_VERSION, pid: st.pid })
     } else {
-        call_api(st.store, asked.route, asked.doc_id, asked.body)?
+        call_api(st.store, asked.route, asked.doc_id, asked.body, asked.query)?
     }
     Served.Json { status: 200, body }
 }
 
-priv fn call_api(st: ServerStore, route: u32, doc_id: str, body: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
+/// `doc_id` is the id in the address, which for a recovery copy is that of the copy.
+priv fn call_api(st: ServerStore, route: u32, doc_id: str, body: str, query: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     if route == ROUTE_LIST { return std.json.encode(st.list()) }
     if route == ROUTE_OPEN { return std.json.encode(st.open(decode_body<protocol.OpenDocReq>(body)?)?) }
+    if route == ROUTE_CSV_PREVIEW { return std.json.encode(csv_preview(decode_body<protocol.CsvPreviewReq>(body)?)?) }
+    if route == ROUTE_RECOVERY { return std.json.encode(st.list_recovery()?) }
+    if route == ROUTE_RESTORE { return std.json.encode(st.restore_recovery(doc_id)?) }
+    if route == ROUTE_DISCARD {
+        st.discard_recovery(doc_id)?
+        return std.json.encode(protocol.OkResp { ok: true })
+    }
+    if route == ROUTE_CHECKPOINT { return std.json.encode(st.checkpoint(doc_id)?) }
     if route == ROUTE_SHUTDOWN {
         st.stop()
         return std.json.encode(protocol.OkResp { ok: true })
@@ -177,18 +199,18 @@ priv fn call_api(st: ServerStore, route: u32, doc_id: str, body: str) -> str nee
     }
     let entry = st.find(doc_id)?
     defer drop_entry(move entry)
-    let done = std.sync.Shared.with<DocEntry, Result<str, ApiError>>(entry) { e => try call_api_on(e, route, body) }
+    let done = std.sync.Shared.with<DocEntry, Result<str, ApiError>>(entry) { e => try call_api_on(e, route, body, query) }
     (move done)?
 }
 
-priv fn call_api_on(e: DocEntry, route: u32, body: str) -> str needs { std.sys.Clock } fails { ApiError } {
+priv fn call_api_on(e: DocEntry, route: u32, body: str, query: str) -> str needs { std.sys.Clock } fails { ApiError } {
     if route == ROUTE_VIEWPORT { return std.json.encode(entry_viewport(e, decode_body<protocol.ViewportReq>(body)?)?) }
     let changes = route == ROUTE_PATCH || route == ROUTE_UNDO || route == ROUTE_REDO || route == ROUTE_RECALC || route == ROUTE_EVAL
     if !changes {
         let read = e.session.read<Result<str, ApiError>> { d =>
             try {
                 doc_enter(d)?
-                read_doc_api(d, route, body)?
+                if route == ROUTE_IMAGES { doc_images_json(d, query_text(query, "sheet")?, query_text(query, "meta")? is .Some(_))? } else { read_doc_api(d, route, body)? }
             }
         }
         return (move read)?
@@ -400,6 +422,12 @@ pub layer SheetsExchange(state: std.sync.Shared<HttpState>, handle: view http.Se
         b.add_with_plan(.Post, "/v1/docs/{id}/redo", ROUTE_REDO, .Worker {})?
         b.add_with_plan(.Post, "/v1/docs/{id}/recalc", ROUTE_RECALC, .Worker {})?
         b.add_with_plan(.Post, "/v1/docs/{id}/export_pdf", ROUTE_EXPORT_PDF, .Worker {})?
+        b.add_with_plan(.Get, "/v1/docs/{id}/images", ROUTE_IMAGES, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/checkpoint", ROUTE_CHECKPOINT, .Worker {})?
+        b.add_with_plan(.Post, "/v1/csv/preview", ROUTE_CSV_PREVIEW, .Worker {})?
+        b.add_with_plan(.Get, "/v1/recovery", ROUTE_RECOVERY, .Worker {})?
+        b.add_with_plan(.Post, "/v1/recovery/{id}/restore", ROUTE_RESTORE, .Worker {})?
+        b.add_with_plan(.Delete, "/v1/recovery/{id}", ROUTE_DISCARD, .Worker {})?
         b.add(.Get, "/v1/docs/{id}/events", ROUTE_EVENTS)?
         b.add(.Get, "/v1/docs/{id}/stream", ROUTE_STREAM)?
         b.add_with_plan(.Post, "/mcp", ROUTE_MCP, .Worker {})?
@@ -469,6 +497,10 @@ pub fn run_server(move srv: http.BoundServer, handle: http.ServerHandle, state: 
         scope {
             let workers = fork { pool.run() }
             defer std.tasks.Task.join_ok<()>(move workers)
+            let keeper = fork { std.sync.Shared.with<HttpState, ()>(state) { st => if st.store.keeps_copies() { st.store.copy_keeper() } } }
+            defer std.tasks.Task.join_ok<()>(move keeper)
+            // Also when the server ends by an error
+            defer std.sync.Shared.with<HttpState, ()>(state) { st => st.store.stop() }
             defer pool.close()
             provide { http.WorkerLane.FromPool(pool), SheetsExchange(state, handle), http.Ticker.None, http.PipeLane.None } { srv.run()? }
         }

@@ -49,6 +49,18 @@ pub fn chart_kind_from_name(name: str) -> Option<engine.ChartKind> {
         "stacked_column" => .Some(.StackedColumn)
         "stacked_bar" => .Some(.StackedBar)
         "donut" => .Some(.Donut)
+        "combo" => .Some(.Combo)
+        _ => .None
+    }
+}
+
+/// How a combo chart can draw a series. Its bars stand upright, so `bar` is a column there.
+pub fn series_kind_from_name(name: str) -> Option<engine.ChartKind> {
+    match name {
+        "column" | "bar" => .Some(.Column)
+        "stacked_column" => .Some(.StackedColumn)
+        "line" => .Some(.Line)
+        "area" => .Some(.Area)
         _ => .None
     }
 }
@@ -152,6 +164,11 @@ pub struct ChartSeriesDto {
     pub values_ref: str
     /// `"#RRGGBB"`; without it the series gets a color of the palette
     pub color_rgb: Option<str> = .None
+    /// In a combo chart: column, stacked_column, line or area; column without it
+    @std.Json(omit_empty)
+    pub kind: Option<str> = .None
+    /// Measure it on the axis at the right. Only charts with columns, lines and areas have one.
+    pub secondary_axis: bool = false
 }
 
 /// How a chart is made. `EvaluatedChartDto` has what it shows.
@@ -159,7 +176,7 @@ pub struct ChartSeriesDto {
 pub struct SheetChartDto {
     /// Unique in the workbook
     pub id: u32 = 0
-    /// column, bar, line, area, pie, scatter, stacked_column, stacked_bar or donut
+    /// column, bar, line, area, pie, scatter, stacked_column, stacked_bar, donut or combo
     pub kind: str = "column"
     pub title: str = ""
     /// Labels, or the X values of a scatter chart; may be empty
@@ -177,6 +194,8 @@ pub struct SheetChartDto {
     pub y_axis_title: str = ""
     /// Write each value at its place in the chart
     pub show_data_labels: bool = false
+    /// Of the values on the secondary axis
+    pub y2_axis_title: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -185,6 +204,10 @@ pub struct EvaluatedSeriesDto {
     pub color_rgb: str
     /// null for cells without a number
     pub values: Vec<Option<f64>>
+    /// In a combo chart: how this series is drawn. Others draw all alike
+    @std.Json(omit_empty)
+    pub kind: Option<str> = .None
+    pub secondary_axis: bool = false
 }
 
 /// A chart with the names, categories and values that its cells have now.
@@ -203,6 +226,11 @@ pub struct EvaluatedChartDto {
     pub x_axis_title: str = ""
     pub y_axis_title: str = ""
     pub show_data_labels: bool = false
+    pub y2_axis_title: str = ""
+    /// Whether any series is on the secondary axis, and then the smallest and largest of their values
+    pub has_secondary_axis: bool = false
+    pub y2_min: f64 = 0.0
+    pub y2_max: f64 = 0.0
 }
 
 pub fn chart_to_dto(c: engine.SheetChart) -> SheetChartDto {
@@ -210,26 +238,36 @@ pub fn chart_to_dto(c: engine.SheetChart) -> SheetChartDto {
         id: c.id, kind: chart_kind_name(c.kind), title: c.title.clone(), categories_ref: c.categories_ref.clone(),
         series: [ChartSeriesDto {
             name: c.series[i].name.clone(), values_ref: c.series[i].values_ref.clone(), color_rgb: hex_or_none(c.series[i].color_rgb),
+            kind: if c.series[i].kind is .Some(kind) { .Some(chart_kind_name(kind)) } else { .None }, secondary_axis: c.series[i].secondary_axis,
         } for i in 0..c.series.len()],
         anchor_col: c.anchor_col, anchor_row: c.anchor_row, width_px: c.width_px, height_px: c.height_px, show_legend: c.show_legend,
         x_axis_title: c.x_axis_title.clone(), y_axis_title: c.y_axis_title.clone(), show_data_labels: c.show_data_labels,
+        y2_axis_title: c.y2_axis_title.clone(),
     }
 }
 
 /// `.Err` names what is unknown. The references are checked by the engine.
 pub fn chart_from_dto(d: SheetChartDto) -> Result<engine.SheetChart, str> {
     let .Some(kind) = chart_kind_from_name(d.kind) else {
-        return .Err("unknown chart kind \"${d.kind}\": use column, bar, line, area, pie, scatter, stacked_column, stacked_bar or donut")
+        return .Err("unknown chart kind \"${d.kind}\": use column, bar, line, area, pie, scatter, stacked_column, stacked_bar, donut or combo")
     }
     let series: Vec<engine.ChartSeries> = Vec.new()
     for i in 0..d.series.len() {
         let s = d.series[i]
-        series.push(engine.ChartSeries { name: s.name.clone(), values_ref: s.values_ref.clone(), color_rgb: opt_color(s.color_rgb, "color_rgb")? })
+        let drawn: Option<engine.ChartKind> = match s.kind {
+            .Some(name) => .Some(series_kind_from_name(name) ?? return .Err("unknown series kind \"$name\": use column, stacked_column, line or area"))
+            .None => .None
+        }
+        series.push(engine.ChartSeries {
+            name: s.name.clone(), values_ref: s.values_ref.clone(), color_rgb: opt_color(s.color_rgb, "color_rgb")?,
+            kind: drawn, secondary_axis: s.secondary_axis,
+        })
     }
     .Ok(engine.SheetChart {
         id: d.id, kind, title: d.title.clone(), categories_ref: d.categories_ref.clone(), series: move series,
         anchor_col: d.anchor_col, anchor_row: d.anchor_row, width_px: d.width_px, height_px: d.height_px, show_legend: d.show_legend,
         x_axis_title: d.x_axis_title.clone(), y_axis_title: d.y_axis_title.clone(), show_data_labels: d.show_data_labels,
+        y2_axis_title: d.y2_axis_title.clone(),
     })
 }
 
@@ -238,9 +276,12 @@ pub fn evaluated_chart_to_dto(c: engine.EvaluatedChart) -> EvaluatedChartDto {
         id: c.id, kind: chart_kind_name(c.kind), title: c.title.clone(), categories: c.categories.clone(),
         series: [EvaluatedSeriesDto {
             name: c.series[i].name.clone(), color_rgb: format_hex_rgb(c.series[i].color_rgb), values: c.series[i].values.clone(),
+            kind: if c.kind == .Combo { .Some(chart_kind_name(c.series[i].kind)) } else { .None }, secondary_axis: c.series[i].secondary_axis,
         } for i in 0..c.series.len()],
         anchor_col: c.anchor_col, anchor_row: c.anchor_row, width_px: c.width_px, height_px: c.height_px, show_legend: c.show_legend,
         x_axis_title: c.x_axis_title.clone(), y_axis_title: c.y_axis_title.clone(), show_data_labels: c.show_data_labels,
+        y2_axis_title: c.y2_axis_title.clone(),
+        has_secondary_axis: c.has_secondary_axis, y2_min: c.y2_min, y2_max: c.y2_max,
     }
 }
 

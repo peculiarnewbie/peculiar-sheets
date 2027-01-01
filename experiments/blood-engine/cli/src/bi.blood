@@ -21,6 +21,7 @@ pub struct BiArgs {
     pub legend: Option<bool> = .None
     pub x_title: Option<str> = .None
     pub y_title: Option<str> = .None
+    pub y2_title: Option<str> = .None
     pub data_labels: Option<bool> = .None
     pub dest: Option<str> = .None
     pub rows: Vec<str> = []
@@ -30,7 +31,7 @@ pub struct BiArgs {
     pub no_col_totals: bool = false
 }
 
-const CHART_KINDS: str = "column, bar, line, area, pie, scatter, stacked_column, stacked_bar or donut"
+const CHART_KINDS: str = "column, bar, line, area, pie, scatter, stacked_column, stacked_bar, donut or combo"
 const PIVOT_AGGS: str = "sum, count, average, min or max"
 const MAX_CHART_PX: u32 = 100000
 /// Points of a chart that `chart list` prints; `--json` has all
@@ -42,8 +43,8 @@ const MAX_LISTED_POINTS: u64 = 50
 priv fn verb_flags(command: str, verb: str) -> Vec<str> {
     match "$command $verb" {
         "table add" => ["--no-header", "--totals", "--no-banded", "--banded-cols", "--style"]
-        "chart add" => ["--kind", "--series", "--categories", "--title", "--x-title", "--y-title", "--data-labels", "--at", "--width", "--height", "--legend", "--no-legend"]
-        "chart update" => ["--kind", "--series", "--categories", "--title", "--x-title", "--y-title", "--data-labels", "--at", "--width", "--height", "--legend", "--no-legend"]
+        "chart add" => ["--kind", "--series", "--categories", "--title", "--x-title", "--y-title", "--y2-title", "--data-labels", "--at", "--width", "--height", "--legend", "--no-legend"]
+        "chart update" => ["--kind", "--series", "--categories", "--title", "--x-title", "--y-title", "--y2-title", "--data-labels", "--at", "--width", "--height", "--legend", "--no-legend"]
         "pivot create" => ["--source", "--dest", "--rows", "--cols", "--values", "--no-row-totals", "--no-col-totals"]
         _ => []
     }
@@ -61,7 +62,7 @@ pub fn bi_flags(command: str) -> Vec<str> {
 pub fn is_bi_value(flag: str) -> bool {
     match flag {
         "--style" | "--kind" | "--series" | "--categories" | "--title" | "--at" | "--width" | "--height" | "--dest" | "--rows" | "--cols"
-            | "--values" | "--x-title" | "--y-title" | "--data-labels" => true
+            | "--values" | "--x-title" | "--y-title" | "--y2-title" | "--data-labels" => true
         _ => false
     }
 }
@@ -99,6 +100,7 @@ pub fn set_bi_value(mut b: BiArgs, flag: str, value: str) -> Result<(), str> {
         "--title" => b.title = .Some(value.clone())
         "--x-title" => b.x_title = .Some(value.clone())
         "--y-title" => b.y_title = .Some(value.clone())
+        "--y2-title" => b.y2_title = .Some(value.clone())
         "--data-labels" => b.data_labels = .Some(match value {
             "on" => true
             "off" => false
@@ -128,10 +130,36 @@ priv fn chart_kind(word: str) -> Result<str, str> {
     }
 }
 
+/// Takes `:line`, `:secondary` and the like off the end.
+priv fn take_series_marks(mut body: str, mut made: protocol.ChartSeriesDto) {
+    while true {
+        let colon: Option<u64> = .None
+        for i in 0..body.len() { if body.byte(i) == 58 { colon = .Some(i) } }
+        let .Some(at) = colon else { return }
+        let word = body[at + 1..body.len()].trim().clone()
+        let rest = body[0..at].trim().clone()
+        if word == "secondary" {
+            made.secondary_axis = true
+        } else if protocol.series_kind_from_name(word).is_some() {
+            // B:bar are columns, like B:BAR
+            let start: u64 = 0
+            for i in 0..rest.len() { if rest.byte(i) == 61 || rest.byte(i) == 33 { start = i + 1 } }
+            if word == "bar" && engine.letters_to_col_index(rest[start..rest.len()].trim()).is_some() { return }
+            made.kind = .Some(if word == "bar" { "column" } else { word })
+        } else {
+            return
+        }
+        body = rest
+    }
+}
+
 /// `Data!E2:E10`, `Revenue=Data!E2:E10` or `Revenue=Data!E2:E10@#2563EB`. The name can be a cell.
+/// `:line` or another kind, and `:secondary`, may follow the range or the color.
 pub fn parse_series(text: str) -> Result<protocol.ChartSeriesDto, str> {
-    let usage = "--series takes <range>, <name>=<range> or <name>=<range>@#RRGGBB, not \"$text\""
+    let usage = "--series takes <range>, <name>=<range> or <name>=<range>@#RRGGBB, each also with :line or another kind and :secondary behind it, not \"$text\""
     let body = text.trim().clone()
+    let made = protocol.ChartSeriesDto { values_ref: "" }
+    take_series_marks(mut body, mut made)
     let color: Option<str> = .None
     let mark: Option<u64> = .None
     for i in 0..body.len() { if body.byte(i) == 64 { mark = .Some(i) } }
@@ -142,6 +170,7 @@ pub fn parse_series(text: str) -> Result<protocol.ChartSeriesDto, str> {
             let rgb: u32 = if tail.starts_with("#") { protocol.parse_hex_rgb(tail) ?? return .Err(usage) } else { return .Err(usage) }
             color = .Some(protocol.format_hex_rgb(rgb))
             body = body[0..at].trim().clone()
+            take_series_marks(mut body, mut made)
         }
     }
     // An = in a quoted sheet name does not end the name of the series
@@ -157,7 +186,10 @@ pub fn parse_series(text: str) -> Result<protocol.ChartSeriesDto, str> {
         body = body[i + 1..body.len()].trim().clone()
     }
     if body.is_empty() { return .Err(usage) }
-    .Ok(protocol.ChartSeriesDto { name, values_ref: body, color_rgb: color })
+    made.name = move name
+    made.values_ref = move body
+    made.color_rgb = move color
+    .Ok(move made)
 }
 
 /// `Revenue:sum,Units:max,Cost`; without an agg it is the sum.
@@ -242,12 +274,14 @@ pub fn bi_op(o: CliArgs, words: Vec<str>, owner: Option<u32>) -> Result<Option<p
         "chart add" => {
             let kind = chart_kind(b.kind.clone() ?? words[1].clone())?
             if b.series.is_empty() { return .Err("a chart needs values: --series Data!E2:E10 or --series Revenue=Data!E2:E10") }
+            check_series(kind, b.series)?
             let (col, row) = anchor_of(b.at)
             if b.at is .Some(cell) { if sheet_in(cell) is .Some(name) { sheet = .Some(name) } }
             .Ok(.Some(protocol.PatchOp.AddChart {
                 sheet, sheet_id: .None, chart_kind: .Some(kind), title: b.title.clone(), categories_ref: b.categories.clone(),
                 series: b.series.clone(), anchor_col: col, anchor_row: row, width_px: b.width, height_px: b.height, show_legend: b.legend,
                 x_axis_title: b.x_title.clone() ?? "", y_axis_title: b.y_title.clone() ?? "", show_data_labels: b.data_labels ?? false,
+                y2_axis_title: b.y2_title.clone() ?? "",
             }))
         }
         "chart update" => {
@@ -259,10 +293,12 @@ pub fn bi_op(o: CliArgs, words: Vec<str>, owner: Option<u32>) -> Result<Option<p
                 .Some(name) => .Some(chart_kind(name)?)
                 .None => .None
             }
+            if kind is .Some(name) { check_series(name, b.series)? }
             .Ok(.Some(protocol.PatchOp.UpdateChart {
                 sheet, sheet_id: owner, chart_id: .Some(id), chart_kind: kind, title: b.title.clone(), categories_ref: b.categories.clone(),
                 series: b.series.clone(), anchor_col: col, anchor_row: row, width_px: b.width, height_px: b.height, show_legend: b.legend,
                 x_axis_title: b.x_title.clone(), y_axis_title: b.y_title.clone(), show_data_labels: b.data_labels,
+                y2_axis_title: b.y2_title.clone(),
             }))
         }
         "chart remove" => .Ok(.Some(protocol.PatchOp.RemoveChart { sheet, sheet_id: owner, chart_id: .Some(id_word(o, words[1])?) }))
@@ -285,6 +321,16 @@ pub fn bi_op(o: CliArgs, words: Vec<str>, owner: Option<u32>) -> Result<Option<p
             .Ok(.None)
         }
     }
+}
+
+/// Other kinds of charts would leave these out without a word.
+priv fn check_series(kind: str, series: Vec<protocol.ChartSeriesDto>) -> Result<(), str> {
+    let .Some(made) = protocol.chart_kind_from_name(kind) else { return .Ok(()) }
+    for s in series {
+        if s.kind is .Some(own) { if made != .Combo { return .Err("a series can be a $own only in a combo chart, not in a $kind chart") } }
+        if s.secondary_axis && !engine.chart_kind_has_second_axis(made) { return .Err("a $kind chart has no secondary axis; a combo chart has one") }
+    }
+    .Ok(())
 }
 
 priv fn anchor_of(at: Option<str>) -> (Option<protocol.ColRef>, Option<u32>) {
@@ -442,6 +488,14 @@ priv fn number_text(value: Option<f64>) -> str {
     }
 }
 
+/// `#2563EB`, or `#2563EB, line, secondary axis`.
+priv fn series_look(chart_kind: str, s: protocol.EvaluatedSeriesDto) -> str {
+    let out = s.color_rgb.clone()
+    if chart_kind == "combo" { if s.kind is .Some(kind) { out.push(", $kind") } }
+    if s.secondary_axis { out.push(", secondary axis") }
+    out
+}
+
 pub fn charts_text(items: Vec<ChartItem>) -> str {
     if items.is_empty() { return "No charts.\n" }
     let out: str = ""
@@ -453,12 +507,13 @@ pub fn charts_text(items: Vec<ChartItem>) -> str {
         out.push("${c.kind} at ${md_cell(items[i].anchor)}, ${number_text(.Some(c.width_px))} x ${number_text(.Some(c.height_px))} px${if c.show_legend { "" } else { ", no legend" }}${if c.show_data_labels { ", data labels" } else { "" }}\n")
         if !c.x_axis_title.is_empty() { out.push("X axis: ${md_cell(c.x_axis_title)}\n") }
         if !c.y_axis_title.is_empty() { out.push("Y axis: ${md_cell(c.y_axis_title)}\n") }
+        if !c.y2_axis_title.is_empty() { out.push("Secondary axis: ${md_cell(c.y2_axis_title)}\n") }
         if !c.categories_ref.is_empty() { out.push("Categories: ${md_cell(c.categories_ref)}\n") }
         let header: Vec<str> = [""]
         let points = e.categories.len()
         for k in 0..e.series.len() {
             let from = if k < c.series.len() { c.series[k].values_ref.clone() } else { "" }
-            out.push("Series: ${md_cell(e.series[k].name)} = ${md_cell(from)} (${e.series[k].color_rgb})\n")
+            out.push("Series: ${md_cell(e.series[k].name)} = ${md_cell(from)} (${series_look(c.kind, e.series[k])})\n")
             header.push(e.series[k].name.clone())
             points = std.num.max<u64>(points, e.series[k].values.len())
         }

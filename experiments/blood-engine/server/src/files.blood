@@ -5,6 +5,10 @@ pub struct LoadedWorkbook {
     pub wb: engine.Workbook
     /// One line for the event and the status bar
     pub summary: str
+    /// What of the file could not be read
+    pub warnings: Vec<str> = []
+    /// Has changes that its file does not have
+    pub unsaved: bool = false
 }
 
 /// Size of a new sheet. An imported file gets at least this much room.
@@ -50,9 +54,12 @@ priv fn io_error_text(kind: std.sys.IoKind) -> str {
 
 // ── Load & Save ─────────────────────────────────────────────────────────────
 
-/// Open an `.xlsx` or `.pswb` workbook, or import any other file as delimited text. The result has
-/// no undo history, so the first Undo cannot empty it.
-pub fn load_workbook_file(path: str) -> Result<LoadedWorkbook, str> needs { std.sys.Fs } {
+/// Whether a file is opened as a workbook, and not read as delimited text.
+pub fn is_workbook_path(path: str) -> bool { path_has_ext(path, ".xlsx") || path_has_ext(path, ".pswb") || path_has_ext(path, ".ods") }
+
+/// Open an `.xlsx`, `.ods` or `.pswb` workbook, or import any other file as delimited text, with `csv` in
+/// a way of the caller's choice. The result has no undo history, so the first Undo cannot empty it.
+pub fn load_workbook_file(path: str, csv: Option<protocol.CsvImportOptionsDto> = .None) -> Result<LoadedWorkbook, str> needs { std.sys.Fs } {
     let name = path_file_name(path)
     if path_has_ext(path, ".xlsx") {
         let bytes = try { std.sys.Fs.read(path)? } catch {
@@ -82,6 +89,22 @@ pub fn load_workbook_file(path: str) -> Result<LoadedWorkbook, str> needs { std.
         }
     }
 
+    if path_has_ext(path, ".ods") {
+        let bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind, .. } => { return .Err("Cannot open $name: ${io_error_text(kind)}") }
+        }
+        return match move engine.workbook_from_ods_bytes(bytes.view_of()) {
+            .Ok((wb, report)) => {
+                pad_sheets(mut wb)
+                engine.history_clear(mut wb.history)
+                let summary = "Opened $name (${wb.sheets.len()} sheets)"
+                .Ok(LoadedWorkbook { wb: move wb, summary: move summary, warnings: report.warnings.clone() })
+            }
+            .Err(reason) => .Err("Cannot open $name: $reason")
+        }
+    }
+    if csv is .Some(opts) { return import_csv_file(path, opts) }
+
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind, .. } => { return .Err("Cannot open $name: ${io_error_text(kind)}") }
         std.Malformed { .. } => { return .Err("Cannot open $name: it is not UTF-8 text") }
@@ -94,6 +117,49 @@ pub fn load_workbook_file(path: str) -> Result<LoadedWorkbook, str> needs { std.
     let _ = engine.workbook_import_csv(mut wb, sheet, if tabbed { tsv_to_csv(text) } else { move text })
     engine.history_clear(mut wb.history)
     .Ok(LoadedWorkbook { wb: move wb, summary: "Imported $name" })
+}
+
+priv fn import_csv_file(path: str, opts: protocol.CsvImportOptionsDto) -> Result<LoadedWorkbook, str> needs { std.sys.Fs } {
+    let name = path_file_name(path)
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => { return .Err("Cannot open $name: ${io_error_text(kind)}") }
+    }
+    let chosen = csv_options_for(opts, path)?
+    match move engine.workbook_from_csv_bytes_with_options(bytes.view_of(), chosen) {
+        .Ok(wb) => {
+            pad_sheets(mut wb)
+            engine.history_clear(mut wb.history)
+            .Ok(LoadedWorkbook { wb: move wb, summary: "Imported $name" })
+        }
+        .Err(reason) => .Err("Cannot open $name: $reason")
+    }
+}
+
+/// What the name of the file says goes before a guess.
+priv fn csv_options_for(opts: protocol.CsvImportOptionsDto, path: str) -> Result<engine.CsvImportOptions, str> {
+    let named = opts.clone()
+    if named.sheet_name.trim().is_empty() { named.sheet_name = path_file_stem(path) }
+    if named.delimiter == "auto" && path_has_ext(path, ".tsv") { named.delimiter = "tab" }
+    protocol.csv_options_from_dto(named)
+}
+
+const MAX_PREVIEW_ROWS: u32 = 1000
+
+/// Body of `POST /v1/csv/preview`. Nothing is opened.
+pub fn csv_preview(req: protocol.CsvPreviewReq) -> protocol.CsvPreviewDto needs { std.sys.Fs } fails { ApiError } {
+    if req.path.is_some() == req.bytes_b64.is_some() { fail bad_request("give either the path of the file or its bytes_b64") }
+    let bytes: Vec<u8> = Vec.new()
+    let path: str = ""
+    if req.bytes_b64 is .Some(text) { bytes = checked(protocol.bytes_from_b64(text, "bytes_b64"))? }
+    if req.path is .Some(raw) {
+        path = canonical_path(raw)?
+        if is_workbook_path(path) { fail bad_request("${path_file_name(path)} is a workbook, not a text file") }
+        bytes = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind, .. } => { fail ApiError { status: 422, code: "cannot_open", message: "Cannot open ${path_file_name(path)}: ${io_error_text(kind)}" } }
+        }
+    }
+    let opts = checked(csv_options_for(req.options, path))?
+    protocol.csv_preview_to_dto(engine.csv_preview_bytes(bytes.view_of(), opts, std.num.min<u32>(req.max_rows, MAX_PREVIEW_ROWS)))
 }
 
 /// Give every sheet at least `NEW_SHEET_ROWS` rows; an `.xlsx` file only has its used range. Writing

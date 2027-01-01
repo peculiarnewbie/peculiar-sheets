@@ -87,10 +87,17 @@ pub struct OpenDocReq {
     pub path: Option<str> = .None
     /// Attach to the document that already has this file open, instead of opening a second copy.
     pub reuse_existing: bool = true
+    /// How to read a `.csv`, `.tsv` or `.txt` file; other files do not take it. Absent for the usual way.
+    @std.Json(omit_empty)
+    pub csv_options: Option<CsvImportOptionsDto> = .None
 }
 
 @derive(std.Json)
-pub struct OpenDocResp { pub doc: DocSummary }
+pub struct OpenDocResp {
+    pub doc: DocSummary
+    /// What of the file could not be read, as in `DocStateResp`
+    pub warnings: Vec<str> = []
+}
 
 @derive(std.Json)
 pub struct ListDocsResp { pub docs: Vec<DocSummary> }
@@ -147,6 +154,18 @@ pub struct CellFormatDto {
     /// Absent when no edge has one
     @std.Json(omit_empty)
     pub borders: Option<CellBordersDto> = .None
+    /// Absent for the font of the theme
+    @std.Json(omit_empty)
+    pub font_family: Option<str> = .None
+    /// Steps of space beside the text, 1 to 15
+    @std.Json(omit_empty)
+    pub indent: Option<u8> = .None
+    /// Degrees from -90 to 90, upwards if above 0, or 255 for letters below each other
+    @std.Json(omit_empty)
+    pub rotation: Option<i16> = .None
+    /// False for cells that can be edited on a protected sheet; absent for locked ones
+    @std.Json(omit_empty)
+    pub locked: Option<bool> = .None
 }
 
 /// Highest index of the fill and text color palettes.
@@ -154,6 +173,10 @@ pub const MAX_PALETTE_IDX: u8 = 6
 /// Points
 pub const MIN_FONT_SIZE: u8 = 6
 pub const MAX_FONT_SIZE: u8 = 72
+pub const MAX_INDENT: u8 = 15
+/// Rotation of letters that stand below each other
+pub const STACKED_ROTATION: i16 = 255
+const MAX_FONT_NAME: u64 = 64
 
 pub fn num_fmt_name(f: engine.NumberFormat) -> str {
     match f {
@@ -307,7 +330,7 @@ pub fn borders_from_dto(d: CellBordersDto) -> Result<engine.CellBorders, str> {
     })
 }
 
-/// Everything but a custom number format, whose code only the workbook knows: use
+/// Everything but a custom number format and a font, whose texts only the workbook knows: use
 /// `cell_format_to_dto_in` where there is one.
 pub fn cell_format_to_dto(f: engine.CellFormat) -> CellFormatDto {
     CellFormatDto {
@@ -330,18 +353,22 @@ pub fn cell_format_to_dto(f: engine.CellFormat) -> CellFormatDto {
                 bottom: border_side_to_dto(f.borders.bottom), left: border_side_to_dto(f.borders.left),
             })
         },
+        indent: if f.indent == 0 { .None } else { .Some(f.indent) },
+        rotation: if f.rotation == 0 { .None } else { .Some(f.rotation) },
+        locked: if f.locked { .None } else { .Some(false) },
     }
 }
 
-/// A format of `wb`, with the code of its custom number format.
+/// A format of `wb`, with the code of its custom number format and the name of its font.
 pub fn cell_format_to_dto_in(wb: engine.Workbook, f: engine.CellFormat) -> CellFormatDto {
     let dto = cell_format_to_dto(f)
     dto.custom_num_fmt = engine.workbook_get_num_fmt_code(wb, f.custom_num_fmt_id)
+    dto.font_family = engine.workbook_get_font_family(wb, f.font_family_id)
     dto
 }
 
-/// `.Err` names the field that has no such value. A `custom_num_fmt` is left out, as it needs a
-/// workbook: see `cell_format_from_dto_in`.
+/// `.Err` names the field that has no such value. `custom_num_fmt` and `font_family` are left out, as
+/// they need a workbook: see `cell_format_from_dto_in`.
 pub fn cell_format_from_dto(d: CellFormatDto) -> Result<engine.CellFormat, str> {
     let .Some(num_fmt) = num_fmt_from_name(d.num_fmt) else {
         return .Err("unknown num_fmt \"${d.num_fmt}\": use general, integer, decimal2, currency, percent, date_iso or date_short, or a code in custom_num_fmt")
@@ -357,6 +384,11 @@ pub fn cell_format_from_dto(d: CellFormatDto) -> Result<engine.CellFormat, str> 
     if d.font_size != 0 && (d.font_size < MIN_FONT_SIZE || d.font_size > MAX_FONT_SIZE) {
         return .Err("font_size goes from $MIN_FONT_SIZE to $MAX_FONT_SIZE points, or is 0 for the default")
     }
+    let indent: u8 = d.indent ?? 0
+    if indent > MAX_INDENT { return .Err("indent goes from 0 to $MAX_INDENT") }
+    let rotation: i16 = d.rotation ?? 0
+    if !rotation_ok(rotation) { return .Err(ROTATION_RANGE) }
+    if d.font_family is .Some(name) { let _ = font_name(name)? }
     let borders = match d.borders {
         .Some(sides) => borders_from_dto(sides)?
         .None => engine.CellBorders {}
@@ -366,14 +398,27 @@ pub fn cell_format_from_dto(d: CellFormatDto) -> Result<engine.CellFormat, str> 
         italic: d.italic, underline: d.underline, strikethrough: d.strikethrough, font_size: d.font_size,
         wrap_text: d.wrap_text, valign,
         fill_rgb: opt_color(d.fill_rgb, "fill_rgb")?, text_rgb: opt_color(d.text_rgb, "text_rgb")?,
-        borders,
+        borders, indent, rotation, locked: d.locked ?? true,
     })
 }
 
-/// Like `cell_format_from_dto`, entering the custom number format into `wb`.
+pub const ROTATION_RANGE: str = "rotation goes from -90 to 90 degrees, or is 255 for letters below each other"
+
+pub fn rotation_ok(rotation: i16) -> bool { (rotation >= -90 && rotation <= 90) || rotation == STACKED_ROTATION }
+
+/// A font name without spaces around it; `""` is the font of the theme.
+pub fn font_name(text: str) -> Result<str, str> {
+    let name = text.trim().clone()
+    if name.len() > MAX_FONT_NAME { return .Err("font_family has more than $MAX_FONT_NAME characters") }
+    for i in 0..name.len() { if name.byte(i) < 32 { return .Err("font_family has a character that no font name has") } }
+    .Ok(name)
+}
+
+/// Like `cell_format_from_dto`, entering the custom number format and the font into `wb`.
 pub fn cell_format_from_dto_in(mut wb: engine.Workbook, d: CellFormatDto) -> Result<engine.CellFormat, str> {
     let fmt = cell_format_from_dto(d)?
     if d.custom_num_fmt is .Some(code) { fmt.custom_num_fmt_id = engine.workbook_intern_num_fmt(mut wb, code) }
+    if d.font_family is .Some(name) { fmt.font_family_id = engine.workbook_intern_font_family(mut wb, font_name(name)?) }
     .Ok(fmt)
 }
 
@@ -439,6 +484,9 @@ pub struct SheetMetaDto {
     /// The lowest first. `Client.eval_charts` gives what they show.
     pub charts: Vec<SheetChartDto> = []
     pub pivots: Vec<PivotTableSpecDto> = []
+    pub protection: SheetProtectionDto = SheetProtectionDto {}
+    /// `Client.sheet_images` gives the pictures
+    pub image_count: u32 = 0
 }
 
 /// `scope` is a sheet id, or `.None` for the whole workbook.
@@ -500,6 +548,8 @@ pub struct DocStateResp {
     pub calc_settings: CalcSettingsDto = CalcSettingsDto {}
     /// As in `XlsxPassthroughDto`
     pub dropped_features: Vec<str> = []
+    /// What of the file could not be read when it was opened, in words
+    pub warnings: Vec<str> = []
 }
 
 // ── Viewport ────────────────────────────────────────────────────────────────
@@ -543,6 +593,16 @@ pub struct ViewportCellDto {
     pub has_sparkline: bool = false
     @std.Json(omit_empty)
     pub sparkline: Option<SparklineDto> = .None
+    /// Color `0xRRGGBB` that a number format such as `[Red]0` gives this value, over the one in `fmt`
+    @std.Json(omit_empty)
+    pub display_color: Option<u32> = .None
+    /// Pieces of a text with several formats; absent for all other cells
+    @std.Json(omit_empty)
+    pub rich_runs: Vec<RichTextRunDto> = []
+    @std.Json(omit_empty)
+    pub cf_icon: Option<CfIconDto> = .None
+    /// `cf_icon` stands in place of the value
+    pub cf_hide_value: bool = false
 }
 
 @derive(std.Json)
@@ -620,6 +680,8 @@ pub struct InspectSheetDto {
     pub table_count: u64 = 0
     pub chart_count: u64 = 0
     pub pivot_count: u64 = 0
+    pub image_count: u32 = 0
+    pub protection: SheetProtectionDto = SheetProtectionDto {}
 }
 
 @derive(std.Json)
@@ -633,6 +695,8 @@ pub struct InspectResp {
     /// Absent unless the document was opened from an `.xlsx` file
     @std.Json(omit_empty)
     pub xlsx_passthrough: Option<XlsxPassthroughDto> = .None
+    /// As in `DocStateResp`
+    pub warnings: Vec<str> = []
 }
 
 @derive(std.Json, Eq, Show)
@@ -874,6 +938,9 @@ pub enum PatchOp {
     /// edges of every cell. `border_preset` draws lines of `border_style`, by default thin, and
     /// `border_rgb`: `all`, or on the edges of the range `outer`, `top` or `bottom`; `none` takes
     /// all borders away.
+    ///
+    /// `font_family` `""` is the font of the theme. `locked` says whether the cells can be edited once
+    /// the sheet is protected, and cannot be changed while it is.
     SetFormat {
         sheet: Option<str> = .None, sheet_id: Option<u32> = .None,
         range: str, fmt: Option<CellFormatDto> = .None,
@@ -892,6 +959,10 @@ pub enum PatchOp {
         @std.Json(omit_empty) border_preset: Option<str> = .None,
         @std.Json(omit_empty) border_style: Option<str> = .None,
         @std.Json(omit_empty) border_rgb: Option<str> = .None,
+        @std.Json(omit_empty) font_family: Option<str> = .None,
+        @std.Json(omit_empty) indent: Option<u8> = .None,
+        @std.Json(omit_empty) rotation: Option<i16> = .None,
+        @std.Json(omit_empty) locked: Option<bool> = .None,
         clear: bool = false,
     }
     /// Like `SetFormat` for one column. Cells with a format of their own keep it.
@@ -913,6 +984,10 @@ pub enum PatchOp {
         @std.Json(omit_empty) border_preset: Option<str> = .None,
         @std.Json(omit_empty) border_style: Option<str> = .None,
         @std.Json(omit_empty) border_rgb: Option<str> = .None,
+        @std.Json(omit_empty) font_family: Option<str> = .None,
+        @std.Json(omit_empty) indent: Option<u8> = .None,
+        @std.Json(omit_empty) rotation: Option<i16> = .None,
+        @std.Json(omit_empty) locked: Option<bool> = .None,
         clear: bool = false,
     }
     /// Freezes the first `rows` rows and `cols` columns; if only one of them is given, the other
@@ -1028,6 +1103,8 @@ pub enum PatchOp {
         min_rgb: Option<str> = .None, mid_rgb: Option<str> = .None, max_rgb: Option<str> = .None, bar_rgb: Option<str> = .None,
         fill_rgb: Option<str> = .None, text_rgb: Option<str> = .None, bold: Option<bool> = .None, italic: Option<bool> = .None,
         priority: u32 = 0, stop_if_true: bool = false,
+        @std.Json(omit_empty) icon_set: Option<str> = .None,
+        reverse: bool = false, show_value: bool = true,
     }
     /// `index` is the place in `SheetMetaDto.cond_formats`.
     RemoveCondFormat { sheet: Option<str> = .None, sheet_id: Option<u32> = .None, index: Option<u64> = .None }
@@ -1087,6 +1164,7 @@ pub enum PatchOp {
         @std.Json(omit_empty) x_axis_title: str = "",
         @std.Json(omit_empty) y_axis_title: str = "",
         show_data_labels: bool = false,
+        @std.Json(omit_empty) y2_axis_title: str = "",
     }
     /// Changes the fields given. `series`, unless empty, replaces all of them.
     UpdateChart {
@@ -1097,6 +1175,7 @@ pub enum PatchOp {
         @std.Json(omit_empty) x_axis_title: Option<str> = .None,
         @std.Json(omit_empty) y_axis_title: Option<str> = .None,
         @std.Json(omit_empty) show_data_labels: Option<bool> = .None,
+        @std.Json(omit_empty) y2_axis_title: Option<str> = .None,
     }
     RemoveChart { sheet: Option<str> = .None, sheet_id: Option<u32> = .None, chart_id: Option<u32> = .None }
     /// Writes a pivot table from the cell `dest`, or `dest_r0` and `dest_c0`, on. `sheet` is the one
@@ -1146,6 +1225,43 @@ pub enum PatchOp {
     SetDefinedName { name: str, formula: str, sheet_id: Option<u32> = .None, sheet: Option<str> = .None }
     /// Deletes the name with exactly this scope.
     DeleteDefinedName { name: str, sheet_id: Option<u32> = .None, sheet: Option<str> = .None }
+    /// Writes a text with a format of its own for each of its `runs`. Typing into the cell makes it plain
+    /// again. Without runs the cell is emptied.
+    SetRichText {
+        sheet: Option<str> = .None, sheet_id: Option<u32> = .None,
+        cell: Option<str> = .None, row: Option<u32> = .None, col: Option<ColRef> = .None,
+        runs: Vec<RichTextRunDto>,
+    }
+    /// From then on only cells whose format has `locked` false can be edited, and nothing else is done to the
+    /// sheet but what is allowed here. Undo still works. A sheet that is protected with a password has to
+    /// be unprotected first.
+    ProtectSheet {
+        sheet: Option<str> = .None, sheet_id: Option<u32> = .None, password: Option<str> = .None,
+        allow_sort: bool = false, allow_filter: bool = false, allow_format_cells: bool = false,
+        allow_insert_rows: bool = false, allow_delete_rows: bool = false,
+        allow_insert_cols: bool = false, allow_delete_cols: bool = false,
+    }
+    /// Needs the password if the sheet was protected with one.
+    UnprotectSheet { sheet: Option<str> = .None, sheet_id: Option<u32> = .None, password: Option<str> = .None }
+    /// Puts a picture over the cells, with its top left corner in the cell `cell`, or `anchor_row` and
+    /// `anchor_col`. `bytes_b64` is the file in Base64; without `mime` the file tells its type. Without
+    /// `image_id` it gets a new one, such as `img_1`, which `Client.sheet_images` lists.
+    AddImage {
+        sheet: Option<str> = .None, sheet_id: Option<u32> = .None, image_id: Option<str> = .None,
+        name: Option<str> = .None, mime: Option<str> = .None, bytes_b64: str,
+        cell: Option<str> = .None, anchor_col: Option<ColRef> = .None, anchor_row: Option<u32> = .None,
+        offset_x: Option<f32> = .None, offset_y: Option<f32> = .None,
+        width_px: Option<f32> = .None, height_px: Option<f32> = .None,
+    }
+    /// Changes the fields given.
+    UpdateImage {
+        sheet: Option<str> = .None, sheet_id: Option<u32> = .None, image_id: str,
+        name: Option<str> = .None, mime: Option<str> = .None, bytes_b64: Option<str> = .None,
+        cell: Option<str> = .None, anchor_col: Option<ColRef> = .None, anchor_row: Option<u32> = .None,
+        offset_x: Option<f32> = .None, offset_y: Option<f32> = .None,
+        width_px: Option<f32> = .None, height_px: Option<f32> = .None,
+    }
+    RemoveImage { sheet: Option<str> = .None, sheet_id: Option<u32> = .None, image_id: str }
 }
 
 /// `ops` are applied in order, all of them or none, as one undo step.
