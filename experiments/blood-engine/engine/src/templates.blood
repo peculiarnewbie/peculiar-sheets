@@ -164,6 +164,7 @@ priv fn formula_hash(a: ExprArena, row: u32, col: u32) -> u64 {
             ExprNode.CellRef { r } => hash_cell_ref(h ^ 5, r, row, col),
             ExprNode.RangeRef { r } => hash_range_ref(h ^ 6, r, row, col),
             ExprNode.SpillRef { r } => hash_cell_ref(h ^ 7, r, row, col),
+            ExprNode.Range3D { r } => hash_opt_sheet(hash_text(hash_range_ref(h ^ 15, r.area, row, col), r.end_name), r.end_sheet),
             ExprNode.NameRef { name } => hash_text(h ^ 8, name),
             ExprNode.TableRef { r } => hash_opt_text(hash_text(h ^ 9, r.table), r.first_col),
             ExprNode.EmptyArg => hash_num(h ^ 10, 0),
@@ -212,6 +213,12 @@ priv fn same_node(a: ExprNode, b: ExprNode, at: (u32, u32), bt: (u32, u32)) -> b
         ExprNode.CellRef { r } => match b { ExprNode.CellRef { r: s } => same_cell_ref(r, s, at, bt), _ => false },
         ExprNode.SpillRef { r } => match b { ExprNode.SpillRef { r: s } => same_cell_ref(r, s, at, bt), _ => false },
         ExprNode.RangeRef { r } => match b { ExprNode.RangeRef { r: s } => same_range_ref(r, s, at, bt), _ => false },
+        ExprNode.Range3D { r } => match b {
+            ExprNode.Range3D { r: s } => {
+                r.end_sheet == s.end_sheet && r.end_name == s.end_name && same_range_ref(r.area, s.area, at, bt)
+            },
+            _ => false,
+        },
         ExprNode.NameRef { name } => match b { ExprNode.NameRef { name: n } => name == n, _ => false },
         ExprNode.TableRef { r } => match b {
             ExprNode.TableRef { r: s } => {
@@ -260,11 +267,27 @@ priv fn same_formula(a: ExprArena, at: (u32, u32), b: ExprArena, bt: (u32, u32))
 
 // ── Writing Out ─────────────────────────────────────────────────────────────
 
+/// Whether the node is a reference with coordinates.
+priv fn is_cell_reference(n: ExprNode) -> bool {
+    n is ExprNode.CellRef { .. } | ExprNode.RangeRef { .. } | ExprNode.SpillRef { .. } | ExprNode.Range3D { .. }
+}
+
+priv fn rebase_range(mut r: RangeRefNode, from: (u32, u32), to: (u32, u32)) {
+    let fr = rows_fixed(r.kind)
+    let fc = cols_fixed(r.kind)
+    let (r0, r1) = (r.start_row_abs || fr, r.end_row_abs || fr)
+    let (c0, c1) = (r.start_col_abs || fc, r.end_col_abs || fc)
+    r.start_row = absolute_coord(relative_coord(r.start_row, r0, from.0), r0, to.0)
+    r.end_row = absolute_coord(relative_coord(r.end_row, r1, from.0), r1, to.0)
+    r.start_col = absolute_coord(relative_coord(r.start_col, c0, from.1), c0, to.1)
+    r.end_col = absolute_coord(relative_coord(r.end_col, c1, from.1), c1, to.1)
+}
+
 /// Rewrite a formula written out for one cell for another one. Nothing is allocated.
 priv fn rebase_formula(mut a: ExprArena, from: (u32, u32), to: (u32, u32)) {
     if from.0 == to.0 && from.1 == to.1 { return }
     for i in 0..a.nodes.len() {
-        if !(a.nodes[i] is ExprNode.CellRef { .. } | ExprNode.RangeRef { .. } | ExprNode.SpillRef { .. }) { continue }
+        if !is_cell_reference(a.nodes[i]) { continue }
         a.nodes[i] = match move std.mem.replace(mut a.nodes[i], ExprNode.EmptyArg) {
             ExprNode.CellRef { r } => {
                 r.row = absolute_coord(relative_coord(r.row, r.row_abs, from.0), r.row_abs, to.0)
@@ -277,15 +300,12 @@ priv fn rebase_formula(mut a: ExprArena, from: (u32, u32), to: (u32, u32)) {
                 ExprNode.SpillRef { r: move r }
             },
             ExprNode.RangeRef { r } => {
-                let fr = rows_fixed(r.kind)
-                let fc = cols_fixed(r.kind)
-                let (r0, r1) = (r.start_row_abs || fr, r.end_row_abs || fr)
-                let (c0, c1) = (r.start_col_abs || fc, r.end_col_abs || fc)
-                r.start_row = absolute_coord(relative_coord(r.start_row, r0, from.0), r0, to.0)
-                r.end_row = absolute_coord(relative_coord(r.end_row, r1, from.0), r1, to.0)
-                r.start_col = absolute_coord(relative_coord(r.start_col, c0, from.1), c0, to.1)
-                r.end_col = absolute_coord(relative_coord(r.end_col, c1, from.1), c1, to.1)
+                rebase_range(mut r, from, to)
                 ExprNode.RangeRef { r: move r }
+            },
+            ExprNode.Range3D { r } => {
+                rebase_range(mut r.area, from, to)
+                ExprNode.Range3D { r: move r }
             },
             other => move other,
         }
@@ -300,20 +320,24 @@ priv fn refs_keep_shape(a: ExprArena, down: i64, right: i64) -> bool {
             ExprNode.CellRef { r } | ExprNode.SpillRef { r } => {
                 if !in_grid(moved_coord(r.row, r.row_abs, down), moved_coord(r.col, r.col_abs, right)) { return false }
             },
-            ExprNode.RangeRef { r } => {
-                if !rows_fixed(r.kind) {
-                    let first = moved_coord(r.start_row, r.start_row_abs, down)
-                    let last = moved_coord(r.end_row, r.end_row_abs, down)
-                    if first > last || !in_grid(first, 0) || !in_grid(last, 0) { return false }
-                }
-                if !cols_fixed(r.kind) {
-                    let first = moved_coord(r.start_col, r.start_col_abs, right)
-                    let last = moved_coord(r.end_col, r.end_col_abs, right)
-                    if first > last || !in_grid(0, first) || !in_grid(0, last) { return false }
-                }
-            },
+            ExprNode.RangeRef { r } => { if !range_keeps_shape(r, down, right) { return false } },
+            ExprNode.Range3D { r } => { if !range_keeps_shape(r.area, down, right) { return false } },
             _ => {},
         }
+    }
+    true
+}
+
+priv fn range_keeps_shape(r: RangeRefNode, down: i64, right: i64) -> bool {
+    if !rows_fixed(r.kind) {
+        let first = moved_coord(r.start_row, r.start_row_abs, down)
+        let last = moved_coord(r.end_row, r.end_row_abs, down)
+        if first > last || !in_grid(first, 0) || !in_grid(last, 0) { return false }
+    }
+    if !cols_fixed(r.kind) {
+        let first = moved_coord(r.start_col, r.start_col_abs, right)
+        let last = moved_coord(r.end_col, r.end_col_abs, right)
+        if first > last || !in_grid(0, first) || !in_grid(0, last) { return false }
     }
     true
 }
@@ -355,7 +379,7 @@ priv fn formula_traits(a: ExprArena) -> FormulaTraits {
     let t = FormulaTraits {
         live: ast_is_live(a),
         volatile: ast_is_volatile(a),
-        array: may_be_array(a, a.root),
+        array: may_be_array(a, a.root) || may_be_computed_range(a, a.root),
         subtotal: ast_has_subtotal(a),
         sparkline: ast_has_sparkline(a),
         names: ast_has_names(a),
@@ -375,6 +399,37 @@ priv fn formula_traits(a: ExprArena) -> FormulaTraits {
     t
 }
 
+/// Whether the result can be the cells of a range with a computed end, which `may_be_array` only knows
+/// once the range has become a plain one.
+priv fn may_be_computed_range(a: ExprArena, node: u32) -> bool {
+    match a.nodes[node.to_u64()] {
+        ExprNode.Unary { operand, .. } => may_be_computed_range(a, operand),
+        ExprNode.Binary { op, left, right } => {
+            op == BinaryOp.Range || may_be_computed_range(a, left) || may_be_computed_range(a, right)
+        },
+        ExprNode.Call { name, arg_start, arg_count } => {
+            for k in 0..arg_count.to_u64() {
+                if lifts_argument(name, k) && may_be_computed_range(a, a.call_args[arg_start.to_u64() + k]) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn template_range(r: RangeRefNode, row: u32) -> TemplateRef {
+    let fixed = rows_fixed(r.kind)
+    TemplateRef {
+        sheet: r.target_sheet,
+        row0: relative_coord(r.start_row, r.start_row_abs || fixed, row),
+        row1: relative_coord(r.end_row, r.end_row_abs || fixed, row),
+        locked0: r.start_row_abs || fixed,
+        locked1: r.end_row_abs || fixed,
+        is_range: true,
+        kind: r.kind,
+    }
+}
+
 priv fn template_refs(a: ExprArena, row: u32) -> Vec<TemplateRef> {
     let out: Vec<TemplateRef> = Vec.new()
     for i in 0..a.nodes.len() {
@@ -391,18 +446,9 @@ priv fn template_refs(a: ExprArena, row: u32) -> Vec<TemplateRef> {
                     kind: RangeKind.Bounded,
                 })
             },
-            ExprNode.RangeRef { r } => {
-                let fixed = rows_fixed(r.kind)
-                out.push(TemplateRef {
-                    sheet: r.target_sheet,
-                    row0: relative_coord(r.start_row, r.start_row_abs || fixed, row),
-                    row1: relative_coord(r.end_row, r.end_row_abs || fixed, row),
-                    locked0: r.start_row_abs || fixed,
-                    locked1: r.end_row_abs || fixed,
-                    is_range: true,
-                    kind: r.kind,
-                })
-            },
+            ExprNode.RangeRef { r } => out.push(template_range(r, row)),
+            // It moves with the rows of its first sheet; until that exists, with none
+            ExprNode.Range3D { r } => { if r.area.target_sheet.is_some() { out.push(template_range(r.area, row)) } },
             _ => {},
         }
     }
@@ -522,12 +568,19 @@ priv fn write_out_program(mut p: NamedProgram, row: u32, col: u32) {
 priv fn lock_expanded_refs(mut a: ExprArena, own: ExprArena) {
     for i in 0..a.nodes.len() {
         if i < own.nodes.len() && !(own.nodes[i] is ExprNode.NameRef { .. }) { continue }
-        if !(a.nodes[i] is ExprNode.CellRef { .. } | ExprNode.RangeRef { .. } | ExprNode.SpillRef { .. }) { continue }
+        if !is_cell_reference(a.nodes[i]) { continue }
         a.nodes[i] = match move std.mem.replace(mut a.nodes[i], ExprNode.EmptyArg) {
             ExprNode.CellRef { r } => ExprNode.CellRef { r: CellRefNode { row_abs: true, col_abs: true, ..r } },
             ExprNode.SpillRef { r } => ExprNode.SpillRef { r: CellRefNode { row_abs: true, col_abs: true, ..r } },
             ExprNode.RangeRef { r } => ExprNode.RangeRef {
                 r: RangeRefNode { start_row_abs: true, start_col_abs: true, end_row_abs: true, end_col_abs: true, ..r },
+            },
+            ExprNode.Range3D { r } => {
+                r.area.start_row_abs = true
+                r.area.start_col_abs = true
+                r.area.end_row_abs = true
+                r.area.end_col_abs = true
+                ExprNode.Range3D { r: move r }
             },
             other => move other,
         }

@@ -56,6 +56,8 @@ pub struct Workbook {
     pub rng_state: u64 = DEFAULT_RNG_STATE
     /// Formulas with TODAY, NOW, RAND or RANDBETWEEN, which every recalculation includes.
     pub volatile_formulas: Set<StableCellKey>
+    /// Read only: change them with `workbook_set_calc_settings`.
+    pub calc_settings: CalcSettings = CalcSettings {}
     /// Arrays that fill several cells.
     pub spills: SpillTable
     priv next_stamp: u64
@@ -892,6 +894,10 @@ priv fn eval_node(wb: Workbook, owner_sheet: SheetId, arena: ExprArena, node_idx
         // Where only one value fits, an array has to be a single one. A plain range never is,
         // whatever its size.
         ExprNode.RangeRef { .. } => CellValue.Err { err: CellError.Value },
+        // Functions that can use several sheets never ask for a value
+        ExprNode.Range3D { r } => {
+            CellValue.Err { err: if span_sheets(wb, owner_sheet, r).is_some() { CellError.Value } else { CellError.Ref } }
+        },
         ExprNode.SpillRef { .. } => single_value(eval_full(wb, owner_sheet, arena, node_idx)),
         ExprNode.ArrayLit { items, .. } => {
             if items.len() == 1 { cell_value_clone(items[0]) } else { CellValue.Err { err: CellError.Value } }
@@ -1054,8 +1060,15 @@ priv fn recalc_round(
         }
     }
 
+    let iterated: u64 = 0
     for i in 0..plan.places.len() {
         let step = order_step(wb, plan, i)
+        if step.is_cyclic && wb.calc_settings.iterative && !retry.contains(step.component) {
+            // All formulas of the cycle at once, which follow each other
+            if step.component != iterated { iterate_cycle(mut wb, plan, i, last, mut pass, mut seen_cells, mut seen_rows, mut cs) }
+            iterated = step.component
+            continue
+        }
         let key = step.key
         let next_val = CellValue.Err { err: CellError.Cycle }
         let is_cyclic = step.is_cyclic
@@ -1076,11 +1089,7 @@ priv fn recalc_round(
                 let LiveAst { ast: placed, refs } = resolve_live_cell(wb, key, program.ast)
                 let own = std.mem.replace(mut program.ast, move placed)
                 put_program(mut wb, key.sheet, program.template, move own)
-                if !live_refs_settled(wb, key, refs) {
-                    // No rule covers live formulas
-                    let owner = place_owner(wb, plan.places[i])
-                    if owner != OWNER_NONE { dep_graph_register(mut wb.deps, owner, ast_extract_deps(program.ast, key.sheet)) }
-                    set_live_refs(mut wb, key, move refs)
+                if enter_live_refs(mut wb, key, plan.places[i], program.ast, move refs) {
                     pass.next.push(key)
                     if last { is_cyclic = true } else { again = true }
                 }
@@ -1110,6 +1119,200 @@ priv fn recalc_round(
         if !changed && !redrawn { continue }
         note_value_change(mut wb, at)
         record_dirty(key.sheet, at.row, key.row_id, key.col, mut seen_cells, mut seen_rows, mut cs)
+    }
+}
+
+/// Enter what a live formula refers to now in the dependency graph. False if that was known.
+priv fn enter_live_refs(mut wb: Workbook, key: StableCellKey, place: u32, placed: ExprArena, move refs: Vec<RangeTarget>) -> bool {
+    if live_refs_settled(wb, key, refs) { return false }
+    // No rule covers live formulas
+    let owner = place_owner(wb, place)
+    if owner != OWNER_NONE { dep_graph_register(mut wb.deps, owner, ast_extract_deps(placed, key.sheet)) }
+    set_live_refs(mut wb, key, move refs)
+    true
+}
+
+// ── Iterative Calculation ───────────────────────────────────────────────────
+
+priv const MAX_ITERATIONS: u32 = 10000
+
+priv fn calc_settings_valid(s: CalcSettings) -> CalcSettings {
+    CalcSettings {
+        iterative: s.iterative,
+        max_iterations: std.num.min(std.num.max(s.max_iterations, 1), MAX_ITERATIONS),
+        // Also for what is no number
+        max_change: if s.max_change >= 0.0 { s.max_change } else { 0.0 },
+    }
+}
+
+pub fn workbook_get_calc_settings(wb: Workbook) -> CalcSettings { wb.calc_settings }
+
+/// Change how formulas that depend on themselves are calculated, and evaluate these and whatever reads them
+/// if that concerns them. `max_iterations` is brought into 1 to 10000 and `max_change` to at least 0. This is
+/// no undo step. Without a change the revision stays.
+pub fn workbook_set_calc_settings(mut wb: Workbook, settings: CalcSettings) -> ChangeSet {
+    let old = wb.calc_settings
+    let new = calc_settings_valid(settings)
+    if new == old { return empty_change_set(wb.revision) }
+    wb.calc_settings = new
+    wb.revision = wb.revision + 1
+    let cs = empty_change_set(wb.revision)
+    if old.iterative || new.iterative {
+        let keys = cyclic_formulas(wb)
+        if !keys.is_empty() { recalc_into(mut wb, keys.view_of(), mut cs) }
+    }
+    cs
+}
+
+/// All formulas that depend on themselves. Arrays may do so only through cells they no longer fill.
+priv fn cyclic_formulas(wb: Workbook) -> Vec<StableCellKey> {
+    let all: Vec<StableCellKey> = [place_key(wb, p) for p in formula_places(wb)]
+    let plan = plan_recalc(wb, [], all.view_of(), spill_pass_new())
+    let found: Vec<StableCellKey> = [place_key(wb, plan.places[i]) for i in 0..plan.cycles.len() if plan.cycles[i] != 0]
+    for key in all {
+        if !wb.spills.formulas.contains(key) { continue }
+        let .Some(row) = workbook_get_physical_row(wb, key.sheet, key.row_id) else { continue }
+        if workbook_get_value(wb, key.sheet, row, key.col) is CellValue.Err { err } {
+            if err == CellError.Cycle { found.push(key) }
+        }
+    }
+    found
+}
+
+@derive(Copy)
+priv struct CycleMember {
+    key: StableCellKey
+    place: u32
+    at: CellAddr
+    live: bool
+    array: bool
+    /// Cannot be iterated and stays `#CYCLE!`
+    stuck: bool
+}
+
+/// Evaluate the formulas of the cycle that starts at `first` in the plan again and again, row by row, until
+/// they settle. They go on from the values they have, and from 0 where there is none yet. An error would
+/// keep itself alive in a cycle, so it gives way to 0 as well.
+priv fn iterate_cycle(
+    mut wb: Workbook,
+    plan: RecalcOrder,
+    first: u64,
+    last: bool,
+    mut pass: SpillPass,
+    mut seen_cells: SeenCells,
+    mut seen_rows: Set<DirtyRow>,
+    mut cs: ChangeSet,
+) {
+    let members: Vec<CycleMember> = Vec.new()
+    for i in first..plan.places.len() {
+        if plan.cycles[i] != plan.cycles[first] { break }
+        let key = place_key(wb, plan.places[i])
+        members.push(CycleMember {
+            key,
+            place: plan.places[i],
+            at: place_cell(wb, plan.places[i]),
+            live: wb.live_formulas.contains(key),
+            array: wb.spills.formulas.contains(key),
+            stuck: false,
+        })
+    }
+    members.sort_by { a, b =>
+        let (p, q) = (a.at, b.at)
+        let less = if p.sheet != q.sheet { p.sheet.raw < q.sheet.raw } else if p.row != q.row { p.row < q.row } else { p.col < q.col }
+        if less { Ordering.Less } else if p == q { Ordering.Equal } else { Ordering.Greater }
+    }
+    // With other references it may be another cycle, or none
+    if cycle_moved(mut wb, mut members, last, mut pass) { return }
+
+    let before: Vec<CellValue> = [workbook_get_value(wb, m.at.sheet, m.at.row, m.at.col) for m in members]
+    for i in 0..members.len() {
+        let m = members[i]
+        // A cycle through the cells that an array fills has no end
+        if m.array && (pass.cyclic.contains(m.key) || wb.spills.active.contains(m.key)) {
+            members[i].stuck = true
+            spill_mark_cyclic(mut wb, m.key, mut pass, mut seen_cells, mut seen_rows, mut cs)
+        }
+        if members[i].stuck {
+            put_iterated(mut wb, m, CellValue.Err { err: CellError.Cycle })
+        } else if before[i] is CellValue.Empty | CellValue.Err { .. } {
+            put_iterated(mut wb, m, CellValue.Int { val: 0 })
+        }
+    }
+
+    for _ in 0..wb.calc_settings.max_iterations {
+        let settled = true
+        for m in members {
+            if m.stuck { continue }
+            let old = workbook_get_value(wb, m.at.sheet, m.at.row, m.at.col)
+            let new = iterated_value(mut wb, m)
+            if cell_value_exact_eq(old, new) { continue }
+            let close = number_in(old) is .Some(x) && number_in(new) is .Some(y) && std.f64.abs(y - x) <= wb.calc_settings.max_change
+            settled = settled && close
+            put_iterated(mut wb, m, new)
+        }
+        if settled { break }
+    }
+
+    let moved = cycle_moved(mut wb, mut members, last, mut pass)
+    for i in 0..members.len() {
+        let m = members[i]
+        if m.stuck {
+            put_iterated(mut wb, m, CellValue.Err { err: CellError.Cycle })
+        } else if m.array && !moved {
+            let v = workbook_get_value(wb, m.at.sheet, m.at.row, m.at.col)
+            let _ = spill_place(mut wb, m.key, EvalResult.One { v: move v }, last, mut pass, mut seen_cells, mut seen_rows, mut cs)
+        }
+        let redrawn = wb.sparkline_formulas.contains(m.key) && set_sparkline(mut wb, m.key, .None)
+        if !redrawn && cell_value_exact_eq(before[i], workbook_get_value(wb, m.at.sheet, m.at.row, m.at.col)) { continue }
+        record_dirty(m.at.sheet, m.at.row, m.key.row_id, m.at.col, mut seen_cells, mut seen_rows, mut cs)
+    }
+}
+
+/// Whether live formulas of a cycle refer to other cells than the dependency graph knows. Then the next round
+/// evaluates the whole cycle. In the `last` round such formulas get stuck instead.
+priv fn cycle_moved(mut wb: Workbook, mut members: Vec<CycleMember>, last: bool, mut pass: SpillPass) -> bool {
+    let moved = false
+    for i in 0..members.len() {
+        let m = members[i]
+        if !m.live || m.stuck { continue }
+        let .Some(program) = move take_program(mut wb, m.key) else { continue }
+        let LiveAst { ast: placed, refs } = resolve_live_cell(wb, m.key, program.ast)
+        let FormulaProgram { ast, template } = move program
+        put_program(mut wb, m.key.sheet, template, move ast)
+        if !enter_live_refs(mut wb, m.key, m.place, placed, move refs) { continue }
+        if last { members[i].stuck = true } else { moved = true }
+    }
+    if moved { for m in members { pass.next.push(m.key) } }
+    moved
+}
+
+priv fn put_iterated(mut wb: Workbook, m: CycleMember, v: CellValue) {
+    put_result(mut wb, m.place, v)
+    note_value_change(mut wb, m.at)
+}
+
+/// Result of a formula with the values its cycle has now.
+priv fn iterated_value(mut wb: Workbook, m: CycleMember) -> CellValue {
+    let .Some(program) = move take_program(mut wb, m.key) else { return CellValue.Err { err: CellError.Cycle } }
+    let FormulaProgram { ast, template } = move program
+    let placed: Option<ExprArena> = if m.live { .Some(resolve_live_cell(wb, m.key, ast).ast) } else { .None }
+    let v = match placed {
+        .Some(a) => cycle_step(mut wb, m, a),
+        .None => cycle_step(mut wb, m, ast),
+    }
+    put_program(mut wb, m.key.sheet, template, move ast)
+    v
+}
+
+priv fn cycle_step(mut wb: Workbook, m: CycleMember, a: ExprArena) -> CellValue {
+    range_cache_prepare(mut wb, m.key.sheet, a)
+    if !m.array { return eval_node(wb, m.key.sheet, a, a.root) }
+    match move eval_full(wb, m.key.sheet, a, a.root) {
+        EvalResult.One { v } => move v,
+        // An array cannot take part
+        EvalResult.Many { a: many } => {
+            if many.data.len() == 1 { cell_value_clone(many.data[0]) } else { CellValue.Err { err: CellError.Cycle } }
+        },
     }
 }
 
@@ -2148,6 +2351,14 @@ pub fn workbook_extract_formula_highlights(
             ExprNode.RangeRef { r } => {
                 if resolve_ref_sheet(r.sheet_name, r.target_sheet, owner_sheet, wb) == .Some(owner_sheet) {
                     let rect = range_rect(wb, owner_sheet, r)
+                    if !rect.empty {
+                        push_highlight(mut out, rect.start_row, rect.end_row, rect.start_col, rect.end_col)
+                    }
+                }
+            },
+            ExprNode.Range3D { r } => {
+                if span_sheets(wb, owner_sheet, r) is .Some(sheets) && vec_contains_sheet(sheets.view_of(), owner_sheet) {
+                    let rect = range_rect(wb, owner_sheet, r.area)
                     if !rect.empty {
                         push_highlight(mut out, rect.start_row, rect.end_row, rect.start_col, rect.end_col)
                     }

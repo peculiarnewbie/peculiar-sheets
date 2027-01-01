@@ -1,0 +1,609 @@
+namespace engine
+
+// References to several sheets, ranges with computed ends and iterative calculation.
+
+const S0: SheetId = SheetId { raw: 0 }
+
+/// Sheets Main, Jan, Feb and Mar of 12 rows and 6 columns. A1:B5 of the months have month * 100 + row * 10 + column,
+/// all counted from 1.
+priv fn s2_months() -> Workbook {
+    let wb = workbook_new()
+    let names: Vec<str> = ["Main", "Jan", "Feb", "Mar"]
+    for name in names { let _ = workbook_create_sheet(mut wb, name.clone(), 12, 6) }
+    for m in 1..4 {
+        for r in 0..5 {
+            for c in 0..2 {
+                let val = m.to_i64() * 100 + (r.to_i64() + 1) * 10 + c.to_i64() + 1
+                s2_set(mut wb, m.to_u32(), r.to_u32(), c.to_u32(), std.text.show(val))
+            }
+        }
+    }
+    wb
+}
+
+priv fn s2_set(mut wb: Workbook, sheet: u32, row: u32, col: u32, text: str) {
+    let whole: Option<i64> = try std.num.parse_i64(text)
+    let input = match whole {
+        .Some(val) => CellInput.Int { val },
+        .None => if text == "TRUE" { CellInput.Bool { val: true } } else { cell_input_from_str(text) },
+    }
+    let _ = workbook_set_cell(mut wb, SheetId { raw: sheet }, row, col, move input)
+}
+
+priv fn s2_show(wb: Workbook, sheet: u32, row: u32, col: u32) -> str {
+    cell_value_to_display(workbook_get_value(wb, SheetId { raw: sheet }, row, col))
+}
+
+priv fn s2_text(wb: Workbook, sheet: u32, row: u32, col: u32) -> str {
+    workbook_get_formula_text(wb, SheetId { raw: sheet }, row, col) ?? "none"
+}
+
+/// Result of a formula in F12 of Main.
+priv fn s2_calc(mut wb: Workbook, src: str) -> str {
+    s2_set(mut wb, 0, 11, 5, src)
+    s2_show(wb, 0, 11, 5)
+}
+
+priv fn s2_near(wb: Workbook, row: u32, col: u32, want: f64, tolerance: f64) -> bool {
+    number_in(workbook_get_value(wb, S0, row, col)) is .Some(x) && std.f64.abs(x - want) <= tolerance
+}
+
+priv fn s2_iterate(mut wb: Workbook, on: bool) -> ChangeSet {
+    workbook_set_calc_settings(mut wb, CalcSettings { iterative: on })
+}
+
+priv fn s2_reload(wb: Workbook) -> Option<Workbook> {
+    let saved = workbook_save_snapshot(wb)
+    match move workbook_load_snapshot(saved.view_of()) {
+        .Ok(loaded) => .Some(move loaded),
+        .Err(_) => .None,
+    }
+}
+
+// ── Several Sheets ──────────────────────────────────────────────────────────
+
+test "sheet_span_aggregates" {
+    let wb = s2_months()
+    // B2 is 122, 222 and 322
+    let cases: Vec<(str, str)> = [
+        ("=SUM(Jan:Mar!B2)", "666"),
+        (r"=sum(jan:mar!$B$2)", "666"),
+        ("=AVERAGE(Jan:Mar!A1:B5)", "231.5"),
+        ("=AVERAGE(Jan:Mar!B2)", "222"),
+        ("=COUNT(Jan:Mar!A1:B6)", "30"),
+        ("=COUNTA(Jan:Mar!A1:B6)", "30"),
+        ("=COUNTBLANK(Jan:Mar!A1:B6)", "6"),
+        ("=MIN(Jan:Mar!B2)", "122"),
+        ("=MAX(Jan:Mar!B2)", "322"),
+        ("=PRODUCT(Jan:Feb!B2)", "27084"),
+        ("=STDEV(Jan:Mar!B2)", "100"),
+        ("=STDEV.S(Jan:Mar!B2)", "100"),
+        ("=VAR(Jan:Mar!B2)", "10000"),
+        ("=VAR.S(Jan:Mar!B2)", "10000"),
+        ("=VAR.P(Jan:Feb!B2)", "2500"),
+        ("=VARP(Jan:Feb!B2)", "2500"),
+        ("=STDEV.P(Jan:Feb!B2)", "50"),
+        ("=STDEVP(Jan:Feb!B2)", "50"),
+        ("=MEDIAN(Jan:Mar!B2)", "222"),
+        ("=LARGE(Jan:Mar!B2, 1)", "322"),
+        ("=LARGE(Jan:Mar!A1:B5, 30)", "111"),
+        ("=SMALL(Jan:Mar!B2, 2)", "222"),
+        ("=SMALL(Jan:Mar!B2, 4)", "#NUM!"),
+        ("=AND(Jan:Mar!B2)", "TRUE"),
+        ("=OR(Jan:Mar!B2)", "TRUE"),
+        ("=XOR(Jan:Mar!B2)", "TRUE"),
+        ("=SUM(Jan:Mar!B:B)", "3480"),
+        ("=SUM(Jan:Mar!2:3)", "2718"),
+        ("=SUM(Jan:Mar!B2, 1, Jan:Feb!B2)", "1011"),
+        // Both ends the same, or the other way around
+        ("=SUM(Feb:Feb!B2)", "222"),
+        ("=SUM(Mar:Jan!A1)", "633"),
+    ]
+    for (src, want) in cases { std.test.assert_eq(src, s2_calc(mut wb, src), want) }
+}
+
+test "sheet_span_elsewhere_is_an_error" {
+    let wb = s2_months()
+    for src in ["=Jan:Mar!B2", "=Jan:Mar!B2+1", "=ABS(Jan:Mar!B2)", "=SUM(Jan:Mar!B2*2)", "=IF(TRUE, Jan:Mar!B2)"] {
+        std.test.assert_eq(src, s2_calc(mut wb, src), "#VALUE!")
+    }
+    for src in ["=Jan:Nov!B2", "=SUM(Jan:Nov!B2)", "=SUM(Nov:Jan!B2)", "=LARGE(Jan:Nov!B2, 1)", "=COUNTBLANK(Jan:Nov!B2)"] {
+        std.test.assert_eq(src, s2_calc(mut wb, src), "#REF!")
+    }
+}
+
+test "sheet_span_reads_like_a_range" {
+    let wb = s2_months()
+    // Text and logical values in cells do not count
+    s2_set(mut wb, 2, 1, 1, "TRUE")
+    assert s2_calc(mut wb, "=SUM(Jan:Mar!B2)") == "444"
+    assert s2_calc(mut wb, "=COUNT(Jan:Mar!B2)") == "2"
+    assert s2_calc(mut wb, "=COUNTA(Jan:Mar!B2)") == "3"
+    s2_set(mut wb, 2, 1, 1, "=NA()")
+    assert s2_calc(mut wb, "=SUM(Jan:Mar!B2)") == "#N/A"
+    assert s2_calc(mut wb, "=LARGE(Jan:Mar!B2, 1)") == "#N/A"
+}
+
+test "sheet_span_text_round_trips" {
+    let wb = s2_months()
+    for name in ["Q1 2026", "Q4 2026", "It's"] { let _ = workbook_create_sheet(mut wb, name.clone(), 5, 5) }
+    let cases: Vec<(str, str)> = [
+        ("=SUM(Jan:Mar!B4)", "=SUM(Jan:Mar!B4)"),
+        (r"=SUM(Jan:Mar!$B4:D$10)", r"=SUM(Jan:Mar!$B4:D$10)"),
+        ("=SUM(Jan:Mar!B:D)", "=SUM(Jan:Mar!B:D)"),
+        ("=SUM(Jan:Mar!2:5)", "=SUM(Jan:Mar!2:5)"),
+        ("=SUM('Q1 2026':'Q4 2026'!B2)", "=SUM('Q1 2026':'Q4 2026'!B2)"),
+        ("=SUM('Q1 2026:Q4 2026'!B2)", "=SUM('Q1 2026':'Q4 2026'!B2)"),
+        ("=SUM(Jan:'It''s'!B2)", "=SUM(Jan:'It''s'!B2)"),
+        ("=SUM(mar:JAN!b2)", "=SUM(Mar:Jan!B2)"),
+    ]
+    for (src, want) in cases {
+        let _ = s2_calc(mut wb, src)
+        std.test.assert_eq(src, s2_text(wb, 0, 11, 5), want)
+    }
+}
+
+test "sheet_span_quoted_names" {
+    let wb = workbook_new()
+    let names: Vec<str> = ["Main", "Q1 Data", "Q2 Data", "Q3 Data"]
+    for name in names { let _ = workbook_create_sheet(mut wb, name.clone(), 12, 6) }
+    for i in 1..4 { s2_set(mut wb, i.to_u32(), 2, 2, std.text.show(i * 10)) }
+    assert s2_calc(mut wb, "=SUM('Q1 Data':'Q3 Data'!C3)") == "60"
+    s2_set(mut wb, 2, 2, 2, "100")
+    assert s2_show(wb, 0, 11, 5) == "140"
+}
+
+test "sheet_span_follows_edits_on_every_sheet" {
+    let wb = s2_months()
+    s2_set(mut wb, 0, 0, 0, "=SUM(Jan:Mar!B2)")
+    s2_set(mut wb, 0, 1, 0, "=SMALL(Jan:Mar!B2, 1)")
+    s2_set(mut wb, 0, 2, 0, "=A1*2")
+    s2_set(mut wb, 2, 1, 1, "1")
+    assert ar_block(wb, S0, 0, 0, 3, 1) == "445;1;890"
+    s2_set(mut wb, 3, 1, 1, "=5+5")
+    assert ar_block(wb, S0, 0, 0, 3, 1) == "133;1;266"
+    assert workbook_undo(mut wb).is_some()
+    assert workbook_undo(mut wb).is_some()
+    assert ar_block(wb, S0, 0, 0, 3, 1) == "666;122;1332"
+    assert workbook_redo(mut wb).is_some()
+    assert ar_block(wb, S0, 0, 0, 3, 1) == "445;1;890"
+    // A cycle through a sheet between the two
+    s2_set(mut wb, 2, 1, 1, "=Main!A1")
+    assert s2_show(wb, 0, 0, 0) == "#CYCLE!"
+}
+
+test "sheet_span_follows_names_and_tabs" {
+    let wb = s2_months()
+    s2_set(mut wb, 0, 0, 0, "=SUM(Jan:Mar!B2)")
+    assert workbook_rename_sheet(mut wb, SheetId { raw: 1 }, "First month")
+    assert workbook_rename_sheet(mut wb, SheetId { raw: 3 }, "Last")
+    assert s2_text(wb, 0, 0, 0) == "=SUM('First month':Last!B2)"
+    assert s2_show(wb, 0, 0, 0) == "666"
+    assert workbook_undo(mut wb).is_some()
+    assert s2_text(wb, 0, 0, 0) == "=SUM('First month':Mar!B2)"
+    // A sheet between the two drops out
+    let _ = workbook_delete_sheet(mut wb, SheetId { raw: 2 })
+    assert s2_text(wb, 0, 0, 0) == "=SUM('First month':Mar!B2)"
+    assert s2_show(wb, 0, 0, 0) == "444"
+    s2_set(mut wb, 3, 1, 1, "1")
+    assert s2_show(wb, 0, 0, 0) == "123"
+    let _ = workbook_delete_sheet(mut wb, SheetId { raw: 3 })
+    assert s2_show(wb, 0, 0, 0) == "#REF!"
+    assert s2_text(wb, 0, 0, 0).contains("#REF!")
+}
+
+test "sheet_span_binds_late_sheets" {
+    let wb = s2_months()
+    s2_set(mut wb, 0, 0, 0, "=SUM(Jan:Apr!B2)")
+    s2_set(mut wb, 0, 1, 0, "=SUM(Apr:May!B2)")
+    assert ar_block(wb, S0, 0, 0, 2, 1) == "#REF!;#REF!"
+    let apr = workbook_create_sheet(mut wb, "Apr", 5, 5)
+    assert ar_block(wb, S0, 0, 0, 2, 1) == "666;#REF!"
+    s2_set(mut wb, apr.raw, 1, 1, "4")
+    assert s2_show(wb, 0, 0, 0) == "670"
+    let may = workbook_create_sheet(mut wb, "May", 5, 5)
+    assert ar_block(wb, S0, 0, 0, 2, 1) == "670;4"
+    s2_set(mut wb, may.raw, 1, 1, "5")
+    assert ar_block(wb, S0, 0, 0, 2, 1) == "670;9"
+    assert wb.unresolved_sheet_formulas.len() == 0
+}
+
+test "sheet_span_follows_rows_and_columns" {
+    let wb = s2_months()
+    s2_set(mut wb, 0, 0, 0, "=SUM(Jan:Mar!B2:B3)")
+    let _ = workbook_insert_rows(mut wb, SheetId { raw: 1 }, 0, 2)
+    assert s2_text(wb, 0, 0, 0) == "=SUM(Jan:Mar!B4:B5)"
+    // The same rows on every sheet: as before
+    let _ = workbook_insert_rows(mut wb, SheetId { raw: 2 }, 0, 2)
+    let _ = workbook_insert_rows(mut wb, SheetId { raw: 3 }, 0, 2)
+    assert s2_text(wb, 0, 0, 0) == "=SUM(Jan:Mar!B4:B5)"
+    assert s2_show(wb, 0, 0, 0) == "1362"
+    let _ = workbook_insert_cols(mut wb, SheetId { raw: 1 }, 0, 1)
+    assert s2_text(wb, 0, 0, 0) == "=SUM(Jan:Mar!C4:C5)"
+    assert workbook_undo(mut wb).is_some()
+    assert s2_show(wb, 0, 0, 0) == "1362"
+    let _ = workbook_delete_rows(mut wb, SheetId { raw: 1 }, 3, 2)
+    assert s2_show(wb, 0, 0, 0) == "#REF!"
+    assert workbook_undo(mut wb).is_some()
+    assert s2_text(wb, 0, 0, 0) == "=SUM(Jan:Mar!B4:B5)"
+    assert s2_show(wb, 0, 0, 0) == "1362"
+    assert fz_check_caches(wb) == ""
+}
+
+test "sheet_span_in_names_copies_and_files" {
+    let wb = s2_months()
+    assert workbook_set_defined_name(mut wb, "Year", .None, r"Jan:Mar!$B$2").is_ok()
+    assert s2_calc(mut wb, "=SUM(Year)") == "666"
+    assert s2_calc(mut wb, "=LET(x, Jan:Mar!B2, SUM(x)+MAX(x))") == "988"
+    assert workbook_shift_formula_text(wb, "=SUM(Jan:Mar!B2)", 1, 1) == "=SUM(Jan:Mar!C3)"
+    assert workbook_shift_formula_text(wb, r"=SUM(Jan:Mar!$B2)", 1, 1) == r"=SUM(Jan:Mar!$B3)"
+    s2_set(mut wb, 0, 0, 0, "=SUM(Jan:Mar!A1)")
+    s2_set(mut wb, 0, 1, 0, "=SUM(Jan:Mar!A2)")
+    let .Some(loaded) = s2_reload(wb) else {
+        assert false
+        return
+    }
+    assert fz_diff(fz_snapshot(wb), fz_snapshot(loaded)) == ""
+    s2_set(mut loaded, 2, 1, 0, "0")
+    assert ar_block(loaded, S0, 0, 0, 2, 1) == "633;442"
+}
+
+// ── Computed Ranges ─────────────────────────────────────────────────────────
+
+/// A: 1 to 10, B: 10 to 100, C: 100 to 1000.
+priv fn s2_numbers() -> Workbook {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "Sheet1", 12, 8)
+    let _ = workbook_create_sheet(mut wb, "Other", 12, 8)
+    for r in 0..10 {
+        let n = r.to_i64() + 1
+        fn_num(mut wb, r.to_u32(), 0, n)
+        fn_num(mut wb, r.to_u32(), 1, n * 10)
+        fn_num(mut wb, r.to_u32(), 2, n * 100)
+    }
+    wb
+}
+
+test "computed_range_values" {
+    let wb = s2_numbers()
+    assert workbook_set_defined_name(mut wb, "First", .None, r"Sheet1!$A$1").is_ok()
+    assert workbook_set_defined_name(mut wb, "Last", .None, r"Sheet1!$A$4").is_ok()
+    let cases: Vec<(str, str)> = [
+        ("=SUM(A1:INDEX(A1:A10, 5))", "15"),
+        ("=AVERAGE(INDEX(A1:C10, 2, 1):INDEX(A1:C10, 5, 3))", "129.5"),
+        ("=SUM(A1:OFFSET(A1, 4, 0))", "15"),
+        ("=SUM(OFFSET(A1, 1, 0):A3)", "5"),
+        // The smallest range with both, wherever they are
+        ("=SUM(INDEX(A1:A10, 5):A1)", "15"),
+        ("=SUM(B3:INDEX(A1:A10, 1))", "66"),
+        ("=SUM(A1:INDIRECT(\"A3\"))", "6"),
+        ("=SUM(INDIRECT(\"A2\"):INDIRECT(\"A3\"))", "5"),
+        ("=SUM(First:Last)", "10"),
+        ("=SUM(A1:Last)", "10"),
+        ("=SUM((A1):(A4))", "10"),
+        ("=SUM(A1:INDEX(A1:C10, 2, 0))", "333"),
+        ("=SUM(A1:INDEX(A1:C10, 0, 1))", "55"),
+        ("=ROWS(A1:INDEX(A:A, 7))", "7"),
+        ("=COUNT(A1:INDEX(A:A, 3):B2)", "6"),
+        ("=SUM(A1:INDEX(A1:C1, 2))", "11"),
+        ("=A1:INDEX(A1:A10, 1)", "1"),
+        ("=SUM(A1:INDEX(A1:A10, 11))", "#REF!"),
+        ("=SUM(A1:INDEX(A1:A10, -1))", "#VALUE!"),
+        ("=SUM(A1:INDEX(Other!A1:A10, 2))", "#VALUE!"),
+        ("=SUM(Other!A1:OFFSET(A1, 1, 0))", "#VALUE!"),
+        ("=SUM(A1:INDIRECT(\"nowhere\"))", "#REF!"),
+        ("=LET(n, 3, SUM(A1:INDEX(A1:A10, n)))", "6"),
+    ]
+    for (src, want) in cases {
+        fn_put(mut wb, 11, 7, src)
+        std.test.assert_eq(src, s2_show(wb, 0, 11, 7), want)
+    }
+    // On another sheet only if both are there
+    fn_put(mut wb, 11, 7, "=SUM(Other!A1:INDEX(Other!A1:A10, 2))")
+    s2_set(mut wb, 1, 1, 0, "7")
+    assert s2_show(wb, 0, 11, 7) == "7"
+}
+
+test "computed_range_of_one_cell_reads_like_a_range" {
+    let wb = s2_numbers()
+    s2_set(mut wb, 0, 0, 0, "TRUE")
+    fn_put(mut wb, 11, 7, "=SUM(A1:INDEX(A1:A10, 1))")
+    assert s2_show(wb, 0, 11, 7) == "0"
+}
+
+test "computed_range_follows_cells_and_index" {
+    let wb = s2_numbers()
+    fn_num(mut wb, 0, 4, 5)
+    fn_put(mut wb, 0, 5, "=SUM(A1:INDEX(A1:A10, E1))")
+    fn_put(mut wb, 1, 5, "=F1+1")
+    assert ar_block(wb, S0, 0, 5, 2, 1) == "15;16"
+    fn_num(mut wb, 2, 0, 103)
+    assert ar_block(wb, S0, 0, 5, 2, 1) == "115;116"
+    fn_num(mut wb, 0, 4, 7)
+    assert ar_block(wb, S0, 0, 5, 2, 1) == "128;129"
+    // Only now in the range
+    fn_num(mut wb, 6, 0, 0)
+    assert ar_block(wb, S0, 0, 5, 2, 1) == "121;122"
+    for _ in 0..3 { assert workbook_undo(mut wb).is_some() }
+    assert ar_block(wb, S0, 0, 5, 2, 1) == "15;16"
+    // A running total may stand below its cells
+    fn_put(mut wb, 10, 0, "=SUM(A1:INDEX(A:A, ROW()-1))")
+    assert s2_show(wb, 0, 10, 0) == "55"
+    let _ = workbook_insert_rows(mut wb, S0, 0, 1)
+    assert s2_text(wb, 0, 1, 5) == "=SUM(A2:INDEX(A2:A11, E2))"
+    assert s2_show(wb, 0, 1, 5) == "15"
+    assert fz_check_caches(wb) == ""
+}
+
+test "computed_range_spills" {
+    let wb = s2_numbers()
+    fn_num(mut wb, 0, 4, 3)
+    fn_put(mut wb, 0, 5, "=A1:INDEX(A1:A5, E1)")
+    assert ar_block(wb, S0, 0, 5, 5, 1) == "1;2;3;_;_"
+    fn_num(mut wb, 0, 4, 2)
+    assert ar_block(wb, S0, 0, 5, 5, 1) == "1;2;_;_;_"
+    fn_num(mut wb, 1, 0, 9)
+    assert ar_block(wb, S0, 0, 5, 5, 1) == "1;9;_;_;_"
+    fn_num(mut wb, 0, 4, 1)
+    assert ar_block(wb, S0, 0, 5, 5, 1) == "1;_;_;_;_"
+}
+
+test "computed_range_text_round_trips" {
+    let wb = s2_numbers()
+    let cases: Vec<(str, str)> = [
+        ("=SUM(A1:INDEX(A1:A10, 5))", "=SUM(A1:INDEX(A1:A10, 5))"),
+        ("=INDEX(A1:A3, 1):INDEX(A1:A3, 2)", "=INDEX(A1:A3, 1):INDEX(A1:A3, 2)"),
+        (r"=SUM(OFFSET($A$1, 1, 0):C5)", r"=SUM(OFFSET($A$1, 1, 0):C5)"),
+        ("=-SUM(A1:INDEX(A1:A10, 5))%", "=-SUM(A1:INDEX(A1:A10, 5))%"),
+        ("=SUM((A1):B2)", "=SUM(A1:B2)"),
+        ("=SUM(A1:B2)", "=SUM(A1:B2)"),
+    ]
+    for (src, want) in cases {
+        fn_put(mut wb, 11, 7, src)
+        std.test.assert_eq(src, s2_text(wb, 0, 11, 7), want)
+    }
+    for src in ["=SUM(A1:(1+2))", "=SUM(A1:5)", "=A1:ABS(B1)", "=A1:"] {
+        let (_, parsed) = parse_formula_checked(src, wb.sheet_id_by_lower_name)
+        std.test.assert_eq(src, if parsed { "read" } else { "refused" }, "refused")
+    }
+    // Without a computed end it is a plain range
+    let plain = parse_formula("=A1:B10", wb.sheet_id_by_lower_name)
+    assert plain.nodes[plain.root.to_u64()] is ExprNode.RangeRef { .. }
+    assert !ast_is_live(plain)
+}
+
+// ── Iterative Calculation ───────────────────────────────────────────────────
+
+/// B1 is a debt with the interest on it, B2 the interest, B3 twice the debt.
+priv fn s2_debt() -> Workbook {
+    let wb = fn_empty_book()
+    fn_put(mut wb, 0, 1, "=1000+B2")
+    fn_put(mut wb, 1, 1, "=B1*0.1")
+    fn_put(mut wb, 2, 1, "=B1*2")
+    wb
+}
+
+test "iteration_converges" {
+    let wb = s2_debt()
+    assert workbook_get_calc_settings(wb) == CalcSettings {}
+    assert ar_block(wb, S0, 0, 1, 3, 1) == "#CYCLE!;#CYCLE!;#CYCLE!"
+    let cs = s2_iterate(mut wb, true)
+    assert cs.dirty_cells.len() == 3
+    assert s2_near(wb, 0, 1, 1111.1111, 0.01) && s2_near(wb, 1, 1, 111.1111, 0.01) && s2_near(wb, 2, 1, 2222.2222, 0.02)
+    // An edit goes on from there
+    fn_put(mut wb, 0, 1, "=2000+B2")
+    assert s2_near(wb, 0, 1, 2222.2222, 0.01) && s2_near(wb, 2, 1, 4444.4444, 0.02)
+    assert workbook_undo(mut wb).is_some()
+    assert s2_near(wb, 1, 1, 111.1111, 0.01)
+    let _ = s2_iterate(mut wb, false)
+    assert ar_block(wb, S0, 0, 1, 3, 1) == "#CYCLE!;#CYCLE!;#CYCLE!"
+    let _ = s2_iterate(mut wb, true)
+    assert s2_near(wb, 0, 1, 1111.1111, 0.01)
+    // Out of the cycle
+    fn_put(mut wb, 1, 1, "=5")
+    assert ar_block(wb, S0, 0, 1, 3, 1) == "1005;5;2010"
+}
+
+test "iteration_stops_at_the_limit" {
+    let wb = fn_empty_book()
+    fn_put(mut wb, 0, 0, "=IF(B1=0, 0, A1+1)")
+    let _ = workbook_set_calc_settings(mut wb, CalcSettings { iterative: true, max_iterations: 7 })
+    assert s2_show(wb, 0, 0, 0) == "0"
+    fn_num(mut wb, 0, 1, 1)
+    assert s2_show(wb, 0, 0, 0) == "7"
+    // Every calculation goes on counting
+    fn_num(mut wb, 0, 1, 2)
+    assert s2_show(wb, 0, 0, 0) == "14"
+    fn_num(mut wb, 0, 1, 0)
+    assert s2_show(wb, 0, 0, 0) == "0"
+}
+
+test "iteration_settings_are_brought_into_bounds" {
+    let wb = s2_debt()
+    let before = wb.revision
+    let cs = workbook_set_calc_settings(mut wb, CalcSettings {})
+    assert cs.dirty_cells.is_empty() && wb.revision == before
+    let _ = workbook_set_calc_settings(mut wb, CalcSettings { iterative: false, max_iterations: 0, max_change: -1.0 })
+    assert workbook_get_calc_settings(wb) == CalcSettings { iterative: false, max_iterations: 1, max_change: 0.0 }
+    let _ = workbook_set_calc_settings(mut wb, CalcSettings { iterative: true, max_iterations: 4000000000, max_change: 0.0 })
+    assert workbook_get_calc_settings(wb) == CalcSettings { iterative: true, max_iterations: 10000, max_change: 0.0 }
+    assert s2_near(wb, 0, 1, 1111.1111111111, 0.0000001)
+}
+
+test "iteration_recovers_from_errors" {
+    let wb = s2_debt()
+    let _ = s2_iterate(mut wb, true)
+    fn_put(mut wb, 0, 1, "=1000/A1+B2")
+    assert s2_show(wb, 0, 0, 1) == "#DIV/0!"
+    fn_num(mut wb, 0, 0, 1)
+    assert s2_near(wb, 0, 1, 1111.1111, 0.01)
+}
+
+test "iteration_of_nested_and_separate_cycles" {
+    let wb = fn_empty_book()
+    // A feeds B, each a cycle of its own
+    fn_put(mut wb, 0, 0, "=10+A2")
+    fn_put(mut wb, 1, 0, "=A1/2")
+    fn_put(mut wb, 0, 1, "=A1+B2")
+    fn_put(mut wb, 1, 1, "=B1/2")
+    fn_put(mut wb, 2, 2, "=C3")
+    fn_put(mut wb, 3, 2, "=D4&\"x\"")
+    let _ = s2_iterate(mut wb, true)
+    assert s2_near(wb, 0, 0, 20.0, 0.01) && s2_near(wb, 0, 1, 40.0, 0.02)
+    assert s2_show(wb, 0, 2, 2) == "0"
+    fn_put(mut wb, 3, 3, "=D4")
+    fn_num(mut wb, 0, 5, 1)
+    assert s2_show(wb, 0, 3, 3) == "0"
+}
+
+test "iteration_with_ranges_and_live_references" {
+    let wb = fn_empty_book()
+    fn_num(mut wb, 0, 0, 100)
+    fn_num(mut wb, 0, 2, 2)
+    // The sum has its own share in the range
+    fn_put(mut wb, 1, 0, "=SUM(A1:INDEX(A1:A3, C1))/2")
+    let _ = s2_iterate(mut wb, true)
+    assert s2_near(wb, 1, 0, 100.0, 0.01)
+    fn_num(mut wb, 0, 2, 1)
+    assert s2_show(wb, 0, 1, 0) == "50"
+    fn_num(mut wb, 0, 2, 2)
+    assert s2_near(wb, 1, 0, 100.0, 0.01)
+    // An array that fills its own source has no end
+    fn_put(mut wb, 0, 4, "=E1:E3+1")
+    assert s2_show(wb, 0, 0, 4) == "#CYCLE!"
+}
+
+test "iteration_settings_survive_files" {
+    let wb = s2_debt()
+    let _ = workbook_set_calc_settings(mut wb, CalcSettings { iterative: true, max_iterations: 50, max_change: 0.5 })
+    let .Some(loaded) = s2_reload(wb) else {
+        assert false
+        return
+    }
+    assert workbook_get_calc_settings(loaded) == CalcSettings { iterative: true, max_iterations: 50, max_change: 0.5 }
+    assert fz_diff(fz_snapshot(wb), fz_snapshot(loaded)) == ""
+    assert workbook_save_snapshot(loaded) == workbook_save_snapshot(wb)
+    let _ = s2_iterate(mut loaded, false)
+    assert s2_show(loaded, 0, 0, 1) == "#CYCLE!"
+}
+
+// ── Random Edits ────────────────────────────────────────────────────────────
+
+priv fn s2_month(mut t: std.Tape) -> str {
+    match t.pick(4) { 0 => "Jan", 1 => "Feb", 2 => "Mar", _ => "Apr" }
+}
+
+/// A reference to columns A and B of several sheets, or a range with a computed end, as an argument.
+priv fn s2_argument(mut t: std.Tape) -> str {
+    let (r, s) = (1 + t.pick(5), 1 + t.pick(5))
+    match t.pick(8) {
+        0 => "${s2_month(mut t)}:${s2_month(mut t)}!A${r}",
+        1 => "${s2_month(mut t)}:${s2_month(mut t)}!A${std.num.min(r, s)}:B${std.num.max(r, s)}",
+        2 => "${s2_month(mut t)}:${s2_month(mut t)}!B:B",
+        3 => "${s2_month(mut t)}:${s2_month(mut t)}!${r}:${r}",
+        4 => "Jan!A${r}:INDEX(Jan!A1:B5, Feb!A${s}, 1)",
+        5 => "INDEX(Jan!A1:B5, ${r}, 2):INDEX(Jan!A1:B5, ${s}, Mar!A1)",
+        6 => "OFFSET(Feb!A1, Jan!A${r}, 0):Feb!B${s}",
+        _ => "Jan!B${r}:INDIRECT(\"Jan!A\"&Mar!A${s})",
+    }
+}
+
+priv fn s2_formula(mut t: std.Tape) -> str {
+    let arg = s2_argument(mut t)
+    match t.pick(7) {
+        0 => "=SUM(${arg})",
+        1 => "=COUNT(${arg}, 1)",
+        2 => "=COUNTBLANK(${arg})",
+        3 => "=LARGE(${arg}, ${1 + t.pick(3)})",
+        4 => "=MAX(${arg})+A1",
+        5 => "=AVERAGE(${arg})",
+        _ => "=ROWS(${arg})",
+    }
+}
+
+test "fuzz_sheet_spans_and_computed_ranges_stay_right" (seed: u64, mut random: std.Tape) {
+    let wb = s2_months()
+    let ops = 10 + random.pick(20)
+    for _ in 0..ops {
+        // Formulas only on Main and values only on the months, so there are no cycles
+        let month = SheetId { raw: 1 + fz_u32(mut random, 3) }
+        let row = fz_u32(mut random, 5)
+        match random.pick(12) {
+            0 | 1 | 2 | 3 => s2_set(mut wb, 0, row, 1 + 2 * fz_u32(mut random, 2), s2_formula(mut random)),
+            4 | 5 | 6 => s2_set(mut wb, month.raw, row, fz_u32(mut random, 2), std.text.show(random.pick(7))),
+            7 => { let _ = workbook_insert_rows(mut wb, month, row, 1) },
+            8 => { let _ = workbook_delete_rows(mut wb, month, row, 1) },
+            9 => { let _ = workbook_undo(mut wb) },
+            10 => { let _ = workbook_redo(mut wb) },
+            _ => match random.pick(4) {
+                0 => if workbook_find_sheet_id(wb, "Apr").is_none() { let _ = workbook_create_sheet(mut wb, "Apr", 6, 3) },
+                1 => { let _ = workbook_delete_sheet(mut wb, month) },
+                2 => { let _ = workbook_rename_sheet(mut wb, month, "Apr") },
+                _ => { let _ = workbook_insert_cols(mut wb, month, 0, 1) },
+            },
+        }
+        assert fz_check_caches(wb) == ""
+    }
+    let .Some(loaded) = s2_reload(wb) else {
+        assert false
+        return
+    }
+    assert fz_diff(fz_snapshot(wb), fz_snapshot(loaded)) == ""
+}
+
+test "fuzz_computed_references_reparse" (seed: u64, mut random: std.Tape) {
+    let wb = s2_months()
+    let source = s2_formula(mut random)
+    let (ast, parsed) = parse_formula_checked(source, wb.sheet_id_by_lower_name)
+    assert parsed
+    assert fz_check_reparse(ast, wb.sheet_id_by_lower_name, wb.sheet_names_by_id) == ""
+    for _ in 0..4 {
+        let changed = SheetId { raw: fz_u32(mut random, 4) }
+        let at = fz_u32(mut random, 6)
+        if random.bool() {
+            let _ = ast_shift_rows_insert(mut ast, S0, changed, at, 1)
+        } else {
+            let _ = ast_shift_rows_delete(mut ast, S0, changed, at, 1)
+        }
+        assert fz_check_reparse(ast, wb.sheet_id_by_lower_name, wb.sheet_names_by_id) == ""
+    }
+}
+
+priv fn s2_loop_formula(mut t: std.Tape, live: bool) -> str {
+    let (a, b) = (fz_a1(fz_u32(mut t, 3), fz_u32(mut t, 4), 0), fz_a1(fz_u32(mut t, 3), fz_u32(mut t, 4), 0))
+    if live && t.pick(3) == 0 { return "=SUM(A1:INDEX(A1:C4, MOD(${a}, 4)+1, 1))/9" }
+    match t.pick(6) {
+        0 => "=${a}/2+1",
+        1 => "=${a}+${b}",
+        2 => "=SUM(A1:${b})/20",
+        3 => "=IF(${a}>3, ${b}, 1)",
+        4 => "=1/${a}",
+        _ => "=${a}:${b}",
+    }
+}
+
+/// Iterating leaves nothing behind: switched off, all is as if it never was on.
+test "fuzz_iteration_can_be_switched_off" (seed: u64, mut random: std.Tape) {
+    let wb = fn_empty_book()
+    let plain = fn_empty_book()
+    let live = random.pick(3) == 0
+    let _ = workbook_set_calc_settings(mut wb, CalcSettings { iterative: true, max_iterations: 1 + fz_u32(mut random, 20) })
+    for _ in 0..4 {
+        for _ in 0..1 + random.pick(6) {
+            let (row, col) = (fz_u32(mut random, 4), fz_u32(mut random, 3))
+            let text = if random.pick(4) == 0 { std.text.show(random.pick(9)) } else { s2_loop_formula(mut random, live) }
+            s2_set(mut wb, 0, row, col, text)
+            s2_set(mut plain, 0, row, col, text)
+            if random.pick(6) == 0 {
+                let _ = workbook_undo(mut wb)
+                let _ = workbook_undo(mut plain)
+            }
+        }
+        let on = workbook_get_calc_settings(wb)
+        let _ = s2_iterate(mut wb, false)
+        // What a live formula refers to can depend on the values that a cycle had before
+        if !live { assert fz_diff(fz_snapshot(plain), fz_snapshot(wb)) == "" }
+        assert fz_check_range_cache(wb) == ""
+        let _ = workbook_set_calc_settings(mut wb, on)
+    }
+}

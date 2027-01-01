@@ -9,6 +9,10 @@ namespace engine
 // cycle detection; it is not volatile. A target that changes during a recalculation changes the
 // graph, so another round follows until the targets settle (`recalc_incremental`).
 //
+// Two kinds of references work the same way. A range with a computed end, `A1:INDEX(A1:A9, B1)`, becomes the
+// plain range it means. A reference to several sheets, `SUM(Jan:Dec!B4)`, becomes one argument for each
+// sheet between the two, which depends on the order of the tabs.
+//
 // As in Excel, the text given to INDIRECT is not adjusted when rows, columns or sheets change; the
 // formula is just evaluated again.
 
@@ -26,7 +30,8 @@ priv struct LiveAst {
 
 priv fn ast_is_live(a: ExprArena) -> bool {
     for i in 0..a.nodes.len() {
-        if a.nodes[i] is ExprNode.TableRef { .. } { return true }
+        if a.nodes[i] is ExprNode.TableRef { .. } | ExprNode.Range3D { .. } { return true }
+        if a.nodes[i] is ExprNode.Binary { op, .. } { if op == BinaryOp.Range { return true } }
         if a.nodes[i] is ExprNode.Call { name, arg_count, .. } {
             if name == "INDIRECT" || name == "OFFSET" || name == "RAND" || name == "RANDBETWEEN" { return true }
             if (arg_count == 0 && (name == "ROW" || name == "COLUMN")) { return true }
@@ -57,11 +62,13 @@ priv fn resolve_live_node(wb: Workbook, sheet: SheetId, cell: Option<CellAddr>, 
     done[i] = true
     let children: Vec<u32> = Vec.new()
     let call: Option<(str, u64, u64)> = .None
+    let span: Option<(u32, u32)> = .None
     match out.ast.nodes[i] {
         ExprNode.Unary { operand, .. } => children.push(operand),
-        ExprNode.Binary { left, right, .. } => {
+        ExprNode.Binary { op, left, right } => {
             children.push(left)
             children.push(right)
+            if op == BinaryOp.Range { span = .Some((left, right)) }
         },
         ExprNode.Call { name, arg_start, arg_count } => {
             for k in arg_start..arg_start + arg_count { children.push(out.ast.call_args[k.to_u64()]) }
@@ -78,11 +85,21 @@ priv fn resolve_live_node(wb: Workbook, sheet: SheetId, cell: Option<CellAddr>, 
         },
         _ => {},
     }
+    let computed: Vec<bool> = [is_computed_range(out.ast, child) for child in children]
     // Arguments first: they may use INDIRECT themselves
     for k in 0..children.len() { resolve_live_node(wb, sheet, cell, mut out, children[k], mut done) }
 
+    if span is .Some((left, right)) {
+        out.ast.nodes[i] = match move try range_between(wb, sheet, mut out, left, right) {
+            .Ok(found) => move found,
+            .Err(err) => ExprNode.Err { err },
+        }
+        return
+    }
     let .Some((name, start, count)) = move call else { return }
-    if name == "INDIRECT" {
+    if aggregates_sheets(name) {
+        spread_arguments(wb, sheet, mut out, i, children, computed)
+    } else if name == "INDIRECT" {
         let target = match move try indirect_target(wb, sheet, cell, out.ast, start, count) {
             .Ok(found) => move found,
             .Err(err) => ExprNode.Err { err },
@@ -92,11 +109,7 @@ priv fn resolve_live_node(wb: Workbook, sheet: SheetId, cell: Option<CellAddr>, 
     } else if name == "OFFSET" {
         let target = match move try offset_target(wb, sheet, out.ast, start, count) {
             .Ok(found) => {
-                // OFFSET only takes the place of its first argument, not the content: a sum below
-                // the cells it adds up may start from its own cell
-                let base = out.ast.call_args[start].to_u64()
-                let plain = !(out.ast.nodes[base] is ExprNode.SpillRef { .. })
-                if plain && (!ast_has_let(out.ast) || node_uses(out.ast, base) == 1) { out.ast.nodes[base] = ExprNode.EmptyArg }
+                drop_base(mut out.ast, out.ast.call_args[start])
                 move found
             },
             .Err(err) => ExprNode.Err { err },
@@ -113,6 +126,216 @@ priv fn resolve_live_node(wb: Workbook, sheet: SheetId, cell: Option<CellAddr>, 
         if name == "ROW" { out.ast.nodes[i] = ExprNode.Num { val: own.row.to_f64() + 1.0 } }
         if name == "COLUMN" { out.ast.nodes[i] = ExprNode.Num { val: own.col.to_f64() + 1.0 } }
     }
+}
+
+// ── Several Sheets ──────────────────────────────────────────────────────────
+
+/// Sheets that a reference to several covers, in the order of the tabs; `.None` unless both ends exist. Either
+/// end may come first.
+priv fn span_sheets(wb: Workbook, sheet: SheetId, r: Range3DNode) -> Option<Vec<SheetId>> {
+    let end_name: Option<str> = .Some(r.end_name.clone())
+    let a = sheet_at(wb, resolve_ref_sheet(r.area.sheet_name, r.area.target_sheet, sheet, wb)?)?
+    let b = sheet_at(wb, resolve_ref_sheet(end_name, r.end_sheet, sheet, wb)?)?
+    .Some([wb.sheets[i].id for i in std.num.min(a, b)..std.num.max(a, b) + 1])
+}
+
+/// Functions that take references to several sheets. Everywhere else these are `#VALUE!`.
+priv fn aggregates_sheets(name: str) -> bool {
+    match name {
+        "SUM" | "AVERAGE" | "COUNT" | "COUNTA" | "COUNTBLANK" | "MIN" | "MAX" | "PRODUCT" => true,
+        "STDEV" | "STDEV.S" | "STDEV.P" | "STDEVP" | "VAR" | "VAR.S" | "VAR.P" | "VARP" => true,
+        "MEDIAN" | "LARGE" | "SMALL" | "AVEDEV" | "AND" | "OR" | "XOR" | "AVERAGEA" | "MAXA" | "MINA" => true,
+        _ => false,
+    }
+}
+
+priv fn is_computed_range(a: ExprArena, node: u32) -> bool {
+    a.nodes[node.to_u64()] is ExprNode.Binary { op, .. } && op == BinaryOp.Range
+}
+
+/// Give the call at `at` a plain range for each sheet of its arguments that cover several. Those that were
+/// `computed` ranges stay ranges even if they are a single cell, where logical values do not count.
+priv fn spread_arguments(wb: Workbook, sheet: SheetId, mut out: LiveAst, at: u64, args: Vec<u32>, computed: Vec<bool>) {
+    let ExprNode.Call { name: known, .. } = out.ast.nodes[at] else { return }
+    let name = known.clone()
+    let next: Vec<u32> = Vec.with_capacity(args.len())
+    let changed = false
+    for k in 0..args.len() {
+        let parts: Vec<ExprNode> = Vec.new()
+        match out.ast.nodes[args[k].to_u64()] {
+            ExprNode.Range3D { r } => match span_sheets(wb, sheet, r) {
+                .Some(sheets) => {
+                    for sid in sheets {
+                        let one = range_ref_clone(r.area)
+                        one.target_sheet = .Some(sid)
+                        parts.push(ExprNode.RangeRef { r: move one })
+                    }
+                },
+                .None => parts.push(ExprNode.Err { err: CellError.Ref }),
+            },
+            ExprNode.CellRef { r } => {
+                if computed[k] {
+                    let t = RangeTarget { sheet, start_row: r.row, end_row: r.row, start_col: r.col, end_col: r.col }
+                    parts.push(range_node(t, RangeKind.Bounded, r.sheet_name, r.target_sheet))
+                }
+            },
+            _ => {},
+        }
+        if parts.is_empty() {
+            next.push(args[k])
+            continue
+        }
+        // These rank the numbers of all sheets together and look for them on their own (`fn_nth_of_sheets`).
+        // The ranges here only enter the dependency graph.
+        let apart = (name == "LARGE" || name == "SMALL") && out.ast.nodes[args[k].to_u64()] is ExprNode.Range3D { .. }
+        for part in move parts {
+            push_live_target(mut out.refs, sheet, part)
+            let node = expr_arena_push(mut out.ast, move part)
+            if !apart { next.push(node) }
+        }
+        if apart { next.push(args[k]) } else { changed = true }
+    }
+    if !changed { return }
+    // COUNTBLANK takes one range only
+    let add_up = name == "COUNTBLANK" && args.len() == 1 && next.len() > 1
+    if add_up {
+        for k in 0..next.len() {
+            let arg_start = out.ast.call_args.len().to_u32()
+            out.ast.call_args.push(next[k])
+            next[k] = expr_arena_push(mut out.ast, ExprNode.Call { name: name.clone(), arg_start, arg_count: 1 })
+        }
+    }
+    let arg_start = out.ast.call_args.len().to_u32()
+    for node in next { out.ast.call_args.push(node) }
+    out.ast.nodes[at] = ExprNode.Call { name: if add_up { "SUM" } else { move name }, arg_start, arg_count: next.len().to_u32() }
+}
+
+// ── Computed Ranges ─────────────────────────────────────────────────────────
+
+/// Cells of a reference. The sheet is only in `sheet_name` and `target_sheet`, as in the reference.
+priv struct RefArea {
+    cells: RangeTarget
+    kind: RangeKind
+    sheet_name: Option<str>
+    target_sheet: Option<SheetId>
+}
+
+priv fn ref_area(wb: Workbook, sheet: SheetId, a: ExprArena, node: u32) -> RefArea fails { CellError } {
+    let (cells, kind, name, target) = match a.nodes[node.to_u64()] {
+        ExprNode.CellRef { r } => {
+            let t = RangeTarget { sheet, start_row: r.row, end_row: r.row, start_col: r.col, end_col: r.col }
+            (t, RangeKind.Bounded, clone_opt_str(r.sheet_name), r.target_sheet)
+        },
+        ExprNode.RangeRef { r } => (range_target(r, sheet), r.kind, clone_opt_str(r.sheet_name), r.target_sheet),
+        ExprNode.SpillRef { r } => {
+            let sid = resolve_ref_sheet(r.sheet_name, r.target_sheet, sheet, wb) ?? fail CellError.Ref
+            let s = spill_ref_rect(wb, sid, r)
+            let t = RangeTarget { sheet, start_row: s.start_row, end_row: s.end_row, start_col: s.start_col, end_col: s.end_col }
+            (t, RangeKind.Bounded, clone_opt_str(r.sheet_name), r.target_sheet)
+        },
+        ExprNode.Err { err } => fail err,
+        _ => fail CellError.Value,
+    }
+    if resolve_ref_sheet(name, target, sheet, wb).is_none() { fail CellError.Ref }
+    RefArea { cells, kind, sheet_name: move name, target_sheet: target }
+}
+
+priv fn range_node(t: RangeTarget, kind: RangeKind, sheet_name: Option<str>, target_sheet: Option<SheetId>) -> ExprNode {
+    ExprNode.RangeRef {
+        r: RangeRefNode {
+            kind,
+            sheet_name: clone_opt_str(sheet_name),
+            target_sheet,
+            start_col: t.start_col,
+            start_row: t.start_row,
+            end_col: t.end_col,
+            end_row: t.end_row,
+            start_col_abs: false,
+            start_row_abs: false,
+            end_col_abs: false,
+            end_row_abs: false,
+        },
+    }
+}
+
+/// A computed reference. To a single cell it is no range, so that it can stand for one value.
+priv fn reference_node(a: RefArea) -> ExprNode {
+    let t = a.cells
+    if t.start_row != t.end_row || t.start_col != t.end_col { return range_node(t, a.kind, a.sheet_name, a.target_sheet) }
+    ExprNode.CellRef {
+        r: CellRefNode {
+            sheet_name: clone_opt_str(a.sheet_name),
+            target_sheet: a.target_sheet,
+            col: t.start_col,
+            row: t.start_row,
+            col_abs: false,
+            row_abs: false,
+        },
+    }
+}
+
+/// The smallest range with both references in it.
+priv fn range_between(wb: Workbook, sheet: SheetId, mut out: LiveAst, left: u32, right: u32) -> ExprNode fails { CellError } {
+    for node in [left, right] {
+        let ExprNode.Call { name, arg_start, arg_count } = out.ast.nodes[node.to_u64()] else { continue }
+        if name != "INDEX" { continue }
+        let start = arg_start.to_u64()
+        let target = index_target(wb, sheet, out.ast, start, arg_count.to_u64())?
+        drop_base(mut out.ast, out.ast.call_args[start])
+        push_live_target(mut out.refs, sheet, target)
+        out.ast.nodes[node.to_u64()] = move target
+    }
+    let a = ref_area(wb, sheet, out.ast, left)?
+    let b = ref_area(wb, sheet, out.ast, right)?
+    let on = resolve_ref_sheet(a.sheet_name, a.target_sheet, sheet, wb)
+    if on != resolve_ref_sheet(b.sheet_name, b.target_sheet, sheet, wb) { fail CellError.Value }
+    a.cells.start_row = std.num.min(a.cells.start_row, b.cells.start_row)
+    a.cells.end_row = std.num.max(a.cells.end_row, b.cells.end_row)
+    a.cells.start_col = std.num.min(a.cells.start_col, b.cells.start_col)
+    a.cells.end_col = std.num.max(a.cells.end_col, b.cells.end_col)
+    let all_rows = a.cells.end_row == std.u32.MAX
+    let all_cols = a.cells.end_col == std.u32.MAX
+    // Every cell there is
+    if all_rows && all_cols { fail CellError.Value }
+    a.kind = if all_rows { RangeKind.WholeCols } else if all_cols { RangeKind.WholeRows } else { RangeKind.Bounded }
+    let found = reference_node(a)
+    push_live_target(mut out.refs, sheet, found)
+    found
+}
+
+/// The cells an INDEX call means beside a `:`. Row or column 0, or none, stands for all of them.
+priv fn index_target(wb: Workbook, sheet: SheetId, a: ExprArena, start: u64, count: u64) -> ExprNode fails { CellError } {
+    if count < 2 || count > 3 { fail CellError.Value }
+    let base = ref_area(wb, sheet, a, a.call_args[start])?
+    let t = base.cells
+    let row = std.f64.trunc(early_arg(wb, sheet, a, start, count, 1)? ?? 0.0)
+    let col = std.f64.trunc(early_arg(wb, sheet, a, start, count, 2)? ?? 0.0)
+    // In a single row the only index counts the columns
+    if count == 2 && t.start_row == t.end_row {
+        col = row
+        row = 0.0
+    }
+    let (r0, r1) = index_span(t.start_row, t.end_row, row, MAX_REF_ROWS)?
+    let (c0, c1) = index_span(t.start_col, t.end_col, col, MAX_REF_COLS)?
+    base.cells = RangeTarget { sheet, start_row: r0, end_row: r1, start_col: c0, end_col: c1 }
+    if (base.kind == RangeKind.WholeCols && row != 0.0) || (base.kind == RangeKind.WholeRows && col != 0.0) { base.kind = RangeKind.Bounded }
+    reference_node(base)
+}
+
+priv fn index_span(first: u32, last: u32, index: f64, limit: u64) -> (u32, u32) fails { CellError } {
+    if index < 0.0 { fail CellError.Value }
+    if index == 0.0 { return (first, last) }
+    let at = first.to_f64() + index - 1.0
+    if at > last.to_f64() || at >= limit.to_f64() { fail CellError.Ref }
+    (at.to_u32(), at.to_u32())
+}
+
+/// OFFSET, and INDEX beside a `:`, only take the place of their first argument, not the content: a sum below the cells
+/// it adds up may start from its own cell.
+priv fn drop_base(mut a: ExprArena, node: u32) {
+    let base = node.to_u64()
+    if a.nodes[base] is ExprNode.SpillRef { .. } { return }
+    if !ast_has_let(a) || node_uses(a, base) == 1 { a.nodes[base] = ExprNode.EmptyArg }
 }
 
 priv fn push_live_target(mut refs: Vec<RangeTarget>, sheet: SheetId, target: ExprNode) {
@@ -194,22 +417,9 @@ priv fn offset_span(first: u32, last: u32, by: f64, size: Option<f64>, limit: u6
 /// The reference an OFFSET call means.
 priv fn offset_target(wb: Workbook, sheet: SheetId, a: ExprArena, start: u64, count: u64) -> ExprNode fails { CellError } {
     if count < 3 || count > 5 { fail CellError.Value }
-    let (base, kind, name, target) = match a.nodes[a.call_args[start].to_u64()] {
-        ExprNode.CellRef { r } => {
-            let t = RangeTarget { sheet, start_row: r.row, end_row: r.row, start_col: r.col, end_col: r.col }
-            (t, RangeKind.Bounded, clone_opt_str(r.sheet_name), r.target_sheet)
-        },
-        ExprNode.RangeRef { r } => (range_target(r, sheet), r.kind, clone_opt_str(r.sheet_name), r.target_sheet),
-        ExprNode.SpillRef { r } => {
-            let sid = resolve_ref_sheet(r.sheet_name, r.target_sheet, sheet, wb) ?? fail CellError.Ref
-            let s = spill_ref_rect(wb, sid, r)
-            let t = RangeTarget { sheet, start_row: s.start_row, end_row: s.end_row, start_col: s.start_col, end_col: s.end_col }
-            (t, RangeKind.Bounded, clone_opt_str(r.sheet_name), r.target_sheet)
-        },
-        ExprNode.Err { err } => fail err,
-        _ => fail CellError.Value,
-    }
-    if resolve_ref_sheet(name, target, sheet, wb).is_none() { fail CellError.Ref }
+    let area = ref_area(wb, sheet, a, a.call_args[start])?
+    let base = area.cells
+    let kind = area.kind
     let down = std.f64.trunc(early_arg(wb, sheet, a, start, count, 1)? ?? 0.0)
     let right = std.f64.trunc(early_arg(wb, sheet, a, start, count, 2)? ?? 0.0)
     let height: Option<f64> = .None
@@ -223,24 +433,7 @@ priv fn offset_target(wb: Workbook, sheet: SheetId, a: ExprArena, start: u64, co
     if (whole_cols && down != 0.0) || (whole_rows && right != 0.0) { fail CellError.Ref }
     let (r0, r1) = if whole_cols { (0u32, std.u32.MAX) } else { offset_span(base.start_row, base.end_row, down, height, MAX_REF_ROWS)? }
     let (c0, c1) = if whole_rows { (0u32, std.u32.MAX) } else { offset_span(base.start_col, base.end_col, right, width, MAX_REF_COLS)? }
-    if r0 == r1 && c0 == c1 {
-        return ExprNode.CellRef {
-            r: CellRefNode { sheet_name: move name, target_sheet: target, col: c0, row: r0, col_abs: false, row_abs: false },
-        }
-    }
-    ExprNode.RangeRef {
-        r: RangeRefNode {
-            kind: if whole_cols { RangeKind.WholeCols } else if whole_rows { RangeKind.WholeRows } else { RangeKind.Bounded },
-            sheet_name: move name,
-            target_sheet: target,
-            start_col: c0,
-            start_row: r0,
-            end_col: c1,
-            end_row: r1,
-            start_col_abs: false,
-            start_row_abs: false,
-            end_col_abs: false,
-            end_row_abs: false,
-        },
-    }
+    area.cells = RangeTarget { sheet, start_row: r0, end_row: r1, start_col: c0, end_col: c1 }
+    area.kind = if whole_cols { RangeKind.WholeCols } else if whole_rows { RangeKind.WholeRows } else { RangeKind.Bounded }
+    reference_node(area)
 }

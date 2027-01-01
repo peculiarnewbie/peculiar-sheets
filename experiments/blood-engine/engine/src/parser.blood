@@ -716,9 +716,72 @@ priv fn parse_unary(mut p: ParserState) -> Result<u32, CellError> {
     }
 }
 
+/// Whether an expression can stand beside a `:`. Spilled arrays cannot unless a name stands for them.
+priv fn gives_reference(a: ExprArena, node: u32) -> bool {
+    match a.nodes[node.to_u64()] {
+        ExprNode.CellRef { .. } | ExprNode.RangeRef { .. } | ExprNode.Range3D { .. } => true,
+        ExprNode.NameRef { .. } | ExprNode.TableRef { .. } | ExprNode.Err { .. } => true,
+        ExprNode.Binary { op, .. } => op == BinaryOp.Range,
+        ExprNode.Call { name, .. } => name == "INDEX" || name == "OFFSET" || name == "INDIRECT",
+        _ => false,
+    }
+}
+
+/// An operand, or a range between operands that are more than two plain cells.
+priv fn parse_range(mut p: ParserState) -> Result<u32, CellError> {
+    let left = match parse_primary(mut p) {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    while peek_at(p, 0) is TokenKind.Colon {
+        if !gives_reference(p.arena, left) { return .Err(CellError.Parse) }
+        p.pos = p.pos + 1
+        let right = match parse_primary(mut p) {
+            .Ok(n) => n,
+            .Err(e) => return .Err(e),
+        }
+        if !gives_reference(p.arena, right) { return .Err(CellError.Parse) }
+        let node = plain_range(mut p.arena, left, right) ?? ExprNode.Binary { op: BinaryOp.Range, left, right }
+        left = expr_arena_push(mut p.arena, move node)
+    }
+    .Ok(left)
+}
+
+/// `Data!A1:Data!B2` or `(A1):B2` as the plain range it is. What the nodes were before would still
+/// count as references, so they are left alone when they do not make one.
+priv fn plain_range(mut a: ExprArena, left: u32, right: u32) -> Option<ExprNode> {
+    let ExprNode.CellRef { r: first } = a.nodes[left.to_u64()] else { return .None }
+    let ExprNode.CellRef { r: last } = a.nodes[right.to_u64()] else { return .None }
+    let same = match last.sheet_name {
+        .Some(name) => match first.sheet_name {
+            .Some(other) => std.text.eq_ignore_ascii_case(name, other),
+            .None => false,
+        },
+        .None => first.sheet_name.is_none(),
+    }
+    if !same { return .None }
+    let node = ExprNode.RangeRef {
+        r: RangeRefNode {
+            sheet_name: clone_opt_str(first.sheet_name),
+            target_sheet: first.target_sheet,
+            start_col: first.col,
+            start_row: first.row,
+            end_col: last.col,
+            end_row: last.row,
+            start_col_abs: first.col_abs,
+            start_row_abs: first.row_abs,
+            end_col_abs: last.col_abs,
+            end_row_abs: last.row_abs,
+        },
+    }
+    a.nodes[left.to_u64()] = ExprNode.EmptyArg
+    a.nodes[right.to_u64()] = ExprNode.EmptyArg
+    .Some(move node)
+}
+
 /// An operand and the percent signs behind it.
 priv fn parse_postfix(mut p: ParserState) -> Result<u32, CellError> {
-    let operand = match parse_primary(mut p) {
+    let operand = match parse_range(mut p) {
         .Ok(n) => n,
         .Err(e) => return .Err(e),
     }
@@ -789,35 +852,36 @@ priv fn parse_ref_after_optional_sheet(
     }
 
     if peek_at(p, 0) is TokenKind.Colon {
-        p.pos = p.pos + 1
-        match peek_at(p, 0) {
+        match peek_at(p, 1) {
             TokenKind.Ident { text: end_text } => {
-                p.pos = p.pos + 1
-                let end_opt = parse_a1_ref(end_text)
-                let .Some(second) = end_opt else {
-                    return .Err(CellError.Ref)
+                // A sheet, a function, a table or a spilled array: see `parse_range`
+                let more = peek_at(p, 2) is TokenKind.Bang | TokenKind.LParen | TokenKind.Bracket { .. } | TokenKind.Hash
+                if !more && parse_a1_ref(end_text) is .Some(second) {
+                    p.pos = p.pos + 2
+                    let node = ExprNode.RangeRef {
+                        r: RangeRefNode {
+                            sheet_name: move sheet_name,
+                            target_sheet,
+                            start_col: first.col,
+                            start_row: first.row,
+                            end_col: second.col,
+                            end_row: second.row,
+                            start_col_abs: first.col_abs,
+                            start_row_abs: first.row_abs,
+                            end_col_abs: second.col_abs,
+                            end_row_abs: second.row_abs,
+                        },
+                    }
+                    return .Ok(expr_arena_push(mut p.arena, move node))
                 }
-                let node = ExprNode.RangeRef {
-                    r: RangeRefNode {
-                        sheet_name: move sheet_name,
-                        target_sheet,
-                        start_col: first.col,
-                        start_row: first.row,
-                        end_col: second.col,
-                        end_row: second.row,
-                        start_col_abs: first.col_abs,
-                        start_row_abs: first.row_abs,
-                        end_col_abs: second.col_abs,
-                        end_row_abs: second.row_abs,
-                    },
-                }
-                return .Ok(expr_arena_push(mut p.arena, move node))
+                // `A1:B` is neither a range nor a name
+                if !more && parse_axis_token(peek_at(p, 1)).is_some() { return .Err(CellError.Ref) }
             },
             TokenKind.ErrorLit { err } => {
-                p.pos = p.pos + 1
+                p.pos = p.pos + 2
                 return .Ok(expr_arena_push(mut p.arena, ExprNode.Err { err }))
             },
-            _ => return .Err(CellError.Parse),
+            _ => {},
         }
     }
 
@@ -834,6 +898,86 @@ priv fn parse_ref_after_optional_sheet(
         return .Ok(expr_arena_push(mut p.arena, ExprNode.SpillRef { r: move r }))
     }
     .Ok(expr_arena_push(mut p.arena, ExprNode.CellRef { r: move r }))
+}
+
+/// Name of a sheet at a token, and whether it is in quotes.
+priv fn sheet_token(p: ParserState, offset: u64) -> Option<(str, bool)> {
+    match peek_at(p, offset) {
+        TokenKind.Ident { text } => .Some((move text, false)),
+        TokenKind.QuotedIdent { text } => .Some((move text, true)),
+        _ => .None,
+    }
+}
+
+/// The two sheets before the `!` of a reference to several, which is consumed along with them:
+/// `Jan:Dec!`, `'Q1 2026':'Q4 2026'!`, or as Excel writes it `'Q1 2026:Q4 2026'!`.
+priv fn parse_span_prefix(mut p: ParserState) -> Option<(str, str)> {
+    if !(peek_at(p, 1) is TokenKind.Colon | TokenKind.Bang) { return .None }
+    let (first, quoted) = sheet_token(p, 0)?
+    if peek_at(p, 1) is TokenKind.Bang {
+        // A sheet can have a colon in its name here
+        if !quoted || p.sheet_ids_by_lower.lookup_str(std.text.ascii_lower_str(first)).is_some() { return .None }
+        let found: Option<u64> = try first.find_from(":", 0)
+        let at = found?
+        if at == 0 || at + 1 == first.len() { return .None }
+        p.pos = p.pos + 2
+        return .Some((first[0..at].clone(), first[at + 1..first.len()].clone()))
+    }
+    if !(peek_at(p, 3) is TokenKind.Bang) { return .None }
+    let (last, _) = sheet_token(p, 2)?
+    // `A1:Data!B2` starts with a cell, unless there is such a sheet
+    let is_cell = !quoted && parse_a1_ref(first).is_some()
+    if is_cell && p.sheet_ids_by_lower.lookup_str(std.text.ascii_lower_str(first)).is_none() { return .None }
+    p.pos = p.pos + 4
+    .Some((move first, move last))
+}
+
+/// The cells behind `parse_span_prefix`.
+priv fn parse_span_cells(mut p: ParserState, move first: str, move last: str) -> Result<u32, CellError> {
+    let start_sheet = p.sheet_ids_by_lower.lookup_str(std.text.ascii_lower_str(first))
+    let end_sheet = p.sheet_ids_by_lower.lookup_str(std.text.ascii_lower_str(last))
+    let sheet_name: Option<str> = .Some(move first)
+    let node: u32 = match parse_whole_range(mut p, sheet_name, start_sheet) {
+        .Some(found) => found,
+        .None => match peek_at(p, 0) {
+            TokenKind.Ident { text } => {
+                p.pos = p.pos + 1
+                match parse_ref_after_optional_sheet(mut p, move sheet_name, start_sheet, text) {
+                    .Ok(found) => found,
+                    .Err(e) => return .Err(e),
+                }
+            },
+            TokenKind.ErrorLit { err } => {
+                p.pos = p.pos + 1
+                return .Ok(expr_arena_push(mut p.arena, ExprNode.Err { err }))
+            },
+            _ => return .Err(CellError.Parse),
+        },
+    }
+    let i = node.to_u64()
+    let area = match move std.mem.replace(mut p.arena.nodes[i], ExprNode.EmptyArg) {
+        ExprNode.RangeRef { r } => move r,
+        ExprNode.CellRef { r } => RangeRefNode {
+            sheet_name: clone_opt_str(r.sheet_name),
+            target_sheet: r.target_sheet,
+            start_col: r.col,
+            start_row: r.row,
+            end_col: r.col,
+            end_row: r.row,
+            start_col_abs: r.col_abs,
+            start_row_abs: r.row_abs,
+            end_col_abs: r.col_abs,
+            end_row_abs: r.row_abs,
+        },
+        ExprNode.Err { err } => {
+            p.arena.nodes[i] = ExprNode.Err { err }
+            return .Ok(node)
+        },
+        // `Jan:Dec!A1#`
+        _ => return .Err(CellError.Parse),
+    }
+    p.arena.nodes[i] = ExprNode.Range3D { r: Range3DNode { area: move area, end_name: move last, end_sheet } }
+    .Ok(node)
 }
 
 priv fn ascii_upper_str(s: str) -> str {
@@ -903,6 +1047,8 @@ priv fn parse_array_item(mut p: ParserState) -> Option<CellValue> {
 }
 
 priv fn parse_primary(mut p: ParserState) -> Result<u32, CellError> {
+    // Before whole columns: `Jan` and `Dec` are columns as well
+    if parse_span_prefix(mut p) is .Some((first, last)) { return parse_span_cells(mut p, first.clone(), last.clone()) }
     if parse_whole_range(mut p, .None, .None) is .Some(node) {
         return .Ok(node)
     }
@@ -1125,6 +1271,10 @@ priv fn scan_formula_refs(source: str, sheet_ids_by_lower: Map<str, SheetId>) ->
         sheet_ids_by_lower: sheet_ids_by_lower.clone(),
     }
     while p.pos < count {
+        if parse_span_prefix(mut p) is .Some((first, last)) {
+            let _ = parse_span_cells(mut p, first.clone(), last.clone())
+            continue
+        }
         let sheet_name: Option<str> = .None
         let target_sheet: Option<SheetId> = .None
         if peek_at(p, 1) is TokenKind.Bang {
