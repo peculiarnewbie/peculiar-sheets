@@ -1,0 +1,236 @@
+namespace engine
+
+// What a user types into a cell, as the value it means: numbers with their currency, percent and
+// grouping, dates, times, formulas. Text that is none of these stays text, character by character.
+
+@derive(Eq)
+pub struct ParsedInput {
+    pub input: CellInput
+    /// Preset format that suits the input, for a cell that has the General format
+    pub suggested_fmt: Option<NumberFormat> = .None
+    /// Code of a custom format such as `hh:mm`, which goes before `suggested_fmt`
+    pub suggested_custom_fmt: Option<str> = .None
+}
+
+/// Read typed text as Excel does. A leading `'` makes the rest text, whatever it looks like.
+pub fn parse_typed_input(text: str) -> ParsedInput {
+    if text.starts_with("'") { return ParsedInput { input: CellInput.Text { val: text[1..text.len()].clone() } } }
+    let s = text.trim()
+    if s.is_empty() { return ParsedInput { input: CellInput.Empty } }
+    if s.starts_with("'") { return ParsedInput { input: CellInput.Text { val: s[1..s.len()].clone() } } }
+    if s.starts_with("=") { return ParsedInput { input: CellInput.Formula { source: move s } } }
+    if std.text.eq_ignore_ascii_case(s, "TRUE") { return ParsedInput { input: CellInput.Bool { val: true } } }
+    if std.text.eq_ignore_ascii_case(s, "FALSE") { return ParsedInput { input: CellInput.Bool { val: false } } }
+    if move parse_typed_number(s) is .Some(found) { return move found }
+    if parse_date_time(s) is .Some(found) {
+        let input = if found.code.is_some() && found.serial != std.f64.floor(found.serial) {
+            CellInput.Float { val: found.serial }
+        } else {
+            CellInput.Int { val: found.serial.to_i64() }
+        }
+        return ParsedInput { input: move input, suggested_fmt: found.fmt, suggested_custom_fmt: clone_opt_str(found.code) }
+    }
+    ParsedInput { input: CellInput.Text { val: text.clone() } }
+}
+
+// ── Numbers ─────────────────────────────────────────────────────────────────
+
+/// An unsigned number: digits with an optional fraction and exponent.
+priv struct TypedNumber {
+    val: f64
+    /// The same number if it is written as an integer that fits
+    whole: Option<i64>
+    grouped: bool
+}
+
+/// Position after the digits from `from` on.
+priv fn digits_end(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && is_digit(s.byte(at)) { at = at + 1 }
+    at
+}
+
+/// Commas have to split off groups of three digits, so `1,2` is no number. All of `s` must belong
+/// to the number.
+priv fn typed_digits(s: str) -> Option<TypedNumber> {
+    let plain = std.bytes.Bytes.with_capacity(s.len())
+    let at = digits_end(s, 0)
+    let int_digits = at
+    plain.push_str(s[0..at])
+    let grouped = at >= 1 && at <= 3 && at < s.len() && s.byte(at) == 44
+    while grouped && at < s.len() && s.byte(at) == 44 {
+        let end = digits_end(s, at + 1)
+        if end != at + 4 { return .None }
+        plain.push_str(s[at + 1..end])
+        at = end
+    }
+    let whole = at == s.len()
+    if at < s.len() && s.byte(at) == 46 {
+        let end = digits_end(s, at + 1)
+        if int_digits == 0 && end == at + 1 { return .None }
+        if int_digits == 0 { plain.push_byte(48) }
+        if end > at + 1 { plain.push_str(s[at..end]) }
+        at = end
+    } else if int_digits == 0 {
+        return .None
+    }
+    if !grouped && at < s.len() && (s.byte(at) == 69 || s.byte(at) == 101) {
+        let from = at + 1
+        if from < s.len() && (s.byte(from) == 43 || s.byte(from) == 45) { from = from + 1 }
+        let end = digits_end(s, from)
+        if end == from { return .None }
+        plain.push_str(s[at..end])
+        at = end
+    }
+    if at != s.len() { return .None }
+    let digits = plain.to_str() ?? return .None
+    let val = criteria_parse_number(digits)?
+    let exact: Option<i64> = if whole { try std.num.parse_i64(digits) } else { Option.None }
+    .Some(TypedNumber { val, whole: exact, grouped })
+}
+
+/// A number with its sign, accounting parentheses, currency or percent sign.
+priv fn parse_typed_number(text: str) -> Option<ParsedInput> {
+    let s = text.clone()
+    let negative = false
+    let signed = false
+    if s.len() > 2 && s.starts_with("(") && s.ends_with(")") {
+        negative = true
+        signed = true
+        s = s[1..s.len() - 1].trim()
+    }
+    let symbol = ""
+    // The sign can stand on either side of the currency
+    while true {
+        if !signed && (s.starts_with("-") || s.starts_with("+")) {
+            negative = s.starts_with("-")
+            signed = true
+            s = s[1..s.len()].trim()
+            continue
+        }
+        if !symbol.is_empty() { break }
+        for known in ["$$", "€", "£", "¥"] {
+            if s.starts_with(known) { symbol = known.clone() }
+        }
+        if symbol.is_empty() { break }
+        s = s[symbol.len()..s.len()].trim()
+    }
+    let percent = symbol.is_empty() && s.ends_with("%")
+    if percent { s = s[0..s.len() - 1].trim() }
+    let n = typed_digits(s)?
+    if percent {
+        let val = n.val / 100.0
+        return .Some(ParsedInput {
+            input: CellInput.Float { val: if negative { -val } else { val } },
+            suggested_fmt: .Some(NumberFormat.Percent),
+        })
+    }
+    let input = match n.whole {
+        .Some(val) => CellInput.Int { val: if negative { -val } else { val } },
+        .None => CellInput.Float { val: if negative { -n.val } else { n.val } },
+    }
+    let out = ParsedInput { input: move input }
+    if symbol == "$$" {
+        out.suggested_fmt = .Some(NumberFormat.Currency)
+    } else if symbol == "¥" {
+        // Yen have no smaller unit, but what is typed should show
+        out.suggested_custom_fmt = .Some(if n.val == std.f64.floor(n.val) { "¥#,##0" } else { "¥#,##0.00" })
+    } else if !symbol.is_empty() {
+        out.suggested_custom_fmt = .Some("${symbol}#,##0.00")
+    } else if n.grouped {
+        out.suggested_fmt = .Some(if n.whole.is_some() { NumberFormat.Integer } else { NumberFormat.Decimal2 })
+    }
+    .Some(move out)
+}
+
+// ── Dates & Times ───────────────────────────────────────────────────────────
+
+priv struct TypedDate {
+    serial: f64
+    fmt: Option<NumberFormat> = .None
+    code: Option<str> = .None
+}
+
+/// A date, a time, or an ISO date with a time.
+priv fn parse_date_time(text: str) -> Option<TypedDate> {
+    let s = text.trim()
+    if date_parse_text(s) is .Some(serial) {
+        return .Some(TypedDate { serial: serial.to_f64(), fmt: .Some(NumberFormat.DateIso) })
+    }
+    if parse_local_date(s) is .Some(serial) {
+        return .Some(TypedDate { serial: serial.to_f64(), fmt: .Some(NumberFormat.DateShort) })
+    }
+    if parse_time_of_day(s) is .Some(t) {
+        return .Some(TypedDate { serial: day_fraction(t.0), code: .Some(if t.1 { "hh:mm:ss" } else { "hh:mm" }) })
+    }
+    // Ten bytes of date, then `T` or a space
+    if s.len() < 12 || !s.is_char_boundary(10) || !s.is_char_boundary(11) || s.byte(4) != 45 { return .None }
+    if s.byte(10) != 32 && s.byte(10) != 84 { return .None }
+    let day = date_parse_text(s[0..10].clone())?
+    let t = parse_time_of_day(s[11..s.len()].trim())?
+    .Some(TypedDate {
+        serial: day.to_f64() + day_fraction(t.0),
+        code: .Some(if t.1 { "yyyy-mm-dd hh:mm:ss" } else { "yyyy-mm-dd hh:mm" }),
+    })
+}
+
+priv fn day_fraction(seconds: i64) -> f64 {
+    seconds.to_f64() / 86400.0
+}
+
+priv fn checked_date(year: i64, month: i64, day: i64) -> Option<i64> {
+    if year < 1900 || month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) { return .None }
+    .Some(date_serial(year, month, day))
+}
+
+/// `1/15/2026`, `Jan 15, 2026`, `15 Jan 2026` or `15-Jan-2026`.
+priv fn parse_local_date(s: str) -> Option<i64> {
+    let slashed = s.split("/")
+    if slashed.len() == 3 {
+        if slashed[2].len() != 4 { return .None }
+        return checked_date(date_digits(slashed[2], 4)?, date_digits(slashed[0], 2)?, date_digits(slashed[1], 2)?)
+    }
+    let dashed = s.split("-")
+    let parts: Vec<str> = if dashed.len() == 3 {
+        move dashed
+    } else {
+        [p.clone() for p in s.replace(",", " ").split(" ") if !p.is_empty()]
+    }
+    if parts.len() != 3 || parts[2].len() != 4 { return .None }
+    let year = date_digits(parts[2], 4)?
+    if month_number(parts[0]) is .Some(month) { return checked_date(year, month, date_digits(parts[1], 2)?) }
+    checked_date(year, month_number(parts[1])?, date_digits(parts[0], 2)?)
+}
+
+/// Month by its name or the first three letters of it.
+priv fn month_number(text: str) -> Option<i64> {
+    for month in 1i64..=12 {
+        if std.text.eq_ignore_ascii_case(text, month_name(month)) { return .Some(month) }
+        if std.text.eq_ignore_ascii_case(text, month_abbreviation(month)) { return .Some(month) }
+    }
+    .None
+}
+
+/// Seconds since midnight, and whether seconds are written: `14:30`, `09:15:45` or `2:30 PM`.
+priv fn parse_time_of_day(text: str) -> Option<(i64, bool)> {
+    let s = std.text.ascii_lower_str(text.trim())
+    let afternoon = s.ends_with("pm")
+    let half = afternoon || s.ends_with("am")
+    if half { s = s[0..s.len() - 2].trim() }
+    let parts = s.split(":")
+    if parts.len() != 2 && parts.len() != 3 { return .None }
+    for i in 1..parts.len() {
+        if parts[i].len() != 2 { return .None }
+    }
+    let hour = date_digits(parts[0], 2)?
+    let minute = date_digits(parts[1], 2)?
+    let second = if parts.len() == 3 { date_digits(parts[2], 2)? } else { 0 }
+    if minute > 59 || second > 59 { return .None }
+    if half {
+        if hour < 1 || hour > 12 { return .None }
+        hour = hour % 12 + (if afternoon { 12 } else { 0 })
+    } else if hour > 23 {
+        return .None
+    }
+    .Some((hour * 3600 + minute * 60 + second, parts.len() == 3))
+}

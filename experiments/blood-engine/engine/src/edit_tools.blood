@@ -1,0 +1,423 @@
+namespace engine
+
+// Editing tools built on cell writes and formats: replace all, header detection, and copy with
+// paste special. Whatever they change is one undo step.
+
+// ── Replace All ─────────────────────────────────────────────────────────────
+
+pub struct ReplaceOptions {
+    pub query: str
+    pub replacement: str
+    pub match_case: bool = false
+    /// Only cells whose whole content is the query
+    pub whole_cell: bool = false
+    /// Also look into the text of formulas, which are left alone otherwise
+    pub in_formulas: bool = false
+    /// `.None` = all visible sheets
+    pub sheet: Option<SheetId> = .None
+}
+
+pub struct ReplaceResult {
+    /// Cells changed, however often the query occurs in each
+    pub replaced_count: u64
+    pub changes: ChangeSet
+}
+
+/// Replace every occurrence of a text, as one undo step. Cells are searched as they would be edited:
+/// numbers without their format, dates as `2026-01-15`. The new content is read like typed input,
+/// so `Q1 5` without `Q1 ` becomes the number 5. A formula that could not be read any more after the
+/// replacement stays as it is.
+pub fn workbook_replace_all(mut wb: Workbook, opts: ReplaceOptions) -> ReplaceResult {
+    let writes: Vec<CellWriteOp> = Vec.new()
+    let suggested: Vec<(SheetId, u32, u32, ParsedInput)> = Vec.new()
+    if !opts.query.is_empty() {
+        for s in 0..wb.sheets.len() {
+            let sheet = wb.sheets[s].id
+            let wanted = match opts.sheet {
+                .Some(only) => only == sheet,
+                .None => !wb.sheets[s].hidden,
+            }
+            if !wanted { continue }
+            for row in 0..sheet_row_count(wb.sheets[s]) {
+                let slot = wb.sheets[s].phys_to_slot[row.to_u64()].to_u64()
+                for col in 0..row_cells_len(wb.sheets[s].row_slots[slot]) {
+                    let raw = row_cells_get(wb.sheets[s].row_slots[slot], col)
+                    let .Some(next) = move replaced_cell(wb, opts, CellAddr { sheet, row, col }, raw) else { continue }
+                    writes.push(CellWriteOp { sheet, row, col, input: cell_input_clone(next.input) })
+                    suggested.push((sheet, row, col, move next))
+                }
+            }
+        }
+    }
+    let count = writes.len()
+    if count == 0 { return ReplaceResult { replaced_count: 0, changes: empty_change_set(wb.revision) } }
+
+    // Only cells without a number format take the one that their new content suggests
+    let formats: Vec<(SheetId, Vec<CellFormatEdit>)> = Vec.new()
+    for i in 0..suggested.len() {
+        let (sheet, row, col, next) = suggested[i]
+        let fmt = workbook_get_cell_format(wb, sheet, row, col)
+        if fmt.num_fmt != NumberFormat.General || fmt.custom_num_fmt_id != 0 { continue }
+        if next.suggested_custom_fmt is .Some(code) {
+            fmt.custom_num_fmt_id = workbook_intern_num_fmt(mut wb, code)
+        } else if next.suggested_fmt is .Some(preset) {
+            fmt.num_fmt = preset
+        } else {
+            continue
+        }
+        if formats.is_empty() || formats[formats.len() - 1].0 != sheet { formats.push((sheet, Vec.new())) }
+        let last = formats.len() - 1
+        formats[last].1.push(CellFormatEdit { row, col, fmt })
+    }
+    ReplaceResult { replaced_count: count, changes: write_cells_and_formats(mut wb, move writes, move formats) }
+}
+
+/// Write values and then formats as one undo step.
+priv fn write_cells_and_formats(
+    mut wb: Workbook,
+    move writes: Vec<CellWriteOp>,
+    move formats: Vec<(SheetId, Vec<CellFormatEdit>)>,
+) -> ChangeSet {
+    let merged = empty_change_set(wb.revision)
+    let seen_cells: Set<DirtyCell> = Set.new()
+    let seen_rows: Set<DirtyRow> = Set.new()
+    let nested = wb.history.grouping
+    if !nested { history_begin_group(mut wb.history) }
+    let written = workbook_set_cells(mut wb, move writes)
+    merge_change_set(mut merged, written, mut seen_cells, mut seen_rows)
+    for i in 0..formats.len() {
+        let styled = workbook_set_cell_formats(mut wb, formats[i].0, formats[i].1.clone())
+        merge_change_set(mut merged, styled, mut seen_cells, mut seen_rows)
+    }
+    if !nested { history_end_group(mut wb.history) }
+    merged.revision = wb.revision
+    merged
+}
+
+/// New content of a cell, or `.None` if it stays.
+priv fn replaced_cell(wb: Workbook, opts: ReplaceOptions, at: CellAddr, raw: RawCell) -> Option<ParsedInput> {
+    match raw {
+        RawCell.Empty => .None,
+        RawCell.Formula => {
+            if !opts.in_formulas { return .None }
+            let old = workbook_get_formula_text(wb, at.sheet, at.row, at.col)?
+            let text = replaced_text(old, opts)?
+            if text.starts_with("=") {
+                let (_, parsed) = parse_formula_checked(text, wb.sheet_id_by_lower_name)
+                if !parsed { return .None }
+            }
+            .Some(parse_typed_input(text))
+        },
+        RawCell.Text { val } => {
+            let text = replaced_text(val, opts)?
+            // Text that only looks like a formula, or begins with a quote, stays text
+            if text.starts_with("'") || (val.starts_with("=") && text.starts_with("=")) {
+                return .Some(ParsedInput { input: CellInput.Text { val: move text } })
+            }
+            .Some(parse_typed_input(text))
+        },
+        _ => .Some(parse_typed_input(replaced_text(edit_text(wb, at, raw), opts)?)),
+    }
+}
+
+/// A plain value as the user edits it.
+priv fn edit_text(wb: Workbook, at: CellAddr, raw: RawCell) -> str {
+    let v = raw_cell_to_value(raw)
+    let fmt = workbook_get_cell_format(wb, at.sheet, at.row, at.col)
+    let dated = fmt.num_fmt == NumberFormat.DateIso || fmt.num_fmt == NumberFormat.DateShort
+    if dated && fmt.custom_num_fmt_id == 0 {
+        // A date with a time of day would lose it
+        let n = cell_value_as_f64(v) ?? 0.5
+        if n == std.f64.floor(n) { return format_cell_value(v, CellFormat { num_fmt: NumberFormat.DateIso }) }
+    }
+    cell_value_to_display(v)
+}
+
+/// The text with all occurrences replaced, or `.None` if that leaves it as it is.
+priv fn replaced_text(text: str, opts: ReplaceOptions) -> Option<str> {
+    if opts.whole_cell {
+        let same = if opts.match_case { text == opts.query } else { std.text.eq_fold(text, opts.query) }
+        if !same || text == opts.replacement { return .None }
+        return .Some(opts.replacement.clone())
+    }
+    let query_chars = std.text.char_count(opts.query)
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < text.len() {
+        let found: Option<u64> = if opts.match_case {
+            try text.find_from(opts.query, from)
+        } else {
+            find_folded(text, opts.query, from)
+        }
+        let .Some(at) = found else { break }
+        out.push_str(text[from..at])
+        out.push_str(opts.replacement)
+        // Letters can differ in length from their other case, but not in number
+        from = advance_chars(text, at, query_chars)
+    }
+    if from == 0 { return .None }
+    out.push_str(text[from..text.len()])
+    let next = out.to_str() ?? return .None
+    if next == text { .None } else { .Some(move next) }
+}
+
+/// Position of `query` at or after `from`, ignoring case beyond ASCII too.
+priv fn find_folded(text: str, query: str, from: u64) -> Option<u64> {
+    let at = from
+    while at < text.len() {
+        let t = at
+        let q: u64 = 0
+        while q < query.len() && t < text.len() {
+            let want = std.text.decode_char(query, q)
+            let have = std.text.decode_char(text, t)
+            let a: u32 = std.text.fold_char(want.c)
+            let b: u32 = std.text.fold_char(have.c)
+            if a != b { break }
+            q = q + want.len
+            t = t + have.len
+        }
+        if q == query.len() { return .Some(at) }
+        at = at + std.text.decode_char(text, at).len
+    }
+    .None
+}
+
+// ── Header Row ──────────────────────────────────────────────────────────────
+
+/// Whether the first row looks like column titles, which sorting should leave in place: it is
+/// frozen, it is the header of a table, or it has text but no numbers above a row that has some.
+pub fn workbook_detect_header_row(wb: Workbook, sheet: SheetId) -> bool {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return false }
+    if wb.sheets[sidx].freeze_rows >= 1 { return true }
+    if sheet_row_count(wb.sheets[sidx]) < 2 { return false }
+    for i in 0..wb.sheets[sidx].tables.len() {
+        if wb.sheets[sidx].tables[i].header_row && wb.sheets[sidx].tables[i].r0 == 0 { return true }
+    }
+    let (titled, counted) = row_content(wb.sheets[sidx], 0)
+    titled && !counted && row_content(wb.sheets[sidx], 1).1
+}
+
+/// Whether a row has text, and whether it has numbers or formulas.
+priv fn row_content(s: Sheet, row: u32) -> (bool, bool) {
+    let slot = s.phys_to_slot[row.to_u64()].to_u64()
+    let text = false
+    let number = false
+    for col in 0..row_cells_len(s.row_slots[slot]) {
+        match row_cells_get(s.row_slots[slot], col) {
+            RawCell.Text { val } => { if !val.trim().is_empty() { text = true } },
+            RawCell.Int { .. } | RawCell.Float { .. } | RawCell.Formula => { number = true },
+            _ => {},
+        }
+    }
+    (text, number)
+}
+
+// ── Copy & Paste Special ────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum PasteMode {
+    All
+    /// Results instead of formulas, without formats
+    Values
+    Formats
+    /// Formulas and plain values, without formats
+    Formulas
+}
+
+/// A copied cell. It does not depend on the workbook it comes from.
+pub struct ClipboardCell {
+    pub input: CellInput
+    pub value: CellValue
+    /// `custom_num_fmt_id` only has a meaning in the source; `custom_num_fmt` is its code
+    pub fmt: CellFormat
+    pub custom_num_fmt: Option<str> = .None
+}
+
+/// Content, results and formats of an area, row by row. Its corners may come in any order. Cells
+/// past the end of the sheet are empty; areas too large to be copied whole end with the sheet.
+pub fn workbook_copy_cells(wb: Workbook, sheet: SheetId, r0: u32, c0: u32, r1: u32, c1: u32) -> Vec<Vec<ClipboardCell>> {
+    let out: Vec<Vec<ClipboardCell>> = Vec.new()
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return out }
+    let a = merge_of(r0, c0, r1, c1)
+    if ((a.r1 - a.r0).to_u64() + 1) * ((a.c1 - a.c0).to_u64() + 1) > MAX_ARRAY_CELLS {
+        let rows = sheet_row_count(wb.sheets[sidx])
+        let cols = wb.sheets[sidx].col_count
+        if a.r0 >= rows || a.c0 >= cols { return out }
+        a.r1 = std.num.min(a.r1, rows - 1)
+        a.c1 = std.num.min(a.c1, cols - 1)
+    }
+    for row in a.r0..=a.r1 {
+        let cells: Vec<ClipboardCell> = Vec.with_capacity((a.c1 - a.c0).to_u64() + 1)
+        for col in a.c0..=a.c1 {
+            let input = match sheet_get_raw(wb.sheets[sidx], row, col) {
+                RawCell.Empty => CellInput.Empty,
+                RawCell.Int { val } => CellInput.Int { val },
+                RawCell.Float { val } => CellInput.Float { val },
+                RawCell.Bool { val } => CellInput.Bool { val },
+                RawCell.Text { val } => CellInput.Text { val: val.clone() },
+                RawCell.Formula => CellInput.Formula { source: workbook_get_formula_text(wb, sheet, row, col) ?? "" },
+            }
+            let fmt = workbook_get_cell_format(wb, sheet, row, col)
+            cells.push(ClipboardCell {
+                input: move input,
+                value: workbook_get_value(wb, sheet, row, col),
+                fmt,
+                custom_num_fmt: workbook_get_num_fmt_code(wb, fmt.custom_num_fmt_id),
+            })
+        }
+        out.push(move cells)
+    }
+    out
+}
+
+/// Paste cells from `workbook_copy_cells` at a destination, as one undo step. `src_r0` and `src_c0`
+/// are where the copied area began. If the destination holds the copied block a whole number of
+/// times, so always for a single cell, the block repeats to fill it; else it is pasted once at the
+/// top left. References follow each formula to its new place unless they are locked. With
+/// `transpose` rows become columns, and relative references turn with them. Blank cells clear what
+/// they are pasted on. What lies beyond the addressable grid is left out.
+pub fn workbook_paste_special(
+    mut wb: Workbook,
+    sheet: SheetId,
+    dest_r0: u32,
+    dest_c0: u32,
+    dest_r1: u32,
+    dest_c1: u32,
+    src_r0: u32,
+    src_c0: u32,
+    cells: Vec<Vec<ClipboardCell>>,
+    mode: PasteMode,
+    transpose: bool,
+) -> ChangeSet {
+    let none = empty_change_set(wb.revision)
+    if !wb.sheet_index_by_id.contains(sheet) { return none }
+    let src_rows = cells.len()
+    let src_cols: u64 = 0
+    for line in cells { src_cols = std.num.max(src_cols, line.len()) }
+    if src_rows == 0 || src_cols == 0 { return none }
+
+    let dest = merge_of(dest_r0, dest_c0, dest_r1, dest_c1)
+    let block_rows = if transpose { src_cols } else { src_rows }
+    let block_cols = if transpose { src_rows } else { src_cols }
+    let rows = (dest.r1 - dest.r0).to_u64() + 1
+    let cols = (dest.c1 - dest.c0).to_u64() + 1
+    if rows % block_rows != 0 || cols % block_cols != 0 || rows * cols > MAX_ARRAY_CELLS {
+        rows = block_rows
+        cols = block_cols
+    }
+    let top = dest.r0.to_u64()
+    let left = dest.c0.to_u64()
+    if top >= MAX_REF_ROWS || left >= MAX_REF_COLS { return none }
+    rows = std.num.min(rows, MAX_REF_ROWS - top)
+    cols = std.num.min(cols, MAX_REF_COLS - left)
+
+    let sheet_rows = workbook_sheet_row_count(wb, sheet)
+    let num_fmts: Map<str, u32> = Map.new()
+    let writes: Vec<CellWriteOp> = Vec.new()
+    let edits: Vec<CellFormatEdit> = Vec.new()
+    for i in 0..rows {
+        for k in 0..cols {
+            let r = if transpose { k % block_cols } else { i % block_rows }
+            let c = if transpose { i % block_rows } else { k % block_cols }
+            if c >= cells[r].len() { continue }
+            let row = (top + i).to_u32()
+            let col = (left + k).to_u32()
+            if mode != PasteMode.Formats {
+                let input = if mode == PasteMode.Values {
+                    value_input(cells[r][c].value)
+                } else {
+                    let from = (src_r0.to_i64() + r.to_i64(), src_c0.to_i64() + c.to_i64())
+                    moved_input(wb, cells[r][c].input, from, (row.to_i64(), col.to_i64()), transpose)
+                }
+                // Blanks do not make the sheet longer
+                if !(input is CellInput.Empty) || row < sheet_rows {
+                    writes.push(CellWriteOp { sheet, row, col, input: move input })
+                }
+            }
+            if mode == PasteMode.All || mode == PasteMode.Formats {
+                let fmt = cells[r][c].fmt
+                fmt.custom_num_fmt_id = 0
+                if cells[r][c].custom_num_fmt is .Some(code) {
+                    let id = num_fmts.lookup_str(code) ?? workbook_intern_num_fmt(mut wb, code)
+                    num_fmts.insert(code.clone(), id)
+                    fmt.custom_num_fmt_id = id
+                }
+                edits.push(CellFormatEdit { row, col, fmt })
+            }
+        }
+    }
+    let formats: Vec<(SheetId, Vec<CellFormatEdit>)> = Vec.new()
+    if !edits.is_empty() { formats.push((sheet, move edits)) }
+    write_cells_and_formats(mut wb, move writes, move formats)
+}
+
+/// A result as a constant. Errors become a formula that is just the error.
+priv fn value_input(v: CellValue) -> CellInput {
+    match v {
+        CellValue.Empty => CellInput.Empty,
+        CellValue.Int { val } => CellInput.Int { val },
+        CellValue.Float { val } => CellInput.Float { val },
+        CellValue.Bool { val } => CellInput.Bool { val },
+        CellValue.Text { val } => CellInput.Text { val: val.clone() },
+        CellValue.Err { err } => CellInput.Formula { source: "=${cell_error_code(err)}" },
+    }
+}
+
+/// Content for a cell pasted at `to` that was copied at `from`, both as row and column.
+priv fn moved_input(wb: Workbook, input: CellInput, from: (i64, i64), to: (i64, i64), transpose: bool) -> CellInput {
+    let CellInput.Formula { source } = input else { return cell_input_clone(input) }
+    if !transpose { return CellInput.Formula { source: workbook_shift_formula_text(wb, source, to.0 - from.0, to.1 - from.1) } }
+    let (ast, parsed) = parse_formula_checked(source, wb.sheet_id_by_lower_name)
+    if !parsed { return cell_input_clone(input) }
+    ast_transpose(mut ast, from, to)
+    CellInput.Formula { source: format_formula(ast, wb.sheet_names_by_id) }
+}
+
+/// Turn the relative references of a formula along with its cell: what was two columns to the left
+/// is two rows above. References with one locked coordinate have no counterpart and only move.
+priv fn ast_transpose(mut a: ExprArena, from: (i64, i64), to: (i64, i64)) {
+    let moved = expr_arena_clone(a)
+    let _ = ast_shift_by_delta(mut moved, to.0 - from.0, to.1 - from.1)
+    for i in 0..a.nodes.len() {
+        let turned: ExprNode = match a.nodes[i] {
+            ExprNode.CellRef { r } | ExprNode.SpillRef { r } => {
+                if r.row_abs || r.col_abs {
+                    expr_node_clone(moved.nodes[i])
+                } else {
+                    let row = to.0 + r.col.to_i64() - from.1
+                    let col = to.1 + r.row.to_i64() - from.0
+                    if in_grid(row, col) {
+                        let next = cell_ref_clone(r)
+                        next.row = row.to_u32()
+                        next.col = col.to_u32()
+                        if a.nodes[i] is ExprNode.SpillRef { .. } { ExprNode.SpillRef { r: move next } } else { ExprNode.CellRef { r: move next } }
+                    } else {
+                        ExprNode.Err { err: CellError.Ref }
+                    }
+                }
+            },
+            ExprNode.RangeRef { r } => {
+                if r.kind != RangeKind.Bounded || r.start_row_abs || r.start_col_abs || r.end_row_abs || r.end_col_abs {
+                    expr_node_clone(moved.nodes[i])
+                } else {
+                    let r0 = to.0 + r.start_col.to_i64() - from.1
+                    let c0 = to.1 + r.start_row.to_i64() - from.0
+                    let r1 = to.0 + r.end_col.to_i64() - from.1
+                    let c1 = to.1 + r.end_row.to_i64() - from.0
+                    if in_grid(r0, c0) && in_grid(r1, c1) {
+                        let next = range_ref_clone(r)
+                        next.start_row = r0.to_u32()
+                        next.start_col = c0.to_u32()
+                        next.end_row = r1.to_u32()
+                        next.end_col = c1.to_u32()
+                        ExprNode.RangeRef { r: move next }
+                    } else {
+                        ExprNode.Err { err: CellError.Ref }
+                    }
+                }
+            },
+            _ => continue,
+        }
+        a.nodes[i] = move turned
+    }
+}

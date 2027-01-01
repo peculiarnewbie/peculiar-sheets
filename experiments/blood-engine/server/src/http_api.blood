@@ -1,6 +1,7 @@
-/// The HTTP side of the daemon. One thread handles one request at a time. Requests that wait for a
-/// change are kept as flights, which the reactor asks again after every request it has served, so a
-/// change reaches them in the same turn.
+/// The HTTP side of the daemon. One thread, the reactor, looks after all connections. It hands every
+/// request that could take time to a pool of workers, so a slow one delays nobody but its sender and
+/// whoever needs the same document. Requests that wait for a change are kept as flights, which the
+/// reactor asks again after every answer of a worker, so a change reaches them in the same turn.
 namespace server
 
 const ROUTE_HEALTH: u32 = 1
@@ -36,6 +37,13 @@ const STREAM_PING_MS: u64 = 15000
 /// A pasted table can be large.
 pub const MAX_BODY_BYTES: u64 = 67108864
 
+/// Requests that run at once. All may wait for the same document, so this is not about processors;
+/// the threads sleep while there is nothing to do.
+const WORKERS: u64 = 32
+/// Requests that run or wait for a worker, before others are refused with 503.
+const MAX_IN_FLIGHT: u64 = 1024
+const MAX_ANSWER_BYTES: u64 = 1073741824
+
 /// A request that waits for a change of a document.
 pub struct Flight {
     pub id: u64
@@ -49,16 +57,32 @@ pub struct Flight {
     pub due_ms: u64
 }
 
-pub struct HttpState {
-    pub store: ServerStore
-    pub token: str
-    pub pid: u64
+/// Only the reactor uses it.
+pub struct FlightTable {
     pub flights: Vec<Flight> = []
     pub next_flight: u64 = 1
 }
 
-pub fn HttpState.new(token: str, seed: str, pid: u64) -> HttpState {
-    HttpState { store: ServerStore.new(seed), token: token.clone(), pid }
+pub struct HttpState {
+    pub store: ServerStore
+    pub token: str
+    pub pid: u64
+    pub waiting: std.sync.Mutex<FlightTable>
+}
+
+pub fn HttpState.new(token: str, seed: str, pid: u64) -> std.sync.Shared<HttpState> {
+    std.sync.Shared.new<HttpState>(HttpState {
+        store: ServerStore.new(seed), token: token.clone(), pid, waiting: std.sync.Mutex.new<FlightTable>(FlightTable {}),
+    })
+}
+
+/// After the server has stopped.
+pub fn release_state(move state: std.sync.Shared<HttpState>) {
+    std.sync.Shared.release_with<HttpState>(move state) { move st =>
+        let HttpState { store, waiting, .. } = move st
+        (move store).release()
+        let _ = std.sync.Mutex.into_inner<FlightTable>(move waiting)
+    }
 }
 
 /// What a request gets.
@@ -103,18 +127,18 @@ priv fn query_number(query: str, key: str) -> Option<u64> fails { ApiError } {
     .None
 }
 
-pub fn serve(mut st: HttpState, asked: Asked, now_ms: u64) -> Served needs { std.sys.Fs } {
+pub fn serve(st: HttpState, asked: Asked, now_ms: u64) -> Served needs { std.sys.Fs } {
     try {
-        serve_checked(mut st, asked, now_ms)?
+        serve_checked(st, asked, now_ms)?
     } catch {
         ApiError { status, code, message } => Served.Json { status, body: error_json(ApiError { status, code, message }) }
     }
 }
 
-priv fn serve_checked(mut st: HttpState, asked: Asked, now_ms: u64) -> Served needs { std.sys.Fs } fails { ApiError } {
-    if asked.route == ROUTE_EVENTS || asked.route == ROUTE_STREAM { return wait_for_event(mut st, asked, now_ms)? }
+priv fn serve_checked(st: HttpState, asked: Asked, now_ms: u64) -> Served needs { std.sys.Fs } fails { ApiError } {
+    if asked.route == ROUTE_EVENTS || asked.route == ROUTE_STREAM { return wait_for_event(st, asked, now_ms)? }
     if asked.route == ROUTE_MCP {
-        return match serve_mcp(mut st.store, asked.body) {
+        return match serve_mcp(st.store, asked.body) {
             .Some(body) => Served.Json { status: 200, body: body.clone() }
             .None => Served.Empty { status: 202 }
         }
@@ -122,46 +146,65 @@ priv fn serve_checked(mut st: HttpState, asked: Asked, now_ms: u64) -> Served ne
     let body = if asked.route == ROUTE_HEALTH {
         std.json.encode(protocol.HealthResp { ok: true, version: protocol.PROTOCOL_VERSION, pid: st.pid })
     } else {
-        call_api(mut st.store, asked.route, asked.doc_id, asked.body)?
+        call_api(st.store, asked.route, asked.doc_id, asked.body)?
     }
     Served.Json { status: 200, body }
 }
 
-priv fn call_api(mut st: ServerStore, route: u32, doc_id: str, body: str) -> str needs { std.sys.Fs } fails { ApiError } {
+priv fn call_api(st: ServerStore, route: u32, doc_id: str, body: str) -> str needs { std.sys.Fs } fails { ApiError } {
     if route == ROUTE_LIST { return std.json.encode(st.list()) }
     if route == ROUTE_OPEN { return std.json.encode(st.open(decode_body<protocol.OpenDocReq>(body)?)?) }
     if route == ROUTE_SHUTDOWN {
-        st.stopping = true
+        st.stop()
         return std.json.encode(protocol.OkResp { ok: true })
     }
-    let at = st.index_of(doc_id)?
-    if route == ROUTE_STATE { return std.json.encode(doc_state(st.docs[at])) }
     if route == ROUTE_CLOSE {
-        let req = decode_body<protocol.ActorReq>(body)?
-        st.close(doc_id, req.actor)?
+        // A missing document matters more than a bad body
+        let _ = st.revision_of(doc_id)?
+        st.close(doc_id, decode_body<protocol.ActorReq>(body)?.actor)?
         return std.json.encode(protocol.OkResp { ok: true })
     }
-    if route == ROUTE_SAVE { return std.json.encode(st.save(doc_id, decode_body<protocol.SaveReq>(body)?)?) }
-    if route == ROUTE_VIEWPORT { return std.json.encode(doc_viewport(mut st.docs[at], decode_body<protocol.ViewportReq>(body)?)?) }
-    if route == ROUTE_INSPECT { return std.json.encode(doc_inspect(st.docs[at])) }
-    if route == ROUTE_AUDIT { return std.json.encode(doc_audit(st.docs[at])) }
-    if route == ROUTE_READ { return std.json.encode(doc_read(st.docs[at], decode_body<protocol.ReadRangeReq>(body)?)?) }
-    if route == ROUTE_EVAL { return std.json.encode(doc_eval(st.docs[at], decode_body<protocol.EvalReq>(body)?)?) }
-    if route == ROUTE_FIND { return std.json.encode(doc_find(st.docs[at], decode_body<protocol.FindReq>(body)?)?) }
+    if route == ROUTE_SAVE {
+        let _ = st.revision_of(doc_id)?
+        return std.json.encode(st.save(doc_id, decode_body<protocol.SaveReq>(body)?)?)
+    }
+    let entry = st.find(doc_id)?
+    defer drop_entry(move entry)
+    let done = std.sync.Shared.with<DocEntry, Result<str, ApiError>>(entry) { e => try call_api_on(e, route, body) }
+    (move done)?
+}
+
+priv fn call_api_on(e: DocEntry, route: u32, body: str) -> str fails { ApiError } {
+    std.sync.Mutex.with<DocSession, str>(e.session) { mut d =>
+        doc_enter(d)?
+        let done: Result<str, ApiError> = try call_doc_api(mut d, route, body)
+        doc_leave(mut d, e.feed)
+        (move done)?
+    }
+}
+
+priv fn call_doc_api(mut d: DocSession, route: u32, body: str) -> str fails { ApiError } {
+    if route == ROUTE_STATE { return std.json.encode(doc_state(d)) }
+    if route == ROUTE_VIEWPORT { return std.json.encode(doc_viewport(mut d, decode_body<protocol.ViewportReq>(body)?)?) }
+    if route == ROUTE_INSPECT { return std.json.encode(doc_inspect(d)) }
+    if route == ROUTE_AUDIT { return std.json.encode(doc_audit(d)) }
+    if route == ROUTE_READ { return std.json.encode(doc_read(d, decode_body<protocol.ReadRangeReq>(body)?)?) }
+    if route == ROUTE_EVAL { return std.json.encode(doc_eval(d, decode_body<protocol.EvalReq>(body)?)?) }
+    if route == ROUTE_FIND { return std.json.encode(doc_find(d, decode_body<protocol.FindReq>(body)?)?) }
     if route == ROUTE_STATS {
-        return std.json.encode(doc_selection_stats(st.docs[at], decode_body<protocol.SelectionStatsReq>(body)?)?)
+        return std.json.encode(doc_selection_stats(d, decode_body<protocol.SelectionStatsReq>(body)?)?)
     }
-    if route == ROUTE_HIGHLIGHTS { return std.json.encode(doc_highlights(st.docs[at], decode_body<protocol.HighlightsReq>(body)?)?) }
-    if route == ROUTE_CELL_INPUT { return std.json.encode(doc_cell_input(st.docs[at], decode_body<protocol.CellInputReq>(body)?)?) }
+    if route == ROUTE_HIGHLIGHTS { return std.json.encode(doc_highlights(d, decode_body<protocol.HighlightsReq>(body)?)?) }
+    if route == ROUTE_CELL_INPUT { return std.json.encode(doc_cell_input(d, decode_body<protocol.CellInputReq>(body)?)?) }
     if route == ROUTE_FILTER_VALUES {
-        return std.json.encode(doc_filter_values(st.docs[at], decode_body<protocol.FilterValuesReq>(body)?)?)
+        return std.json.encode(doc_filter_values(d, decode_body<protocol.FilterValuesReq>(body)?)?)
     }
-    if route == ROUTE_CELL_META { return std.json.encode(doc_cell_meta(st.docs[at], decode_body<protocol.CellMetaReq>(body)?)?) }
-    if route == ROUTE_CHARTS { return std.json.encode(doc_eval_charts(st.docs[at], decode_body<protocol.EvalChartsReq>(body)?)?) }
-    if route == ROUTE_PATCH { return std.json.encode(doc_patch(mut st.docs[at], decode_body<protocol.PatchReq>(body)?)?) }
+    if route == ROUTE_CELL_META { return std.json.encode(doc_cell_meta(d, decode_body<protocol.CellMetaReq>(body)?)?) }
+    if route == ROUTE_CHARTS { return std.json.encode(doc_eval_charts(d, decode_body<protocol.EvalChartsReq>(body)?)?) }
+    if route == ROUTE_PATCH { return std.json.encode(doc_patch(mut d, decode_body<protocol.PatchReq>(body)?)?) }
     if route == ROUTE_UNDO || route == ROUTE_REDO {
         let req = decode_body<protocol.ActorReq>(body)?
-        return std.json.encode(doc_undo_redo(mut st.docs[at], req.actor, route == ROUTE_UNDO)?)
+        return std.json.encode(doc_undo_redo(mut d, req.actor, route == ROUTE_UNDO)?)
     }
     fail not_found("there is no such address")
 }
@@ -171,53 +214,59 @@ priv fn call_api(mut st: ServerStore, route: u32, doc_id: str, body: str) -> str
 priv fn poll_json(event: Option<protocol.DocEvent>) -> str { std.json.encode(protocol.EventPollResp { event: event.clone() }) }
 
 /// `after` defaults to the current revision, so that only later changes count.
-priv fn wait_for_event(mut st: HttpState, asked: Asked, now_ms: u64) -> Served fails { ApiError } {
+priv fn wait_for_event(st: HttpState, asked: Asked, now_ms: u64) -> Served fails { ApiError } {
     let stream = asked.route == ROUTE_STREAM
     let given = query_number(asked.query, "after")?
     let wait_ms = std.num.min(query_number(asked.query, "timeout_ms")? ?? DEFAULT_POLL_MS, MAX_POLL_MS)
     let after: u64 = 0
     if given is .Some(revision) { after = revision } else {
-        let known = st.store.docs[st.store.index_of(asked.doc_id)?].revision
+        let known = st.store.revision_of(asked.doc_id)?
         // A browser that reconnects says where it was
         after = if asked.last_event_id is .Some(text) { text.parse_u64() ?? known } else { known }
     }
     // Also fails if there is no such document
     let ready = st.store.event_after(asked.doc_id, after)?
-    if !stream && (ready.is_some() || st.store.stopping || wait_ms == 0) {
+    if !stream && (ready.is_some() || st.store.stopping() || wait_ms == 0) {
         return Served.Json { status: 200, body: poll_json(ready) }
     }
-    let id = st.next_flight
-    st.next_flight = id + 1
     // A stream is due at once, to send its headers and a first comment
-    st.flights.push(Flight {
-        id, request_id: asked.request_id, doc_id: asked.doc_id.clone(), after, stream,
-        due_ms: if stream { now_ms } else { now_ms + wait_ms },
-    })
-    Served.Wait { flight: id, stream }
+    let due_ms = if stream { now_ms } else { now_ms + wait_ms }
+    let flight = std.sync.Mutex.with<FlightTable, u64>(st.waiting) { mut table =>
+        let id = table.next_flight
+        table.next_flight = id + 1
+        table.flights.push(Flight { id, request_id: asked.request_id, doc_id: asked.doc_id.clone(), after, stream, due_ms })
+        id
+    }
+    Served.Wait { flight, stream }
 }
 
 /// What a waiting request can send now.
-pub fn pull_flight(mut st: HttpState, id: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
-    for i in 0..st.flights.len() {
-        if st.flights[i].id != id { continue }
-        if st.flights[i].stream { return pull_stream(st.store, mut st.flights[i], now_ms, mut out) }
-        // The document was there when the flight began, and a closed one still gives its last event
-        let event: Option<protocol.DocEvent> = st.store.event_after(st.flights[i].doc_id, st.flights[i].after) ?? .None
-        if event.is_none() && !st.store.stopping && now_ms < st.flights[i].due_ms { return .Wait }
-        out.push_str(poll_json(event))
-        return .Done
+pub fn pull_flight(st: HttpState, id: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    std.sync.Mutex.with<FlightTable, http.PullStep>(st.waiting) { mut table =>
+        for i in 0..table.flights.len() {
+            if table.flights[i].id != id { continue }
+            if table.flights[i].stream { return pull_stream(st.store, mut table.flights[i], now_ms, mut out) }
+            // Before the look for an event, so that none of a stopping server is missed
+            let over = st.store.stopping() || now_ms >= table.flights[i].due_ms
+            // The document was there when the flight began, and a closed one still gives its last event
+            let event: Option<protocol.DocEvent> = st.store.event_after(table.flights[i].doc_id, table.flights[i].after) ?? .None
+            if event.is_none() && !over { return .Wait }
+            out.push_str(poll_json(event))
+            return .Done
+        }
+        .Done
     }
-    .Done
 }
 
 priv fn pull_stream(st: ServerStore, mut flight: Flight, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    let stopping = st.stopping()
     if st.next_event(flight.doc_id, flight.after) is .Some(event) {
         out.push_str("id: ${event.revision}\ndata: ${std.json.encode(event)}\n\n")
         flight.after = event.revision
         flight.due_ms = now_ms + STREAM_PING_MS
         return if event.closed { .Done } else { .More }
     }
-    if st.stopping { return .Done }
+    if stopping { return .Done }
     if now_ms >= flight.due_ms {
         out.push_str(": ping\n\n")
         flight.due_ms = now_ms + STREAM_PING_MS
@@ -225,11 +274,13 @@ priv fn pull_stream(st: ServerStore, mut flight: Flight, now_ms: u64, mut out: s
     .Wait
 }
 
-pub fn drop_flight(mut st: HttpState, request_id: u64) {
-    for i in 0..st.flights.len() {
-        if st.flights[i].request_id == request_id {
-            let _ = try st.flights.remove(i)
-            return
+pub fn drop_flight(st: HttpState, request_id: u64) {
+    std.sync.Mutex.with<FlightTable, ()>(st.waiting) { mut table =>
+        for i in 0..table.flights.len() {
+            if table.flights[i].request_id == request_id {
+                let _ = try table.flights.remove(i)
+                return
+            }
         }
     }
 }
@@ -242,33 +293,66 @@ priv fn json_response(status: u16, body: str) -> http.Response {
     http.Response.text(status, body.clone()).with_content_type("application/json").with_header("Cache-Control", "no-store")
 }
 
-pub layer SheetsExchange(state: view std.sync.Mutex<HttpState>, handle: view http.ServerHandle): http.Exchange
+/// What a request gets, on whichever thread it runs.
+priv fn answer(state: std.sync.Shared<HttpState>, meta: http.RequestMeta, req: http.Request) -> http.Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let body: str = std.bytes.to_str(req.body_bytes()) ?? {
+        return .Reply(json_response(400, error_json(bad_request("the body is not UTF-8"))))
+    }
+    let asked = Asked {
+        route: meta.route_id,
+        request_id: meta.request_id,
+        doc_id: req.param(0) ?? "",
+        query: std.bytes.to_str(req.query()) ?? "",
+        body,
+        last_event_id: req.header("Last-Event-ID"),
+    }
+    let now = now_ms()
+    let served = std.sync.Shared.with<HttpState, Served>(state) { st => serve(st, asked, now) }
+    match served {
+        .Json { status, body: text } => .Reply(json_response(status, text))
+        .Empty { status } => .Reply(http.Response.empty(status))
+        .Wait { flight, stream } => {
+            let head = if stream { http.ResponseHead.sse() } else {
+                http.ResponseHead.ok().with_content_type("application/json") ?? http.ResponseHead.ok()
+            }
+            .Pull { head, flight: http.FlightId.new(flight) }
+        }
+    }
+}
+
+/// The routes with a `.Worker` plan, each request on a thread of the pool.
+pub layer SheetsWorker(state: std.sync.Shared<HttpState>): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { answer(state, meta, req) }
+}
+
+/// The reactor's side. What it answers itself never waits for a document.
+pub layer SheetsExchange(state: std.sync.Shared<HttpState>, handle: view http.ServerHandle): http.Exchange
     needs { std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/v1/health", ROUTE_HEALTH)?
         b.add(.Get, "/v1/docs", ROUTE_LIST)?
-        b.add(.Post, "/v1/docs/open", ROUTE_OPEN)?
-        b.add(.Get, "/v1/docs/{id}", ROUTE_STATE)?
-        b.add(.Post, "/v1/docs/{id}/close", ROUTE_CLOSE)?
-        b.add(.Post, "/v1/docs/{id}/save", ROUTE_SAVE)?
-        b.add(.Post, "/v1/docs/{id}/viewport", ROUTE_VIEWPORT)?
-        b.add(.Get, "/v1/docs/{id}/inspect", ROUTE_INSPECT)?
-        b.add(.Get, "/v1/docs/{id}/audit", ROUTE_AUDIT)?
-        b.add(.Post, "/v1/docs/{id}/read", ROUTE_READ)?
-        b.add(.Post, "/v1/docs/{id}/eval", ROUTE_EVAL)?
-        b.add(.Post, "/v1/docs/{id}/find", ROUTE_FIND)?
-        b.add(.Post, "/v1/docs/{id}/selection_stats", ROUTE_STATS)?
-        b.add(.Post, "/v1/docs/{id}/highlights", ROUTE_HIGHLIGHTS)?
-        b.add(.Post, "/v1/docs/{id}/cell_input", ROUTE_CELL_INPUT)?
-        b.add(.Post, "/v1/docs/{id}/filter_values", ROUTE_FILTER_VALUES)?
-        b.add(.Post, "/v1/docs/{id}/cell_meta", ROUTE_CELL_META)?
-        b.add(.Post, "/v1/docs/{id}/charts", ROUTE_CHARTS)?
-        b.add(.Post, "/v1/docs/{id}/patch", ROUTE_PATCH)?
-        b.add(.Post, "/v1/docs/{id}/undo", ROUTE_UNDO)?
-        b.add(.Post, "/v1/docs/{id}/redo", ROUTE_REDO)?
+        b.add_with_plan(.Post, "/v1/docs/open", ROUTE_OPEN, .Worker {})?
+        b.add_with_plan(.Get, "/v1/docs/{id}", ROUTE_STATE, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/close", ROUTE_CLOSE, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/save", ROUTE_SAVE, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/viewport", ROUTE_VIEWPORT, .Worker {})?
+        b.add_with_plan(.Get, "/v1/docs/{id}/inspect", ROUTE_INSPECT, .Worker {})?
+        b.add_with_plan(.Get, "/v1/docs/{id}/audit", ROUTE_AUDIT, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/read", ROUTE_READ, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/eval", ROUTE_EVAL, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/find", ROUTE_FIND, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/selection_stats", ROUTE_STATS, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/highlights", ROUTE_HIGHLIGHTS, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/cell_input", ROUTE_CELL_INPUT, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/filter_values", ROUTE_FILTER_VALUES, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/cell_meta", ROUTE_CELL_META, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/charts", ROUTE_CHARTS, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/patch", ROUTE_PATCH, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/undo", ROUTE_UNDO, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/redo", ROUTE_REDO, .Worker {})?
         b.add(.Get, "/v1/docs/{id}/events", ROUTE_EVENTS)?
         b.add(.Get, "/v1/docs/{id}/stream", ROUTE_STREAM)?
-        b.add(.Post, "/mcp", ROUTE_MCP)?
+        b.add_with_plan(.Post, "/mcp", ROUTE_MCP, .Worker {})?
         b.add(.Post, "/v1/shutdown", ROUTE_SHUTDOWN)?
     }
 
@@ -276,9 +360,7 @@ pub layer SheetsExchange(state: view std.sync.Mutex<HttpState>, handle: view htt
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if meta.route_id == ROUTE_HEALTH { return .Proceed }
         let given = req.bearer() ?? ""
-        let known = std.sync.Mutex.with<HttpState, bool>(state, |mut st: HttpState| -> bool {
-            std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(st.token))
-        })
+        let known = std.sync.Shared.with<HttpState, bool>(state) { st => std.crypto.ct_eq(std.bytes.of_str(given), std.bytes.of_str(st.token)) }
         if known { return .Proceed }
         let refusal = ApiError { status: 401, code: "unauthorized", message: "send the header Authorization: Bearer <token>" }
         .Reply(json_response(401, error_json(refusal)).with_header("WWW-Authenticate", "Bearer"))
@@ -292,41 +374,18 @@ pub layer SheetsExchange(state: view std.sync.Mutex<HttpState>, handle: view htt
             if resp.header("Allow") is .Some(allow) { answer = (move answer).with_header("Allow", allow) }
             return .Reply(move answer)
         }
-        let body: str = std.bytes.to_str(req.body_bytes()) ?? {
-            return .Reply(json_response(400, error_json(bad_request("the body is not UTF-8"))))
-        }
-        let asked = Asked {
-            route: meta.route_id,
-            request_id: meta.request_id,
-            doc_id: req.param(0) ?? "",
-            query: std.bytes.to_str(req.query()) ?? "",
-            body,
-            last_event_id: req.header("Last-Event-ID"),
-        }
-        let now = now_ms()
-        let served = std.sync.Mutex.with<HttpState, Served>(state, |mut st: HttpState| -> Served { serve(mut st, asked, now) })
+        let outcome = answer(state, meta, req)
         if meta.route_id == ROUTE_SHUTDOWN { handle.shutdown() }
-        match served {
-            .Json { status, body: text } => .Reply(json_response(status, text))
-            .Empty { status } => .Reply(http.Response.empty(status))
-            .Wait { flight, stream } => {
-                let head = if stream { http.ResponseHead.sse() } else {
-                    http.ResponseHead.ok().with_content_type("application/json") ?? http.ResponseHead.ok()
-                }
-                .Pull { head, flight: http.FlightId.new(flight) }
-            }
-        }
+        outcome
     }
 
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
         let now = now_ms()
-        std.sync.Mutex.with<HttpState, http.PullStep>(state, |mut st: HttpState| -> http.PullStep {
-            pull_flight(mut st, flight.raw(), now, mut out)
-        })
+        std.sync.Shared.with<HttpState, http.PullStep>(state) { st => pull_flight(st, flight.raw(), now, mut out) }
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        std.sync.Mutex.with<HttpState, ()>(state, |mut st: HttpState| { drop_flight(mut st, meta.request_id) })
+        std.sync.Shared.with<HttpState, ()>(state) { st => drop_flight(st, meta.request_id) }
     }
 }
 
@@ -341,10 +400,27 @@ pub fn bind_server(port: u16) -> (http.BoundServer, http.ServerHandle) needs { s
     })?
 }
 
-/// Serves until `POST /v1/shutdown`.
-pub fn run_server(move srv: http.BoundServer, handle: http.ServerHandle, state: std.sync.Mutex<HttpState>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict } {
-    provide { SheetsExchange(state, handle), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
-        srv.run()?
+/// Serves until `POST /v1/shutdown`. Requests that workers have begun, such as a save, are finished
+/// before this returns.
+pub fn run_server(move srv: http.BoundServer, handle: http.ServerHandle, state: std.sync.Shared<HttpState>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let pool = http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: MAX_IN_FLIGHT, retry_after_secs: .Some(1) },
+        workers: std.num.min(WORKERS, http.WorkerPool.max_workers()),
+        max_response_bytes: MAX_ANSWER_BYTES,
+    }) catch {
+        refused => {
+            srv.close()
+            fail refused
+        }
+    }
+    defer pool.release()
+    provide { http.SseHub.None, SheetsWorker(state) } {
+        scope {
+            let workers = fork { pool.run() }
+            defer std.tasks.Task.join_ok<()>(move workers)
+            defer pool.close()
+            provide { http.WorkerLane.FromPool(pool), SheetsExchange(state, handle), http.Ticker.None, http.PipeLane.None } { srv.run()? }
+        }
     }
 }

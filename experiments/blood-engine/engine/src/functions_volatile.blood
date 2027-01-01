@@ -1,0 +1,231 @@
+namespace engine
+
+// Functions whose result changes without an edit - TODAY, NOW, RAND and RANDBETWEEN - and those for
+// times and working days.
+//
+// The engine has no clock and no source of randomness. The host sets the time with
+// `workbook_set_clock_serial` and may seed the generator with `workbook_seed_rng`; left alone, both
+// are fixed, so results are reproducible. Every recalculation includes the volatile formulas.
+//
+// RAND and RANDBETWEEN are replaced by their number before evaluation (`live_refs.blood`). It depends
+// on the generator's state, the cell and the place in the formula, and the state moves on once per
+// recalculation. So the rounds of one recalculation agree on it, in whatever order cells are evaluated.
+
+/// 2026-01-01 00:00
+pub const DEFAULT_CLOCK_SERIAL: f64 = 46023.0
+pub const DEFAULT_RNG_STATE: u64 = 0x9E3779B97F4A7C15
+
+const SECONDS_PER_DAY: i64 = 86400
+
+// ── Clock & Generator ───────────────────────────────────────────────────────
+
+/// Set the date and time for TODAY and NOW, as an Excel serial such as 46037.5 for noon on
+/// 2026-01-15. Takes effect at the next recalculation; `workbook_recalc_volatile` starts one.
+/// Numbers that are no date are ignored.
+pub fn workbook_set_clock_serial(mut wb: Workbook, serial: f64) {
+    if !std.f64.is_finite(serial) || serial < 0.0 || serial >= MAX_DATE_SERIAL.to_f64() + 1.0 { return }
+    wb.clock_serial = serial
+}
+
+/// Seed the numbers of RAND and RANDBETWEEN. Takes effect at the next recalculation.
+pub fn workbook_seed_rng(mut wb: Workbook, seed: u64) {
+    wb.rng_state = mix_bits(seed)
+}
+
+/// Evaluate the volatile formulas and everything that depends on them. This is no undo step. Without
+/// such formulas nothing happens, and the revision stays.
+pub fn workbook_recalc_volatile(mut wb: Workbook) -> ChangeSet {
+    if wb.volatile_formulas.len() == 0 { return empty_change_set(wb.revision) }
+    wb.revision = wb.revision + 1
+    let cs = empty_change_set(wb.revision)
+    let none: Vec<StableCellKey> = Vec.new()
+    recalc_into(mut wb, none.view_of(), mut cs)
+    cs
+}
+
+priv fn ast_is_volatile(a: ExprArena) -> bool {
+    for i in 0..a.nodes.len() {
+        if a.nodes[i] is ExprNode.Call { name, .. } {
+            if name == "TODAY" || name == "NOW" || name == "RAND" || name == "RANDBETWEEN" { return true }
+        }
+    }
+    false
+}
+
+/// SplitMix64, as its step and its output function.
+@overflow(wrap)
+priv fn next_rng_state(state: u64) -> u64 {
+    state + DEFAULT_RNG_STATE
+}
+
+@overflow(wrap)
+priv fn mix_bits(x: u64) -> u64 {
+    let z = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+/// Random number from 0 up to but not including 1 for one call in a formula.
+priv fn random_unit(state: u64, cell: CellAddr, node: u64) -> f64 {
+    let z = mix_bits(state ^ mix_bits((cell.sheet.raw.to_u64() << 32) | cell.row.to_u64()))
+    z = mix_bits(z ^ mix_bits((cell.col.to_u64() << 32) | node))
+    (z >> 11).to_f64() / MAX_EXACT_INT
+}
+
+/// Number a RAND or RANDBETWEEN call stands for, from `unit` between 0 and 1.
+priv fn random_number(wb: Workbook, sheet: SheetId, a: ExprArena, name: str, start: u64, count: u64, unit: f64) -> f64 fails { CellError } {
+    if name == "RAND" {
+        if count != 0 { fail CellError.Value }
+        return unit
+    }
+    if count != 2 { fail CellError.Value }
+    let low = std.f64.ceil(early_arg(wb, sheet, a, start, count, 0)? ?? 0.0)
+    let high = std.f64.floor(early_arg(wb, sheet, a, start, count, 1)? ?? 0.0)
+    if low > high { fail CellError.Num }
+    std.f64.min(low + std.f64.floor(unit * (high - low + 1.0)), high)
+}
+
+// ── Times ───────────────────────────────────────────────────────────────────
+
+/// TODAY (`whole`) or NOW.
+priv fn fn_clock(c: FnCall, whole: bool) -> CellValue fails { CellError } {
+    need_args(c, 0, 0)?
+    workbook_normalize_num(if whole { std.f64.floor(c.wb.clock_serial) } else { c.wb.clock_serial })
+}
+
+/// Fraction of a day. Units carry over, and whole days drop out.
+priv fn fn_time(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 3, 3)?
+    let total: i64 = 0
+    let unit: i64 = 3600
+    for k in 0u64..3 {
+        let n = opt_int_arg(c, k, 0.0)?
+        if std.f64.abs(n) > 32767.0 { fail CellError.Num }
+        total = total + n.to_i64() * unit
+        unit = unit / 60
+    }
+    if total < 0 { fail CellError.Num }
+    workbook_normalize_num((total % SECONDS_PER_DAY).to_f64() / SECONDS_PER_DAY.to_f64())
+}
+
+/// The only argument as seconds since midnight: a serial, or text such as `14:30` or `2:30 PM`.
+priv fn day_seconds_arg(c: FnCall) -> i64 fails { CellError } {
+    need_args(c, 1, 1)?
+    let v = value_arg(c, 0)?
+    let serial = cell_value_as_f64(v)
+    if v is CellValue.Text { val } {
+        if parse_date_time(val) is .Some(found) { serial = .Some(found.serial) }
+    }
+    let n = serial ?? fail CellError.Value
+    if !std.f64.is_finite(n) { fail CellError.Value }
+    if n < 0.0 || n >= MAX_DATE_SERIAL.to_f64() + 1.0 { fail CellError.Num }
+    // Binary fractions miss whole seconds by a little
+    std.f64.round((n - std.f64.floor(n)) * SECONDS_PER_DAY.to_f64()).to_i64() % SECONDS_PER_DAY
+}
+
+// ── Weeks & Working Days ────────────────────────────────────────────────────
+
+/// Days since Monday. Like WEEKDAY this takes Excel's view of dates before March 1900.
+priv fn days_since_monday(serial: i64) -> i64 {
+    (serial + 5) % 7
+}
+
+/// ISO 8601: weeks start on Monday and belong to the year that their Thursday is in.
+priv fn iso_week(serial: i64) -> i64 {
+    let thursday = serial - days_since_monday(serial) + 3
+    let year = date_from_serial(thursday).year
+    (thursday - date_serial(year, 1, 1)) / 7 + 1
+}
+
+priv fn fn_weeknum(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 1, 2)?
+    let serial = date_arg(c, 0)?
+    let kind = opt_int_arg(c, 1, 1.0)?
+    // First day of the week, from Monday = 0
+    let first: i64 = if kind == 1.0 {
+        6
+    } else if kind == 2.0 {
+        0
+    } else if kind >= 11.0 && kind <= 17.0 {
+        kind.to_i64() - 11
+    } else if kind == 21.0 {
+        return CellValue.Int { val: iso_week(serial) }
+    } else {
+        fail CellError.Num
+    }
+    // January 1st is in week 1
+    let new_year = date_serial(date_from_serial(serial).year, 1, 1)
+    let lead = (days_since_monday(new_year) - first + 7) % 7
+    CellValue.Int { val: (serial - new_year + lead) / 7 + 1 }
+}
+
+/// Dates of the optional argument `k` that are working days otherwise, in order and each once.
+priv fn holidays_arg(c: FnCall, k: u64) -> Vec<i64> fails { CellError } {
+    let out: Vec<i64> = Vec.new()
+    if !has_arg(c, k) { return out }
+    let g = grid_arg(c, k)?
+    let seen: Set<i64> = Set.new()
+    for row in 0..g.used_rows {
+        for col in 0..g.used_cols {
+            let v = grid_get(c, g, row, col)
+            let serial: i64 = match v {
+                CellValue.Empty => continue,
+                CellValue.Err { err } => fail err,
+                CellValue.Text { val } => date_parse_text(val) ?? fail CellError.Value,
+                _ => {
+                    let n = cell_value_as_f64(v) ?? fail CellError.Value
+                    if !(n >= 0.0 && n < MAX_DATE_SERIAL.to_f64() + 1.0) { fail CellError.Num }
+                    std.f64.floor(n).to_i64()
+                },
+            }
+            if days_since_monday(serial) < 5 && seen.insert(serial) { out.push(serial) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Working days among the `days` days from `first` on, holidays aside.
+priv fn weekdays_from(first: i64, days: i64) -> i64 {
+    let n = days / 7 * 5
+    for i in 0..days % 7 {
+        if days_since_monday(first + i) < 5 { n = n + 1 }
+    }
+    n
+}
+
+priv fn fn_networkdays(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 3)?
+    let start = date_arg(c, 0)?
+    let end = date_arg(c, 1)?
+    let first = std.num.min(start, end)
+    let last = std.num.max(start, end)
+    let n = weekdays_from(first, last - first + 1)
+    for day in holidays_arg(c, 2)? {
+        if day >= first && day <= last { n = n - 1 }
+    }
+    CellValue.Int { val: if start > end { -n } else { n } }
+}
+
+priv fn fn_workday(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 3)?
+    let day = date_arg(c, 0)?
+    let days = int_arg(c, 1)?
+    if std.f64.abs(days) > MAX_DATE_SERIAL.to_f64() { fail CellError.Num }
+    let left = std.f64.abs(days).to_i64()
+    let step: i64 = if days < 0.0 { -1 } else { 1 }
+    let holidays: Set<i64> = Set.new()
+    for h in holidays_arg(c, 2)? { let _ = holidays.insert(h) }
+    if holidays.len() == 0 && left > 5 {
+        // Whole weeks at once; the last days still find the way around a weekend
+        let weeks = (left - 1) / 5
+        day = day + weeks * 7 * step
+        left = left - weeks * 5
+    }
+    while left > 0 {
+        day = day + step
+        if day < 0 || day > MAX_DATE_SERIAL { fail CellError.Num }
+        if days_since_monday(day) < 5 && !holidays.contains(day) { left = left - 1 }
+    }
+    serial_result(day)?
+}

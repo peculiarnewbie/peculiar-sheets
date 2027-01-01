@@ -1,4 +1,4 @@
-// Native Windows file dialogs without <windows.h>, whose MSVC intrinsics headers contain inline
+// Native Windows file dialogs and a web link opener, without <windows.h>, whose MSVC intrinsics headers contain inline
 // assembly that Blood's C front end rejects. The few Win32 declarations needed are written out
 // below for the x64 ABI, and the layout is checked at compile time. All text is UTF-8 outside.
 #include <stddef.h>
@@ -50,6 +50,10 @@ __declspec(dllimport) int __stdcall GetSaveFileNameW(OpenFileNameW *ofn);
 __declspec(dllimport) uint32_t __stdcall CommDlgExtendedError(void);
 // The dialog is modal to this window, so the sheet cannot change while it is open.
 __declspec(dllimport) void *__stdcall GetActiveWindow(void);
+// Above 32 is success. Anything lower is an error code.
+__declspec(dllimport) intptr_t __stdcall ShellExecuteW(void *hwnd, const uint16_t *op, const uint16_t *file,
+                                                       const uint16_t *params, const uint16_t *dir,
+                                                       int32_t show_cmd);
 
 #define OFN_OVERWRITEPROMPT 0x00000002u
 #define OFN_HIDEREADONLY 0x00000004u
@@ -60,11 +64,14 @@ __declspec(dllimport) void *__stdcall GetActiveWindow(void);
 
 #define BS_ERR_TEXT (-1) // Input is not UTF-8, or the chosen path is not UTF-16
 #define BS_ERR_SPACE (-2) // A buffer is too small
-// Other failures give -(CommDlgExtendedError() + 1000)
-#define BS_ERR_DIALOG_BASE 1000
+// Other failures give -(code + 1000), with the code of CommDlgExtendedError() or ShellExecuteW()
+#define BS_ERR_NATIVE_BASE 1000
 
 #define PATH_CAP 32768u
 #define TITLE_CAP 256u
+#define URL_CAP 8192u
+
+#define SW_SHOWNORMAL 1
 
 // Convert and NUL-terminate. Returns the unit count without the NUL, or an error.
 static int32_t utf8_to_utf16(const uint8_t *in, size_t len, uint16_t *out, size_t cap) {
@@ -150,12 +157,12 @@ static int32_t run_dialog(int save, const uint16_t *filter, const uint16_t *defa
 
     if ((save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn)) == 0) {
         uint32_t code = CommDlgExtendedError();
-        return code == 0u ? 0 : -(int32_t)(code + BS_ERR_DIALOG_BASE);
+        return code == 0u ? 0 : -(int32_t)(code + BS_ERR_NATIVE_BASE);
     }
     return utf16_to_utf8(path, PATH_CAP, out_path, out_cap);
 }
 
-// Both return the byte length of the chosen path, 0 when the user cancelled, or a negative error.
+// Both dialogs return the byte length of the chosen path, 0 when the user cancelled, or a negative error.
 
 int32_t bs_win_open_file(const uint8_t *title, size_t title_len, uint8_t *out_path, size_t out_cap) {
     static const uint16_t filter[] =
@@ -167,7 +174,7 @@ int32_t bs_win_open_file(const uint8_t *title, size_t title_len, uint8_t *out_pa
     return run_dialog(0, filter, NULL, title, title_len, NULL, 0, OFN_FILEMUSTEXIST, out_path, out_cap);
 }
 
-// `kind`: 0 = Excel workbook, 1 = snapshot, 2 = CSV.
+// `kind`: 0 = Excel workbook, 1 = snapshot, 2 = CSV, 3 = PDF.
 int32_t bs_win_save_file(const uint8_t *title, size_t title_len, const uint8_t *default_name, size_t name_len,
                          int32_t kind, uint8_t *out_path, size_t out_cap) {
     static const uint16_t book_filter[] =
@@ -178,8 +185,53 @@ int32_t bs_win_save_file(const uint8_t *title, size_t title_len, const uint8_t *
         u"Blood Snapshot (*.pswb)\0*.pswb\0"
         u"Excel Workbook (*.xlsx)\0*.xlsx\0";
     static const uint16_t csv_filter[] = u"CSV (*.csv)\0*.csv\0";
-    const uint16_t *filter = kind == 2 ? csv_filter : kind == 1 ? snapshot_filter : book_filter;
-    const uint16_t *default_ext = kind == 2 ? u"csv" : kind == 1 ? u"pswb" : u"xlsx";
+    static const uint16_t pdf_filter[] = u"PDF Document (*.pdf)\0*.pdf\0";
+    const uint16_t *filter = kind == 3   ? pdf_filter
+                             : kind == 2 ? csv_filter
+                             : kind == 1 ? snapshot_filter
+                                         : book_filter;
+    const uint16_t *default_ext = kind == 3 ? u"pdf" : kind == 2 ? u"csv" : kind == 1 ? u"pswb" : u"xlsx";
     return run_dialog(1, filter, default_ext, title, title_len, default_name, name_len, OFN_OVERWRITEPROMPT,
                       out_path, out_cap);
+}
+
+// Length of `prefix` (lower case ASCII) when `text` starts with it in any case, else 0.
+static size_t match_prefix(const uint8_t *text, size_t len, const char *prefix) {
+    size_t i = 0;
+    for (; prefix[i] != 0; i++) {
+        if (i >= len) return 0;
+        uint8_t c = text[i];
+        if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32u);
+        if (c != (uint8_t)prefix[i]) return 0;
+    }
+    return i;
+}
+
+// ShellExecuteW also runs programs and any registered protocol, so only web links get through: an
+// http or https scheme and a host. A `"` could end the quoted URL on the browser's command line and
+// add arguments. `is_safe_web_url` in file_io.blood has the same rules.
+static int is_web_url(const uint8_t *url, size_t len) {
+    size_t start = match_prefix(url, len, "https://");
+    if (start == 0) start = match_prefix(url, len, "http://");
+    if (start == 0) return 0;
+    for (size_t i = 0; i < len; i++) {
+        if (url[i] < 0x20u || url[i] == 0x7Fu || url[i] == '"') return 0;
+    }
+    size_t end = start;
+    while (end < len && url[end] != '/' && url[end] != '\\' && url[end] != '?' && url[end] != '#') {
+        if (url[end] == ' ') return 0;
+        end++;
+    }
+    return end > start;
+}
+
+// Open a web link in the default browser. Returns 0, or a negative error: BS_ERR_TEXT for anything
+// that is not a safe http(s) URL.
+int32_t bs_win_open_url(const uint8_t *url, size_t url_len) {
+    if (!is_web_url(url, url_len)) return BS_ERR_TEXT;
+    uint16_t wide_url[URL_CAP];
+    int32_t units = utf8_to_utf16(url, url_len, wide_url, URL_CAP);
+    if (units < 0) return units;
+    intptr_t rc = ShellExecuteW(GetActiveWindow(), u"open", wide_url, NULL, NULL, SW_SHOWNORMAL);
+    return rc > 32 ? 0 : -(int32_t)(rc + BS_ERR_NATIVE_BASE);
 }

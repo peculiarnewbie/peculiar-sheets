@@ -2,18 +2,68 @@ namespace server
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-priv fn blank(mut st: ServerStore) -> str needs { std.sys.Fs } fails { ApiError } {
+priv fn blank(st: ServerStore) -> str needs { std.sys.Fs } fails { ApiError } {
     st.open(protocol.OpenDocReq { mode: "blank" })?.doc.doc_id.clone()
 }
 
+/// A copy of an open document, by its place in the list.
+priv fn peek(st: ServerStore, at: u64) -> DocSession fails { ApiError } {
+    let entry = st.find(st.list().docs[at].doc_id)?
+    defer drop_entry(move entry)
+    std.sync.Shared.with<DocEntry, DocSession>(entry) { e => std.sync.Mutex.with<DocSession, DocSession>(e.session) { mut d => d.clone() } }
+}
+
+priv fn patch_entry(e: DocEntry, req: protocol.PatchReq) -> protocol.PatchResp fails { ApiError } {
+    std.sync.Mutex.with<DocSession, protocol.PatchResp>(e.session) { mut d =>
+        let done: Result<protocol.PatchResp, ApiError> = try doc_patch(mut d, req)
+        doc_leave(mut d, e.feed)
+        (move done)?
+    }
+}
+
+/// Patches the first document.
+priv fn patch_first(st: ServerStore, req: protocol.PatchReq) -> protocol.PatchResp fails { ApiError } {
+    let entry = st.find(st.list().docs[0].doc_id)?
+    defer drop_entry(move entry)
+    let done = std.sync.Shared.with<DocEntry, Result<protocol.PatchResp, ApiError>>(entry) { e => try patch_entry(e, req) }
+    (move done)?
+}
+
+priv fn step_entry(e: DocEntry, actor: str, undo: bool) -> protocol.PatchResp fails { ApiError } {
+    std.sync.Mutex.with<DocSession, protocol.PatchResp>(e.session) { mut d =>
+        let done = doc_undo_redo(mut d, actor, undo)?
+        doc_leave(mut d, e.feed)
+        done
+    }
+}
+
+/// Undo or redo in the first document.
+priv fn step(st: ServerStore, actor: str, undo: bool) -> protocol.PatchResp fails { ApiError } {
+    let entry = st.find(st.list().docs[0].doc_id)?
+    defer drop_entry(move entry)
+    let done = std.sync.Shared.with<DocEntry, Result<protocol.PatchResp, ApiError>>(entry) { e => try step_entry(e, actor, undo) }
+    (move done)?
+}
+
+priv fn look(st: ServerStore, req: protocol.ViewportReq) -> protocol.ViewportResp fails { ApiError } {
+    let d = peek(st, 0)?
+    doc_viewport(mut d, req)?
+}
+
+priv fn activate(st: ServerStore, sheet: engine.SheetId) fails { ApiError } {
+    let entry = st.find(st.list().docs[0].doc_id)?
+    defer drop_entry(move entry)
+    std.sync.Shared.with<DocEntry, ()>(entry) { e => std.sync.Mutex.with<DocSession, ()>(e.session) { mut d => d.active_sheet = sheet } }
+}
+
 /// Patches the first document, with the ops as JSON.
-priv fn patch(mut st: ServerStore, ops: str) -> protocol.PatchResp fails { ApiError } {
-    doc_patch(mut st.docs[0], decode_body<protocol.PatchReq>("{\"ops\":$ops}")?)?
+priv fn patch(st: ServerStore, ops: str) -> protocol.PatchResp fails { ApiError } {
+    patch_first(st, decode_body<protocol.PatchReq>("{\"ops\":$ops}")?)?
 }
 
 /// Reason why a patch is refused, or "" if it is not.
-priv fn refusal(mut st: ServerStore, ops: str) -> str {
-    match try patch(mut st, ops) {
+priv fn refusal(st: ServerStore, ops: str) -> str {
+    match try patch(st, ops) {
         .Ok(_) => ""
         .Err(e) => e.message.clone()
     }
@@ -21,7 +71,7 @@ priv fn refusal(mut st: ServerStore, ops: str) -> str {
 
 /// What a range shows: columns split by `|`, rows by `/`.
 priv fn shown(st: ServerStore, range: str) -> str fails { ApiError } {
-    let resp = doc_read(st.docs[0], protocol.ReadRangeReq { range: .Some(range.clone()) })?
+    let resp = doc_read(peek(st, 0)?, protocol.ReadRangeReq { range: .Some(range.clone()) })?
     let rows: Vec<str> = []
     for r in 0..resp.rows.len() {
         let line = std.text.join([resp.rows[r][c].display.clone() for c in 0..resp.rows[r].len()], "|")
@@ -35,7 +85,8 @@ priv fn shown(st: ServerStore, range: str) -> str fails { ApiError } {
 test "store: blank, 50k sample and list" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let id = blank(mut st)?
+        defer st.release()
+        let id = blank(st)?
         assert id == "doc_t_1"
         let sample = st.open(protocol.OpenDocReq { mode: "sample_50k" })?.doc
         assert sample.sheet_count == 2 && !sample.unsaved && sample.revision == 1
@@ -43,20 +94,21 @@ test "store: blank, 50k sample and list" {
         assert (try st.open(protocol.OpenDocReq { mode: "other" })).is_err()
         assert (try st.open(protocol.OpenDocReq { mode: "file" })).is_err()
         assert (try st.open(protocol.OpenDocReq { path: .Some("relative.xlsx") })).is_err()
-        assert (try st.index_of("doc_t_9")).is_err()
+        assert (try st.revision_of("doc_t_9")).is_err()
 
-        let seen = doc_inspect(st.docs[1])
+        let seen = doc_inspect(peek(st, 1)?)
         assert seen.sheets.len() == 2 && seen.sheets[0].total_rows == SAMPLE_ROWS
         assert seen.sheets[0].frozen_top_row && seen.sheets[0].columns[0].header == "ID"
-        assert doc_audit(st.docs[1]).total_errors == 0
+        assert doc_audit(peek(st, 1)?).total_errors == 0
     }
 }
 
 test "store: a patch is one undo step that everyone shares" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let id = blank(mut st)?
-        let done = patch(mut st, """
+        defer st.release()
+        let id = blank(st)?
+        let done = patch(st, """
             [{"op":"set_table","start":"A1","rows":[["Item","Qty","Price"],["b",2,10],["a",1,20],["c",3,5]]},
              {"op":"set_cell","cell":"D1","value":"Total"},
              {"op":"set_cell","cell":"D2","value":"=B2*C2"},
@@ -68,18 +120,18 @@ test "store: a patch is one undo step that everyone shares" {
         assert done.revision == 2 && done.dirty_count > 0 && done.can_undo && done.unsaved && done.new_errors.is_empty()
         assert shown(st, "A2:E4")? == "b|2|10|$$20.00|6/a|1|20|$$20.00|/c|3|5|$$15.00|"
 
-        let sorted = patch(mut st, "[{\"op\":\"sort_col\",\"col\":\"A\",\"header_rows\":1}]")?
+        let sorted = patch(st, "[{\"op\":\"sort_col\",\"col\":\"A\",\"header_rows\":1}]")?
         assert sorted.structural_changed
         assert shown(st, "A1:B4")? == "Item|Qty/a|1/b|2/c|3"
 
-        assert doc_undo_redo(mut st.docs[0], "desktop", true)?.revision == 4
+        assert step(st, "desktop", true)?.revision == 4
         assert shown(st, "A1:B4")? == "Item|Qty/b|2/a|1/c|3"
-        let _ = doc_undo_redo(mut st.docs[0], "desktop", true)?
+        let _ = step(st, "desktop", true)?
         assert shown(st, "A1:B4")? == "|/|/|/|"
-        assert doc_state(st.docs[0]).defined_names.is_empty()
-        let nothing = doc_undo_redo(mut st.docs[0], "desktop", true)?
+        assert doc_state(peek(st, 0)?).defined_names.is_empty()
+        let nothing = step(st, "desktop", true)?
         assert nothing.revision == 5 && !nothing.can_undo && nothing.can_redo
-        let _ = doc_undo_redo(mut st.docs[0], "agent", false)?
+        let _ = step(st, "agent", false)?
         assert shown(st, "D2:E2")? == "$$20.00|6"
 
         // One event covers what a listener missed
@@ -93,41 +145,43 @@ test "store: a patch is one undo step that everyone shares" {
 test "store: a refused patch leaves nothing behind" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let _ = blank(mut st)?
-        let _ = patch(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"keep\"}]")?
-        assert refusal(mut st, "[]") != ""
-        assert std.text.contains(refusal(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"x\"},{\"op\":\"clear_range\",\"range\":\"?\"}]"), "op 2")
-        assert refusal(mut st, "[{\"op\":\"add_sheet\",\"name\":\"New\"},{\"op\":\"set_cell\",\"sheet\":\"Missing\",\"cell\":\"A1\",\"value\":1}]") != ""
-        assert refusal(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A99999999\",\"value\":1}]") != ""
-        assert refusal(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"valeu\":1,\"value\":1}]") != ""
-        assert refusal(mut st, "[{\"op\":\"insert_rows\",\"row\":0,\"count\":4294967295}]") != ""
-        assert refusal(mut st, "[{\"op\":\"delete_sheet\"}]") != ""
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"keep\"}]")?
+        assert refusal(st, "[]") != ""
+        assert std.text.contains(refusal(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"x\"},{\"op\":\"clear_range\",\"range\":\"?\"}]"), "op 2")
+        assert refusal(st, "[{\"op\":\"add_sheet\",\"name\":\"New\"},{\"op\":\"set_cell\",\"sheet\":\"Missing\",\"cell\":\"A1\",\"value\":1}]") != ""
+        assert refusal(st, "[{\"op\":\"set_cell\",\"cell\":\"A99999999\",\"value\":1}]") != ""
+        assert refusal(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"valeu\":1,\"value\":1}]") != ""
+        assert refusal(st, "[{\"op\":\"insert_rows\",\"row\":0,\"count\":4294967295}]") != ""
+        assert refusal(st, "[{\"op\":\"delete_sheet\"}]") != ""
         assert shown(st, "A1")? == "keep"
-        assert st.docs[0].revision == 2 && st.docs[0].wb.sheets.len() == 1
-        let _ = doc_undo_redo(mut st.docs[0], "a", true)?
-        assert shown(st, "A1")? == "" && !doc_can_undo(st.docs[0])
+        assert peek(st, 0)?.revision == 2 && peek(st, 0)?.wb.sheets.len() == 1
+        let _ = step(st, "a", true)?
+        assert shown(st, "A1")? == "" && !doc_can_undo(peek(st, 0)?)
     }
 }
 
 test "store: dry run, eval and what-if change nothing" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let id = blank(mut st)?
-        let _ = patch(mut st, "[{\"op\":\"set_table\",\"start\":\"A1\",\"rows\":[[4],[2],[\"=A1/A2\"]]}]")?
-        let tried = doc_patch(mut st.docs[0], decode_body<protocol.PatchReq>("{\"dry_run\":true,\"ops\":[{\"op\":\"set_cell\",\"cell\":\"A2\",\"value\":0}]}")?)?
+        defer st.release()
+        let id = blank(st)?
+        let _ = patch(st, "[{\"op\":\"set_table\",\"start\":\"A1\",\"rows\":[[4],[2],[\"=A1/A2\"]]}]")?
+        let tried = patch_first(st, decode_body<protocol.PatchReq>("{\"dry_run\":true,\"ops\":[{\"op\":\"set_cell\",\"cell\":\"A2\",\"value\":0}]}")?)?
         assert tried.dry_run && tried.revision == 2 && tried.new_error_count == 1 && tried.new_errors[0].a1 == "A3"
         assert shown(st, "A1:A3")? == "4/2/2"
 
-        let got = doc_eval(st.docs[0], decode_body<protocol.EvalReq>("{\"formulas\":[\"=A3*10\",\"SORT(A1:A2)\",\"=1/0\"],\"whatif\":[{\"cell\":\"A1\",\"value\":8}]}")?)?
+        let got = doc_eval(peek(st, 0)?, decode_body<protocol.EvalReq>("{\"formulas\":[\"=A3*10\",\"SORT(A1:A2)\",\"=1/0\"],\"whatif\":[{\"cell\":\"A1\",\"value\":8}]}")?)?
         assert got.results[0].display == "40"
         assert got.results[1].spill_rows == 2 && got.results[1].spill_values[0][0] == "2" && got.results[1].spill_values[1][0] == "8"
         assert got.results[2].kind == "error"
         assert shown(st, "A1:A3")? == "4/2/2"
-        assert st.docs[0].revision == 2 && st.event_after(id, 2)?.is_none()
+        assert peek(st, 0)?.revision == 2 && st.event_after(id, 2)?.is_none()
 
         // Now for real
-        assert patch(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A2\",\"value\":0}]")?.new_error_count == 1
-        let audit = doc_audit(st.docs[0])
+        assert patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A2\",\"value\":0}]")?.new_error_count == 1
+        let audit = doc_audit(peek(st, 0)?)
         assert audit.total_errors == 1 && audit.items[0].a1 == "A3" && audit.items[0].formula is .Some(_)
     }
 }
@@ -135,45 +189,47 @@ test "store: dry run, eval and what-if change nothing" {
 test "store: sheets come and go with undo" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let _ = blank(mut st)?
-        let _ = patch(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"one\"}]")?
-        let _ = patch(mut st, "[{\"op\":\"add_sheet\",\"name\":\"R\"},{\"op\":\"set_cell\",\"cell\":\"R!A1\",\"value\":\"=Sheet1!A1\"}]")?
-        assert st.docs[0].wb.sheets.len() == 2 && shown(st, "R!A1")? == "one"
-        let _ = doc_undo_redo(mut st.docs[0], "a", true)?
-        assert st.docs[0].wb.sheets.len() == 1 && shown(st, "Sheet1!A1")? == "one"
-        let _ = doc_undo_redo(mut st.docs[0], "a", true)?
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"one\"}]")?
+        let _ = patch(st, "[{\"op\":\"add_sheet\",\"name\":\"R\"},{\"op\":\"set_cell\",\"cell\":\"R!A1\",\"value\":\"=Sheet1!A1\"}]")?
+        assert peek(st, 0)?.wb.sheets.len() == 2 && shown(st, "R!A1")? == "one"
+        let _ = step(st, "a", true)?
+        assert peek(st, 0)?.wb.sheets.len() == 1 && shown(st, "Sheet1!A1")? == "one"
+        let _ = step(st, "a", true)?
         assert shown(st, "Sheet1!A1")? == ""
-        let _ = doc_undo_redo(mut st.docs[0], "a", false)?
-        let _ = doc_undo_redo(mut st.docs[0], "a", false)?
-        assert shown(st, "R!A1")? == "one" && !doc_can_redo(st.docs[0])
+        let _ = step(st, "a", false)?
+        let _ = step(st, "a", false)?
+        assert shown(st, "R!A1")? == "one" && !doc_can_redo(peek(st, 0)?)
     }
 }
 
 test "store: the desktop's queries" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let _ = blank(mut st)?
-        let _ = patch(mut st, """
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, """
             [{"op":"set_table","rows":[["Name","N"],["Bolt",3],["Nut","=B2+1"]]},{"op":"set_freeze","frozen_top_row":true},
              {"op":"set_col_width","col":"A","width":150},{"op":"set_format","range":"B:B","num_fmt":"decimal2"}]
             """)?
-        let sheet = st.docs[0].active_sheet.raw
-        let view = doc_viewport(mut st.docs[0], protocol.ViewportReq { sheet, start_row: 1, row_count: 5, include_frozen_row: true })?
+        let sheet = peek(st, 0)?.active_sheet.raw
+        let view = look(st, protocol.ViewportReq { sheet, start_row: 1, row_count: 5, include_frozen_row: true })?
         assert view.rows.len() == 5 && view.rows[0].row == 1 && view.frozen_row is .Some(_)
         assert view.total_rows == NEW_SHEET_ROWS
-        let far = doc_viewport(mut st.docs[0], protocol.ViewportReq { sheet, start_row: 4294967295, row_count: 4294967295 })?
+        let far = look(st, protocol.ViewportReq { sheet, start_row: 4294967295, row_count: 4294967295 })?
         assert far.rows.is_empty()
-        assert (try doc_viewport(mut st.docs[0], protocol.ViewportReq { sheet: 77 })).is_err()
-        assert doc_cell_input(st.docs[0], protocol.CellInputReq { sheet, row: 2, col: 1 })?.text == "=B2+1"
-        let stats = doc_selection_stats(st.docs[0], protocol.SelectionStatsReq { sheet, r0: 0, r1: 2, c0: 0, c1: 1 })?
+        assert (try look(st, protocol.ViewportReq { sheet: 77 })).is_err()
+        assert doc_cell_input(peek(st, 0)?, protocol.CellInputReq { sheet, row: 2, col: 1 })?.text == "=B2+1"
+        let stats = doc_selection_stats(peek(st, 0)?, protocol.SelectionStatsReq { sheet, r0: 0, r1: 2, c0: 0, c1: 1 })?
         assert stats.count == 6 && stats.num_count == 2 && stats.sum == 7.0
-        assert doc_highlights(st.docs[0], protocol.HighlightsReq { sheet, formula: "=A1+B2:B3" })?.refs.len() == 2
-        assert doc_find(st.docs[0], protocol.FindReq { query: "nut" })?.matches[0].a1 == "A3"
-        let _ = patch(mut st, "[{\"op\":\"set_cell\",\"cell\":\"D1\",\"value\":\"=SORT(A2:A3)\"}]")?
+        assert doc_highlights(peek(st, 0)?, protocol.HighlightsReq { sheet, formula: "=A1+B2:B3" })?.refs.len() == 2
+        assert doc_find(peek(st, 0)?, protocol.FindReq { query: "nut" })?.matches[0].a1 == "A3"
+        let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"D1\",\"value\":\"=SORT(A2:A3)\"}]")?
         // Also in the cells an array fills, in reading order
-        let hits = doc_find(st.docs[0], protocol.FindReq { query: "nut" })?.matches
+        let hits = doc_find(peek(st, 0)?, protocol.FindReq { query: "nut" })?.matches
         assert hits.len() == 2 && hits[0].a1 == "D2" && hits[1].a1 == "A3"
-        let state = doc_state(st.docs[0])
+        let state = doc_state(peek(st, 0)?)
         assert state.sheets[0].frozen_top_row && state.sheets[0].col_widths[0].width == 150.0 && state.can_undo
     }
 }
@@ -185,13 +241,14 @@ test "store: save, reload and attach" {
         std.sys.Fs.make_dir_all(dir)?
         defer { let _ = try std.sys.Fs.remove_tree(dir) }
         let st = ServerStore.new("t")
-        let id = blank(mut st)?
-        let _ = patch(mut st, "[{\"op\":\"set_table\",\"rows\":[[1],[\"=A1+1\"]]},{\"op\":\"set_freeze\",\"frozen_top_row\":true},{\"op\":\"set_format\",\"range\":\"A2\",\"num_fmt\":\"currency\"}]")?
+        defer st.release()
+        let id = blank(st)?
+        let _ = patch(st, "[{\"op\":\"set_table\",\"rows\":[[1],[\"=A1+1\"]]},{\"op\":\"set_freeze\",\"frozen_top_row\":true},{\"op\":\"set_format\",\"range\":\"A2\",\"num_fmt\":\"currency\"}]")?
         assert (try st.save(id, protocol.SaveReq {})).is_err()
         assert (try st.save(id, protocol.SaveReq { path: .Some(std.path.join(dir, "a.txt")) })).is_err()
         let saved = st.save(id, protocol.SaveReq { path: .Some(std.path.join(dir, "a.xlsx")) })?
-        assert !saved.unsaved && !st.docs[0].unsaved && st.docs[0].title == "a.xlsx"
-        assert patch(mut st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":5}]")?.unsaved
+        assert !saved.unsaved && !peek(st, 0)?.unsaved && peek(st, 0)?.title == "a.xlsx"
+        assert patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":5}]")?.unsaved
 
         // The file is open already
         assert st.open(protocol.OpenDocReq { path: .Some(saved.path.clone()) })?.doc.doc_id == id
@@ -200,19 +257,19 @@ test "store: save, reload and attach" {
         let again = st.open(protocol.OpenDocReq { path: .Some(saved.path) })?.doc
         assert again.doc_id != id && !again.unsaved
         assert shown(st, "A1:A2")? == "1/$$2.00"
-        assert st.docs[0].wb.sheets[0].name == "Sheet1" && !doc_can_undo(st.docs[0]) && doc_state(st.docs[0]).sheets[0].frozen_top_row
-        assert doc_state(st.docs[0]).sheets[0].rows >= NEW_SHEET_ROWS
+        assert peek(st, 0)?.wb.sheets[0].name == "Sheet1" && !doc_can_undo(peek(st, 0)?) && doc_state(peek(st, 0)?).sheets[0].frozen_top_row
+        assert doc_state(peek(st, 0)?).sheets[0].rows >= NEW_SHEET_ROWS
 
         // A CSV copy keeps the document where it is
         let copy = st.save(again.doc_id, protocol.SaveReq { path: .Some(std.path.join(dir, "a.csv")) })?
-        assert st.docs[0].title == "a.xlsx"
+        assert peek(st, 0)?.title == "a.xlsx"
         assert std.sys.Fs.exists(copy.path)?
     }
 }
 
 /// Format of a cell as clients get it.
 priv fn format_of(st: ServerStore, cell: str) -> protocol.CellFormatDto fails { ApiError } {
-    doc_read(st.docs[0], protocol.ReadRangeReq { range: .Some(cell.clone()) })?.rows[0][0].fmt.clone()
+    doc_read(peek(st, 0)?, protocol.ReadRangeReq { range: .Some(cell.clone()) })?.rows[0][0].fmt.clone()
 }
 
 /// Styles of the top, right, bottom and left border of a cell; "" without any.
@@ -226,67 +283,69 @@ priv fn border_of(st: ServerStore, cell: str) -> str fails { ApiError } {
 test "store: presets and codes, palette and RGB replace each other" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let _ = blank(mut st)?
-        let _ = patch(mut st, """
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, """
             [{"op":"set_cell","cell":"A1","value":1234.5},
              {"op":"set_format","range":"A1","num_fmt":"currency","fill_idx":2,"text_color_idx":3}]
             """)?
-        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"A1\",\"custom_num_fmt\":\"0.000\",\"fill_rgb\":\"ffe4b5\",\"text_rgb\":\"#1E40AF\"}]")?
+        let _ = patch(st, "[{\"op\":\"set_format\",\"range\":\"A1\",\"custom_num_fmt\":\"0.000\",\"fill_rgb\":\"ffe4b5\",\"text_rgb\":\"#1E40AF\"}]")?
         assert shown(st, "A1")? == "1234.500"
         let own = format_of(st, "A1")?
         assert own.num_fmt == "general" && own.custom_num_fmt == .Some("0.000") && own.fill_rgb == .Some("#FFE4B5") && own.text_rgb == .Some("#1E40AF")
-        assert doc_cell_input(st.docs[0], protocol.CellInputReq { sheet: st.docs[0].active_sheet.raw, row: 0, col: 0 })?.fmt == own
-        assert doc_find(st.docs[0], protocol.FindReq { query: "1234.5" })?.matches[0].display == "1234.500"
+        assert doc_cell_input(peek(st, 0)?, protocol.CellInputReq { sheet: peek(st, 0)?.active_sheet.raw, row: 0, col: 0 })?.fmt == own
+        assert doc_find(peek(st, 0)?, protocol.FindReq { query: "1234.5" })?.matches[0].display == "1234.500"
 
-        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"A1\",\"num_fmt\":\"integer\",\"fill_idx\":1,\"text_color_idx\":0}]")?
+        let _ = patch(st, "[{\"op\":\"set_format\",\"range\":\"A1\",\"num_fmt\":\"integer\",\"fill_idx\":1,\"text_color_idx\":0}]")?
         assert format_of(st, "A1")? == protocol.CellFormatDto { num_fmt: "integer", fill_idx: 1 }
-        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"A1\",\"custom_num_fmt\":\"0.0\",\"fill_rgb\":\"#010203\"}]")?
-        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"A1\",\"custom_num_fmt\":\"\",\"fill_rgb\":\"\"}]")?
+        let _ = patch(st, "[{\"op\":\"set_format\",\"range\":\"A1\",\"custom_num_fmt\":\"0.0\",\"fill_rgb\":\"#010203\"}]")?
+        let _ = patch(st, "[{\"op\":\"set_format\",\"range\":\"A1\",\"custom_num_fmt\":\"\",\"fill_rgb\":\"\"}]")?
         assert format_of(st, "A1")? == protocol.CellFormatDto { fill_idx: 1 }
 
         // The column format reaches cells without one of their own, and the document's state
-        let _ = patch(mut st, "[{\"op\":\"set_cell\",\"cell\":\"C2\",\"value\":0.25},{\"op\":\"set_col_format\",\"col\":\"C\",\"custom_num_fmt\":\"0.00E+00\",\"italic\":true}]")?
-        let _ = patch(mut st, "[{\"op\":\"set_col_format\",\"col\":\"C\",\"font_size\":20}]")?
+        let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"C2\",\"value\":0.25},{\"op\":\"set_col_format\",\"col\":\"C\",\"custom_num_fmt\":\"0.00E+00\",\"italic\":true}]")?
+        let _ = patch(st, "[{\"op\":\"set_col_format\",\"col\":\"C\",\"font_size\":20}]")?
         assert shown(st, "C2")? == "2.50E-01"
         let col = protocol.CellFormatDto { custom_num_fmt: .Some("0.00E+00"), italic: true, font_size: 20 }
-        assert format_of(st, "C9")? == col && doc_state(st.docs[0]).sheets[0].col_formats[0].fmt == col
-        let _ = patch(mut st, "[{\"op\":\"set_col_format\",\"col\":\"C\",\"fmt\":{\"bold\":true}}]")?
+        assert format_of(st, "C9")? == col && doc_state(peek(st, 0)?).sheets[0].col_formats[0].fmt == col
+        let _ = patch(st, "[{\"op\":\"set_col_format\",\"col\":\"C\",\"fmt\":{\"bold\":true}}]")?
         assert format_of(st, "C9")? == protocol.CellFormatDto { bold: true }
 
         for bad in ["\"valign\":\"up\"", "\"font_size\":100", "\"fill_rgb\":\"red\"", "\"border_preset\":\"left\"", "\"border_rgb\":\"#000000\"",
             "\"border_preset\":\"all\",\"border_style\":\"wavy\"", "\"borders\":{\"top\":{\"style\":\"x\"}}", "\"range\":\"A1\""] {
-            assert refusal(mut st, "[{\"op\":\"set_format\",\"range\":\"A1\",$bad}]") != ""
+            assert refusal(st, "[{\"op\":\"set_format\",\"range\":\"A1\",$bad}]") != ""
         }
-        assert refusal(mut st, "[{\"op\":\"set_format\",\"range\":\"A1\"}]") != "" && refusal(mut st, "[{\"op\":\"set_col_format\",\"col\":0}]") != ""
+        assert refusal(st, "[{\"op\":\"set_format\",\"range\":\"A1\"}]") != "" && refusal(st, "[{\"op\":\"set_col_format\",\"col\":0}]") != ""
     }
 }
 
 test "store: border presets draw on cells, ranges and columns" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let _ = blank(mut st)?
-        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"B2:D4\",\"border_preset\":\"outer\",\"border_style\":\"medium\",\"border_rgb\":\"#FF0000\"}]")?
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, "[{\"op\":\"set_format\",\"range\":\"B2:D4\",\"border_preset\":\"outer\",\"border_style\":\"medium\",\"border_rgb\":\"#FF0000\"}]")?
         assert border_of(st, "B2")? == "medium none none medium" && border_of(st, "D4")? == "none medium medium none"
         assert border_of(st, "C2")? == "medium none none none" && border_of(st, "C3")? == "" && border_of(st, "E2")? == ""
         assert format_of(st, "B2")?.borders is .Some(b) && b.top.rgb == .Some("#FF0000") && b.right.rgb.is_none()
         // Other lines stay
-        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"B2:D2\",\"border_preset\":\"bottom\"},{\"op\":\"set_format\",\"range\":\"C3:C4\",\"border_preset\":\"top\"}]")?
+        let _ = patch(st, "[{\"op\":\"set_format\",\"range\":\"B2:D2\",\"border_preset\":\"bottom\"},{\"op\":\"set_format\",\"range\":\"C3:C4\",\"border_preset\":\"top\"}]")?
         assert border_of(st, "B2")? == "medium none thin medium" && border_of(st, "C3")? == "thin none none none" && border_of(st, "C4")? == "none none medium none"
-        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"B2:C3\",\"border_preset\":\"all\"}]")?
+        let _ = patch(st, "[{\"op\":\"set_format\",\"range\":\"B2:C3\",\"border_preset\":\"all\"}]")?
         assert border_of(st, "C3")? == "thin thin thin thin"
-        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"A1:E9\",\"border_preset\":\"none\"}]")?
+        let _ = patch(st, "[{\"op\":\"set_format\",\"range\":\"A1:E9\",\"border_preset\":\"none\"}]")?
         assert border_of(st, "B2")? == "" && border_of(st, "D4")? == ""
-        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"A1:B1\",\"borders\":{\"left\":{\"style\":\"double\"}}}]")?
+        let _ = patch(st, "[{\"op\":\"set_format\",\"range\":\"A1:B1\",\"borders\":{\"left\":{\"style\":\"double\"}}}]")?
         assert border_of(st, "B1")? == "none none none double"
 
         // Whole columns: sides in the column format, ends in their cells
-        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"G5\",\"bold\":true},{\"op\":\"set_format\",\"range\":\"G:H\",\"border_preset\":\"outer\"}]")?
+        let _ = patch(st, "[{\"op\":\"set_format\",\"range\":\"G5\",\"bold\":true},{\"op\":\"set_format\",\"range\":\"G:H\",\"border_preset\":\"outer\"}]")?
         assert border_of(st, "G1")? == "thin none none thin" && border_of(st, "H1000")? == "none thin thin none"
         assert border_of(st, "G5")? == "none none none thin" && format_of(st, "G5")?.bold && border_of(st, "H7")? == "none thin none none"
-        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"G:H\",\"border_preset\":\"none\"}]")?
+        let _ = patch(st, "[{\"op\":\"set_format\",\"range\":\"G:H\",\"border_preset\":\"none\"}]")?
         assert border_of(st, "G1")? == "" && border_of(st, "H1000")? == "" && border_of(st, "G5")? == ""
         // A column format leaves the cells' own formats alone but for the line
-        let _ = patch(mut st, "[{\"op\":\"set_format\",\"range\":\"J1\",\"bold\":true},{\"op\":\"set_col_format\",\"col\":\"J\",\"italic\":true,\"border_preset\":\"top\"}]")?
+        let _ = patch(st, "[{\"op\":\"set_format\",\"range\":\"J1\",\"bold\":true},{\"op\":\"set_col_format\",\"col\":\"J\",\"italic\":true,\"border_preset\":\"top\"}]")?
         let first = format_of(st, "J1")?
         assert first.bold && !first.italic && border_of(st, "J1")? == "thin none none none"
         assert format_of(st, "J2")? == protocol.CellFormatDto { italic: true }
@@ -296,50 +355,51 @@ test "store: border presets draw on cells, ranges and columns" {
 test "store: freezing is an edit with undo, and frozen rows stay put" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let id = blank(mut st)?
-        let _ = patch(mut st, "[{\"op\":\"set_table\",\"rows\":[[\"z\"],[\"y\"],[3],[1],[2]]}]")?
-        let froze = patch(mut st, "[{\"op\":\"set_freeze\",\"rows\":2}]")?
+        defer st.release()
+        let id = blank(st)?
+        let _ = patch(st, "[{\"op\":\"set_table\",\"rows\":[[\"z\"],[\"y\"],[3],[1],[2]]}]")?
+        let froze = patch(st, "[{\"op\":\"set_freeze\",\"rows\":2}]")?
         assert froze.revision == 3 && froze.structural_changed && froze.can_undo && froze.unsaved
         assert st.event_after(id, 2)? is .Some(ev) && ev.structural_changed && ev.revision == 3
         // Nothing to do is no change
-        assert patch(mut st, "[{\"op\":\"set_freeze\",\"rows\":2}]")?.revision == 3
-        let _ = patch(mut st, "[{\"op\":\"sort_col\",\"col\":\"A\"}]")?
+        assert patch(st, "[{\"op\":\"set_freeze\",\"rows\":2}]")?.revision == 3
+        let _ = patch(st, "[{\"op\":\"sort_col\",\"col\":\"A\"}]")?
         assert shown(st, "A1:A5")? == "z/y/1/2/3"
 
         // The axis left out stays; the older field sets both
-        let _ = patch(mut st, "[{\"op\":\"set_freeze\",\"cols\":3}]")?
-        let sheet = st.docs[0].active_sheet
-        assert engine.workbook_get_freeze(st.docs[0].wb, sheet) == (2, 3)
-        let _ = patch(mut st, "[{\"op\":\"set_freeze\",\"frozen_top_row\":true}]")?
-        assert engine.workbook_get_freeze(st.docs[0].wb, sheet) == (1, 0)
-        let _ = patch(mut st, "[{\"op\":\"set_freeze\",\"frozen_top_row\":false}]")?
-        let state = doc_state(st.docs[0]).sheets[0].clone()
+        let _ = patch(st, "[{\"op\":\"set_freeze\",\"cols\":3}]")?
+        let sheet = peek(st, 0)?.active_sheet
+        assert engine.workbook_get_freeze(peek(st, 0)?.wb, sheet) == (2, 3)
+        let _ = patch(st, "[{\"op\":\"set_freeze\",\"frozen_top_row\":true}]")?
+        assert engine.workbook_get_freeze(peek(st, 0)?.wb, sheet) == (1, 0)
+        let _ = patch(st, "[{\"op\":\"set_freeze\",\"frozen_top_row\":false}]")?
+        let state = doc_state(peek(st, 0)?).sheets[0].clone()
         assert !state.frozen_top_row && state.freeze_rows == 0
-        for _ in 0..2 { let _ = doc_undo_redo(mut st.docs[0], "a", true)? }
-        let seen = doc_inspect(st.docs[0]).sheets[0].clone()
+        for _ in 0..2 { let _ = step(st, "a", true)? }
+        let seen = doc_inspect(peek(st, 0)?).sheets[0].clone()
         assert seen.frozen_top_row && seen.freeze_rows == 2 && seen.freeze_cols == 3
         // A refused patch and an undone sheet leave it as it was
-        assert refusal(mut st, "[{\"op\":\"set_freeze\",\"rows\":0,\"cols\":0},{\"op\":\"set_freeze\",\"rows\":1048576}]") != ""
-        let _ = patch(mut st, "[{\"op\":\"add_sheet\"},{\"op\":\"set_freeze\",\"rows\":7,\"cols\":0}]")?
-        let _ = doc_undo_redo(mut st.docs[0], "a", true)?
-        assert engine.workbook_get_freeze(st.docs[0].wb, sheet) == (2, 3)
+        assert refusal(st, "[{\"op\":\"set_freeze\",\"rows\":0,\"cols\":0},{\"op\":\"set_freeze\",\"rows\":1048576}]") != ""
+        let _ = patch(st, "[{\"op\":\"add_sheet\"},{\"op\":\"set_freeze\",\"rows\":7,\"cols\":0}]")?
+        let _ = step(st, "a", true)?
+        assert engine.workbook_get_freeze(peek(st, 0)?.wb, sheet) == (2, 3)
 
         // Only the panes that are asked for and out of place
         let view = protocol.ViewportReq { sheet: sheet.raw, row_count: 4, col_count: 5, include_frozen_panes: true }
-        let top = doc_viewport(mut st.docs[0], view)?
+        let top = look(st, view)?
         assert top.frozen_row is .None && top.frozen_rows.len() == 2 && top.frozen_cols_rows.is_empty() && top.frozen_corner_rows.is_empty()
         view.start_col = 10
-        let right = doc_viewport(mut st.docs[0], view)?
+        let right = look(st, view)?
         assert right.frozen_cols_rows.len() == 4 && right.frozen_cols_rows[0].cells.len() == 3 && right.frozen_corner_rows.len() == 2
         view.include_frozen_panes = false
-        let bare = doc_viewport(mut st.docs[0], view)?
+        let bare = look(st, view)?
         assert bare.freeze_rows == 2 && bare.freeze_cols == 3 && bare.frozen_rows.is_empty() && bare.frozen_corner_rows.is_empty()
     }
 }
 
 /// Reason and status of a refused patch of one op; 0 when it is taken.
-priv fn refused_with(mut st: ServerStore, op: str) -> (u16, str) {
-    match try patch(mut st, "[$op]") {
+priv fn refused_with(st: ServerStore, op: str) -> (u16, str) {
+    match try patch(st, "[$op]") {
         .Ok(_) => (0, "")
         .Err(e) => (e.status, e.message.clone())
     }
@@ -348,7 +408,8 @@ priv fn refused_with(mut st: ServerStore, op: str) -> (u16, str) {
 test "store: refused merges, hidden parts and outlines" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let _ = blank(mut st)?
+        defer st.release()
+        let _ = blank(st)?
         for (op, reason) in [
             ("{\"op\":\"merge_cells\",\"range\":\"B2\"}", "single cell"),
             ("{\"op\":\"merge_cells\",\"r0\":1,\"c0\":1}", "single cell"),
@@ -366,20 +427,20 @@ test "store: refused merges, hidden parts and outlines" {
             ("{\"op\":\"set_cols_outline\",\"range\":\"B:D\",\"level\":8}", "0 to 7"),
             ("{\"op\":\"set_sheet_hidden\",\"hidden\":true}", "only visible sheet"),
         ] {
-            let (status, message) = refused_with(mut st, op)
+            let (status, message) = refused_with(st, op)
             assert status == 400 && std.text.contains(message, reason)
         }
-        assert st.docs[0].revision == 1 && !doc_can_undo(st.docs[0])
+        assert peek(st, 0)?.revision == 1 && !doc_can_undo(peek(st, 0)?)
         // A later op that fails takes the earlier ones back
-        assert refusal(mut st, "[{\"op\":\"merge_cells\",\"range\":\"A1:B2\"},{\"op\":\"set_rows_hidden\",\"r0\":1,\"hidden\":true},{\"op\":\"merge_cells\",\"range\":\"C1\"}]") != ""
-        let state = doc_state(st.docs[0]).sheets[0].clone()
+        assert refusal(st, "[{\"op\":\"merge_cells\",\"range\":\"A1:B2\"},{\"op\":\"set_rows_hidden\",\"r0\":1,\"hidden\":true},{\"op\":\"merge_cells\",\"range\":\"C1\"}]") != ""
+        let state = doc_state(peek(st, 0)?).sheets[0].clone()
         assert state.merges.is_empty() && state.hidden_rows.is_empty()
 
         // Nothing to do is no change
-        assert patch(mut st, "[{\"op\":\"unmerge_cells\",\"range\":\"A1:Z9\"},{\"op\":\"set_rows_hidden\",\"r0\":1,\"hidden\":false}]")?.revision == 1
+        assert patch(st, "[{\"op\":\"unmerge_cells\",\"range\":\"A1:Z9\"},{\"op\":\"set_rows_hidden\",\"r0\":1,\"hidden\":false}]")?.revision == 1
         // Corners in any order, letters for columns, and columns to the right of the sheet
-        let _ = patch(mut st, "[{\"op\":\"merge_cells\",\"r0\":3,\"c0\":\"C\",\"r1\":1,\"c1\":0},{\"op\":\"set_cols_hidden\",\"c0\":\"ZZ\",\"hidden\":true}]")?
-        let now = doc_state(st.docs[0]).sheets[0].clone()
+        let _ = patch(st, "[{\"op\":\"merge_cells\",\"r0\":3,\"c0\":\"C\",\"r1\":1,\"c1\":0},{\"op\":\"set_cols_hidden\",\"c0\":\"ZZ\",\"hidden\":true}]")?
+        let now = doc_state(peek(st, 0)?).sheets[0].clone()
         assert now.merges == [protocol.CellMergeDto { r0: 1, c0: 0, r1: 3, c1: 2 }] && now.hidden_cols == [701]
     }
 }
@@ -387,29 +448,30 @@ test "store: refused merges, hidden parts and outlines" {
 test "store: the active sheet is always a visible one" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let _ = blank(mut st)?
-        let _ = patch(mut st, "[{\"op\":\"add_sheet\",\"name\":\"B\"},{\"op\":\"add_sheet\",\"name\":\"C\"}]")?
-        let first = st.docs[0].active_sheet
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, "[{\"op\":\"add_sheet\",\"name\":\"B\"},{\"op\":\"add_sheet\",\"name\":\"C\"}]")?
+        let first = peek(st, 0)?.active_sheet
         // Without a sheet, the active one
-        let _ = patch(mut st, "[{\"op\":\"set_sheet_hidden\",\"hidden\":true}]")?
-        assert sheet_name(st.docs[0].wb, st.docs[0].active_sheet) == "B"
-        let _ = patch(mut st, "[{\"op\":\"set_sheet_hidden\",\"sheet\":\"B\",\"hidden\":true}]")?
-        assert sheet_name(st.docs[0].wb, st.docs[0].active_sheet) == "C"
-        assert refused_with(mut st, "{\"op\":\"set_sheet_hidden\",\"sheet\":\"C\",\"hidden\":true}").0 == 400
+        let _ = patch(st, "[{\"op\":\"set_sheet_hidden\",\"hidden\":true}]")?
+        assert sheet_name(peek(st, 0)?.wb, peek(st, 0)?.active_sheet) == "B"
+        let _ = patch(st, "[{\"op\":\"set_sheet_hidden\",\"sheet\":\"B\",\"hidden\":true}]")?
+        assert sheet_name(peek(st, 0)?.wb, peek(st, 0)?.active_sheet) == "C"
+        assert refused_with(st, "{\"op\":\"set_sheet_hidden\",\"sheet\":\"C\",\"hidden\":true}").0 == 400
         // Undo shows B again; hiding it by redo must not leave it active
-        let _ = doc_undo_redo(mut st.docs[0], "a", true)?
-        assert !engine.workbook_is_sheet_hidden(st.docs[0].wb, st.docs[0].active_sheet)
-        st.docs[0].active_sheet = engine.workbook_find_sheet_id(st.docs[0].wb, "B") ?? first
-        let _ = doc_undo_redo(mut st.docs[0], "a", false)?
-        assert sheet_name(st.docs[0].wb, st.docs[0].active_sheet) == "C"
+        let _ = step(st, "a", true)?
+        assert !engine.workbook_is_sheet_hidden(peek(st, 0)?.wb, peek(st, 0)?.active_sheet)
+        activate(st, engine.workbook_find_sheet_id(peek(st, 0)?.wb, "B") ?? first)?
+        let _ = step(st, "a", false)?
+        assert sheet_name(peek(st, 0)?.wb, peek(st, 0)?.active_sheet) == "C"
         // Deleting the last visible sheet shows another one
-        let _ = patch(mut st, "[{\"op\":\"delete_sheet\",\"sheet\":\"C\"}]")?
-        assert st.docs[0].active_sheet == first && !engine.workbook_is_sheet_hidden(st.docs[0].wb, first)
-        let _ = doc_undo_redo(mut st.docs[0], "a", true)?
-        assert sheet_name(st.docs[0].wb, st.docs[0].active_sheet) == "C"
-        let state = doc_state(st.docs[0])
+        let _ = patch(st, "[{\"op\":\"delete_sheet\",\"sheet\":\"C\"}]")?
+        assert peek(st, 0)?.active_sheet == first && !engine.workbook_is_sheet_hidden(peek(st, 0)?.wb, first)
+        let _ = step(st, "a", true)?
+        assert sheet_name(peek(st, 0)?.wb, peek(st, 0)?.active_sheet) == "C"
+        let state = doc_state(peek(st, 0)?)
         assert state.sheets.len() == 3 && state.sheets[0].hidden && state.sheets[1].hidden && !state.sheets[2].hidden
-        assert doc_inspect(st.docs[0]).sheets[0].hidden
+        assert doc_inspect(peek(st, 0)?).sheets[0].hidden
     }
 }
 
@@ -558,7 +620,7 @@ test "http: two clients share a workbook, and MCP and shutdown work" {
         let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(0)?
         defer handle.release()
         let base = "http://127.0.0.1:${srv.port()}"
-        let state = std.sync.Mutex.new<HttpState>(HttpState.new(TEST_TOKEN, "t", 42))
+        let state = HttpState.new(TEST_TOKEN, "t", 42)
         let (ran, outcome, stopped) = scope {
             let clients = fork {
                 let outcome = two_clients(base)
@@ -569,7 +631,7 @@ test "http: two clients share a workbook, and MCP and shutdown work" {
             let (outcome, stopped) = std.tasks.Task.join<(Result<(), str>, bool), std.tasks.NoError>(move clients).ok() ?? (.Err("the clients crashed"), false)
             (ran, outcome, stopped)
         }
-        let _ = std.sync.Mutex.into_inner<HttpState>(move state)
+        release_state(move state)
         assert outcome == .Ok(())
         assert ran && stopped && handle.is_done()
     }
@@ -651,7 +713,7 @@ test "http: rich styles and frozen panes, with undo and files" {
         defer handle.release()
         let base = "http://127.0.0.1:${srv.port()}"
         let path = std.path.join(dir, "styled")
-        let state = std.sync.Mutex.new<HttpState>(HttpState.new(TEST_TOKEN, "t", 42))
+        let state = HttpState.new(TEST_TOKEN, "t", 42)
         let (ran, outcome) = scope {
             let clients = fork {
                 let outcome = styled_client(base, path)
@@ -661,7 +723,7 @@ test "http: rich styles and frozen panes, with undo and files" {
             let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
             (ran, std.tasks.Task.join<Result<(), str>, std.tasks.NoError>(move clients).ok() ?? .Err("the client crashed"))
         }
-        let _ = std.sync.Mutex.into_inner<HttpState>(move state)
+        release_state(move state)
         assert outcome == .Ok(())
         assert ran
     }
@@ -842,7 +904,7 @@ test "http: merges, hidden parts and outlines, with undo and files" {
         defer handle.release()
         let base = "http://127.0.0.1:${srv.port()}"
         let path = std.path.join(dir, "structure")
-        let state = std.sync.Mutex.new<HttpState>(HttpState.new(TEST_TOKEN, "t", 42))
+        let state = HttpState.new(TEST_TOKEN, "t", 42)
         let (ran, outcome) = scope {
             let clients = fork {
                 let outcome = structure_client(base, path)
@@ -852,7 +914,7 @@ test "http: merges, hidden parts and outlines, with undo and files" {
             let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
             (ran, std.tasks.Task.join<Result<(), str>, std.tasks.NoError>(move clients).ok() ?? .Err("the client crashed"))
         }
-        let _ = std.sync.Mutex.into_inner<HttpState>(move state)
+        release_state(move state)
         assert outcome == .Ok(())
         assert ran
     }
@@ -1062,7 +1124,7 @@ test "http: filter, conditional formats, validation, links and notes, with undo 
         defer handle.release()
         let base = "http://127.0.0.1:${srv.port()}"
         let path = std.path.join(dir, "rules")
-        let state = std.sync.Mutex.new<HttpState>(HttpState.new(TEST_TOKEN, "t", 42))
+        let state = HttpState.new(TEST_TOKEN, "t", 42)
         let (ran, outcome) = scope {
             let clients = fork {
                 let outcome = rules_client(base, path)
@@ -1072,7 +1134,7 @@ test "http: filter, conditional formats, validation, links and notes, with undo 
             let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
             (ran, std.tasks.Task.join<Result<(), str>, std.tasks.NoError>(move clients).ok() ?? .Err("the client crashed"))
         }
-        let _ = std.sync.Mutex.into_inner<HttpState>(move state)
+        release_state(move state)
         assert outcome == .Ok(())
         assert ran
     }
@@ -1081,7 +1143,8 @@ test "http: filter, conditional formats, validation, links and notes, with undo 
 test "store: refused filters, conditional formats, validations, links and notes" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let _ = blank(mut st)?
+        defer st.release()
+        let _ = blank(st)?
         for (op, reason) in [
             ("{\"op\":\"set_auto_filter\"}", "such as A1:C2"),
             ("{\"op\":\"set_col_filter\",\"col\":0,\"clear\":true}", "has no filter"),
@@ -1097,11 +1160,11 @@ test "store: refused filters, conditional formats, validations, links and notes"
             ("{\"op\":\"set_hyperlink\",\"url\":\"x\"}", "row and col"),
             ("{\"op\":\"set_comment\",\"cell\":\"A900000\",\"text\":\"x\"}", "has only"),
         ] {
-            let (status, message) = refused_with(mut st, op)
+            let (status, message) = refused_with(st, op)
             assert status == 400 && std.text.contains(message, reason)
         }
-        assert st.docs[0].revision == 1 && !doc_can_undo(st.docs[0])
-        let _ = patch(mut st, "[{\"op\":\"set_auto_filter\",\"range\":\"B1:C9\"}]")?
+        assert peek(st, 0)?.revision == 1 && !doc_can_undo(peek(st, 0)?)
+        let _ = patch(st, "[{\"op\":\"set_auto_filter\",\"range\":\"B1:C9\"}]")?
         for (fields, reason) in [
             ("\"col\":\"A\",\"clear\":true", "outside the filter, B1:C9"),
             ("\"col_offset\":2,\"clear\":true", "outside the filter"),
@@ -1111,18 +1174,18 @@ test "store: refused filters, conditional formats, validations, links and notes"
             ("\"col\":\"B\",\"filter_kind\":\"top_n\",\"top_n\":0", "at least 1"),
             ("\"col\":\"B\",\"filter_kind\":\"compare\",\"filter_op\":\"like\",\"filter_value\":1", "starts_with"),
         ] {
-            let (status, message) = refused_with(mut st, "{\"op\":\"set_col_filter\",$fields}")
+            let (status, message) = refused_with(st, "{\"op\":\"set_col_filter\",$fields}")
             assert status == 400 && std.text.contains(message, reason)
         }
         // A later op that fails takes the earlier ones back
-        assert refusal(mut st, """
+        assert refusal(st, """
             [{"op":"set_auto_filter","clear":true},{"op":"set_validation","range":"A1","validation_kind":"any"},{"op":"set_comment","cell":"A1","text":"x"},
              {"op":"add_cond_format","range":"A1","rule_kind":"data_bar","bar_rgb":"#010203"},{"op":"remove_cond_format","index":1}]
             """) != ""
-        let state = doc_state(st.docs[0]).sheets[0].clone()
+        let state = doc_state(peek(st, 0)?).sheets[0].clone()
         assert state.auto_filter.is_some() && state.validations.is_empty() && state.comments.is_empty() && state.cond_formats.is_empty()
         // Nothing to do is no change
-        assert patch(mut st, "[{\"op\":\"clear_cond_formats\"},{\"op\":\"reapply_auto_filter\"},{\"op\":\"set_hyperlink\",\"cell\":\"A1\"}]")?.revision == 2
+        assert patch(st, "[{\"op\":\"clear_cond_formats\"},{\"op\":\"reapply_auto_filter\"},{\"op\":\"set_hyperlink\",\"cell\":\"A1\"}]")?.revision == 2
     }
 }
 
@@ -1318,7 +1381,7 @@ test "http: tables, sparklines, charts and pivot tables, with undo and files" {
         defer handle.release()
         let base = "http://127.0.0.1:${srv.port()}"
         let path = std.path.join(dir, "bi")
-        let state = std.sync.Mutex.new<HttpState>(HttpState.new(TEST_TOKEN, "t", 42))
+        let state = HttpState.new(TEST_TOKEN, "t", 42)
         let (ran, outcome) = scope {
             let clients = fork {
                 let outcome = bi_client(base, path)
@@ -1328,7 +1391,7 @@ test "http: tables, sparklines, charts and pivot tables, with undo and files" {
             let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
             (ran, std.tasks.Task.join<Result<(), str>, std.tasks.NoError>(move clients).ok() ?? .Err("the client crashed"))
         }
-        let _ = std.sync.Mutex.into_inner<HttpState>(move state)
+        release_state(move state)
         assert outcome == .Ok(())
         assert ran
     }
@@ -1337,8 +1400,9 @@ test "http: tables, sparklines, charts and pivot tables, with undo and files" {
 test "store: refused tables, charts and pivot tables" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let _ = blank(mut st)?
-        let _ = patch(mut st, """
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, """
             [{"op":"set_table","rows":[["K","V"],["a",1],["b",2]]},{"op":"add_table","table_name":"T","range":"A1:B3"},{"op":"add_sheet","name":"Other"}]
             """)?
         for (op, reason) in [
@@ -1368,18 +1432,18 @@ test "store: refused tables, charts and pivot tables" {
             ("{\"op\":\"refresh_pivot\"}", "give the pivot_id"),
             ("{\"op\":\"remove_pivot\",\"pivot_id\":1}", "no pivot table 1"),
         ] {
-            let (status, message) = refused_with(mut st, op)
+            let (status, message) = refused_with(st, op)
             assert status == 400 && std.text.contains(message, reason)
         }
-        assert refused_with(mut st, "{\"op\":\"add_chart\",\"sheet\":\"Gone\",\"series\":[{\"values_ref\":\"A1\"}]}").0 == 404
-        assert st.docs[0].revision == 2 && doc_state(st.docs[0]).sheets[0].pivots.is_empty() && shown(st, "H1")? == ""
+        assert refused_with(st, "{\"op\":\"add_chart\",\"sheet\":\"Gone\",\"series\":[{\"values_ref\":\"A1\"}]}").0 == 404
+        assert peek(st, 0)?.revision == 2 && doc_state(peek(st, 0)?).sheets[0].pivots.is_empty() && shown(st, "H1")? == ""
 
         // A later op that fails takes the earlier ones back
-        assert refusal(mut st, """
+        assert refusal(st, """
             [{"op":"remove_table","table_name":"T"},{"op":"add_chart","series":[{"values_ref":"B2:B3"}]},
              {"op":"create_pivot","dest":"H1","source_range":"A1:B3","value_fields":[{"col_name":"V"}]},{"op":"remove_pivot","pivot_id":99}]
             """) != ""
-        let state = doc_state(st.docs[0]).sheets[0].clone()
+        let state = doc_state(peek(st, 0)?).sheets[0].clone()
         assert state.tables.len() == 1 && state.charts.is_empty() && state.pivots.is_empty() && shown(st, "H1:H2")? == "/"
     }
 }
@@ -1387,15 +1451,16 @@ test "store: refused tables, charts and pivot tables" {
 test "mcp: sheets_objects shortens long charts, which the query sends whole" {
     provide { std.sys.MemFs } {
         let st = ServerStore.new("t")
-        let _ = blank(mut st)?
-        let _ = patch(mut st, """
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, """
             [{"op":"set_cell","cell":"A600","value":7},{"op":"add_chart","series":[{"values_ref":"A1:A600"}]},{"op":"add_chart","series":[{"values_ref":"A599:A600"}]}]
             """)?
-        let sheet = st.docs[0].active_sheet
-        let listed = list_objects(st.docs[0].wb, sheet)
+        let sheet = peek(st, 0)?.active_sheet
+        let listed = list_objects(peek(st, 0)?.wb, sheet)
         assert listed.shortened_charts == [listed.chart_sources[0].id] && listed.charts[0].series[0].values.len() == MAX_LISTED_POINTS
         assert listed.charts[1].series[0].values == [.None, .Some(7.0)]
-        let whole = doc_eval_charts(st.docs[0], protocol.EvalChartsReq { sheet: sheet.raw })?.charts
+        let whole = doc_eval_charts(peek(st, 0)?, protocol.EvalChartsReq { sheet: sheet.raw })?.charts
         assert whole[0].series[0].values.len() == 600 && whole[0].series[0].values[599] == .Some(7.0)
     }
 }
@@ -1407,7 +1472,7 @@ priv fn serve_once(port: u16) -> (u16, bool)
     let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(port)?
     defer handle.release()
     let own = srv.port()
-    let state = std.sync.Mutex.new<HttpState>(HttpState.new(TEST_TOKEN, "t", 1))
+    let state = HttpState.new(TEST_TOKEN, "t", 1)
     let ok = scope {
         let calls = fork {
             let client = protocol.Client.new("http://127.0.0.1:$own", TEST_TOKEN)
@@ -1417,7 +1482,7 @@ priv fn serve_once(port: u16) -> (u16, bool)
         let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
         (std.tasks.Task.join<bool, std.tasks.NoError>(move calls).ok() ?? false) && ran
     }
-    let _ = std.sync.Mutex.into_inner<HttpState>(move state)
+    release_state(move state)
     (own, ok)
 }
 
@@ -1428,5 +1493,229 @@ test "http: the client notices that a kept connection is dead" {
         // The same port, so that a connection of the first server would be tried
         let (_, second) = serve_once(port)?
         assert second
+    }
+}
+
+// ── Several Documents at Once ───────────────────────────────────────────────
+
+priv struct Delays {
+    /// Answer times of `viewport` on the small document, in order of length
+    ns: Vec<u64>
+    saves: u64
+    opens: u64
+    problem: str
+}
+
+/// Saves the large document and opens another large file, again and again until `enough`.
+priv fn keep_busy(base: str, large: str, path: str, other: str, enough: std.sync.Atomic<bool>, over: std.sync.Atomic<bool>) -> Result<(u64, u64), str>
+    needs { protocol.Transport } {
+    defer over.store(true, .Release)
+    let client = protocol.Client.new(base, TEST_TOKEN)
+    let rounds: u64 = 0
+    while rounds < 2 || !enough.load(.Acquire) {
+        if client.save(large, protocol.SaveReq { path: .Some(path.clone()) })?.unsaved { return .Err("saved, yet unsaved") }
+        let doc = client.open_doc(protocol.OpenDocReq { path: .Some(other.clone()), reuse_existing: false })?.doc
+        if doc.sheet_count != 2 { return .Err("the file lost a sheet") }
+        let _ = client.close_doc(doc.doc_id, "agent")?
+        rounds = rounds + 1
+    }
+    .Ok((rounds, rounds))
+}
+
+/// Looks at the small document as long as the other client is busy, at least 50 times.
+priv fn measure_delays(base: str, path: str, other: str) -> Result<Delays, str>
+    needs { protocol.Transport, std.tasks.Tasks, std.sys.Clock } {
+    let client = protocol.Client.new(base, TEST_TOKEN)
+    let large = client.open_doc(protocol.OpenDocReq { mode: "sample_50k" })?.doc.doc_id.clone()
+    let _ = client.save(large, protocol.SaveReq { path: .Some(other.clone()) })?
+    let small = client.open_doc(protocol.OpenDocReq { mode: "blank" })?.doc
+    let _ = edit(client, small.doc_id, "{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"small\"}")?
+    let enough = std.sync.Atomic.new<bool>(false)
+    let over = std.sync.Atomic.new<bool>(false)
+    let ns: Vec<u64> = []
+    let wrong: u64 = 0
+    let busy = scope {
+        let worker = fork { keep_busy(base, large, path, other, enough, over) }
+        while !over.load(.Acquire) {
+            let start = std.sys.Clock.now()
+            let view = client.viewport(small.doc_id, protocol.ViewportReq { sheet: small.active_sheet, row_count: 50, col_count: 10 })
+            let took = std.sys.Clock.now() - start
+            match view {
+                .Ok(seen) => if cell_text(seen, 0, 0) != "small" { wrong = wrong + 1 }
+                .Err(_) => { wrong = wrong + 1 }
+            }
+            // One that the end of the work made faster does not count
+            if !over.load(.Acquire) { ns.push(took) }
+            if ns.len() >= 50 || wrong > 0 { enough.store(true, .Release) }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        std.tasks.Task.join<Result<(u64, u64), str>, std.tasks.NoError>(move worker).ok() ?? .Err("the other client crashed")
+    }
+    let (saves, opens) = busy?
+    ns.sort()
+    .Ok(Delays { ns: move ns, saves, opens, problem: if wrong > 0 { "$wrong wrong answers" } else { "" } })
+}
+
+test "http: saving and opening large files does not delay another document" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(temp, "blood-sheets-busy-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(0)?
+        defer handle.release()
+        let base = "http://127.0.0.1:${srv.port()}"
+        let path = std.path.join(dir, "a.xlsx")
+        let other = std.path.join(dir, "b.xlsx")
+        let state = HttpState.new(TEST_TOKEN, "t", 42)
+        let (ran, outcome) = scope {
+            let clients = fork {
+                let outcome = measure_delays(base, path, other)
+                let _ = protocol.Client.new(base, TEST_TOKEN).shutdown()
+                outcome
+            }
+            let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
+            (ran, std.tasks.Task.join<Result<Delays, str>, std.tasks.NoError>(move clients).ok() ?? .Err("the client crashed"))
+        }
+        release_state(move state)
+        assert ran
+        let got = match move outcome {
+            .Ok(delays) => move delays
+            .Err(reason) => Delays { ns: [], saves: 0, opens: 0, problem: reason }
+        }
+        assert got.problem == "" && got.saves >= 2 && got.opens >= 2 && got.ns.len() >= 50
+        let n = got.ns.len()
+        let (p50, p95, p99) = (got.ns[n / 2], got.ns[n * 95 / 100], got.ns[n * 99 / 100])
+        std.sys.Stdio.eprintln("viewport during ${got.saves} saves and ${got.opens} opens: $n reads, p50 ${p50 / 1000} us, p95 ${p95 / 1000} us, p99 ${p99 / 1000} us")
+        assert p95 < 25000000
+
+        // The last save is whole, and nothing else is left in the folder
+        let .Ok(loaded) = move load_workbook_file(path) else { assert false; return }
+        let sample = sample_50k_workbook()
+        let sheet = first_visible_sheet(sample.wb)
+        assert loaded.wb.sheets.len() == 2
+        assert engine.workbook_export_csv(loaded.wb, first_visible_sheet(loaded.wb)) == engine.workbook_export_csv(sample.wb, sheet)
+        assert std.sys.Fs.list(dir)?.len() == 2
+    }
+}
+
+/// A disk that refuses to replace a file, as when another program holds it.
+priv layer StuckDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Denied, from.display_safe()) }
+    ..
+}
+
+test "store: a save that fails changes nothing" {
+    provide { std.sys.Host } {
+        let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(temp, "blood-sheets-fail-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(std.path.join(dir, "folder.xlsx"))?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let st = ServerStore.new("t")
+        defer st.release()
+        let id = blank(st)?
+        let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":1}]")?
+        for name in ["a.xlsx", "a.pswb", "a.csv"] {
+            let path = std.path.join(dir, name)
+            assert !std.text.contains(st.save(id, protocol.SaveReq { path: .Some(path.clone()) })?.msg, "Cannot")
+            let before = std.sys.Fs.read(path)?
+            let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":2}]")?
+            let revision = st.revision_of(id)?
+            provide { StuckDisk } {
+                let refused: Result<protocol.SaveResp, ApiError> = try st.save(id, protocol.SaveReq { path: .Some(path.clone()) })
+                let .Err(e) = refused else { assert false; return }
+                assert e.code == "cannot_save" && std.text.contains(e.message, "permission denied")
+            }
+            assert std.sys.Fs.read(path)? == before
+            assert peek(st, 0)?.unsaved && st.revision_of(id)? == revision
+        }
+        let missing = std.path.join(std.path.join(dir, "missing"), "a.xlsx")
+        let gone: Result<protocol.SaveResp, ApiError> = try st.save(id, protocol.SaveReq { path: .Some(missing.clone()) })
+        assert gone is .Err(_)
+        assert write_workbook_file(missing, [1, 2, 3]) is .Err(_)
+        // A folder is in the way
+        let blocked = std.path.join(dir, "folder.xlsx")
+        let refused: Result<protocol.SaveResp, ApiError> = try st.save(id, protocol.SaveReq { path: .Some(blocked.clone()) })
+        assert refused is .Err(_)
+        assert std.sys.Fs.list(dir)?.len() == 4
+        assert !std.sys.Fs.exists(std.path.join(dir, "missing"))?
+        // No claim on a file outlives its save
+        let other = st.open(protocol.OpenDocReq { mode: "blank" })?.doc.doc_id.clone()
+        let again: Result<protocol.SaveResp, ApiError> = try st.save(other, protocol.SaveReq { path: .Some(blocked) })
+        let .Err(e) = again else { assert false; return }
+        assert e.code == "cannot_save"
+    }
+}
+
+/// A disk that needs a while to replace a file, and says when it has begun.
+priv layer SlowDisk(begun: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(begun) { flag => flag.store(true, .Release) }
+        std.sys.Clock.sleep(std.time.millis(400))
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "store: a document can be changed while its file is written" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(temp, "blood-sheets-slow-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = std.path.join(dir, "a.xlsx")
+        let st = ServerStore.new("t")
+        defer st.release()
+        let id = blank(st)?
+        let other = blank(st)?
+        let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":1}]")?
+        let begun = std.sync.Shared.new<std.sync.Atomic<bool>>(std.sync.Atomic.new<bool>(false))
+        defer std.sync.Shared.release<std.sync.Atomic<bool>>(move begun)
+        provide { SlowDisk(begun) } {
+            let (saved, fine, patch_ns, taken, attached) = scope {
+                let saver = fork { st.save(id, protocol.SaveReq { path: .Some(path.clone()) })? }
+                while !std.sync.Shared.with<std.sync.Atomic<bool>, bool>(begun, { flag => flag.load(.Acquire) }) { std.sys.Clock.sleep(std.time.millis(1)) }
+                let start = std.sys.Clock.now()
+                let patched: Result<protocol.PatchResp, ApiError> = try patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":2}]")
+                let patch_ns = std.sys.Clock.now() - start
+                let taken: Result<protocol.SaveResp, ApiError> = try st.save(other, protocol.SaveReq { path: .Some(path.clone()) })
+                let attached: Result<protocol.OpenDocResp, ApiError> = try st.open(protocol.OpenDocReq { path: .Some(path.clone()) })
+                // Waits for the save
+                let closed: Result<(), ApiError> = try st.close(id, "a")
+                let fine = patched.is_ok() && closed.is_ok()
+                (std.tasks.Task.join<protocol.SaveResp, ApiError>(move saver), fine, patch_ns, taken, attached)
+            }
+            assert fine && patch_ns < 300000000
+            // The file has the older value, so the change is still to be saved
+            let .Ok(resp) = saved else { assert false; return }
+            assert resp.unsaved
+            let (.Err(a), .Err(b)) = (taken, attached) else { assert false; return }
+            assert a.status == 409 && b.status == 409
+        }
+        assert st.list().docs.len() == 1
+        let _ = st.close(other, "a")?
+        let again = st.open(protocol.OpenDocReq { path: .Some(path.clone()) })?.doc
+        assert shown(st, "A1")? == "1" && again.doc_id != id
+    }
+}
+
+test "store: programs that open a file at the same time share one document" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(temp, "blood-sheets-same-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = std.path.join(dir, "a.xlsx")
+        let st = ServerStore.new("t")
+        defer st.release()
+        let id = blank(st)?
+        let _ = st.save(id, protocol.SaveReq { path: .Some(path.clone()) })?
+        st.close(id, "a")?
+        let ids = std.tasks.par_map([0u64, 1, 2, 3, 4, 5, 6, 7]) { _ =>
+            let got: Result<protocol.OpenDocResp, ApiError> = try st.open(protocol.OpenDocReq { path: .Some(path.clone()) })
+            match got { .Ok(resp) => resp.doc.doc_id.clone(), .Err(e) => e.message.clone() }
+        }
+        assert st.list().docs.len() == 1
+        for got in ids { assert got == st.list().docs[0].doc_id }
     }
 }

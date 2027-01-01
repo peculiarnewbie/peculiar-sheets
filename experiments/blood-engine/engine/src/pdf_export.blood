@@ -1,0 +1,597 @@
+namespace engine
+
+// PDF 1.4 export of one sheet on landscape Letter pages, with the built-in Helvetica fonts. Only what
+// those fonts have can be shown: Latin text as in Windows-1252, and `?` for everything else.
+//
+// The sheet shrinks until its columns fit the page width, but not below `PDF_MIN_SCALE`; wider
+// sheets continue on further pages. Charts and sparklines are not drawn.
+
+const PDF_WIDTH: f64 = 792.0
+const PDF_HEIGHT: f64 = 612.0
+const PDF_MARGIN: f64 = 36.0
+/// Height of the banner, and of the gap below it
+const PDF_BANNER: f64 = 22.0
+const PDF_BANNER_GAP: f64 = 8.0
+const PDF_MIN_SCALE: f64 = 0.5
+const PDF_PT_PER_PX: f64 = 0.75
+const PDF_FONT_SIZE: f64 = 11.0
+/// Space between the sides of a cell and its text, in pixels
+const PDF_PADDING: f64 = 5.0
+const PDF_MAX_PAGES: u64 = 2000
+/// Cells on all pages together, blank ones included
+const PDF_MAX_CELLS: u64 = 5000000
+const PDF_GRID_RGB: u32 = 0xE2E5EA
+const PDF_INK_RGB: u32 = 0x1F2328
+
+/// Advance widths of the characters from space to `~`, in thousandths of the font size. The
+/// slanted fonts have the same.
+const PDF_WIDTHS: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+    1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+    333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+    556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+]
+const PDF_BOLD_WIDTHS: [u16; 95] = [
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+    975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+    333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+    611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+]
+
+/// A shown row or column and its extent on its page, in points from the top or left of the cells.
+@derive(Copy)
+priv struct PdfSpan {
+    index: u32
+    at: f64
+    size: f64
+}
+
+/// One page's share of the rows or columns.
+priv struct PdfBand {
+    spans: Vec<PdfSpan>
+}
+
+/// A cell as it is drawn: a merged one with all of its area on the page.
+priv struct PdfCell {
+    x: f64
+    y: f64
+    w: f64
+    h: f64
+    /// Position in the bands, where text may run on into blank neighbours
+    row: u64
+    col: u64
+    value: CellValue
+    fmt: CellFormat
+    merged: bool
+}
+
+/// The sheet as a PDF document: its used range, without hidden rows and columns. `.Err` says why
+/// there is none.
+pub fn workbook_export_pdf(wb: Workbook, sheet: SheetId) -> Result<Vec<u8>, str> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err("unknown sheet") }
+    let (rows, cols) = pdf_used_size(wb, sidx)
+    let widths: Vec<(u32, f64)> = Vec.new()
+    let total: f64 = 0.0
+    for col in 0..cols {
+        if workbook_is_col_hidden(wb, sheet, col) { continue }
+        let w = (wb.sheets[sidx].col_widths.lookup(col) ?? wb.sheets[sidx].default_col_width) * PDF_PT_PER_PX
+        if w <= 0.0 { continue }
+        total = total + w
+        widths.push((col, w))
+    }
+    let heights: Vec<(u32, f64)> = Vec.new()
+    for row in 0..rows {
+        if workbook_is_row_hidden(wb, sheet, row) { continue }
+        let id = wb.sheets[sidx].row_ids[row.to_u64()]
+        let h = (row_metrics_get_override(wb.sheets[sidx].metrics, id) ?? wb.sheets[sidx].metrics.default_height) * PDF_PT_PER_PX
+        if h > 0.0 { heights.push((row, h)) }
+    }
+
+    let room_x = PDF_WIDTH - 2.0 * PDF_MARGIN
+    let room_y = PDF_HEIGHT - 2.0 * PDF_MARGIN - PDF_BANNER - PDF_BANNER_GAP
+    let scale = if total > room_x { std.f64.max(room_x / total, PDF_MIN_SCALE) } else { 1.0 }
+    let across = pdf_bands(widths.view_of(), scale, room_x)
+    let down = pdf_bands(heights.view_of(), scale, room_y)
+    let pages = across.len() * down.len()
+    if pages > PDF_MAX_PAGES || widths.len() * heights.len() > PDF_MAX_CELLS { return .Err("the sheet is too large for a PDF") }
+
+    let bodies: Vec<std.bytes.Bytes> = Vec.with_capacity(pages)
+    for c in 0..across.len() {
+        for r in 0..down.len() {
+            let body = std.bytes.Bytes.new()
+            pdf_banner(mut body, wb.sheets[sidx].name, "${bodies.len() + 1} / $pages")
+            pdf_page_cells(mut body, wb, sheet, down[r], across[c], scale)
+            bodies.push(move body)
+        }
+    }
+    .Ok(pdf_document(bodies))
+}
+
+// ── Layout ──────────────────────────────────────────────────────────────────
+
+/// Number of rows and columns from A1 that hold everything there is to see.
+priv fn pdf_used_size(wb: Workbook, sidx: u64) -> (u32, u32) {
+    let sheet = wb.sheets[sidx].id
+    let rows: u32 = 0
+    let cols: u32 = 0
+    for row in 0..sheet_row_count(wb.sheets[sidx]) {
+        let slot = wb.sheets[sidx].phys_to_slot[row.to_u64()].to_u64()
+        let len = row_cells_len(wb.sheets[sidx].row_slots[slot])
+        if len == 0 { continue }
+        rows = row + 1
+        cols = std.num.max(cols, len)
+    }
+    for a in spills_on_sheet(wb.spills, sheet) {
+        rows = std.num.max(rows, a.row + a.rows)
+        cols = std.num.max(cols, a.col + a.cols)
+    }
+    for m in wb.sheets[sidx].merges {
+        rows = std.num.max(rows, m.r1 + 1)
+        cols = std.num.max(cols, m.c1 + 1)
+    }
+    for key in wb.sheets[sidx].cell_formats.keys_view() {
+        let fmt = sheet_get_cell_format(wb.sheets[sidx], key.row_id, key.col)
+        if fmt.fill_rgb.is_none() && fmt.fill_idx == 0 && fmt.borders == (CellBorders {}) { continue }
+        if sheet_get_physical_row(wb.sheets[sidx], key.row_id) is .Some(row) {
+            rows = std.num.max(rows, row + 1)
+            cols = std.num.max(cols, key.col + 1)
+        }
+    }
+    (std.num.min(rows, sheet_row_count(wb.sheets[sidx])), cols)
+}
+
+/// Share rows or columns out to pages. Each page gets at least one, cut to the page if need be.
+priv fn pdf_bands(sizes: [(u32, f64)], scale: f64, room: f64) -> Vec<PdfBand> {
+    let out: Vec<PdfBand> = Vec.new()
+    let spans: Vec<PdfSpan> = Vec.new()
+    let at: f64 = 0.0
+    for i in 0..sizes.len() {
+        let size = std.f64.min(sizes[i].1 * scale, room)
+        // A little slack, as the scaled widths only add up to the page width nearly
+        if !spans.is_empty() && at + size > room + 0.01 {
+            out.push(PdfBand { spans: std.mem.replace(mut spans, Vec.new()) })
+            at = 0.0
+        }
+        spans.push(PdfSpan { index: sizes[i].0, at, size })
+        at = at + size
+    }
+    if !spans.is_empty() || out.is_empty() { out.push(PdfBand { spans: move spans }) }
+    out
+}
+
+/// Spans of a band that lie in `first..=last`, as start and end position.
+priv fn pdf_covered(band: PdfBand, first: u32, last: u32) -> Option<(f64, f64, u64)> {
+    let found: Option<(f64, f64, u64)> = .None
+    for i in 0..band.spans.len() {
+        let s = band.spans[i]
+        if s.index < first { continue }
+        if s.index > last { break }
+        found = match found {
+            .Some(f) => .Some((f.0, s.at + s.size, f.2)),
+            .None => .Some((s.at, s.at + s.size, i)),
+        }
+    }
+    found
+}
+
+priv fn pdf_visible_before(wb: Workbook, sheet: SheetId, m: CellMerge, row: u32, col: u32) -> bool {
+    for r in m.r0..row {
+        if !workbook_is_row_hidden(wb, sheet, r) { return true }
+    }
+    for c in m.c0..col {
+        if !workbook_is_col_hidden(wb, sheet, c) { return true }
+    }
+    false
+}
+
+/// Draw the cells of one page: fills, then grid lines, borders and text, so that nothing covers a
+/// neighbour's border or text.
+priv fn pdf_page_cells(mut out: std.bytes.Bytes, wb: Workbook, sheet: SheetId, down: PdfBand, across: PdfBand, scale: f64) {
+    if down.spans.is_empty() || across.spans.is_empty() { return }
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    let n_rows = down.spans.len()
+    let n_cols = across.spans.len()
+    let first_row = down.spans[0].index
+    let last_row = down.spans[n_rows - 1].index
+    let first_col = across.spans[0].index
+    let last_col = across.spans[n_cols - 1].index
+    let window = RuleArea { r0: first_row, c0: first_col, r1: last_row, c1: last_col }
+    let programs = cond_programs(wb, sheet, window)
+
+    // Merged cells, each once for the page
+    let covered: Set<(u64, u64)> = Set.new()
+    let cells: Vec<PdfCell> = Vec.new()
+    for m in wb.sheets[sidx].merges {
+        let .Some(ys) = pdf_covered(down, m.r0, m.r1) else { continue }
+        let .Some(xs) = pdf_covered(across, m.c0, m.c1) else { continue }
+        for i in ys.2..n_rows {
+            if down.spans[i].index > m.r1 { break }
+            for k in xs.2..n_cols {
+                if across.spans[k].index > m.c1 { break }
+                let _ = covered.insert((i, k))
+            }
+        }
+        // Continued from an earlier page: the text stood there
+        let continued = pdf_visible_before(wb, sheet, m, down.spans[ys.2].index, across.spans[xs.2].index)
+        let value = workbook_get_value(wb, sheet, m.r0, m.c0)
+        let look = cond_apply(wb, programs, CellAddr { sheet, row: m.r0, col: m.c0 }, value, workbook_get_cell_format(wb, sheet, m.r0, m.c0))
+        cells.push(PdfCell {
+            x: xs.0, y: ys.0, w: xs.1 - xs.0, h: ys.1 - ys.0, row: ys.2, col: xs.2,
+            value: if continued { CellValue.Empty } else { move value },
+            fmt: look.fmt,
+            merged: true,
+        })
+    }
+    let blank: Vec<bool> = Vec.filled(n_rows * n_cols, false)
+    for i in 0..n_rows {
+        for k in 0..n_cols {
+            if covered.len() > 0 && covered.contains((i, k)) { continue }
+            let at = CellAddr { sheet, row: down.spans[i].index, col: across.spans[k].index }
+            let value = workbook_get_value(wb, sheet, at.row, at.col)
+            blank[i * n_cols + k] = value is CellValue.Empty
+            let fmt = workbook_get_cell_format(wb, sheet, at.row, at.col)
+            if !programs.is_empty() { fmt = cond_apply(wb, programs, at, value, fmt).fmt }
+            cells.push(PdfCell {
+                x: across.spans[k].at, y: down.spans[i].at, w: across.spans[k].size, h: down.spans[i].size,
+                row: i, col: k, value: move value, fmt, merged: false,
+            })
+        }
+    }
+
+    for c in cells {
+        let .Some(rgb) = xlsx_format_color(c.fmt.fill_rgb, c.fmt.fill_idx, XLSX_FILLS) else { continue }
+        pdf_color(mut out, rgb, false)
+        pdf_rect(mut out, c.x, c.y, c.w, c.h)
+        out.push_str(" f\n")
+    }
+    pdf_color(mut out, PDF_GRID_RGB, true)
+    out.push_str("0.4 w\n")
+    for c in cells {
+        // Fills hide the grid, as on screen
+        if c.fmt.fill_rgb.is_some() || c.fmt.fill_idx != 0 { continue }
+        pdf_rect(mut out, c.x, c.y, c.w, c.h)
+        out.push_str(" S\n")
+    }
+    for c in cells {
+        if c.fmt.borders == (CellBorders {}) { continue }
+        let b = c.fmt.borders
+        pdf_border(mut out, b.top, (c.x, c.y), (c.x + c.w, c.y), scale)
+        pdf_border(mut out, b.right, (c.x + c.w, c.y), (c.x + c.w, c.y + c.h), scale)
+        pdf_border(mut out, b.bottom, (c.x, c.y + c.h), (c.x + c.w, c.y + c.h), scale)
+        pdf_border(mut out, b.left, (c.x, c.y), (c.x, c.y + c.h), scale)
+    }
+    for c in cells {
+        if c.value is CellValue.Empty { continue }
+        // Text runs on over blank cells to its right
+        let reach = c.x + c.w
+        let plain = c.fmt.align == CellAlign.Auto || c.fmt.align == CellAlign.Left
+        if c.value is CellValue.Text { .. } && plain && !c.fmt.wrap_text && !c.merged {
+            for k in c.col + 1..n_cols {
+                if !blank[c.row * n_cols + k] { break }
+                reach = across.spans[k].at + across.spans[k].size
+            }
+        }
+        pdf_cell_text(mut out, c, workbook_format_cell_value(wb, c.value, c.fmt), reach, scale)
+    }
+}
+
+// ── Text ────────────────────────────────────────────────────────────────────
+
+/// Draw the text of a cell, cut off at its edges or, to the right, at `reach`.
+priv fn pdf_cell_text(mut out: std.bytes.Bytes, c: PdfCell, shown: str, reach: f64, scale: f64) {
+    let size = (if c.fmt.font_size == 0 { PDF_FONT_SIZE } else { c.fmt.font_size.to_f64() }) * scale
+    let pad = PDF_PADDING * PDF_PT_PER_PX * scale
+    let room = std.f64.max(c.w - 2.0 * pad, 0.0)
+    let text = pdf_win_ansi(shown)
+    let numeric = cell_value_is_numeric(c.value)
+    let lines: Vec<Vec<u8>> = Vec.new()
+    if c.fmt.wrap_text && !numeric {
+        lines = pdf_wrap(text.view_of(), c.fmt.bold, size, room)
+    } else {
+        for i in 0..text.len() { if text[i] < 32 { text[i] = 32 } }
+        // Half a number would be a wrong one
+        if numeric && pdf_text_width(text.view_of(), c.fmt.bold, size) > room + 0.01 {
+            let mark = 0.556 * size
+            text = Vec.filled(std.f64.max(std.f64.floor(room / mark), 1.0).to_u64(), 35)
+        }
+        lines.push(move text)
+    }
+
+    let align = if c.fmt.align != CellAlign.Auto {
+        c.fmt.align
+    } else if numeric {
+        CellAlign.Right
+    } else {
+        match c.value {
+            CellValue.Bool { .. } | CellValue.Err { .. } => CellAlign.Center,
+            _ => CellAlign.Left,
+        }
+    }
+    let line_height = size * 1.2
+    let height = line_height * lines.len().to_f64()
+    let top = match c.fmt.valign {
+        VerticalAlign.Top => c.y + pad / 2.0,
+        VerticalAlign.Middle => c.y + std.f64.max((c.h - height) / 2.0, 0.0),
+        VerticalAlign.Bottom => c.y + std.f64.max(c.h - height - pad / 2.0, 0.0),
+    }
+    out.push_str("q ")
+    pdf_rect(mut out, c.x, c.y, reach - c.x, c.h)
+    out.push_str(" W n\n")
+    let rgb = xlsx_format_color(c.fmt.text_rgb, c.fmt.text_color_idx, XLSX_TEXT_COLORS) ?? PDF_INK_RGB
+    pdf_color(mut out, rgb, false)
+    for i in 0..lines.len() {
+        let y = top + line_height * i.to_f64()
+        if y > c.y + c.h { break }
+        if lines[i].is_empty() { continue }
+        let width = pdf_text_width(lines[i].view_of(), c.fmt.bold, size)
+        let x = match align {
+            CellAlign.Right => c.x + c.w - pad - width,
+            CellAlign.Center => c.x + (c.w - width) / 2.0,
+            _ => c.x + pad,
+        }
+        let base = y + size * 0.93
+        pdf_text(mut out, x, base, pdf_font(c.fmt.bold, c.fmt.italic), size, lines[i].view_of())
+        let stroke = std.f64.max(size * 0.06, 0.3)
+        if c.fmt.underline {
+            pdf_rect(mut out, x, base + size * 0.1, width, stroke)
+            out.push_str(" f\n")
+        }
+        if c.fmt.strikethrough {
+            pdf_rect(mut out, x, base - size * 0.3, width, stroke)
+            out.push_str(" f\n")
+        }
+    }
+    out.push_str("Q\n")
+}
+
+/// Break text at its line ends and between words; words longer than a line are split.
+priv fn pdf_wrap(text: [u8], bold: bool, size: f64, room: f64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new()
+    let line: Vec<u8> = Vec.new()
+    let width: f64 = 0.0
+    // Length of the line up to and including its last space
+    let broken_at: u64 = 0
+    for i in 0..text.len() {
+        let b = text[i]
+        if b == 10 {
+            out.push(std.mem.replace(mut line, Vec.new()))
+            width = 0.0
+            broken_at = 0
+            continue
+        }
+        if b == 13 { continue }
+        if b < 32 { b = 32 }
+        let w = pdf_char_width(b, bold) * size
+        if width + w > room && !line.is_empty() && b != 32 {
+            let rest: Vec<u8> = Vec.new()
+            if broken_at > 0 {
+                for k in broken_at..line.len() { rest.push(line[k]) }
+                line.truncate(broken_at - 1)
+            }
+            out.push(std.mem.replace(mut line, move rest))
+            width = pdf_text_width(line.view_of(), bold, size)
+            broken_at = 0
+        }
+        line.push(b)
+        width = width + w
+        if b == 32 { broken_at = line.len() }
+    }
+    out.push(move line)
+    out
+}
+
+/// Text in the encoding of the fonts, WinAnsi, which is Windows-1252.
+priv fn pdf_win_ansi(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let c: u32 = d.c
+        at = at + d.len
+        if c < 128 {
+            out.push(if c == 127 { 32 } else { c.to_u8() })
+        } else if c >= 160 && c < 256 {
+            out.push(c.to_u8())
+        } else if c == 0x2212 {
+            out.push(45) // minus sign
+        } else if c == 0x202F || c == 0x2009 {
+            out.push(32) // narrow spaces
+        } else {
+            out.push(pdf_special_char(c) ?? 63)
+        }
+    }
+    out
+}
+
+/// Code of a character that Windows-1252 has where Latin-1 has control characters.
+priv fn pdf_special_char(c: u32) -> Option<u8> {
+    for b in 128u32..160 {
+        let known: u32 = std.text.windows_1252_char(b.to_u8())
+        if known == c && known > 255 { return .Some(b.to_u8()) }
+    }
+    .None
+}
+
+/// Width of a character in units of the font size.
+priv fn pdf_char_width(b: u8, bold: bool) -> f64 {
+    if b < 32 || b > 126 { return if bold { 0.58 } else { 0.556 } }
+    let i = (b - 32).to_u64()
+    (if bold { PDF_BOLD_WIDTHS[i] } else { PDF_WIDTHS[i] }).to_f64() / 1000.0
+}
+
+priv fn pdf_text_width(text: [u8], bold: bool, size: f64) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..text.len() { sum = sum + pdf_char_width(text[i], bold) }
+    sum * size
+}
+
+/// Font resource: 1 regular, 2 bold, 3 italic, 4 both.
+priv fn pdf_font(bold: bool, italic: bool) -> u64 {
+    1 + (if bold { 1 } else { 0 }) + (if italic { 2 } else { 0 })
+}
+
+// ── Drawing ─────────────────────────────────────────────────────────────────
+// Positions are in points from the top left of the cells; PDF counts from the bottom left of the page.
+
+priv fn pdf_x(x: f64) -> f64 { PDF_MARGIN + x }
+
+priv fn pdf_y(y: f64) -> f64 { PDF_HEIGHT - PDF_MARGIN - PDF_BANNER - PDF_BANNER_GAP - y }
+
+priv fn pdf_num(mut out: std.bytes.Bytes, x: f64) {
+    out.push_str(std.text.fmt_f64_fixed(x, 2))
+    out.push_byte(32)
+}
+
+priv fn pdf_color(mut out: std.bytes.Bytes, rgb: u32, stroke: bool) {
+    for shift in [16u32, 8, 0] { pdf_num(mut out, ((rgb >> shift) & 255).to_f64() / 255.0) }
+    out.push_str(if stroke { "RG\n" } else { "rg\n" })
+}
+
+priv fn pdf_rect(mut out: std.bytes.Bytes, x: f64, y: f64, w: f64, h: f64) {
+    pdf_num(mut out, pdf_x(x))
+    pdf_num(mut out, pdf_y(y + h))
+    pdf_num(mut out, w)
+    pdf_num(mut out, h)
+    out.push_str("re")
+}
+
+priv fn pdf_line(mut out: std.bytes.Bytes, from: (f64, f64), to: (f64, f64)) {
+    pdf_num(mut out, pdf_x(from.0))
+    pdf_num(mut out, pdf_y(from.1))
+    out.push_str("m ")
+    pdf_num(mut out, pdf_x(to.0))
+    pdf_num(mut out, pdf_y(to.1))
+    out.push_str("l S\n")
+}
+
+priv fn pdf_border(mut out: std.bytes.Bytes, side: BorderSide, from: (f64, f64), to: (f64, f64), scale: f64) {
+    let (width, dash): (f64, str) = match side.style {
+        BorderStyle.None => return,
+        BorderStyle.Thin => (0.75, ""),
+        BorderStyle.Medium => (1.5, ""),
+        BorderStyle.Thick => (2.25, ""),
+        BorderStyle.Dashed => (0.75, "3 2"),
+        BorderStyle.Dotted => (0.75, "1 1"),
+        BorderStyle.Double => (0.5, ""),
+    }
+    out.push_str("q ")
+    pdf_color(mut out, side.rgb ?? PDF_INK_RGB, true)
+    pdf_num(mut out, width * scale)
+    out.push_str("w [${dash}] 0 d\n")
+    if side.style == BorderStyle.Double {
+        // One line on either side of the edge
+        let flat = from.1 == to.1
+        let dx = if flat { 0.0 } else { 0.75 * scale }
+        let dy = if flat { 0.75 * scale } else { 0.0 }
+        pdf_line(mut out, (from.0 - dx, from.1 - dy), (to.0 - dx, to.1 - dy))
+        pdf_line(mut out, (from.0 + dx, from.1 + dy), (to.0 + dx, to.1 + dy))
+    } else {
+        pdf_line(mut out, from, to)
+    }
+    out.push_str("Q\n")
+}
+
+priv fn pdf_text(mut out: std.bytes.Bytes, x: f64, base: f64, font: u64, size: f64, text: [u8]) {
+    out.push_str("BT /F$font ")
+    pdf_num(mut out, size)
+    out.push_str("Tf ")
+    pdf_num(mut out, pdf_x(x))
+    pdf_num(mut out, pdf_y(base))
+    out.push_str("Td ")
+    pdf_string(mut out, text)
+    out.push_str(" Tj ET\n")
+}
+
+/// A string object. Bytes beyond ASCII are written in octal, so the file stays plain text.
+priv fn pdf_string(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte(40)
+    for i in 0..text.len() {
+        let b = text[i]
+        if b == 40 || b == 41 || b == 92 {
+            out.push_byte(92)
+            out.push_byte(b)
+        } else if b < 32 || b > 126 {
+            out.push_byte(92)
+            out.push_byte(48 + (b >> 6))
+            out.push_byte(48 + ((b >> 3) & 7))
+            out.push_byte(48 + (b & 7))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(41)
+}
+
+/// Sheet name on the left and page number on the right, above the cells.
+priv fn pdf_banner(mut out: std.bytes.Bytes, name: str, page: str) {
+    let top = 0.0 - PDF_BANNER - PDF_BANNER_GAP
+    let width = PDF_WIDTH - 2.0 * PDF_MARGIN
+    pdf_color(mut out, 0xF3F5F8, false)
+    pdf_rect(mut out, 0.0, top, width, PDF_BANNER)
+    out.push_str(" f\n")
+    pdf_color(mut out, PDF_INK_RGB, false)
+    let number = pdf_win_ansi(page)
+    let number_width = pdf_text_width(number.view_of(), false, 9.0)
+    // Long names end before the page number
+    let title = pdf_win_ansi(name)
+    let room = width - number_width - 32.0
+    while !title.is_empty() && pdf_text_width(title.view_of(), true, 11.0) > room { title.truncate(title.len() - 1) }
+    pdf_text(mut out, 8.0, top + 15.0, 2, 11.0, title.view_of())
+    pdf_color(mut out, 0x5B6470, false)
+    pdf_text(mut out, width - 8.0 - number_width, top + 14.5, 1, 9.0, number.view_of())
+}
+
+// ── File Structure ──────────────────────────────────────────────────────────
+
+/// Objects 1 and 2 are the catalog and the page tree, 3 to 6 the fonts; then each page is followed
+/// by its content.
+priv fn pdf_document(bodies: Vec<std.bytes.Bytes>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = Vec.new()
+    out.push_str("%PDF-1.4\n%")
+    // Bytes beyond ASCII tell programs that this is no text file
+    for b in [0xE2u8, 0xE3, 0xCF, 0xD3] { out.push_byte(b) }
+    out.push_byte(10)
+
+    pdf_begin(mut out, mut offsets)
+    out.push_str("<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    pdf_begin(mut out, mut offsets)
+    out.push_str("<< /Type /Pages /Kids [")
+    for i in 0..bodies.len() { out.push_str("${7 + 2 * i} 0 R ") }
+    out.push_str("] /Count ${bodies.len()} >>\nendobj\n")
+    for font in ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique"] {
+        pdf_begin(mut out, mut offsets)
+        out.push_str("<< /Type /Font /Subtype /Type1 /BaseFont /$font /Encoding /WinAnsiEncoding >>\nendobj\n")
+    }
+    for i in 0..bodies.len() {
+        pdf_begin(mut out, mut offsets)
+        out.push_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 792 612] ")
+        out.push_str("/Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R >> >> ")
+        out.push_str("/Contents ${8 + 2 * i} 0 R >>\nendobj\n")
+        pdf_begin(mut out, mut offsets)
+        out.push_str("<< /Length ${bodies[i].len()} >>\nstream\n")
+        out.push_bytes(bodies[i].view_of())
+        out.push_str("\nendstream\nendobj\n")
+    }
+
+    let table = out.len()
+    let count = offsets.len() + 1
+    // Every entry is exactly 20 bytes long
+    out.push_str("xref\n0 $count\n0000000000 65535 f \n")
+    for at in offsets {
+        push_padded(mut out, at.to_i64(), 10)
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size $count /Root 1 0 R >>\nstartxref\n$table\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Start the next object and note where it is.
+priv fn pdf_begin(mut out: std.bytes.Bytes, mut offsets: Vec<u64>) {
+    offsets.push(out.len())
+    out.push_str("${offsets.len()} 0 obj\n")
+}

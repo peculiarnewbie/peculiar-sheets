@@ -1,8 +1,9 @@
 namespace engine
 
-// Formulas whose references depend on more than their text: INDIRECT, whose target is computed,
+// Formulas whose references depend on more than their text: INDIRECT and OFFSET, whose target is computed,
 // structured references, which follow their table (`tables.blood`), and
-// ROW() and COLUMN() without an argument, which mean the formula's own cell. Before each evaluation
+// ROW() and COLUMN() without an argument, which mean the formula's own cell. RAND and RANDBETWEEN get
+// their number here as well (`functions_volatile.blood`). Before each evaluation
 // these calls are replaced by the reference or number they stand for. The dependency graph gets the
 // references found, so INDIRECT recalculates exactly when its target changes and takes part in
 // cycle detection; it is not volatile. A target that changes during a recalculation changes the
@@ -27,7 +28,8 @@ priv fn ast_is_live(a: ExprArena) -> bool {
     for i in 0..a.nodes.len() {
         if a.nodes[i] is ExprNode.TableRef { .. } { return true }
         if a.nodes[i] is ExprNode.Call { name, arg_count, .. } {
-            if name == "INDIRECT" || (arg_count == 0 && (name == "ROW" || name == "COLUMN")) { return true }
+            if name == "INDIRECT" || name == "OFFSET" || name == "RAND" || name == "RANDBETWEEN" { return true }
+            if (arg_count == 0 && (name == "ROW" || name == "COLUMN")) { return true }
         }
     }
     false
@@ -87,6 +89,26 @@ priv fn resolve_live_node(wb: Workbook, sheet: SheetId, cell: Option<CellAddr>, 
         }
         push_live_target(mut out.refs, sheet, target)
         out.ast.nodes[i] = move target
+    } else if name == "OFFSET" {
+        let target = match move try offset_target(wb, sheet, out.ast, start, count) {
+            .Ok(found) => {
+                // OFFSET only takes the place of its first argument, not the content: a sum below
+                // the cells it adds up may start from its own cell
+                let base = out.ast.call_args[start].to_u64()
+                let plain = !(out.ast.nodes[base] is ExprNode.SpillRef { .. })
+                if plain && (!ast_has_let(out.ast) || node_uses(out.ast, base) == 1) { out.ast.nodes[base] = ExprNode.EmptyArg }
+                move found
+            },
+            .Err(err) => ExprNode.Err { err },
+        }
+        push_live_target(mut out.refs, sheet, target)
+        out.ast.nodes[i] = move target
+    } else if name == "RAND" || name == "RANDBETWEEN" {
+        let drawn = random_unit(wb.rng_state, cell ?? CellAddr { sheet, row: 0, col: 0 }, i)
+        out.ast.nodes[i] = match try random_number(wb, sheet, out.ast, name, start, count, drawn) {
+            .Ok(val) => ExprNode.Num { val },
+            .Err(err) => ExprNode.Err { err },
+        }
     } else if count == 0 && cell is .Some(own) {
         if name == "ROW" { out.ast.nodes[i] = ExprNode.Num { val: own.row.to_f64() + 1.0 } }
         if name == "COLUMN" { out.ast.nodes[i] = ExprNode.Num { val: own.col.to_f64() + 1.0 } }
@@ -141,4 +163,84 @@ priv fn indirect_target(wb: Workbook, sheet: SheetId, cell: Option<CellAddr>, a:
     }
     if !known { fail CellError.Ref }
     found
+}
+
+/// Value of an argument that is needed before evaluation; nothing is left of a missing one.
+priv fn early_arg(wb: Workbook, sheet: SheetId, a: ExprArena, start: u64, count: u64, k: u64) -> Option<f64> fails { CellError } {
+    if k >= count || a.nodes[a.call_args[start + k].to_u64()] is ExprNode.EmptyArg { return .None }
+    // LET variables are not computed yet here, so each use is evaluated anew
+    if ast_measure(a, a.call_args[start + k]).1 > MAX_EXPANDED_NODES { fail CellError.Num }
+    let v = eval_node(wb, sheet, a, a.call_args[start + k])
+    if v is CellValue.Err { err } { fail err }
+    let n = cell_value_as_f64(v) ?? fail CellError.Value
+    if !std.f64.is_finite(n) { fail CellError.Value }
+    .Some(n)
+}
+
+/// First and last index after moving a span and giving it a new size. A negative size extends
+/// backwards from the first cell, as in Excel.
+priv fn offset_span(first: u32, last: u32, by: f64, size: Option<f64>, limit: u64) -> (u32, u32) fails { CellError } {
+    let from = first.to_f64() + by
+    let to = last.to_f64() + by
+    if size is .Some(n) {
+        if n == 0.0 { fail CellError.Ref }
+        to = if n > 0.0 { from + n - 1.0 } else { from }
+        if n < 0.0 { from = from + n + 1.0 }
+    }
+    if from < 0.0 || to >= limit.to_f64() { fail CellError.Ref }
+    (from.to_u32(), to.to_u32())
+}
+
+/// The reference an OFFSET call means.
+priv fn offset_target(wb: Workbook, sheet: SheetId, a: ExprArena, start: u64, count: u64) -> ExprNode fails { CellError } {
+    if count < 3 || count > 5 { fail CellError.Value }
+    let (base, kind, name, target) = match a.nodes[a.call_args[start].to_u64()] {
+        ExprNode.CellRef { r } => {
+            let t = RangeTarget { sheet, start_row: r.row, end_row: r.row, start_col: r.col, end_col: r.col }
+            (t, RangeKind.Bounded, clone_opt_str(r.sheet_name), r.target_sheet)
+        },
+        ExprNode.RangeRef { r } => (range_target(r, sheet), r.kind, clone_opt_str(r.sheet_name), r.target_sheet),
+        ExprNode.SpillRef { r } => {
+            let sid = resolve_ref_sheet(r.sheet_name, r.target_sheet, sheet, wb) ?? fail CellError.Ref
+            let s = spill_ref_rect(wb, sid, r)
+            let t = RangeTarget { sheet, start_row: s.start_row, end_row: s.end_row, start_col: s.start_col, end_col: s.end_col }
+            (t, RangeKind.Bounded, clone_opt_str(r.sheet_name), r.target_sheet)
+        },
+        ExprNode.Err { err } => fail err,
+        _ => fail CellError.Value,
+    }
+    if resolve_ref_sheet(name, target, sheet, wb).is_none() { fail CellError.Ref }
+    let down = std.f64.trunc(early_arg(wb, sheet, a, start, count, 1)? ?? 0.0)
+    let right = std.f64.trunc(early_arg(wb, sheet, a, start, count, 2)? ?? 0.0)
+    let height: Option<f64> = .None
+    let width: Option<f64> = .None
+    if early_arg(wb, sheet, a, start, count, 3)? is .Some(n) { height = .Some(std.f64.trunc(n)) }
+    if early_arg(wb, sheet, a, start, count, 4)? is .Some(n) { width = .Some(std.f64.trunc(n)) }
+
+    // Whole columns stay whole unless they get a height, and cannot move down; likewise whole rows
+    let whole_cols = kind == RangeKind.WholeCols && height.is_none()
+    let whole_rows = kind == RangeKind.WholeRows && width.is_none()
+    if (whole_cols && down != 0.0) || (whole_rows && right != 0.0) { fail CellError.Ref }
+    let (r0, r1) = if whole_cols { (0u32, std.u32.MAX) } else { offset_span(base.start_row, base.end_row, down, height, MAX_REF_ROWS)? }
+    let (c0, c1) = if whole_rows { (0u32, std.u32.MAX) } else { offset_span(base.start_col, base.end_col, right, width, MAX_REF_COLS)? }
+    if r0 == r1 && c0 == c1 {
+        return ExprNode.CellRef {
+            r: CellRefNode { sheet_name: move name, target_sheet: target, col: c0, row: r0, col_abs: false, row_abs: false },
+        }
+    }
+    ExprNode.RangeRef {
+        r: RangeRefNode {
+            kind: if whole_cols { RangeKind.WholeCols } else if whole_rows { RangeKind.WholeRows } else { RangeKind.Bounded },
+            sheet_name: move name,
+            target_sheet: target,
+            start_col: c0,
+            start_row: r0,
+            end_col: c1,
+            end_row: r1,
+            start_col_abs: false,
+            start_row_abs: false,
+            end_col_abs: false,
+            end_row_abs: false,
+        },
+    }
 }

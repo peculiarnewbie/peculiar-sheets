@@ -165,7 +165,7 @@ priv fn rpc_error(id: std.json.Value, code: i64, message: str) -> str {
 }
 
 /// The answer to one message, or `.None` for a notification.
-pub fn serve_mcp(mut st: ServerStore, body: str) -> Option<str> needs { std.sys.Fs } {
+pub fn serve_mcp(st: ServerStore, body: str) -> Option<str> needs { std.sys.Fs } {
     let msg = match try std.json.Value.parse(body) {
         .Ok(value) => value
         .Err(bad) => return .Some(rpc_error(.Null, RPC_PARSE_ERROR, "not JSON: ${bad.format()}"))
@@ -182,7 +182,7 @@ pub fn serve_mcp(mut st: ServerStore, body: str) -> Option<str> needs { std.sys.
         "initialize" => rpc_result(id, initialize_result(params))
         "ping" => rpc_result(id, "{}")
         "tools/list" => rpc_result(id, tools_result())
-        "tools/call" => call_tool(mut st, id, params)
+        "tools/call" => call_tool(st, id, params)
         _ => rpc_error(id, RPC_NO_METHOD, "unknown method $name")
     })
 }
@@ -203,7 +203,7 @@ priv fn tools_result() -> str {
 
 // ── Tools ───────────────────────────────────────────────────────────────────
 
-priv fn call_tool(mut st: ServerStore, id: std.json.Value, params: std.json.Value) -> str needs { std.sys.Fs } {
+priv fn call_tool(st: ServerStore, id: std.json.Value, params: std.json.Value) -> str needs { std.sys.Fs } {
     let name: str = if params.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
     let known = false
     for t in mcp_tools() { if t.name == name { known = true } }
@@ -211,7 +211,7 @@ priv fn call_tool(mut st: ServerStore, id: std.json.Value, params: std.json.Valu
     let args = if params.get_view("arguments") is .Some(a) { if a.is_null() { "{}" } else { a.encode() } } else { "{}" }
     // The model sees a failed call's message, unlike a JSON-RPC error
     let (text, failed): (str, bool) = try {
-        (run_tool(mut st, name, args)?, false)
+        (run_tool(st, name, args)?, false)
     } catch {
         ApiError { message, .. } => (message, true)
     }
@@ -228,43 +228,54 @@ struct ToolSheet { sheet: Option<str> = .None }
 struct ToolCell { sheet: Option<str> = .None, cell: str }
 
 /// The document a tool call means.
-priv fn tool_doc(st: ServerStore, args: str) -> u64 fails { ApiError } {
-    if decode_body<ToolDoc>(args)?.doc_id is .Some(id) { return st.index_of(id)? }
-    if st.docs.len() == 1 { return 0 }
-    if st.docs.is_empty() { fail bad_request("no workbook is open; use sheets_open") }
-    fail bad_request("${st.docs.len()} workbooks are open; give the doc_id of one from sheets_list")
+priv fn tool_doc(st: ServerStore, args: str) -> str fails { ApiError } {
+    if decode_body<ToolDoc>(args)?.doc_id is .Some(id) { return id.clone() }
+    st.only_doc()?
 }
 
-priv fn run_tool(mut st: ServerStore, name: str, args: str) -> str needs { std.sys.Fs } fails { ApiError } {
+priv fn run_tool(st: ServerStore, name: str, args: str) -> str needs { std.sys.Fs } fails { ApiError } {
     if name == "sheets_list" { return std.json.encode(st.list()) }
     if name == "sheets_open" { return std.json.encode(st.open(decode_body<protocol.OpenDocReq>(args)?)?) }
-    let at = tool_doc(st, args)?
+    let id = tool_doc(st, args)?
+    if name == "sheets_save" { return std.json.encode(st.save(id, decode_body<protocol.SaveReq>(args)?)?) }
+    let entry = st.find(id)?
+    defer drop_entry(move entry)
+    let done = std.sync.Shared.with<DocEntry, Result<str, ApiError>>(entry) { e => try run_tool_on(e, name, args) }
+    (move done)?
+}
+
+priv fn run_tool_on(e: DocEntry, name: str, args: str) -> str fails { ApiError } {
+    std.sync.Mutex.with<DocSession, str>(e.session) { mut d =>
+        doc_enter(d)?
+        let done: Result<str, ApiError> = try run_doc_tool(mut d, name, args)
+        doc_leave(mut d, e.feed)
+        (move done)?
+    }
+}
+
+priv fn run_doc_tool(mut d: DocSession, name: str, args: str) -> str fails { ApiError } {
     match name {
-        "sheets_inspect" => std.json.encode(doc_inspect(st.docs[at]))
-        "sheets_read" => std.json.encode(doc_read(st.docs[at], decode_body<protocol.ReadRangeReq>(args)?)?)
+        "sheets_inspect" => std.json.encode(doc_inspect(d))
+        "sheets_read" => std.json.encode(doc_read(d, decode_body<protocol.ReadRangeReq>(args)?)?)
         "sheets_rules" => {
-            let sheet = resolve_sheet(st.docs[at], decode_body<ToolSheet>(args)?.sheet, .None)?
-            std.json.encode(sheet_rules_dto(st.docs[at].wb, sheet))
+            let sheet = resolve_sheet(d, decode_body<ToolSheet>(args)?.sheet, .None)?
+            std.json.encode(sheet_rules_dto(d.wb, sheet))
         }
         "sheets_objects" => {
-            let sheet = resolve_sheet(st.docs[at], decode_body<ToolSheet>(args)?.sheet, .None)?
-            std.json.encode(list_objects(st.docs[at].wb, sheet))
+            let sheet = resolve_sheet(d, decode_body<ToolSheet>(args)?.sheet, .None)?
+            std.json.encode(list_objects(d.wb, sheet))
         }
         "sheets_cell_meta" => {
             let asked = decode_body<ToolCell>(args)?
-            let (sheet, row, col) = resolve_cell(st.docs[at], asked.sheet, .None, .Some(asked.cell.clone()), .None, .None)?
-            std.json.encode(cell_meta(st.docs[at].wb, sheet, row, col))
+            let (sheet, row, col) = resolve_cell(d, asked.sheet, .None, .Some(asked.cell.clone()), .None, .None)?
+            std.json.encode(cell_meta(d.wb, sheet, row, col))
         }
-        "sheets_audit" => std.json.encode(doc_audit(st.docs[at]))
-        "sheets_patch" => std.json.encode(doc_patch(mut st.docs[at], decode_body<protocol.PatchReq>(args)?)?)
-        "sheets_eval" => std.json.encode(doc_eval(st.docs[at], decode_body<protocol.EvalReq>(args)?)?)
+        "sheets_audit" => std.json.encode(doc_audit(d))
+        "sheets_patch" => std.json.encode(doc_patch(mut d, decode_body<protocol.PatchReq>(args)?)?)
+        "sheets_eval" => std.json.encode(doc_eval(d, decode_body<protocol.EvalReq>(args)?)?)
         "sheets_undo" | "sheets_redo" => {
             let actor = decode_body<protocol.ActorReq>(args)?.actor
-            std.json.encode(doc_undo_redo(mut st.docs[at], actor, name == "sheets_undo")?)
-        }
-        "sheets_save" => {
-            let doc_id = st.docs[at].doc_id.clone()
-            std.json.encode(st.save(doc_id, decode_body<protocol.SaveReq>(args)?)?)
+            std.json.encode(doc_undo_redo(mut d, actor, name == "sheets_undo")?)
         }
         _ => { fail not_found("unknown tool \"$name\"") }
     }

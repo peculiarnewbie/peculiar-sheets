@@ -1,4 +1,12 @@
-/// The open documents. Everything here runs on the server's one thread, under the store's lock.
+/// The open documents, each behind a lock of its own, so that work on one never holds up another.
+///
+/// A thread may take these locks in this order only, and any of them may be left out:
+///   1. `DocEntry.saving`, for a whole save with its disk access
+///   2. `DocEntry.session`, for work on the workbook
+///   3. `ServerStore.registry`, for a look at which documents there are
+///   4. `DocEntry.feed`, for a look at what happened to one
+/// The last two are never held during work on a workbook or a file, so the thread that answers
+/// connections can take them at any time.
 namespace server
 
 /// A request that cannot be served: the HTTP status and what to tell the caller.
@@ -48,24 +56,120 @@ pub struct DocSession {
     /// Undo beyond the first step of the engine's history, and redo beyond its last
     pub past: Vec<Checkpoint> = []
     pub future: Vec<Checkpoint> = []
+    /// Events that `doc_leave` has not passed on yet
+    pub events: Vec<protocol.DocEvent> = []
+    pub closed: bool = false
+}
+
+/// What others may know of a document without waiting for work on it.
+pub struct DocFeed {
+    pub summary: protocol.DocSummary
     pub events: Vec<protocol.DocEvent> = []
 }
 
-pub struct ServerStore {
-    pub docs: Vec<DocSession> = []
+pub struct DocEntry {
+    pub saving: std.sync.Mutex<()>
+    pub session: std.sync.Mutex<DocSession>
+    pub feed: std.sync.Mutex<DocFeed>
+}
+
+/// An open document in the registry.
+pub struct DocSlot {
+    pub doc_id: str
+    /// `path_key` of its file
+    pub key: Option<str>
+    pub entry: std.sync.Shared<DocEntry>
+}
+
+/// A path that a document will have once it is saved there.
+pub struct PathClaim {
+    pub key: str
+    pub doc_id: str
+}
+
+pub struct DocRegistry {
+    pub docs: Vec<DocSlot> = []
+    pub claims: Vec<PathClaim> = []
     pub closed: Vec<protocol.DocEvent> = []
-    /// Part of every document id, so that ids of an earlier server are never mistaken for new ones
-    pub seed: str
     pub next_doc: u64 = 1
     pub stopping: bool = false
 }
 
-pub fn ServerStore.new(seed: str) -> ServerStore { ServerStore { seed: seed.clone() } }
+pub struct ServerStore {
+    /// Part of every document id, so that ids of an earlier server are never mistaken for new ones
+    pub seed: str
+    pub registry: std.sync.Mutex<DocRegistry>
+}
 
-/// Position of a document in `docs`.
-pub fn ServerStore.index_of(st: ServerStore, doc_id: str) -> u64 fails { ApiError } {
-    for i in 0..st.docs.len() { if st.docs[i].doc_id == doc_id { return i } }
-    fail not_found("there is no open document \"$doc_id\"")
+pub fn ServerStore.new(seed: str) -> ServerStore {
+    ServerStore { seed: seed.clone(), registry: std.sync.Mutex.new<DocRegistry>(DocRegistry {}) }
+}
+
+/// Forget all documents. Nobody may use the store any more.
+pub fn ServerStore.release(move st: ServerStore) {
+    let ServerStore { registry, .. } = move st
+    let DocRegistry { docs, .. } = std.sync.Mutex.into_inner<DocRegistry>(move registry)
+    std.Vec.drain_with<DocSlot>(move docs) { move slot => drop_slot(move slot) }
+}
+
+priv fn drop_slot(move slot: DocSlot) {
+    let DocSlot { entry, .. } = move slot
+    drop_entry(move entry)
+}
+
+/// The last one to let go of a document frees its workbook.
+pub fn drop_entry(move entry: std.sync.Shared<DocEntry>) {
+    std.sync.Shared.release_with<DocEntry>(move entry) { move e =>
+        let DocEntry { saving, session, feed } = move e
+        std.sync.Mutex.into_inner<()>(move saving)
+        let _ = std.sync.Mutex.into_inner<DocSession>(move session)
+        let _ = std.sync.Mutex.into_inner<DocFeed>(move feed)
+    }
+}
+
+priv fn no_document(doc_id: str) -> ApiError { not_found("there is no open document \"$doc_id\"") }
+
+/// A handle to a document, for `drop_entry` in the end.
+pub fn ServerStore.find(st: ServerStore, doc_id: str) -> std.sync.Shared<DocEntry> fails { ApiError } {
+    std.sync.Mutex.with<DocRegistry, std.sync.Shared<DocEntry>>(st.registry) { mut reg =>
+        for i in 0..reg.docs.len() { if reg.docs[i].doc_id == doc_id { return reg.docs[i].entry.share() } }
+        fail no_document(doc_id)
+    }
+}
+
+/// Starts a turn with a document, whose `session` is locked. It may have been closed in the meantime.
+pub fn doc_enter(d: DocSession) fails { ApiError } {
+    if d.closed { fail no_document(d.doc_id) }
+}
+
+/// Ends every turn that could have changed the document, so that listeners learn of its new events.
+pub fn doc_leave(mut d: DocSession, feed: std.sync.Mutex<DocFeed>) {
+    let events = std.mem.replace(mut d.events, Vec.new())
+    let summary = doc_summary(d)
+    std.sync.Mutex.with<DocFeed, ()>(feed) { mut f =>
+        f.summary = summary.clone()
+        for event in events {
+            if f.events.len() >= MAX_EVENTS { let _ = try f.events.remove(0) }
+            f.events.push(event.clone())
+        }
+    }
+}
+
+/// The only open document, for callers that do not name one.
+pub fn ServerStore.only_doc(st: ServerStore) -> str fails { ApiError } {
+    std.sync.Mutex.with<DocRegistry, str>(st.registry) { mut reg =>
+        if reg.docs.is_empty() { fail bad_request("no workbook is open; use sheets_open") }
+        if reg.docs.len() > 1 { fail bad_request("${reg.docs.len()} workbooks are open; give the doc_id of one from sheets_list") }
+        reg.docs[0].doc_id.clone()
+    }
+}
+
+pub fn ServerStore.stop(st: ServerStore) {
+    std.sync.Mutex.with<DocRegistry, ()>(st.registry) { mut reg => reg.stopping = true }
+}
+
+pub fn ServerStore.stopping(st: ServerStore) -> bool {
+    std.sync.Mutex.with<DocRegistry, bool>(st.registry) { mut reg => reg.stopping }
 }
 
 // ── Summaries ───────────────────────────────────────────────────────────────
@@ -84,31 +188,42 @@ pub fn doc_summary(d: DocSession) -> protocol.DocSummary {
     }
 }
 
+priv fn slot_summary(slot: DocSlot) -> protocol.DocSummary {
+    std.sync.Shared.with<DocEntry, protocol.DocSummary>(slot.entry) { e =>
+        std.sync.Mutex.with<DocFeed, protocol.DocSummary>(e.feed) { mut f => f.summary.clone() }
+    }
+}
+
 pub fn ServerStore.list(st: ServerStore) -> protocol.ListDocsResp {
-    protocol.ListDocsResp { docs: [doc_summary(st.docs[i]) for i in 0..st.docs.len()] }
+    std.sync.Mutex.with<DocRegistry, protocol.ListDocsResp>(st.registry) { mut reg =>
+        protocol.ListDocsResp { docs: [slot_summary(reg.docs[i]) for i in 0..reg.docs.len()] }
+    }
 }
 
 // ── Opening ─────────────────────────────────────────────────────────────────
 
-pub fn ServerStore.open(mut st: ServerStore, req: protocol.OpenDocReq) -> protocol.OpenDocResp
+pub fn ServerStore.open(st: ServerStore, req: protocol.OpenDocReq) -> protocol.OpenDocResp
     needs { std.sys.Fs } fails { ApiError } {
     match req.mode {
         "blank" => {
             let wb = engine.workbook_new()
             let _ = engine.workbook_create_sheet(mut wb, "Sheet1", NEW_SHEET_ROWS, NEW_SHEET_COLS)
-            st.add(LoadedWorkbook { wb: move wb, summary: "New workbook" }, .None, "Untitled")
+            st.add(LoadedWorkbook { wb: move wb, summary: "New workbook" }, .None, "Untitled", false)?
         }
-        "sample_50k" => st.add(sample_50k_workbook(), .None, "Sample 50k")
+        "sample_50k" => st.add(sample_50k_workbook(), .None, "Sample 50k", false)?
         "file" => {
             let .Some(raw) = req.path else { fail bad_request("mode \"file\" needs a path") }
             let path = canonical_path(raw)?
             if req.reuse_existing {
-                if st.find_path(path) is .Some(at) { return protocol.OpenDocResp { doc: doc_summary(st.docs[at]) } }
+                let key = path_key(path)
+                let open = std.sync.Mutex.with<DocRegistry, Option<protocol.DocSummary>>(st.registry) { mut reg => reg.attach(key)? }
+                if open is .Some(doc) { return protocol.OpenDocResp { doc: doc.clone() } }
             }
+            // No lock is held while the file is read
             match move load_workbook_file(path) {
                 .Ok(loaded) => {
                     let title = path_file_name(path)
-                    st.add(move loaded, .Some(path), title)
+                    st.add(move loaded, .Some(path), title, req.reuse_existing)?
                 }
                 .Err(reason) => { fail ApiError { status: 422, code: "cannot_open", message: reason } }
             }
@@ -117,15 +232,21 @@ pub fn ServerStore.open(mut st: ServerStore, req: protocol.OpenDocReq) -> protoc
     }
 }
 
-priv fn ServerStore.add(mut st: ServerStore, move loaded: LoadedWorkbook, path: Option<str>, title: str) -> protocol.OpenDocResp {
+/// Registers a document. With `reuse`, another one that got the file open in the meantime wins.
+priv fn ServerStore.add(st: ServerStore, move loaded: LoadedWorkbook, path: Option<str>, title: str, reuse: bool) -> protocol.OpenDocResp
+    fails { ApiError } {
     let LoadedWorkbook { wb, summary } = move loaded
     let first = if wb.sheets.is_empty() {
         engine.workbook_create_sheet(mut wb, "Sheet1", NEW_SHEET_ROWS, NEW_SHEET_COLS)
     } else {
         first_visible_sheet(wb)
     }
-    let doc = DocSession {
-        doc_id: "doc_${st.seed}_${st.next_doc}",
+    let number = std.sync.Mutex.with<DocRegistry, u64>(st.registry) { mut reg =>
+        reg.next_doc = reg.next_doc + 1
+        reg.next_doc - 1
+    }
+    let session = DocSession {
+        doc_id: "doc_${st.seed}_$number",
         wb: move wb,
         path: path.clone(),
         title: title.clone(),
@@ -135,18 +256,68 @@ priv fn ServerStore.add(mut st: ServerStore, move loaded: LoadedWorkbook, path: 
         last_actor: "",
         last_summary: move summary,
     }
-    st.next_doc = st.next_doc + 1
-    let resp = protocol.OpenDocResp { doc: doc_summary(doc) }
-    st.docs.push(move doc)
-    resp
+    let own = doc_summary(session)
+    let key: Option<str> = if path is .Some(p) { .Some(path_key(p)) } else { .None }
+    let pending: Option<DocSlot> = .Some(DocSlot {
+        doc_id: own.doc_id.clone(),
+        key: key.clone(),
+        entry: std.sync.Shared.new<DocEntry>(DocEntry {
+            saving: std.sync.Mutex.new<()>(()),
+            session: std.sync.Mutex.new<DocSession>(move session),
+            feed: std.sync.Mutex.new<DocFeed>(DocFeed { summary: own.clone() }),
+        }),
+    })
+    let other = std.sync.Mutex.with<DocRegistry, Result<Option<protocol.DocSummary>, ApiError>>(st.registry) { mut reg =>
+        if reuse {
+            if key is .Some(k) {
+                let found: Result<Option<protocol.DocSummary>, ApiError> = try reg.attach(k)
+                if !(found is .Ok(.None)) { return found }
+            }
+        }
+        if move std.mem.replace<Option<DocSlot>>(mut pending, .None) is .Some(slot) { reg.docs.push(move slot) }
+        .Ok(.None)
+    }
+    // A workbook that lost is freed here, under no lock
+    if move pending is .Some(slot) { drop_slot(move slot) }
+    protocol.OpenDocResp { doc: other? ?? own }
 }
 
-/// The document that has a file open. `path` is canonical.
-pub fn ServerStore.find_path(st: ServerStore, path: str) -> Option<u64> {
-    for i in 0..st.docs.len() {
-        if st.docs[i].path is .Some(own) { if path_key(own) == path_key(path) { return .Some(i) } }
+/// Position of the document that has a file open.
+priv fn DocRegistry.owner(reg: DocRegistry, key: str) -> Option<u64> {
+    for i in 0..reg.docs.len() { if reg.docs[i].key is .Some(own) { if own == key { return .Some(i) } } }
+    .None
+}
+
+/// The document that has a file open already.
+priv fn DocRegistry.attach(reg: DocRegistry, key: str) -> Option<protocol.DocSummary> fails { ApiError } {
+    if reg.owner(key) is .Some(at) { return .Some(slot_summary(reg.docs[at])) }
+    for i in 0..reg.claims.len() {
+        if reg.claims[i].key == key { fail conflict("${reg.claims[i].doc_id} is being saved to this file; try again") }
     }
     .None
+}
+
+/// Makes sure that no other document has or gets a file. With `take`, `doc_id` will have it.
+priv fn DocRegistry.claim(mut reg: DocRegistry, doc_id: str, path: str, take: bool) fails { ApiError } {
+    let key = path_key(path)
+    if reg.owner(key) is .Some(at) {
+        if reg.docs[at].doc_id != doc_id { fail conflict("$path is open as ${reg.docs[at].doc_id}; save to another file") }
+    }
+    for i in 0..reg.claims.len() {
+        if reg.claims[i].key == key { fail conflict("${reg.claims[i].doc_id} is being saved to $path; save to another file") }
+    }
+    if take { reg.claims.push(PathClaim { key: move key, doc_id: doc_id.clone() }) }
+}
+
+/// Ends the claim of a document, which now has the file or not.
+priv fn DocRegistry.settle(mut reg: DocRegistry, doc_id: str, taken: bool) {
+    for i in 0..reg.claims.len() {
+        if reg.claims[i].doc_id != doc_id { continue }
+        let key = reg.claims[i].key.clone()
+        let _ = try reg.claims.remove(i)
+        if taken { for s in 0..reg.docs.len() { if reg.docs[s].doc_id == doc_id { reg.docs[s].key = .Some(key.clone()) } } }
+        return
+    }
 }
 
 /// Links, `.` and `..` resolved. The file need not exist, but its folder must.
@@ -170,7 +341,6 @@ pub fn doc_commit(mut d: DocSession, actor: str, summary: str, structural_change
     d.revision = d.revision + 1
     d.last_actor = actor.clone()
     d.last_summary = summary.clone()
-    if d.events.len() >= MAX_EVENTS { let _ = try d.events.remove(0) }
     d.events.push(doc_event(d, structural_changed, dirty_count))
 }
 
@@ -190,10 +360,43 @@ priv fn doc_event(d: DocSession, structural_changed: bool, dirty_count: u64) -> 
 
 /// What happened after a revision, merged into the last event. `.None` when nothing did.
 pub fn ServerStore.event_after(st: ServerStore, doc_id: str, after: u64) -> Option<protocol.DocEvent> fails { ApiError } {
-    for i in 0..st.closed.len() { if st.closed[i].doc_id == doc_id { return .Some(st.closed[i].clone()) } }
-    let d = st.index_of(doc_id)?
-    if st.docs[d].revision <= after || st.docs[d].events.is_empty() { return .None }
-    let events = st.docs[d].events.view_of()
+    st.ask_feed(doc_id) { f => merged_event(f, after) }?
+}
+
+/// The first single event after a revision, for streams.
+pub fn ServerStore.next_event(st: ServerStore, doc_id: str, after: u64) -> Option<protocol.DocEvent> {
+    let found: Result<Option<protocol.DocEvent>, ApiError> = try st.ask_feed(doc_id) { f =>
+        for i in 0..f.events.len() { if f.events[i].revision > after { return .Some(f.events[i].clone()) } }
+        .None
+    }
+    found.ok() ?? .None
+}
+
+pub fn ServerStore.revision_of(st: ServerStore, doc_id: str) -> u64 fails { ApiError } {
+    std.sync.Mutex.with<DocRegistry, u64>(st.registry) { mut reg =>
+        for i in 0..reg.docs.len() { if reg.docs[i].doc_id == doc_id { return slot_summary(reg.docs[i]).revision } }
+        fail no_document(doc_id)
+    }
+}
+
+/// Looks for an event of a document. One that is closed has only its last event left.
+@inline
+priv fn ServerStore.ask_feed(st: ServerStore, doc_id: str, pick: |DocFeed| -> Option<protocol.DocEvent>) -> Option<protocol.DocEvent> fails { ApiError } {
+    std.sync.Mutex.with<DocRegistry, Option<protocol.DocEvent>>(st.registry) { mut reg =>
+        for i in 0..reg.closed.len() { if reg.closed[i].doc_id == doc_id { return .Some(reg.closed[i].clone()) } }
+        for i in 0..reg.docs.len() {
+            if reg.docs[i].doc_id != doc_id { continue }
+            return std.sync.Shared.with<DocEntry, Option<protocol.DocEvent>>(reg.docs[i].entry) { e =>
+                std.sync.Mutex.with<DocFeed, Option<protocol.DocEvent>>(e.feed) { mut f => pick(f) }
+            }
+        }
+        fail no_document(doc_id)
+    }
+}
+
+priv fn merged_event(f: DocFeed, after: u64) -> Option<protocol.DocEvent> {
+    if f.summary.revision <= after || f.events.is_empty() { return .None }
+    let events = f.events.view_of()
     let merged = events[events.len() - 1].clone()
     // Some of the changes may be forgotten already
     if events[0].revision > after + 1 { merged.structural_changed = true }
@@ -205,24 +408,39 @@ pub fn ServerStore.event_after(st: ServerStore, doc_id: str, after: u64) -> Opti
     .Some(move merged)
 }
 
-/// The first single event after a revision, for streams.
-pub fn ServerStore.next_event(st: ServerStore, doc_id: str, after: u64) -> Option<protocol.DocEvent> {
-    for i in 0..st.closed.len() { if st.closed[i].doc_id == doc_id { return .Some(st.closed[i].clone()) } }
-    let d: u64 = st.index_of(doc_id) ?? return .None
-    for i in 0..st.docs[d].events.len() {
-        if st.docs[d].events[i].revision > after { return .Some(st.docs[d].events[i].clone()) }
+/// Waits for a save of the document that is under way.
+pub fn ServerStore.close(st: ServerStore, doc_id: str, actor: str) fails { ApiError } {
+    let entry = st.find(doc_id)?
+    defer drop_entry(move entry)
+    let done = std.sync.Shared.with<DocEntry, Result<(), ApiError>>(entry) { e =>
+        std.sync.Mutex.with<(), Result<(), ApiError>>(e.saving) { mut _s => try st.close_entry(e, actor) }
     }
-    .None
+    done?
 }
 
-pub fn ServerStore.close(mut st: ServerStore, doc_id: str, actor: str) fails { ApiError } {
-    let at = st.index_of(doc_id)?
-    doc_commit(mut st.docs[at], actor, "Closed ${st.docs[at].title}", true, 0)
-    let last = doc_event(st.docs[at], true, 0)
+priv fn ServerStore.close_entry(st: ServerStore, e: DocEntry, actor: str) fails { ApiError } {
+    std.sync.Mutex.with<DocSession, ()>(e.session) { mut d =>
+        doc_enter(d)?
+        st.forget(mut d, actor)
+        doc_leave(mut d, e.feed)
+    }
+}
+
+priv fn ServerStore.forget(st: ServerStore, mut d: DocSession, actor: str) {
+    doc_commit(mut d, actor, "Closed ${d.title}", true, 0)
+    d.closed = true
+    let last = doc_event(d, true, 0)
     last.closed = true
-    if st.closed.len() >= MAX_CLOSED { let _ = try st.closed.remove(0) }
-    st.closed.push(move last)
-    let _ = try st.docs.remove(at)
+    std.sync.Mutex.with<DocRegistry, ()>(st.registry) { mut reg =>
+        if reg.closed.len() >= MAX_CLOSED { let _ = try reg.closed.remove(0) }
+        reg.closed.push(last.clone())
+        for i in 0..reg.docs.len() {
+            if reg.docs[i].doc_id != d.doc_id { continue }
+            // Never the last handle: the caller has one
+            if move (try reg.docs.remove(i)) is .Ok(slot) { drop_slot(move slot) }
+            return
+        }
+    }
 }
 
 // ── Undo & Redo ─────────────────────────────────────────────────────────────
@@ -264,7 +482,7 @@ pub fn doc_fix_active(mut d: DocSession) {
 }
 
 /// Of a workbook with at least one sheet.
-priv fn first_visible_sheet(wb: engine.Workbook) -> engine.SheetId {
+pub fn first_visible_sheet(wb: engine.Workbook) -> engine.SheetId {
     for i in 0..wb.sheets.len() { if !wb.sheets[i].hidden { return wb.sheets[i].id } }
     wb.sheets[0].id
 }
@@ -308,48 +526,85 @@ pub fn doc_undo_redo(mut d: DocSession, actor: str, undo: bool) -> protocol.Patc
 
 // ── Saving ──────────────────────────────────────────────────────────────────
 
-pub fn ServerStore.save(mut st: ServerStore, doc_id: str, req: protocol.SaveReq) -> protocol.SaveResp
+/// A save between its two turns with the document.
+priv struct SavePlan {
+    path: str
+    bytes: Vec<u8>
+    /// Revision that `bytes` hold
+    revision: u64
+    /// The document moves to the file, or stays with it. An exported CSV is a copy instead: the
+    /// document keeps its own path and its unsaved changes.
+    own: bool
+}
+
+/// The document is only locked while its bytes are made, not while they go to the disk.
+pub fn ServerStore.save(st: ServerStore, doc_id: str, req: protocol.SaveReq) -> protocol.SaveResp
     needs { std.sys.Fs } fails { ApiError } {
-    let at = st.index_of(doc_id)?
-    let asked: Option<str> = match req.path {
-        .Some(path) => .Some(canonical_path(path)?)
-        .None => st.docs[at].path.clone()
+    let entry = st.find(doc_id)?
+    defer drop_entry(move entry)
+    let given: Option<str> = if req.path is .Some(path) { .Some(canonical_path(path)?) } else { .None }
+    let done = std.sync.Shared.with<DocEntry, Result<protocol.SaveResp, ApiError>>(entry) { e =>
+        // One save at a time, or an older one could reach the disk last
+        std.sync.Mutex.with<(), Result<protocol.SaveResp, ApiError>>(e.saving) { mut _s => try st.save_entry(e, given, req.active_sheet) }
     }
+    (move done)?
+}
+
+priv fn ServerStore.save_entry(st: ServerStore, e: DocEntry, given: Option<str>, active_sheet: Option<u32>) -> protocol.SaveResp
+    needs { std.sys.Fs } fails { ApiError } {
+    let plan = std.sync.Mutex.with<DocSession, SavePlan>(e.session) { mut d =>
+        doc_enter(d)?
+        st.plan_save(d, given, active_sheet)?
+    }
+    let written = write_workbook_file(plan.path, plan.bytes.view_of())
+    std.sync.Mutex.with<DocSession, protocol.SaveResp>(e.session) { mut d =>
+        std.sync.Mutex.with<DocRegistry, ()>(st.registry) { mut reg => reg.settle(d.doc_id, written is .Ok(_)) }
+        let msg: str = match written {
+            .Ok(line) => line.clone()
+            .Err(reason) => { fail ApiError { status: 422, code: "cannot_save", message: reason.clone() } }
+        }
+        if active_sheet is .Some(raw) { d.active_sheet = engine.SheetId { raw } }
+        // A hidden sheet can be exported, but not be looked at
+        doc_fix_active(mut d)
+        if plan.own {
+            d.title = path_file_name(plan.path)
+            d.path = .Some(plan.path.clone())
+            // Changes made during the save are not in the file
+            if d.revision == plan.revision { d.unsaved = false }
+            doc_commit(mut d, if d.last_actor.is_empty() { "server" } else { d.last_actor.clone() }, msg, false, 0)
+        }
+        doc_leave(mut d, e.feed)
+        protocol.SaveResp { path: plan.path.clone(), msg, unsaved: d.unsaved, revision: d.revision }
+    }
+}
+
+priv fn ServerStore.plan_save(st: ServerStore, d: DocSession, given: Option<str>, active_sheet: Option<u32>) -> SavePlan fails { ApiError } {
+    let asked: Option<str> = if given.is_some() { given.clone() } else { d.path.clone() }
     let .Some(path) = asked else { fail bad_request("the document has no file yet: give a path to save to") }
     if !(path_has_ext(path, ".xlsx") || path_has_ext(path, ".pswb") || path_has_ext(path, ".csv")) {
         fail bad_request("cannot save as ${path_file_name(path)}: use .xlsx, .pswb or .csv")
     }
-    if st.find_path(path) is .Some(owner) {
-        if owner != at { fail conflict("$path is open as ${st.docs[owner].doc_id}; save to another file") }
-    }
-    let sheet = st.docs[at].active_sheet
-    if req.active_sheet is .Some(raw) {
+    let sheet = d.active_sheet
+    if active_sheet is .Some(raw) {
         sheet = engine.SheetId { raw }
-        if !st.docs[at].wb.sheet_index_by_id.contains(sheet) { fail not_found("there is no sheet with id $raw") }
+        if !d.wb.sheet_index_by_id.contains(sheet) { fail not_found("there is no sheet with id $raw") }
     }
     let csv = path_has_ext(path, ".csv")
-    let lossy = csv && (st.docs[at].wb.sheets.len() > 1 || st.docs[at].wb.formulas.len() > 0)
-    let is_own = match st.docs[at].path {
+    let lossy = csv && (d.wb.sheets.len() > 1 || d.wb.formulas.len() > 0)
+    let is_own = match d.path {
         .Some(own) => path_key(own) == path_key(path)
         .None => false
     }
-    if lossy && req.path.is_none() {
+    if lossy && given.is_none() {
         fail conflict("CSV cannot keep formulas or more than one sheet: give a path ending in .xlsx or .pswb")
     }
-
-    let msg: str = match save_workbook_file(st.docs[at].wb, sheet, path) {
-        .Ok(line) => line.clone()
-        .Err(reason) => { fail ApiError { status: 422, code: "cannot_save", message: reason.clone() } }
+    let own = !csv || (is_own && !lossy)
+    std.sync.Mutex.with<DocRegistry, ()>(st.registry) { mut reg => reg.claim(d.doc_id, path, own)? }
+    match move encode_workbook(d.wb, sheet, path) {
+        .Ok(bytes) => SavePlan { path, bytes: move bytes, revision: d.revision, own }
+        .Err(reason) => {
+            std.sync.Mutex.with<DocRegistry, ()>(st.registry) { mut reg => reg.settle(d.doc_id, false) }
+            fail ApiError { status: 422, code: "cannot_save", message: reason }
+        }
     }
-    st.docs[at].active_sheet = sheet
-    // A hidden sheet can be exported, but not be looked at
-    doc_fix_active(mut st.docs[at])
-    // An exported CSV is a copy: the document keeps its own path and its unsaved changes
-    if !csv || (is_own && !lossy) {
-        st.docs[at].title = path_file_name(path)
-        st.docs[at].path = .Some(path.clone())
-        st.docs[at].unsaved = false
-        doc_commit(mut st.docs[at], if st.docs[at].last_actor.is_empty() { "server" } else { st.docs[at].last_actor.clone() }, msg, false, 0)
-    }
-    protocol.SaveResp { path, msg, unsaved: st.docs[at].unsaved, revision: st.docs[at].revision }
 }

@@ -1,4 +1,5 @@
-/// Loading, saving and picking spreadsheet files through `std.sys.Fs` and `FileDialogHost`.
+/// Loading, saving and picking spreadsheet files through `std.sys.Fs` and `FileDialogHost`, and
+/// opening web links through `UrlOpener`.
 namespace desktop
 
 pub struct LoadedWorkbook {
@@ -129,19 +130,28 @@ priv fn tsv_to_csv(tsv: str) -> str {
 /// Write `active_sheet` as CSV values to a `.csv` path, or the whole workbook: as a snapshot to a
 /// `.pswb` path, as `.xlsx` to any other. Gives a status line.
 pub fn save_workbook_file(wb: engine.Workbook, active_sheet: engine.SheetId, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if path_has_ext(path, ".csv") {
+        let csv = engine.workbook_export_csv(wb, active_sheet)
+        return write_saved_file(path, std.bytes.of_str(csv).view_of())
+    }
+    if path_has_ext(path, ".pswb") {
+        return write_saved_file(path, engine.workbook_save_snapshot(wb).view_of())
+    }
+    match move engine.workbook_save_xlsx(wb) {
+        .Ok(data) => write_saved_file(path, data.view_of())
+        .Err(reason) => .Err("Cannot save ${path_file_name(path)}: $reason")
+    }
+}
+
+/// Write a finished PDF document. Gives a status line.
+pub fn save_pdf_file(path: str, pdf_bytes: [u8]) -> Result<str, str> needs { std.sys.Fs } {
+    write_saved_file(path, pdf_bytes)
+}
+
+/// Replaces the file in one step, so a failed write leaves the old one intact.
+priv fn write_saved_file(path: str, data: [u8]) -> Result<str, str> needs { std.sys.Fs } {
     let name = path_file_name(path)
-    try {
-        if path_has_ext(path, ".csv") {
-            std.sys.write_text(path, engine.workbook_export_csv(wb, active_sheet))?
-        } else if path_has_ext(path, ".pswb") {
-            std.sys.Fs.write(path, engine.workbook_save_snapshot(wb))?
-        } else {
-            match move engine.workbook_save_xlsx(wb) {
-                .Ok(data) => std.sys.Fs.write(path, data)?
-                .Err(reason) => { return .Err("Cannot save $name: $reason") }
-            }
-        }
-    } catch {
+    try { std.sys.Fs.write_atomic(path, data)? } catch {
         std.sys.IoError { kind, .. } => { return .Err("Cannot save $name: ${io_error_text(kind)}") }
     }
     .Ok("Saved $name")
@@ -173,6 +183,7 @@ pub enum SaveKind {
     Workbook
     Snapshot
     Csv
+    Pdf
 }
 
 pub fn SaveKind.ext(kind: SaveKind) -> str {
@@ -180,6 +191,7 @@ pub fn SaveKind.ext(kind: SaveKind) -> str {
         .Workbook => ".xlsx"
         .Snapshot => ".pswb"
         .Csv => ".csv"
+        .Pdf => ".pdf"
     }
 }
 
@@ -205,12 +217,16 @@ pub fn pick_export_csv_file(suggested: str) -> Option<str> needs { FileDialogHos
     FileDialogHost.save_file("Export Sheet as CSV", suggested, .Csv)?
 }
 
+pub fn pick_export_pdf_file(suggested: str) -> Option<str> needs { FileDialogHost } fails { FileDialogError } {
+    FileDialogHost.save_file("Export as PDF", suggested, .Pdf)?
+}
+
 // ── Windows ─────────────────────────────────────────────────────────────────
 
 /// `c/win_dialog.c`. Both give the length of the path, 0 for cancelled, or a negative error.
 pub extern service WinFileDialogs {
     fn open_file(title: [u8], mut out_path: [u8]) -> i32 = "bs_win_open_file"
-    /// `kind` is 0 for `.xlsx`, 1 for `.pswb`, 2 for `.csv`.
+    /// `kind` is 0 for `.xlsx`, 1 for `.pswb`, 2 for `.csv`, 3 for `.pdf`.
     fn save_file(title: [u8], default_name: [u8], kind: i32, mut out_path: [u8]) -> i32 = "bs_win_save_file"
 }
 
@@ -243,6 +259,7 @@ pub layer FileDialogHost.Live: FileDialogHost needs { WinFileDialogs } {
             .Workbook => 0
             .Snapshot => 1
             .Csv => 2
+            .Pdf => 3
         }
         let status = WinFileDialogs.save_file(std.bytes.of_str(title).view_of(), std.bytes.of_str(suggested).view_of(), native_kind, mut path)
         dialog_answer(status, path)?
@@ -302,5 +319,73 @@ priv fn dialog_scripted(move reply: Option<Result<Option<str>, FileDialogError>>
         .Some(.Ok(path)) => path
         .Some(.Err(e)) => { fail e }
         .None => .None
+    }
+}
+
+// ── Web Links ───────────────────────────────────────────────────────────────
+
+/// Whether a link from a sheet may be given to the system: `http://` or `https://` in any case, then
+/// a host. Every other scheme could start a program. Control characters are refused, and so is `"`,
+/// which could add arguments to the browser's command line. `is_web_url` in `c/win_dialog.c` checks
+/// the same rules again.
+pub fn is_safe_web_url(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url)
+    let start: u64 = if lower.starts_with("https://") { 8 } else if lower.starts_with("http://") { 7 } else { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b < 32 || b == 127 || b == 34 { return false }
+    }
+    let end = start
+    while end < url.len() {
+        let b = url.byte(end)
+        // / \ ? #
+        if b == 47 || b == 92 || b == 63 || b == 35 { break }
+        if b == 32 { return false }
+        end += 1
+    }
+    end > start
+}
+
+/// `c/win_dialog.c`. Gives 0, or a negative error.
+pub extern service WinUrlOpener {
+    fn open_url(url: [u8]) -> i32 = "bs_win_open_url"
+}
+
+/// Opens a web link outside the app. The error is a line for the status bar.
+pub service UrlOpener {
+    fn open_url(url: str) -> Result<(), str>
+}
+
+const UNSAFE_URL_TEXT: str = "Cannot open the link: only http and https addresses are allowed"
+
+pub layer UrlOpener.Live: UrlOpener needs { WinUrlOpener } {
+    fn open_url(url: str) -> Result<(), str> {
+        if !is_safe_web_url(url) { return .Err(UNSAFE_URL_TEXT.clone()) }
+        let status = WinUrlOpener.open_url(std.bytes.of_str(url).view_of())
+        if status == 0 { return .Ok(()) }
+        if status == -1 { return .Err(UNSAFE_URL_TEXT.clone()) }
+        if status == -2 { return .Err("Cannot open the link: it is too long") }
+        .Err("Windows could not open the link (error ${-status - 1000})")
+    }
+}
+
+/// Reads what `UrlOpener.Memory` was asked to open.
+pub service UrlOpenerCtrl {
+    /// Accepted links only, oldest first.
+    fn opened_urls() -> Vec<str>
+}
+
+/// Test double with the checks of `Live`. It never starts a browser.
+pub layer UrlOpener.Memory: UrlOpener, UrlOpenerCtrl {
+    let opened: Shared<Mutex<Vec<str>>> = Shared.new_mutex(Vec.new())
+
+    fn open_url(url: str) -> Result<(), str> {
+        if !is_safe_web_url(url) { return .Err(UNSAFE_URL_TEXT.clone()) }
+        opened.with_mutex { mut urls => urls.push(url.clone()) }
+        .Ok(())
+    }
+
+    fn opened_urls() -> Vec<str> {
+        opened.with_mutex { mut urls => urls.clone() }
     }
 }

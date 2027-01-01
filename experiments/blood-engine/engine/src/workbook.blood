@@ -9,7 +9,7 @@ pub struct FormulaRecord {
     pub raw_source: Option<str>
     /// `ast` with its defined names replaced by what they stand for; `.None` when it has none.
     pub resolved: Option<ExprArena>
-    /// Targets of INDIRECT calls entered in the dependency graph.
+    /// Targets of INDIRECT and OFFSET calls entered in the dependency graph.
     pub live_refs: Vec<RangeTarget>
     /// Grows with every formula entered. Of two arrays that overlap, the older formula's stays.
     pub stamp: u64
@@ -40,7 +40,7 @@ pub struct Workbook {
     pub custom_num_fmts: Vec<str>
     /// Id by code
     priv num_fmt_ids: Map<str, u32>
-    /// Formulas with INDIRECT, ROW() or COLUMN(), and those the next recalculation must include.
+    /// Formulas with INDIRECT, OFFSET, RAND, ROW() or COLUMN(), and those the next recalculation must include.
     priv live_formulas: Set<StableCellKey>
     priv live_pending: Vec<StableCellKey>
     /// Formulas with a SUBTOTAL, which skips the results of others and can skip hidden rows.
@@ -48,6 +48,13 @@ pub struct Workbook {
     /// Formulas with a SPARKLINE, and what those that work draw. Read `workbook_get_sparkline`.
     priv sparkline_formulas: Set<StableCellKey>
     priv sparklines: Map<StableCellKey, SparklineData>
+    /// Date and time that TODAY and NOW give, as an Excel serial. The engine has no clock: the host
+    /// sets it with `workbook_set_clock_serial`.
+    pub clock_serial: f64 = DEFAULT_CLOCK_SERIAL
+    /// State of the generator behind RAND and RANDBETWEEN; see `workbook_seed_rng`.
+    pub rng_state: u64 = DEFAULT_RNG_STATE
+    /// Formulas with TODAY, NOW, RAND or RANDBETWEEN, which every recalculation includes.
+    pub volatile_formulas: Set<StableCellKey>
     /// Arrays that fill several cells.
     pub spills: SpillTable
     priv next_stamp: u64
@@ -78,6 +85,7 @@ pub fn workbook_new() -> Workbook {
         subtotal_formulas: Set.new(),
         sparkline_formulas: Set.new(),
         sparklines: Map.new(),
+        volatile_formulas: Set.new(),
         spills: spill_table_new(),
         next_stamp: 1,
         history: history_log_new(),
@@ -166,19 +174,20 @@ priv fn install_formula(
         dep_graph_register_names(mut wb.deps, key, move names)
         resolved = .Some(move expanded)
     }
-    let (live, array, subtotal, sparkline) = match resolved {
+    let (live, array, subtotal, sparkline, volatile) = match resolved {
         .Some(program) => {
             dep_graph_register(mut wb.deps, key, program)
-            (ast_is_live(program), may_be_array(program, program.root), ast_has_subtotal(program), ast_has_sparkline(program))
+            (ast_is_live(program), may_be_array(program, program.root), ast_has_subtotal(program), ast_has_sparkline(program), ast_is_volatile(program))
         },
         .None => {
             dep_graph_register(mut wb.deps, key, ast)
-            (ast_is_live(ast), may_be_array(ast, ast.root), ast_has_subtotal(ast), ast_has_sparkline(ast))
+            (ast_is_live(ast), may_be_array(ast, ast.root), ast_has_subtotal(ast), ast_has_sparkline(ast), ast_is_volatile(ast))
         },
     }
     if subtotal { let _ = wb.subtotal_formulas.insert(key) }
     if sparkline { let _ = wb.sparkline_formulas.insert(key) }
     if array { let _ = wb.spills.formulas.insert(key) }
+    if volatile { let _ = wb.volatile_formulas.insert(key) }
     if live {
         // Its live references are not registered yet
         let _ = wb.live_formulas.insert(key)
@@ -210,6 +219,9 @@ priv fn uninstall_formula(mut wb: Workbook, key: StableCellKey) -> Option<Formul
     }
     if wb.subtotal_formulas.len() > 0 {
         let _ = wb.subtotal_formulas.remove(key)
+    }
+    if wb.volatile_formulas.len() > 0 {
+        let _ = wb.volatile_formulas.remove(key)
     }
     if wb.sparkline_formulas.len() > 0 && wb.sparkline_formulas.remove(key) {
         let _ = wb.sparklines.remove(key)
@@ -918,6 +930,11 @@ priv fn recalc_incremental(
 ) {
     let queue = dirty_formulas.to_vec()
     for key in std.mem.replace(mut wb.live_pending, Vec.new()) { queue.push(key) }
+    if wb.volatile_formulas.len() > 0 {
+        // Random numbers derive from this state, so they hold for all rounds of a recalculation
+        wb.rng_state = next_rng_state(wb.rng_state)
+        for key in wb.volatile_formulas.items_view() { queue.push(key) }
+    }
     wb.spills.grown.clear()
     spill_queue_changes(mut wb, dirty_addrs, mut queue, mut seen_cells, mut seen_rows, mut cs)
     let pass = spill_pass_new()

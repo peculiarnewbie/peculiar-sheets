@@ -1,0 +1,85 @@
+/// Atomic saves, PDF export and web links.
+namespace desktop
+
+priv fn unsafe_urls() -> Vec<str> {
+    [
+        "", " ", "http", "https:/", "http://", "https://", "https:///path", "https://?q", "https:// ", "https:// /a",
+        " https://example.com", "file:///C:/Windows/System32/calc.exe", "javascript:alert(1)", "ms-msdt:/id PCWDiagnostic",
+        "cmd.exe", "C:\\Windows\\System32\\cmd.exe", "https://example.com/\n", "https://exa\tmple.com",
+        "https://example.com/\u{7F}", "https://example.com/\u{0}.exe", "https://example.com/\" --flag",
+    ]
+}
+
+test "os: only http and https links with a host are safe" {
+    let safe: Vec<str> = [
+        "http://example.com", "https://example.com/a?b=c#d", "HTTPS://Example.com", "hTTp://localhost:8080/",
+        "https://example.com/a b", "https://例え.jp/é",
+    ]
+    for url in safe { assert is_safe_web_url(url) }
+    for url in unsafe_urls() { assert !is_safe_web_url(url) }
+}
+
+test "os: the memory opener records safe links and refuses the rest" {
+    provide { UrlOpener.Memory } {
+        assert UrlOpener.open_url("https://example.com/a") is .Ok(_)
+        for url in unsafe_urls() { assert UrlOpener.open_url(url) is .Err(_) }
+        assert UrlOpener.open_url("HTTP://example.com") is .Ok(_)
+        assert UrlOpenerCtrl.opened_urls() == ["https://example.com/a", "HTTP://example.com"]
+    }
+}
+
+// Refused before ShellExecuteW, so this runs the real C code without starting anything
+test "os: the native opener refuses unsafe links by itself" {
+    provide { WinUrlOpener } {
+        for url in unsafe_urls() { assert WinUrlOpener.open_url(std.bytes.of_str(url).view_of()) == -1 }
+        // "http://a" and a byte that is not UTF-8
+        let bad: Vec<u8> = [104, 116, 116, 112, 58, 47, 47, 97, 0xFF]
+        assert WinUrlOpener.open_url(bad.view_of()) == -1
+        let long = std.bytes.of_str("https://example.com/")
+        for _ in 0..9000 { long.push_byte(97) }
+        assert WinUrlOpener.open_url(long.view_of()) == -2
+    }
+}
+
+test "os: a PDF is picked and saved" {
+    provide { std.sys.MemFs, FileDialogHost.Memory } {
+        assert SaveKind.Pdf.ext() == ".pdf"
+        FileDialogCtrl.push_reply(.Ok(.Some("/report.pdf")))
+        let .Some(path) = pick_export_pdf_file("book.pdf")? else { assert false; return }
+        assert FileDialogCtrl.calls() == [.Save { title: "Export as PDF", suggested: "book.pdf", kind: .Pdf }]
+        // "%PDF" and bytes that are not text
+        let pdf: Vec<u8> = [37, 80, 68, 70, 0, 0xFF, 10]
+        assert save_pdf_file(path, pdf.view_of()) == .Ok("Saved report.pdf")
+        assert std.sys.Fs.read("/report.pdf")? == pdf
+        assert pick_export_pdf_file("book.pdf")? is .None
+    }
+}
+
+test "os: saving replaces the file and leaves no temporary one" {
+    provide { std.sys.MemFs } {
+        let s = desktop_app_new_blank()
+        let paths: Vec<str> = ["/book.xlsx", "/book.pswb", "/book.csv"]
+        for path in paths {
+            std.sys.write_text(path, "old content")?
+            let _ = engine.workbook_set_cell_str(mut s.wb, s.active_sheet, 0, 0, "first")
+            assert save_workbook_file(s.wb, s.active_sheet, path) is .Ok(_)
+            let _ = engine.workbook_set_cell_str(mut s.wb, s.active_sheet, 0, 0, "second")
+            assert save_workbook_file(s.wb, s.active_sheet, path) == .Ok("Saved ${path_file_name(path)}")
+            let .Ok(loaded) = move load_workbook_file(path) else { assert false; return }
+            let t = desktop_app_from_loaded(move loaded)
+            assert engine.workbook_export_csv(t.wb, t.active_sheet).starts_with("second")
+        }
+        assert std.sys.Fs.list("/")?.len() == 3
+    }
+}
+
+test "os: a failed save reports the error and leaves no temporary file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/taken.pdf/inner")?
+        let pdf: Vec<u8> = [1, 2]
+        let .Err(reason) = save_pdf_file("/taken.pdf", pdf.view_of()) else { assert false; return }
+        assert reason.starts_with("Cannot save taken.pdf: ")
+        assert std.sys.Fs.list("/")?.len() == 1
+        assert std.sys.Fs.exists("/taken.pdf/inner")?
+    }
+}
