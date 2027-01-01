@@ -381,6 +381,8 @@ pub enum AppMsg {
     ToggleAutoFilter
     /// Filters again, as editing cells does not.
     ReapplyAutoFilter
+    /// Calculate formulas that depend on themselves, or show them as errors
+    ToggleIterativeCalc
     /// `col` is a column of the sheet, here and below.
     OpenFilterPopup { col: u32 }
     ToggleFilterValue { val: str }
@@ -533,7 +535,8 @@ pub enum AppMsg {
     TriggerExportPdf
     PdfExported { path: str, bytes: u64 }
     FileLoaded { loaded: LoadedWorkbook }
-    FileSaved { path: str, msg: str }
+    /// `warnings` say what the file could not keep
+    FileSaved { path: str, msg: str, warnings: Vec<str> = [] }
     FileError { msg: str }
 
     // Live mode
@@ -693,7 +696,20 @@ pub fn desktop_app_new_blank() -> DesktopApp {
 
 pub fn desktop_app_from_loaded(move loaded: LoadedWorkbook) -> DesktopApp {
     let LoadedWorkbook { wb, path, summary } = move loaded
-    app_from_workbook(move wb, .Some(move path), move summary)
+    let status = opened_status(summary, engine.workbook_xlsx_dropped_features(wb))
+    app_from_workbook(move wb, .Some(move path), move status)
+}
+
+/// The status line of an opened document, with what its file has that saving as .xlsx would lose.
+pub fn opened_status(summary: str, dropped: Vec<str>) -> str {
+    if dropped.is_empty() { return summary.clone() }
+    "$summary (note: ${live_note_text("saving drops unsupported Excel features: ${std.text.join(dropped, ", ")}")})"
+}
+
+/// The status line of a save, with what the file could not keep.
+pub fn saved_status(msg: str, warnings: Vec<str>) -> str {
+    if warnings.is_empty() { return msg.clone() }
+    "$msg (note: ${live_note_text(std.text.join(warnings, "; "))})"
 }
 
 /// "Data" is an order book: a frozen header and 49,999 orders. The first 1,000 orders calculate their
@@ -1875,6 +1891,23 @@ priv fn app_find_or_goto(mut s: DesktopApp) needs { protocol.Transport } {
     }
 }
 
+// ── Calculation ─────────────────────────────────────────────────────────────
+
+pub fn app_calc_settings(s: DesktopApp) -> protocol.CalcSettingsDto {
+    if s.remote.live { s.remote.calc.clone() } else { protocol.calc_settings_to_dto(engine.workbook_get_calc_settings(s.wb)) }
+}
+
+priv fn app_toggle_iterative(mut s: DesktopApp) needs { protocol.Transport } {
+    let now = app_calc_settings(s)
+    let done = if now.iterative { "Iterative calculation off" } else { "Iterative calculation on (at most ${now.max_iterations} times, to ${now.max_change})" }
+    if s.remote.live {
+        let _ = remote_edit(mut s, [.SetCalcSettings { iterative: !now.iterative }], done.clone(), done)
+        return
+    }
+    let _ = engine.workbook_edit_calc_settings(mut s.wb, engine.CalcSettings { iterative: !now.iterative, max_iterations: now.max_iterations, max_change: now.max_change })
+    s.status_msg = move done
+}
+
 // ── Files ───────────────────────────────────────────────────────────────────
 
 /// Take over a new document in the same window.
@@ -1953,9 +1986,9 @@ priv fn app_save(mut s: DesktopApp) -> AppEffect needs { protocol.Transport } {
 }
 
 /// An exported CSV is a copy: the document keeps its own path and its unsaved changes.
-priv fn app_file_saved(mut s: DesktopApp, move path: str, move msg: str) needs { protocol.Transport } {
-    if s.remote.live { return remote_saved(mut s, move msg) }
-    s.status_msg = move msg
+priv fn app_file_saved(mut s: DesktopApp, move path: str, move msg: str, warnings: Vec<str>) needs { protocol.Transport } {
+    if s.remote.live { return remote_saved(mut s, move msg, warnings) }
+    s.status_msg = saved_status(msg, warnings)
     if path_has_ext(path, ".csv") {
         let current = match s.file_path {
             .Some(own) => own == path
@@ -2307,6 +2340,7 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
 
         .ToggleAutoFilter => app_toggle_filter(mut s)
         .ReapplyAutoFilter => app_reapply_filter(mut s)
+        .ToggleIterativeCalc => app_toggle_iterative(mut s)
         .OpenFilterPopup { col } => app_open_filter_popup(mut s, col)
         .ToggleFilterValue { val } => app_toggle_filter_value(mut s, val)
         .FilterSelectAll => app_check_all(mut s)
@@ -2499,8 +2533,8 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         // A copy, like an exported CSV
         .PdfExported { path, bytes } => { s.status_msg = "Exported PDF to $path ($bytes bytes)" }
         .FileLoaded { loaded } => app_replace(mut s, desktop_app_from_loaded(move loaded))
-        .FileSaved { path, msg } => {
-            app_file_saved(mut s, move path, move msg)
+        .FileSaved { path, msg, warnings } => {
+            app_file_saved(mut s, move path, move msg, warnings)
             return app_after_save(mut s)
         }
         .FileError { msg } => { s.status_msg = move msg }

@@ -101,8 +101,10 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
     let whole = false
     for i in 0..req.ops.len() { if req.ops[i] is .AddSheet { .. } | .DeleteSheet { .. } { whole = true } }
     if req.dry_run {
-        // Nor does undo bring back random numbers and the time that cells show
-        return if whole || !d.wb.volatile_formulas.is_empty() { try_on_copy(d, req, summary)? } else { try_in_place(mut d, req, summary)? }
+        // Nor does undo bring back random numbers and the time that cells show, or where iterating has got to
+        let calc = d.wb.calc_settings.iterative
+        for i in 0..req.ops.len() { if req.ops[i] is .SetCalcSettings { .. } { calc = true } }
+        return if whole || calc || !d.wb.volatile_formulas.is_empty() { try_on_copy(d, req, summary)? } else { try_in_place(mut d, req, summary)? }
     }
     let snapshot: Vec<u8> = if whole { engine.workbook_save_snapshot(d.wb) } else { Vec.new() }
     let run = PatchRun.new()
@@ -124,7 +126,7 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
     }
     if failure is .Some(e) {
         if whole {
-            d.wb = reload_snapshot(d.wb, snapshot.view_of())?
+            restore_snapshot(mut d, snapshot.view_of())?
         } else {
             while engine.workbook_undo(mut d.wb) is .Some(_) {}
         }
@@ -391,6 +393,7 @@ priv fn op_name(op: protocol.PatchOp) -> str {
         .CreatePivot { .. } => "create_pivot"
         .RefreshPivot { .. } => "refresh_pivot"
         .RemovePivot { .. } => "remove_pivot"
+        .SetCalcSettings { .. } => "set_calc_settings"
     }
 }
 
@@ -495,6 +498,16 @@ priv fn col_of(col: Option<protocol.ColRef>) -> Option<u32> {
     }
 }
 
+priv fn apply_calc_settings(mut d: DocSession, iterative: bool, max_iterations: Option<u32>, max_change: Option<f64>, mut run: PatchRun) fails { ApiError } {
+    let now = engine.workbook_get_calc_settings(d.wb)
+    let n = max_iterations ?? now.max_iterations
+    if n == 0 || n > engine.MAX_ITERATIONS { fail bad_request("max_iterations goes from 1 to ${engine.MAX_ITERATIONS}") }
+    let change = max_change ?? now.max_change
+    if !(change >= 0.0) || !std.f64.is_finite(change) { fail bad_request("max_change is a number from 0 on") }
+    let cs = engine.workbook_edit_calc_settings(mut d.wb, engine.CalcSettings { iterative, max_iterations: n, max_change: change })
+    run.note(cs)
+}
+
 priv fn check_size(cells: u64) fails { ApiError } {
     if cells > MAX_EDIT_CELLS { fail bad_request("one edit can change at most $MAX_EDIT_CELLS cells, not $cells") }
 }
@@ -503,6 +516,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
     // Every other edit may read what the queued writes change
     if !(op is .SetCell { .. } | .SetTable { .. }) { flush(mut d, mut run) }
     match op {
+        .SetCalcSettings { iterative, max_iterations, max_change } => apply_calc_settings(mut d, iterative, max_iterations, max_change, mut run)?
         .SetCell { sheet, sheet_id, cell, row, col, value } => {
             let (sid, r, c) = resolve_cell(d, sheet, sheet_id, cell, row, col_of(col))?
             let parsed = engine.parse_typed_input(value.text)

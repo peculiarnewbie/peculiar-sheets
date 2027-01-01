@@ -1134,14 +1134,14 @@ priv fn enter_live_refs(mut wb: Workbook, key: StableCellKey, place: u32, placed
 
 // ── Iterative Calculation ───────────────────────────────────────────────────
 
-priv const MAX_ITERATIONS: u32 = 10000
+pub const MAX_ITERATIONS: u32 = 10000
 
 priv fn calc_settings_valid(s: CalcSettings) -> CalcSettings {
     CalcSettings {
         iterative: s.iterative,
         max_iterations: std.num.min(std.num.max(s.max_iterations, 1), MAX_ITERATIONS),
-        // Also for what is no number
-        max_change: if s.max_change >= 0.0 { s.max_change } else { 0.0 },
+        // Also for what is no number. Files cannot hold an infinite one.
+        max_change: if s.max_change >= 0.0 { std.num.min(s.max_change, std.f64.MAX) } else { 0.0 },
     }
 }
 
@@ -1149,7 +1149,7 @@ pub fn workbook_get_calc_settings(wb: Workbook) -> CalcSettings { wb.calc_settin
 
 /// Change how formulas that depend on themselves are calculated, and evaluate these and whatever reads them
 /// if that concerns them. `max_iterations` is brought into 1 to 10000 and `max_change` to at least 0. This is
-/// no undo step. Without a change the revision stays.
+/// no undo step; `workbook_edit_calc_settings` is. Without a change the revision stays.
 pub fn workbook_set_calc_settings(mut wb: Workbook, settings: CalcSettings) -> ChangeSet {
     let old = wb.calc_settings
     let new = calc_settings_valid(settings)
@@ -1162,6 +1162,25 @@ pub fn workbook_set_calc_settings(mut wb: Workbook, settings: CalcSettings) -> C
         if !keys.is_empty() { recalc_into(mut wb, keys.view_of(), mut cs) }
     }
     cs
+}
+
+/// `workbook_set_calc_settings` as one undo step.
+pub fn workbook_edit_calc_settings(mut wb: Workbook, settings: CalcSettings) -> ChangeSet {
+    let old = wb.calc_settings
+    let cs = workbook_set_calc_settings(mut wb, settings)
+    let new = wb.calc_settings
+    if new != old {
+        cs.structural_changed = true
+        push_history(mut wb, HistoryEntry.CalcSettings { old, new })
+    }
+    cs
+}
+
+/// Settings of an undo step. What has to be evaluated for them goes to `dirty_formulas`.
+priv fn apply_calc_settings(mut wb: Workbook, settings: CalcSettings, mut dirty_formulas: Vec<StableCellKey>) {
+    let either = wb.calc_settings.iterative || settings.iterative
+    wb.calc_settings = settings
+    if either { for key in cyclic_formulas(wb) { dirty_formulas.push(key) } }
 }
 
 /// All formulas that depend on themselves. Arrays may do so only through cells they no longer fill.
@@ -2619,6 +2638,7 @@ priv fn history_entry_moves_cells(entry: HistoryEntry) -> Option<SheetId> {
         HistoryEntry.FormatBatch { .. } => .None,
         HistoryEntry.ColFormat { .. } => .None,
         HistoryEntry.Freeze { .. } => .None,
+        HistoryEntry.CalcSettings { .. } => .None,
         HistoryEntry.Merges { .. } => .None,
         HistoryEntry.RowsHidden { .. } => .None,
         HistoryEntry.ColsHidden { .. } => .None,
@@ -2757,6 +2777,10 @@ priv fn revert_other_entry(
             if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
                 let _ = sheet_set_col_format(mut wb.sheets[sidx], col, old_fmt)
             }
+        },
+        HistoryEntry.CalcSettings { old, new: _ } => {
+            structural_changed = true
+            apply_calc_settings(mut wb, old, mut dirty_formulas)
         },
         HistoryEntry.Freeze { sheet, old_rows, old_cols, new_rows: _, new_cols: _ } => {
             structural_changed = true
@@ -2951,6 +2975,10 @@ priv fn replay_other_entry(
             if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
                 let _ = sheet_set_col_format(mut wb.sheets[sidx], col, new_fmt)
             }
+        },
+        HistoryEntry.CalcSettings { old: _, new } => {
+            structural_changed = true
+            apply_calc_settings(mut wb, new, mut dirty_formulas)
         },
         HistoryEntry.Freeze { sheet, old_rows: _, old_cols: _, new_rows, new_cols } => {
             structural_changed = true

@@ -607,3 +607,150 @@ test "fuzz_iteration_can_be_switched_off" (seed: u64, mut random: std.Tape) {
         let _ = workbook_set_calc_settings(mut wb, on)
     }
 }
+
+// ── Excel Files & Undo ──────────────────────────────────────────────────────
+
+test "iteration_settings_undo" {
+    let wb = s2_debt()
+    let _ = workbook_edit_calc_settings(mut wb, CalcSettings {})
+    let steps = wb.history.undo_stack.len()
+    let cs = workbook_edit_calc_settings(mut wb, CalcSettings { iterative: true, max_iterations: 60 })
+    assert cs.dirty_cells.len() == 3 && wb.history.undo_stack.len() == steps + 1
+    assert s2_near(wb, 0, 1, 1111.1111, 0.01)
+    let .Some(back) = workbook_undo(mut wb) else { assert false; return }
+    assert back.dirty_cells.len() == 3
+    assert workbook_get_calc_settings(wb) == CalcSettings {} && s2_show(wb, 0, 0, 1) == "#CYCLE!"
+    assert workbook_redo(mut wb).is_some()
+    assert workbook_get_calc_settings(wb).max_iterations == 60 && s2_near(wb, 0, 1, 1111.1111, 0.01)
+    // Cells of the same step
+    history_begin_group(mut wb.history)
+    let _ = workbook_edit_calc_settings(mut wb, CalcSettings {})
+    fn_put(mut wb, 1, 1, "=5")
+    history_end_group(mut wb.history)
+    assert s2_show(wb, 0, 0, 1) == "1005"
+    assert workbook_undo(mut wb).is_some()
+    assert workbook_get_calc_settings(wb).iterative && s2_near(wb, 0, 1, 1111.1111, 0.01)
+    assert workbook_redo(mut wb).is_some()
+    assert !workbook_get_calc_settings(wb).iterative && s2_show(wb, 0, 0, 1) == "1005"
+}
+
+test "xlsx_keeps_iteration" {
+    let wb = s2_debt()
+    let plain = xt_part(xt_save(wb, []).view_of(), "xl/workbook.xml")
+    assert plain.contains("<calcPr fullCalcOnLoad=\"1\"/>")
+    let _ = workbook_set_calc_settings(mut wb, CalcSettings { iterative: true, max_iterations: 250, max_change: 0.00001 })
+    let data = xt_save(wb, [])
+    let book = xt_part(data.view_of(), "xl/workbook.xml")
+    assert book.contains("<calcPr iterate=\"1\" iterateCount=\"250\" iterateDelta=\"") && book.contains(" fullCalcOnLoad=\"1\"/>")
+    let loaded = xt_load(data.view_of()).wb
+    assert workbook_get_calc_settings(loaded) == workbook_get_calc_settings(wb)
+    // Converged at once, without another edit
+    assert s2_near(loaded, 0, 1, 1111.1111, 0.001) && s2_near(loaded, 1, 1, 111.1111, 0.001) && s2_near(loaded, 2, 1, 2222.2222, 0.001)
+    fn_put(mut loaded, 0, 1, "=2000+B2")
+    assert s2_near(loaded, 2, 1, 4444.4444, 0.001)
+    let again = xt_load(xt_save(loaded, []).view_of()).wb
+    assert workbook_get_calc_settings(again) == workbook_get_calc_settings(wb) && s2_near(again, 2, 1, 4444.4444, 0.001)
+}
+
+test "xlsx_reads_calc_settings_of_others" {
+    let cases: Vec<(str, CalcSettings)> = [
+        ("", CalcSettings {}),
+        ("<calcPr calcId=\"191029\"/>", CalcSettings {}),
+        ("<calcPr calcId=\"191029\" iterate=\"1\"/>", CalcSettings { iterative: true }),
+        ("<calcPr iterate=\"true\" iterateCount=\"7\" iterateDelta=\"1E-4\"/>", CalcSettings { iterative: true, max_iterations: 7, max_change: 0.0001 }),
+        ("<calcPr iterateCount=\"32767\" iterate=\"0\"/>", CalcSettings { max_iterations: 10000 }),
+        ("<calcPr iterate=\"1\" iterateCount=\"99999999999\" iterateDelta=\"-1\"/>", CalcSettings { iterative: true, max_iterations: 10000, max_change: 0.0 }),
+        ("<calcPr iterate=\"1\" iterateCount=\"x\" iterateDelta=\"NaN\"/>", CalcSettings { iterative: true }),
+    ]
+    for (element, want) in cases {
+        let book = XT_BOOK.replace("</workbook>", "${element}</workbook>")
+        let data = xt_zip([
+            ("xl/workbook.xml", book),
+            ("xl/_rels/workbook.xml.rels", XT_RELS.clone()),
+            ("xl/worksheets/sheet1.xml", "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><f>10+A2</f></c></row><row r=\"2\"><c r=\"A2\"><f>A1/2</f></c></row></sheetData></worksheet>"),
+        ])
+        let loaded = xt_load(data.view_of()).wb
+        assert workbook_get_calc_settings(loaded) == want
+        assert (s2_show(loaded, 0, 0, 0) == "#CYCLE!") == !want.iterative
+    }
+}
+
+test "xlsx_writes_sheet_spans_like_excel" {
+    let wb = workbook_new()
+    let names: Vec<str> = ["Main", "Q1 2026", "It's", "Q4 2026", "Jan", "Mar"]
+    for name in names { let _ = workbook_create_sheet(mut wb, name.clone(), 12, 6) }
+    for i in 1u32..6 {
+        for row in 0u32..3 { for col in 0u32..3 { s2_set(mut wb, i, row, col, std.text.show(i * 100 + row * 10 + col)) } }
+    }
+    let cases: Vec<(str, str)> = [
+        ("=SUM('Q1 2026':'Q4 2026'!B2)", "SUM('Q1 2026:Q4 2026'!B2)"),
+        (r"=SUM('Q1 2026':'Q4 2026'!$B2:C$3)", r"SUM('Q1 2026:Q4 2026'!$B2:C$3)"),
+        ("=MAX('Q1 2026':'Q4 2026'!B:C)", "MAX('Q1 2026:Q4 2026'!B:C)"),
+        ("=MIN('Q1 2026':'Q4 2026'!2:3)", "MIN('Q1 2026:Q4 2026'!2:3)"),
+        ("=SUM('It''s':Jan!A1)", "SUM('It''s:Jan'!A1)"),
+        ("=SUM(Jan:Mar!A1)", "SUM(Jan:Mar!A1)"),
+        ("=AVERAGE('Q1 2026':Mar!A1, 'Q1 2026'!B1)", "AVERAGE('Q1 2026:Mar'!A1, 'Q1 2026'!B1)"),
+    ]
+    for i in 0..cases.len() { s2_set(mut wb, 0, i.to_u32(), 0, cases[i].0) }
+    assert workbook_set_defined_name(mut wb, "Quarters", .None, r"'Q1 2026':'Q4 2026'!$B$2").is_ok()
+    s2_set(mut wb, 0, 10, 0, "=SUM(Quarters)")
+    let data = xt_save(wb, [])
+    let sheet = xt_part(data.view_of(), "xl/worksheets/sheet1.xml").replace("&apos;", "'").replace("&#39;", "'")
+    for (_, want) in cases { std.test.assert_eq(want, sheet.contains("<f>$want</f>"), true) }
+    assert xt_part(data.view_of(), "xl/workbook.xml").replace("&apos;", "'").replace("&#39;", "'").contains(r">'Q1 2026:Q4 2026'!$B$2<")
+    let loaded = xt_load(data.view_of()).wb
+    for i in 0..11 {
+        std.test.assert_eq(std.text.show(i), s2_text(loaded, 0, i.to_u32(), 0), s2_text(wb, 0, i.to_u32(), 0))
+        std.test.assert_eq(std.text.show(i), s2_show(loaded, 0, i.to_u32(), 0), s2_show(wb, 0, i.to_u32(), 0))
+    }
+    assert s2_show(loaded, 0, 0, 0) == "633" && s2_show(loaded, 0, 10, 0) == "633"
+    // Still a reference to all of them
+    s2_set(mut loaded, 2, 1, 1, "0")
+    assert s2_show(loaded, 0, 0, 0) == "422" && s2_show(loaded, 0, 10, 0) == "422"
+}
+
+test "sheet_span_aggregates_of_any_value" {
+    let wb = s2_months()
+    // A1 is 111, 211 and 311
+    assert s2_calc(mut wb, "=AVERAGEA(Jan:Mar!A1)") == "211"
+    assert s2_calc(mut wb, "=MAXA(Jan:Mar!A1)") == "311" && s2_calc(mut wb, "=MINA(Jan:Mar!A1)") == "111"
+    assert s2_calc(mut wb, "=AVERAGEA(Jan:Mar!A1:B5)") == "231.5"
+    s2_set(mut wb, 1, 0, 0, "text")
+    s2_set(mut wb, 2, 0, 0, "TRUE")
+    assert s2_calc(mut wb, "=AVERAGEA(Jan:Mar!A1)") == "104"
+    assert s2_calc(mut wb, "=MINA(Jan:Mar!A1)") == "0" && s2_calc(mut wb, "=MAXA(Jan:Feb!A1)") == "1"
+    assert s2_calc(mut wb, "=AVERAGEA(Jan:Mar!A12)") == "#DIV/0!"
+    assert s2_calc(mut wb, "=MAXA(Jan:Nov!A1)") == "#REF!"
+}
+
+test "xlsx_marks_computed_ranges_as_arrays" {
+    let wb = s2_numbers()
+    fn_put(mut wb, 0, 5, "=A1:INDEX(A1:A10, 3)")
+    fn_put(mut wb, 5, 5, "=SUM(A1:INDEX(A1:A10, 5))")
+    fn_put(mut wb, 6, 5, "=SUM(A1:INDEX(A1:A10, 3)*2)")
+    let data = xt_save(wb, [])
+    let sheet = xt_part(data.view_of(), "xl/worksheets/sheet1.xml")
+    assert sheet.contains("<f t=\"array\" ref=\"F1:F3\">A1:INDEX(A1:A10, 3)</f>")
+    // Takes a range by itself
+    assert sheet.contains("<f>SUM(A1:INDEX(A1:A10, 5))</f>")
+    assert sheet.contains("<f t=\"array\" ref=\"F7\">SUM(A1:INDEX(A1:A10, 3)*2)</f>")
+    let loaded = xt_load(data.view_of()).wb
+    assert ar_block(loaded, S0, 0, 5, 3, 1) == "1;2;3" && s2_show(loaded, 0, 5, 5) == "15" && s2_show(loaded, 0, 6, 5) == "12"
+}
+
+test "randarray_with_live_references_differs_by_cell" {
+    let wb = fn_empty_book()
+    fn_num(mut wb, 0, 0, 1)
+    for col in 1u32..5 {
+        fn_put(mut wb, 0, col, "=RANDARRAY(2)+INDIRECT(\"A1\")")
+        fn_put(mut wb, 4, col, "=RANDARRAY(1)*OFFSET(A1, 0, 0)-RANDARRAY(1)")
+    }
+    for _ in 0..20 {
+        let _ = workbook_recalc_volatile(mut wb)
+        let seen: Set<str> = Set.new()
+        for col in 1u32..5 { for row in [0u32, 1, 4] { let _ = seen.insert(s2_show(wb, 0, row, col)) } }
+        assert seen.len() == 12 && !seen.contains("0")
+    }
+    assert s2_text(wb, 0, 0, 1) == "=RANDARRAY(2)+INDIRECT(\"A1\")"
+    assert s2_calc(mut wb, "=RANDARRAY(1, 1, 0, 1, FALSE, 1)") == "#VALUE!"
+}

@@ -476,19 +476,26 @@ pub fn reload_snapshot(old: engine.Workbook, bytes: [u8]) -> engine.Workbook fai
     wb
 }
 
+/// Go back to a snapshot of the document. What its `.xlsx` file had beyond the cells stays, as snapshots
+/// do not have it.
+pub fn restore_snapshot(mut d: DocSession, bytes: [u8]) fails { ApiError } {
+    let wb = reload_snapshot(d.wb, bytes)?
+    wb.xlsx_passthrough = move std.mem.replace(mut d.wb.xlsx_passthrough, .None)
+    d.wb = move wb
+}
+
 /// Go to the workbook of a checkpoint. Gives the checkpoint that leads back.
 priv fn doc_swap_checkpoint(mut d: DocSession, move to: Checkpoint) -> Checkpoint fails { ApiError } {
     let Checkpoint { snapshot, undo, redo, active_sheet } = move to
-    let wb = reload_snapshot(d.wb, snapshot.view_of())?
-    wb.history.undo_stack = move undo
-    wb.history.redo_stack = move redo
     let back = Checkpoint {
         snapshot: engine.workbook_save_snapshot(d.wb),
         undo: std.mem.replace(mut d.wb.history.undo_stack, Vec.new()),
         redo: std.mem.replace(mut d.wb.history.redo_stack, Vec.new()),
         active_sheet: d.active_sheet,
     }
-    d.wb = move wb
+    restore_snapshot(mut d, snapshot.view_of())?
+    d.wb.history.undo_stack = move undo
+    d.wb.history.redo_stack = move redo
     d.active_sheet = active_sheet
     doc_fix_active(mut d)
     back
@@ -576,6 +583,8 @@ priv struct SavePlan {
     /// The document moves to the file, or stays with it. An exported CSV is a copy instead: the
     /// document keeps its own path and its unsaved changes.
     own: bool
+    /// See `SaveResp`
+    warnings: Option<Vec<str>> = .None
 }
 
 /// The document can be read while its bytes are made, and also changed while they go to the disk.
@@ -624,7 +633,7 @@ priv fn ServerStore.finish_save(
         doc_commit(mut d, if d.last_actor.is_empty() { "server" } else { d.last_actor.clone() }, msg, false, 0)
     }
     doc_leave(mut d, feed)
-    protocol.SaveResp { path: plan.path.clone(), msg, unsaved: d.unsaved, revision: d.revision }
+    protocol.SaveResp { path: plan.path.clone(), msg, unsaved: d.unsaved, revision: d.revision, warnings: plan.warnings.clone() }
 }
 
 priv fn ServerStore.plan_save(st: ServerStore, d: DocSession, given: Option<str>, active_sheet: Option<u32>) -> SavePlan fails { ApiError } {
@@ -650,7 +659,10 @@ priv fn ServerStore.plan_save(st: ServerStore, d: DocSession, given: Option<str>
     let own = !csv || (is_own && !lossy)
     std.sync.Mutex.with<DocRegistry, ()>(st.registry) { mut reg => reg.claim(d.doc_id, path, own)? }
     match move encode_workbook(d.wb, sheet, path) {
-        .Ok(bytes) => SavePlan { path, bytes: move bytes, revision: d.revision, own }
+        .Ok(bytes) => {
+            let warnings: Vec<str> = if path_has_ext(path, ".xlsx") { protocol.xlsx_save_warnings(d.wb) } else { [] }
+            SavePlan { path, bytes: move bytes, revision: d.revision, own, warnings: if warnings.is_empty() { .None } else { .Some(warnings) } }
+        }
         .Err(reason) => {
             std.sync.Mutex.with<DocRegistry, ()>(st.registry) { mut reg => reg.settle(d.doc_id, false) }
             fail ApiError { status: 422, code: "cannot_save", message: reason }
