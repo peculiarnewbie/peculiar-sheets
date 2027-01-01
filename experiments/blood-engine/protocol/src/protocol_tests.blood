@@ -406,3 +406,62 @@ test "bi: ops" {
         assert (try std.json.decode<PatchReq>("{\"ops\":[$bad]}")).is_err()
     }
 }
+
+test "cells: typed values, and the text that editing starts with" {
+    assert parse_user_input("2026-01-15") is .Int { val: 46037 }
+    assert parse_user_input("$$1,234.50") is .Float { val } && val == 1234.5
+    assert parse_user_input("'007") is .Text { val } && val == "007"
+    let wb = engine.workbook_new()
+    let sheet = engine.workbook_create_sheet(mut wb, "S", 10, 5)
+    let texts = ["1/2/2026", "'quoted", "=x", "12%", " ", "plain", " padded "]
+    for i in 0..texts.len() { let _ = engine.workbook_set_cell(mut wb, sheet, i.to_u32(), 0, .Text { val: texts[i].clone() }) }
+    for i in 0..texts.len() {
+        let typed = edit_cell_text(wb, sheet, i.to_u32(), 0)
+        assert parse_user_input(typed) is .Text { val } && val == texts[i]
+        assert typed.starts_with("'") == (i < 5)
+    }
+    let _ = engine.workbook_set_cell(mut wb, sheet, 0, 1, .Formula { source: "=1+1" })
+    assert edit_cell_text(wb, sheet, 0, 1) == "=1+1" && edit_cell_text(wb, sheet, 1, 1) == ""
+
+    let cells = build_paste_inputs(wb, sheet, 2, 2, "12.5%\t=A1\n\t14:30", .Some((0, 0)))
+    assert cells.len() == 4 && cells[0].parsed.suggested_fmt == .Some(.Percent)
+    assert cells[1].parsed.input is .Formula { source } && source == "=C3"
+    assert cells[3].row == 3 && cells[3].col == 3 && cells[3].parsed.suggested_custom_fmt == .Some("hh:mm")
+}
+
+test "clock: serials, and a workbook started and brought up to date" {
+    assert clock_serial(std.time.Timestamp { ns: 0 }) == 25569.0
+    assert clock_serial(std.time.Timestamp { ns: 1768478400000000000 }) == 46037.5
+    provide { std.sys.Clock.Test } {
+        let wb = engine.workbook_new()
+        let sheet = engine.workbook_create_sheet(mut wb, "S", 10, 5)
+        let _ = engine.workbook_set_cell(mut wb, sheet, 0, 0, .Formula { source: "=TODAY()" })
+        start_clock(mut wb, 1)
+        assert engine.workbook_get_value(wb, sheet, 0, 0) is .Int { val: 25569 }
+        assert !engine.workbook_can_redo(wb) && wb.rng_state != engine.DEFAULT_RNG_STATE
+        let other = engine.workbook_new()
+        start_clock(mut other, 2)
+        assert other.rng_state != wb.rng_state
+        std.sys.Clock.TestControl.advance(std.time.millis(3600000 * 36))
+        update_clock(mut wb)
+        let _ = engine.workbook_recalc_volatile(mut wb)
+        assert engine.workbook_get_value(wb, sheet, 0, 0) is .Int { val: 25570 } && wb.clock_serial == 25570.5
+    }
+}
+
+test "types: replacing, special pastes and headers" {
+    let req: PatchReq = std.json.decode<PatchReq>("""
+        {"ops":[{"op":"replace_all","query":"a","replacement":"b"},
+                {"op":"paste_special","src_range":"A1","dest_range":"B1"},
+                {"op":"sort_col","col":"A","has_header":false},{"op":"sort_col","col":"A"}]}
+        """)?
+    assert req.ops[0] is .ReplaceAll { sheet: .None, match_case: false, whole_cell: false, in_formulas: false, .. }
+    assert req.ops[1] is .PasteSpecial { mode, transpose: false, src_sheet: .None, .. } && mode == "all"
+    assert req.ops[2] is .SortCol { has_header: .Some(false), .. }
+    // A server that does not know has_header still takes a plain sort
+    assert !std.json.encode(req.ops[3]).contains("has_header")
+    // What an older server answers
+    let old = "{\"doc_id\":\"d\",\"revision\":1,\"structural_changed\":false,\"dirty_count\":0,\"dirty_cells\":[],\"new_error_count\":0,\"new_errors\":[],\"can_undo\":false,\"can_redo\":false,\"unsaved\":false,\"summary\":\"\",\"dry_run\":false}"
+    let resp: PatchResp = std.json.decode<PatchResp>(old)?
+    assert resp.replaced_count.is_none() && std.json.encode(resp) == old
+}

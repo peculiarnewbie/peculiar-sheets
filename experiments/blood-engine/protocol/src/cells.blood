@@ -4,19 +4,9 @@ namespace protocol
 
 // ── Input & Addresses ───────────────────────────────────────────────────────
 
-/// What typing `text` into a cell means. `engine.cell_input_from_str` keeps numbers as text.
-pub fn parse_user_input(text: str) -> engine.CellInput {
-    if text.starts_with("=") { return engine.CellInput.Formula { source: text.clone() } }
-    let trimmed = text.trim()
-    if trimmed.is_empty() { return engine.CellInput.Empty }
-    if std.text.eq_ignore_ascii_case(trimmed, "TRUE") { return engine.CellInput.Bool { val: true } }
-    if std.text.eq_ignore_ascii_case(trimmed, "FALSE") { return engine.CellInput.Bool { val: false } }
-    // An integer too large for i64 falls through to a float
-    let whole: Option<i64> = try std.num.parse_i64(trimmed)
-    if whole is .Some(val) { return engine.CellInput.Int { val } }
-    if engine.criteria_parse_number(trimmed) is .Some(val) { return engine.CellInput.Float { val } }
-    engine.CellInput.Text { val: text.clone() }
-}
+/// What typing `text` into a cell means: a formula, number, date, time, amount, percentage, boolean
+/// or text. `engine.parse_typed_input` also tells the number format that suits it.
+pub fn parse_user_input(text: str) -> engine.CellInput { engine.parse_typed_input(text).input.clone() }
 
 pub fn cell_ref_label(row: u32, col: u32) -> str {
     "${engine.col_index_to_letters(col)}${row.to_u64() + 1}"
@@ -96,6 +86,17 @@ pub fn clip_cell_text(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col:
     }
 }
 
+/// What editing a cell starts with. Like `clip_cell_text`, but text that would be read as something
+/// else, such as `1/2/2026` or `'x`, has a `'` in front, so that entering it again changes nothing.
+pub fn edit_cell_text(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32) -> str {
+    if !engine.workbook_is_formula(wb, sheet, row, col) {
+        if engine.workbook_get_value(wb, sheet, row, col) is .Text { val } {
+            if !(parse_user_input(val) is .Text { val: read } && read == val) { return "'$val" }
+        }
+    }
+    clip_cell_text(wb, sheet, row, col)
+}
+
 priv fn clip_push_field(mut out: std.bytes.Bytes, field: str) {
     let quote = field.starts_with("\"")
     for i in 0..field.len() {
@@ -171,8 +172,7 @@ priv fn clip_quoted_field(tsv: str, start: u64, end: u64) -> Option<(str, u64)> 
 
 // ── Paste & Fill ────────────────────────────────────────────────────────────
 
-/// Writes that paste `tsv` with its top-left cell at `(dst_row, dst_col)`. With `origin`, the cell
-/// the text was copied from, relative references in formulas move along; without it they are kept.
+/// Like `build_paste_inputs`, without the formats that suit the values.
 pub fn build_paste_commands(
     wb: engine.Workbook,
     target_sheet: engine.SheetId,
@@ -182,6 +182,31 @@ pub fn build_paste_commands(
     origin: Option<(u32, u32)>,
 ) -> Vec<engine.Command> {
     let cmds: Vec<engine.Command> = Vec.new()
+    for cell in build_paste_inputs(wb, target_sheet, dst_row, dst_col, tsv, origin) {
+        cmds.push(.SetCell { sheet: target_sheet, row: cell.row, col: cell.col, input: cell.parsed.input.clone() })
+    }
+    cmds
+}
+
+/// One cell to paste, read as if it were typed.
+pub struct PasteInput {
+    pub row: u32
+    pub col: u32
+    pub parsed: engine.ParsedInput
+}
+
+/// The cells to write to paste `tsv` with its top-left cell at `(dst_row, dst_col)`. With `origin`,
+/// the cell the text was copied from, relative references in formulas move along; without it they
+/// are kept.
+pub fn build_paste_inputs(
+    wb: engine.Workbook,
+    target_sheet: engine.SheetId,
+    dst_row: u32,
+    dst_col: u32,
+    tsv: str,
+    origin: Option<(u32, u32)>,
+) -> Vec<PasteInput> {
+    let cells: Vec<PasteInput> = Vec.new()
     let total_rows = engine.workbook_sheet_row_count(wb, target_sheet).to_u64()
     let total_cols = engine.workbook_sheet_col_count(wb, target_sheet).to_u64()
     let rows = parse_tsv_rows(tsv)
@@ -191,25 +216,25 @@ pub fn build_paste_commands(
         for dc in 0..rows[dr].len() {
             let col = dst_col.to_u64() + dc
             if col >= engine.MAX_REF_COLS { break }
-            let input = clip_paste_input(wb, rows[dr][dc], dst_row, dst_col, origin)
+            let parsed = clip_paste_input(wb, rows[dr][dc], dst_row, dst_col, origin)
             // Clearing a cell outside the sheet would only grow it
-            if input is .Empty && (row >= total_rows || col >= total_cols) { continue }
-            cmds.push(.SetCell { sheet: target_sheet, row: row.to_u32(), col: col.to_u32(), input: move input })
+            if parsed.input is .Empty && (row >= total_rows || col >= total_cols) { continue }
+            cells.push(PasteInput { row: row.to_u32(), col: col.to_u32(), parsed: move parsed })
         }
     }
-    cmds
+    cells
 }
 
-priv fn clip_paste_input(wb: engine.Workbook, text: str, dst_row: u32, dst_col: u32, origin: Option<(u32, u32)>) -> engine.CellInput {
+priv fn clip_paste_input(wb: engine.Workbook, text: str, dst_row: u32, dst_col: u32, origin: Option<(u32, u32)>) -> engine.ParsedInput {
     if text.starts_with("=") {
         if origin is .Some((src_r, src_c)) {
             let source = engine.workbook_shift_formula_text(
                 wb, text, dst_row.to_i64() - src_r.to_i64(), dst_col.to_i64() - src_c.to_i64()
             )
-            return engine.CellInput.Formula { source: move source }
+            return engine.ParsedInput { input: engine.CellInput.Formula { source: move source } }
         }
     }
-    parse_user_input(text)
+    engine.parse_typed_input(text)
 }
 
 /// Writes that copy row `min_r` down to `max_r`, moving relative references along.

@@ -52,6 +52,13 @@ priv fn dispatch(o: CliArgs) -> Result<Outcome, str>
     match o.command {
         "read" | "save" => if rest.len() > 1 { return .Err("too many words: ${std.text.join(rest, " ")}") }
         "fill" | "find" | "format" | "merge" | "unmerge" => if rest.len() != 1 { return .Err("give one ${if o.command == "find" { "text to look for" } else { "range" }}; see ps_cli ${o.command} --help") }
+        "export-pdf" => {
+            if rest.len() != 1 { return .Err("give one .pdf file to write; see ps_cli export-pdf --help") }
+            if !has_ext(rest[0], ".pdf") { return .Err("cannot export to ${rest[0]}: use .pdf") }
+        }
+        "replace" | "paste-special" => if rest.len() != 2 {
+            return .Err("give ${if o.command == "replace" { "a text and its replacement" } else { "a source and a destination range" }}; see ps_cli ${o.command} --help")
+        }
         "set" | "eval" => if rest.is_empty() { return .Err("give at least one ${if o.command == "set" { "CELL=VALUE" } else { "formula" }}") }
         "freeze" | "hide" | "unhide" | "outline" | "filter" | "cond-format" | "validate" | "link" | "comment" | "table" | "chart" | "pivot" => ()
         _ => if !rest.is_empty() { return .Err("unexpected \"${rest[0]}\"") }
@@ -60,6 +67,8 @@ priv fn dispatch(o: CliArgs) -> Result<Outcome, str>
     let ops: Vec<protocol.PatchOp> = match o.command {
         "set" => set_ops(o, rest)?
         "format" => [format_op(o, rest[0])?]
+        "replace" => [replace_op(o, rest[0], rest[1])?]
+        "paste-special" => [paste_special_op(o, rest[0], rest[1])?]
         "freeze" => [freeze_op(o, rest)?]
         "merge" | "unmerge" => [merge_op(o, rest[0])?]
         "hide" | "unhide" => [hide_op(o, rest)?]
@@ -110,7 +119,7 @@ priv fn dispatch(o: CliArgs) -> Result<Outcome, str>
             .Ok(if o.json { printed_json(r) } else { printed(find_text(r, max)) })
         }
         "link" | "comment" if ops.is_empty() => cmd_cell_note(o, client, id, rest[0])
-        "set" | "format" | "freeze" | "merge" | "unmerge" | "hide" | "unhide" | "outline" | "filter" | "cond-format" | "validate" | "link" | "comment" => edit(o, client, doc, protocol.PatchReq { actor, summary: o.summary.clone(), dry_run: o.dry_run, ops })
+        "set" | "replace" | "paste-special" | "format" | "freeze" | "merge" | "unmerge" | "hide" | "unhide" | "outline" | "filter" | "cond-format" | "validate" | "link" | "comment" => edit(o, client, doc, protocol.PatchReq { actor, summary: o.summary.clone(), dry_run: o.dry_run, ops })
         "table" | "chart" | "pivot" => cmd_bi(o, client, doc, rest)
         "fill" => {
             let op = protocol.PatchOp.FillRange { sheet: o.sheet.clone(), sheet_id: .None, range: rest[0].clone(), source: o.source.clone() }
@@ -124,6 +133,11 @@ priv fn dispatch(o: CliArgs) -> Result<Outcome, str>
             let r = if o.command == "undo" { client.undo(id, actor)? } else { client.redo(id, actor)? }
             .Ok(if o.json { printed_json(r) } else { printed(patch_text(r)) })
         }
+        "recalc" => {
+            let r = client.recalc(id, actor)?
+            .Ok(if o.json { printed_json(r) } else { printed(patch_text(r)) })
+        }
+        "export-pdf" => cmd_export_pdf(o, client, id, rest[0])
         "save" => cmd_save(o, client, id, rest)
         _ => {
             if doc.unsaved && !o.force { return .Err("${doc.title} has unsaved changes; save it first, or lose them with --force") }
@@ -140,8 +154,9 @@ priv fn check_words(o: CliArgs) -> Result<(), str> {
     let max: u64 = match o.command {
         "docs" => 0
         "open" => if o.blank || o.sample { 0 } else { 1 }
-        "close" | "inspect" | "audit" | "undo" | "redo" | "patch" => if named { 0 } else { 1 }
-        "read" | "save" | "fill" | "find" | "format" | "merge" | "unmerge" => if named { 1 } else { 2 }
+        "close" | "inspect" | "audit" | "undo" | "redo" | "recalc" | "patch" => if named { 0 } else { 1 }
+        "read" | "save" | "export-pdf" | "fill" | "find" | "format" | "merge" | "unmerge" => if named { 1 } else { 2 }
+        "replace" | "paste-special" => if named { 2 } else { 3 }
         "freeze" | "hide" | "unhide" | "cond-format" | "validate" | "link" | "comment" => if named { 2 } else { 3 }
         "filter" => if named { 5 } else { 6 }
         "outline" | "table" => if named { 3 } else { 4 }
@@ -150,7 +165,7 @@ priv fn check_words(o: CliArgs) -> Result<(), str> {
     }
     if o.words.len() > max { return .Err("unexpected \"${o.words[max]}\"; see ps_cli ${o.command} --help") }
     let needs_word = match o.command {
-        "set" | "eval" | "fill" | "find" | "format" | "freeze" | "merge" | "unmerge" | "hide" | "unhide" | "outline"
+        "set" | "eval" | "fill" | "find" | "replace" | "paste-special" | "export-pdf" | "format" | "freeze" | "merge" | "unmerge" | "hide" | "unhide" | "outline"
             | "filter" | "cond-format" | "validate" | "link" | "comment" | "table" | "chart" | "pivot" => true
         _ => false
     }
@@ -206,6 +221,12 @@ priv fn cmd_save(o: CliArgs, client: protocol.Client, id: str, rest: Vec<str>) -
     .Ok(if o.json { printed_json(r) } else { printed("${r.msg} (${r.path}, revision ${r.revision})\n") })
 }
 
+priv fn cmd_export_pdf(o: CliArgs, client: protocol.Client, id: str, word: str) -> Result<Outcome, str> needs { protocol.Transport, std.sys.Fs } {
+    let path: str = std.path.resolve(word) ?? return .Err("there is no folder for $word")
+    let r = client.export_pdf(id, protocol.ExportPdfReq { path, sheet: o.sheet.clone() })?
+    .Ok(if o.json { printed_json(r) } else { printed("Exported ${md_cell(r.sheet)} to ${r.path} (${plural(r.bytes, "byte")})\n") })
+}
+
 // ── Editing ─────────────────────────────────────────────────────────────────
 
 priv fn set_ops(o: CliArgs, words: Vec<str>) -> Result<Vec<protocol.PatchOp>, str> {
@@ -217,6 +238,26 @@ priv fn set_ops(o: CliArgs, words: Vec<str>) -> Result<Vec<protocol.PatchOp>, st
         })
     }
     .Ok(move ops)
+}
+
+pub fn replace_op(o: CliArgs, query: str, replacement: str) -> Result<protocol.PatchOp, str> {
+    if query.is_empty() { return .Err("the text to replace is empty") }
+    .Ok(protocol.PatchOp.ReplaceAll {
+        sheet: o.sheet.clone(), query: query.clone(), replacement: replacement.clone(),
+        match_case: o.match_case, whole_cell: o.whole_cell, in_formulas: o.in_formulas,
+    })
+}
+
+pub fn paste_special_op(o: CliArgs, source: str, dest: str) -> Result<protocol.PatchOp, str> {
+    for range in [source.clone(), dest.clone()] { if !is_range_word(range) { return .Err("\"$range\" is not a range such as A1:D2 or Data!A1:D2") } }
+    let mode: str = o.mode.clone() ?? "all"
+    match mode {
+        "all" | "values" | "formats" | "formulas" => ()
+        _ => return .Err("--mode is all, values, formats or formulas, not \"$mode\"")
+    }
+    .Ok(protocol.PatchOp.PasteSpecial {
+        sheet: o.sheet.clone(), src_sheet: o.src_sheet.clone(), src_range: source.clone(), dest_range: dest.clone(), mode, transpose: o.transpose,
+    })
 }
 
 priv fn whatif_cells(o: CliArgs) -> Result<Vec<protocol.WhatIfCellDto>, str> {
@@ -296,7 +337,7 @@ priv fn edit(o: CliArgs, client: protocol.Client, doc: protocol.DocSummary, req:
 
 // ── Convert & Server ────────────────────────────────────────────────────────
 
-priv fn cmd_convert(o: CliArgs) -> Result<Outcome, str> needs { std.sys.Fs } {
+priv fn cmd_convert(o: CliArgs) -> Result<Outcome, str> needs { std.sys.Fs, std.sys.Clock } {
     if o.words.len() != 2 { return .Err("give an input and an output file") }
     let r = convert_file(o.words[0], o.words[1], o.sheet)?
     if o.json { return .Ok(printed_json(r)) }

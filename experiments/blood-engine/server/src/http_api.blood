@@ -29,6 +29,8 @@ const ROUTE_SHUTDOWN: u32 = 22
 const ROUTE_FILTER_VALUES: u32 = 23
 const ROUTE_CELL_META: u32 = 24
 const ROUTE_CHARTS: u32 = 25
+const ROUTE_RECALC: u32 = 26
+const ROUTE_EXPORT_PDF: u32 = 27
 
 const DEFAULT_POLL_MS: u64 = 25000
 const MAX_POLL_MS: u64 = 300000
@@ -127,7 +129,7 @@ priv fn query_number(query: str, key: str) -> Option<u64> fails { ApiError } {
     .None
 }
 
-pub fn serve(st: HttpState, asked: Asked, now_ms: u64) -> Served needs { std.sys.Fs } {
+pub fn serve(st: HttpState, asked: Asked, now_ms: u64) -> Served needs { std.sys.Fs, std.sys.Clock } {
     try {
         serve_checked(st, asked, now_ms)?
     } catch {
@@ -135,7 +137,7 @@ pub fn serve(st: HttpState, asked: Asked, now_ms: u64) -> Served needs { std.sys
     }
 }
 
-priv fn serve_checked(st: HttpState, asked: Asked, now_ms: u64) -> Served needs { std.sys.Fs } fails { ApiError } {
+priv fn serve_checked(st: HttpState, asked: Asked, now_ms: u64) -> Served needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     if asked.route == ROUTE_EVENTS || asked.route == ROUTE_STREAM { return wait_for_event(st, asked, now_ms)? }
     if asked.route == ROUTE_MCP {
         return match serve_mcp(st.store, asked.body) {
@@ -151,7 +153,7 @@ priv fn serve_checked(st: HttpState, asked: Asked, now_ms: u64) -> Served needs 
     Served.Json { status: 200, body }
 }
 
-priv fn call_api(st: ServerStore, route: u32, doc_id: str, body: str) -> str needs { std.sys.Fs } fails { ApiError } {
+priv fn call_api(st: ServerStore, route: u32, doc_id: str, body: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     if route == ROUTE_LIST { return std.json.encode(st.list()) }
     if route == ROUTE_OPEN { return std.json.encode(st.open(decode_body<protocol.OpenDocReq>(body)?)?) }
     if route == ROUTE_SHUTDOWN {
@@ -168,15 +170,21 @@ priv fn call_api(st: ServerStore, route: u32, doc_id: str, body: str) -> str nee
         let _ = st.revision_of(doc_id)?
         return std.json.encode(st.save(doc_id, decode_body<protocol.SaveReq>(body)?)?)
     }
+    if route == ROUTE_EXPORT_PDF {
+        let _ = st.revision_of(doc_id)?
+        return std.json.encode(st.export_pdf(doc_id, decode_body<protocol.ExportPdfReq>(body)?)?)
+    }
     let entry = st.find(doc_id)?
     defer drop_entry(move entry)
     let done = std.sync.Shared.with<DocEntry, Result<str, ApiError>>(entry) { e => try call_api_on(e, route, body) }
     (move done)?
 }
 
-priv fn call_api_on(e: DocEntry, route: u32, body: str) -> str fails { ApiError } {
+priv fn call_api_on(e: DocEntry, route: u32, body: str) -> str needs { std.sys.Clock } fails { ApiError } {
     std.sync.Mutex.with<DocSession, str>(e.session) { mut d =>
         doc_enter(d)?
+        // Whatever recalculates from here on is up to date
+        protocol.update_clock(mut d.wb)
         let done: Result<str, ApiError> = try call_doc_api(mut d, route, body)
         doc_leave(mut d, e.feed)
         (move done)?
@@ -206,6 +214,7 @@ priv fn call_doc_api(mut d: DocSession, route: u32, body: str) -> str fails { Ap
         let req = decode_body<protocol.ActorReq>(body)?
         return std.json.encode(doc_undo_redo(mut d, req.actor, route == ROUTE_UNDO)?)
     }
+    if route == ROUTE_RECALC { return std.json.encode(doc_recalc(mut d, decode_body<protocol.ActorReq>(body)?.actor)) }
     fail not_found("there is no such address")
 }
 
@@ -350,6 +359,8 @@ pub layer SheetsExchange(state: std.sync.Shared<HttpState>, handle: view http.Se
         b.add_with_plan(.Post, "/v1/docs/{id}/patch", ROUTE_PATCH, .Worker {})?
         b.add_with_plan(.Post, "/v1/docs/{id}/undo", ROUTE_UNDO, .Worker {})?
         b.add_with_plan(.Post, "/v1/docs/{id}/redo", ROUTE_REDO, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/recalc", ROUTE_RECALC, .Worker {})?
+        b.add_with_plan(.Post, "/v1/docs/{id}/export_pdf", ROUTE_EXPORT_PDF, .Worker {})?
         b.add(.Get, "/v1/docs/{id}/events", ROUTE_EVENTS)?
         b.add(.Get, "/v1/docs/{id}/stream", ROUTE_STREAM)?
         b.add_with_plan(.Post, "/mcp", ROUTE_MCP, .Worker {})?

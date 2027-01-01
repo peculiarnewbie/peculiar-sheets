@@ -1,0 +1,188 @@
+/// Cells copied inside the app with their formulas and formats, paste special, and text from other
+/// apps read as if it were typed. No UI or file dependencies.
+namespace desktop
+
+// ── Internal Clipboard ──────────────────────────────────────────────────────
+
+/// What was last copied in this window. The corners are in order, the last ones inclusive.
+pub struct InternalClipboard {
+    pub active: bool = false
+    pub source_sheet: engine.SheetId
+    pub r0: u32 = 0
+    pub c0: u32 = 0
+    pub r1: u32 = 0
+    pub c1: u32 = 0
+    /// Text that went to the OS clipboard with the cells
+    pub tsv_snapshot: str = ""
+    /// Empty in Live mode, where the server copies from the source range itself
+    pub cells: Vec<Vec<engine.ClipboardCell>>
+}
+
+pub fn internal_clip_empty() -> InternalClipboard {
+    InternalClipboard { source_sheet: engine.SheetId { raw: 0 }, cells: Vec.new() }
+}
+
+/// `(first row, first column, last row, last column)` of corners in any order.
+priv fn rich_clip_corners(r0: u32, c0: u32, r1: u32, c1: u32) -> (u32, u32, u32, u32) {
+    (std.num.min<u32>(r0, r1), std.num.min<u32>(c0, c1), std.num.max<u32>(r0, r1), std.num.max<u32>(c0, c1))
+}
+
+/// Copy a range with its formulas, results and formats. Not active if the sheet does not exist.
+pub fn internal_clip_capture_local(
+    wb: engine.Workbook,
+    sheet: engine.SheetId,
+    r0: u32,
+    c0: u32,
+    r1: u32,
+    c1: u32,
+    tsv_snapshot: str,
+) -> InternalClipboard {
+    let (min_r, min_c, max_r, max_c) = rich_clip_corners(r0, c0, r1, c1)
+    let cells = engine.workbook_copy_cells(wb, sheet, min_r, min_c, max_r, max_c)
+    InternalClipboard {
+        active: !cells.is_empty(),
+        source_sheet: sheet,
+        r0: min_r,
+        c0: min_c,
+        r1: max_r,
+        c1: max_c,
+        tsv_snapshot: tsv_snapshot.clone(),
+        cells: move cells,
+    }
+}
+
+/// Remember only where a range is, for a server that holds the cells.
+pub fn internal_clip_capture_remote(
+    sheet: engine.SheetId,
+    r0: u32,
+    c0: u32,
+    r1: u32,
+    c1: u32,
+    tsv_snapshot: str,
+) -> InternalClipboard {
+    let (min_r, min_c, max_r, max_c) = rich_clip_corners(r0, c0, r1, c1)
+    InternalClipboard {
+        active: true,
+        source_sheet: sheet,
+        r0: min_r,
+        c0: min_c,
+        r1: max_r,
+        c1: max_c,
+        tsv_snapshot: tsv_snapshot.clone(),
+        cells: Vec.new(),
+    }
+}
+
+/// Whether the OS clipboard still holds what was copied here. If not, another app has copied
+/// something since, and its text is what to paste.
+pub fn internal_clip_matches_os(clip: InternalClipboard, os_text: str) -> bool {
+    clip.active && clip.tsv_snapshot == os_text
+}
+
+// ── Paste Special ───────────────────────────────────────────────────────────
+
+pub fn paste_mode_label(mode: engine.PasteMode) -> str {
+    match mode {
+        .All => "Paste All"
+        .Values => "Paste Values Only"
+        .Formats => "Paste Formats Only"
+        .Formulas => "Paste Formulas Only"
+    }
+}
+
+/// Name of the mode in `PatchOp.PasteSpecial`.
+pub fn paste_mode_protocol_name(mode: engine.PasteMode) -> str {
+    match mode {
+        .All => "all"
+        .Values => "values"
+        .Formats => "formats"
+        .Formulas => "formulas"
+    }
+}
+
+pub fn parse_paste_mode(name: str) -> Option<engine.PasteMode> {
+    match name {
+        "all" => .Some(.All)
+        "values" => .Some(.Values)
+        "formats" => .Some(.Formats)
+        "formulas" => .Some(.Formulas)
+        _ => .None
+    }
+}
+
+/// Paste captured cells as one undo step; see `engine.workbook_paste_special` for how they fill the
+/// destination. Changes nothing for a clipboard without cells.
+pub fn apply_local_paste_special(
+    mut wb: engine.Workbook,
+    sheet: engine.SheetId,
+    dest_r0: u32,
+    dest_c0: u32,
+    dest_r1: u32,
+    dest_c1: u32,
+    clip: InternalClipboard,
+    mode: engine.PasteMode,
+    transpose: bool,
+) -> engine.ChangeSet {
+    let (r0, c0, r1, c1) = rich_clip_corners(dest_r0, dest_c0, dest_r1, dest_c1)
+    engine.workbook_paste_special(mut wb, sheet, r0, c0, r1, c1, clip.r0, clip.c0, clip.cells, mode, transpose)
+}
+
+// ── Text from Other Apps ────────────────────────────────────────────────────
+
+pub struct TsvPasteCell {
+    pub row: u32
+    pub col: u32
+    pub parsed: engine.ParsedInput
+}
+
+/// Largest selection that one value fills, the same as the engine's limit for paste special.
+const TSV_FILL_MAX_CELLS: u64 = 1048576
+
+/// Cells that paste `tsv` at the top left of the destination, each read as if it were typed. A
+/// single value fills the whole destination. With `transpose` rows become columns. Blank fields are
+/// included as `.Empty`, which clears a cell; what lies beyond the addressable grid is left out.
+pub fn build_tsv_paste_cells(
+    tsv: str,
+    dest_r0: u32,
+    dest_c0: u32,
+    dest_r1: u32,
+    dest_c1: u32,
+    transpose: bool,
+) -> Vec<TsvPasteCell> {
+    let out: Vec<TsvPasteCell> = Vec.new()
+    if tsv.is_empty() { return out }
+    let (r0, c0, r1, c1) = rich_clip_corners(dest_r0, dest_c0, dest_r1, dest_c1)
+    let top = r0.to_u64()
+    let left = c0.to_u64()
+    if top >= engine.MAX_REF_ROWS || left >= engine.MAX_REF_COLS { return out }
+    let rows = parse_tsv_rows(tsv)
+
+    if rows.len() == 1 && rows[0].len() == 1 {
+        let height = std.num.min<u64>(r1.to_u64() + 1, engine.MAX_REF_ROWS) - top
+        let width = std.num.min<u64>(c1.to_u64() + 1, engine.MAX_REF_COLS) - left
+        if height * width > TSV_FILL_MAX_CELLS {
+            height = 1
+            width = 1
+        }
+        for dr in 0..height {
+            for dc in 0..width {
+                out.push(TsvPasteCell {
+                    row: (top + dr).to_u32(),
+                    col: (left + dc).to_u32(),
+                    parsed: engine.parse_typed_input(rows[0][0]),
+                })
+            }
+        }
+        return out
+    }
+
+    for i in 0..rows.len() {
+        for k in 0..rows[i].len() {
+            let row = top + (if transpose { k } else { i })
+            let col = left + (if transpose { i } else { k })
+            if row >= engine.MAX_REF_ROWS || col >= engine.MAX_REF_COLS { continue }
+            out.push(TsvPasteCell { row: row.to_u32(), col: col.to_u32(), parsed: engine.parse_typed_input(rows[i][k]) })
+        }
+    }
+    out
+}

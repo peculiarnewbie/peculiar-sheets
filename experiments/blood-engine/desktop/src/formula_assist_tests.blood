@@ -1,0 +1,283 @@
+/// Tests of the formula editor's helpers in `formula_assist.blood`.
+namespace desktop
+
+/// Splits a formula at `|`, which stands for the caret.
+priv fn fa_at(marked: str) -> (str, u64) {
+    let parts = marked.split("|")
+    assert parts.len() == 2
+    ("${parts[0]}${parts[1]}", parts[0].len())
+}
+
+/// The formula with `|` at the caret.
+priv fn fa_mark(formula: str, caret: u64) -> str { "${formula[0..caret]}|${formula[caret..formula.len()]}" }
+
+priv fn fa_expects(marked: str) -> bool {
+    let (formula, caret) = fa_at(marked)
+    formula_expects_ref(formula, caret)
+}
+
+priv fn fa_f4(marked: str) -> str {
+    let (formula, caret) = fa_at(marked)
+    match formula_cycle_ref_at(formula, caret) {
+        .Some((text, at)) => fa_mark(text, at)
+        .None => "none"
+    }
+}
+
+/// `NAME index` of the call at the caret.
+priv fn fa_hint(marked: str) -> str {
+    let (formula, caret) = fa_at(marked)
+    match formula_active_call_hint(formula, caret) {
+        .Some((help, index)) => "${help.name} $index"
+        .None => "none"
+    }
+}
+
+priv fn fa_query(marked: str) -> AutocompleteState {
+    let (formula, caret) = fa_at(marked)
+    formula_autocomplete_query(formula, caret, ["Summary_Rate", "TaxRate"], ["Sales", "Rates"])
+}
+
+priv fn fa_names(st: AutocompleteState) -> str { std.text.join([i.name.clone() for i in st.items], ",") }
+
+/// Accepts the suggestion called `name` and marks the caret.
+priv fn fa_accept(marked: str, name: str) -> str {
+    let (formula, _) = fa_at(marked)
+    let st = fa_query(marked)
+    for i in 0..st.items.len() { if st.items[i].name == name { st.selected = i } }
+    match formula_autocomplete_accept(formula, st) {
+        .Some((text, at)) => fa_mark(text, at)
+        .None => "none"
+    }
+}
+
+/// A pick that is expected to succeed.
+priv fn fa_begin(marked: str, sheet: Option<str>, row: u32, col: u32) -> (str, u64, FormulaPickState) {
+    let (formula, caret) = fa_at(marked)
+    formula_begin_pick(formula, caret, sheet, row, col) ?? ("none", 0, formula_pick_inactive())
+}
+
+// ── Picking References ──────────────────────────────────────────────────────
+
+test "formula_assist_expects_ref_after_operators" {
+    for before in ["=", "=(", "=SUM(A1,", "=SUM(A1;", "=A1+", "=A1-", "=A1*", "=A1/", "=A1^", "=A1&", "=A1<", "=A1>", "=A1:", "={", "=A1<>", "=A1 + \t\n"] {
+        assert formula_expects_ref(before, before.len())
+    }
+    for before in ["", "A1+", " =", "=A1", "=SUM(A1)", "=5", "=A1%", "=\"a\"", "={1}", "=Sheet1!"] {
+        assert !formula_expects_ref(before, before.len())
+    }
+}
+
+test "formula_assist_expects_ref_uses_the_caret" {
+    assert !fa_expects("|=A1")
+    assert fa_expects("=|A1")
+    assert fa_expects("=A1+|B1")
+    assert !fa_expects("=A1|+B1")
+    assert formula_expects_ref("=A1+", 999)
+    assert !formula_expects_ref("=A1", 999)
+}
+
+test "formula_assist_expects_ref_not_inside_quotes" {
+    assert !fa_expects("=\"a+|")
+    assert !fa_expects("=\"a+|\"")
+    assert fa_expects("=\"a+\"&|")
+    // A doubled quote stays in the text
+    assert !fa_expects("=\"a\"\"+|\"")
+    assert fa_expects("=\"a\"\"\"&|")
+    assert !fa_expects("='Q1 +|'!A1")
+    assert !fa_expects("=SUM(Sales[a-|b])")
+    // A double quote in a sheet name opens no text
+    assert fa_expects("='5\" pipe'!A1+|")
+    // Inside a character: counts as before it
+    assert !formula_expects_ref("=\"é\"", 3)
+}
+
+test "formula_assist_quote_sheet_name" {
+    for plain in ["Sheet1", "Data_2024", "_x", "Total", "ABCD1", "Row"] {
+        assert formula_quote_sheet_name(plain) == plain
+    }
+    for odd in ["", "Q1 Data", "2024", "a-b", "a.b", "Año", "TRUE", "false", "A1", "xfd10", "R1C1", "r2c", "RC", "R", "c"] {
+        assert formula_quote_sheet_name(odd) == "'$odd'"
+    }
+    assert formula_quote_sheet_name("Bob's") == "'Bob''s'"
+}
+
+test "formula_assist_format_ref" {
+    assert formula_format_ref(.None, 0, 0, 0, 0) == "A1"
+    assert formula_format_ref(.None, 4, 2, 0, 0) == "A1:C5"
+    assert formula_format_ref(.None, 0, 2, 4, 0) == "A1:C5"
+    assert formula_format_ref(.Some("Sheet2"), 9, 26, 9, 26) == "Sheet2!AA10"
+    assert formula_format_ref(.Some("Q1 Data"), 0, 0, 1, 1) == "'Q1 Data'!A1:B2"
+}
+
+test "formula_assist_begin_pick" {
+    let (text, caret, st) = fa_begin("=SUM(|)", .None, 1, 1)
+    assert text == "=SUM(B2)"
+    assert caret == 7
+    assert st == FormulaPickState { active: true, token_start: 5, token_end: 7, anchor_row: 1, anchor_col: 1 }
+    assert formula_begin_pick("=SUM()", 6, .None, 1, 1).is_none()
+    assert formula_begin_pick("SUM(", 4, .None, 1, 1).is_none()
+    // A caret past the end is stored as the end
+    let (_, _, clamped) = formula_begin_pick("=", 50, .Some("My Sheet"), 0, 0) ?? ("none", 0, formula_pick_inactive())
+    assert clamped.token_start == 1 && clamped.token_end == 14
+    assert clamped.ref_sheet == .Some("My Sheet")
+}
+
+test "formula_assist_drag_pick" {
+    let (t0, _, s0) = fa_begin("=SUM(|)*2", .Some("Q1 Data"), 4, 2)
+    let (t1, c1, s1) = formula_update_pick(t0, s0, 6, 3)
+    assert fa_mark(t1, c1) == "=SUM('Q1 Data'!C5:D7|)*2"
+    // Past the anchor the corners swap, and the anchor stays
+    let (t2, c2, s2) = formula_update_pick(t1, s1, 0, 0)
+    assert fa_mark(t2, c2) == "=SUM('Q1 Data'!A1:C5|)*2"
+    assert s2.anchor_row == 4 && s2.anchor_col == 2
+    let (t3, c3, s3) = formula_update_pick(t2, s2, 4, 2)
+    assert fa_mark(t3, c3) == "=SUM('Q1 Data'!C5|)*2"
+    assert s3 == s0
+}
+
+test "formula_assist_replace_pick" {
+    let (t0, _, s0) = fa_begin("=1+|", .None, 0, 0)
+    let (t1, _, s1) = formula_update_pick(t0, s0, 2, 2)
+    let (t2, c2, s2) = formula_replace_pick(t1, s1, .Some("Other"), 7, 1)
+    assert fa_mark(t2, c2) == "=1+Other!B8|"
+    let (t3, c3, s3) = formula_update_pick(t2, s2, 8, 1)
+    assert fa_mark(t3, c3) == "=1+Other!B8:B9|"
+    let (t4, c4, s4) = formula_replace_pick(t3, s3, .None, 0, 3)
+    assert fa_mark(t4, c4) == "=1+D1|"
+    assert s4.ref_sheet.is_none()
+}
+
+test "formula_assist_inactive_or_stale_pick" {
+    let (text, _, st) = formula_update_pick("=A1", formula_pick_inactive(), 5, 5)
+    assert text == "=A1" && !st.active
+    let (kept, _, same) = formula_replace_pick("=A1", formula_pick_inactive(), .None, 5, 5)
+    assert kept == "=A1" && same == formula_pick_inactive()
+    // The formula became shorter than the state says
+    let stale = FormulaPickState { active: true, token_start: 10, token_end: 12 }
+    let (cut, caret, _) = formula_update_pick("=1+", stale, 0, 0)
+    assert cut == "=1+A1" && caret == 5
+}
+
+// ── Cycling Locks ───────────────────────────────────────────────────────────
+
+test "formula_assist_f4_cycles_four_states" {
+    assert fa_f4("=A1|") == r#"=$A$1|"#
+    assert fa_f4(r#"=$A$1|"#) == r#"=A$1|"#
+    assert fa_f4(r#"=A$1|"#) == r#"=$A1|"#
+    assert fa_f4(r#"=$A1|"#) == "=A1|"
+}
+
+test "formula_assist_f4_finds_the_token_at_the_caret" {
+    assert fa_f4("=|ab12+C3") == r#"=$ab$12|+C3"#
+    assert fa_f4("=a|b12+C3") == r#"=$ab$12|+C3"#
+    assert fa_f4("=AB12+|C3") == r#"=AB12+$C$3|"#
+    assert fa_f4("=A1|:B2") == r#"=$A$1|:B2"#
+    assert fa_f4("=A1:|B2") == r#"=A1:$B$2|"#
+    assert fa_f4("=SUM(A1|)") == r#"=SUM($A$1|)"#
+    assert fa_f4("=A1 | +B1") == "none"
+    assert fa_f4("|=A1") == "none"
+    assert fa_f4("A1|") == "none"
+    assert formula_cycle_ref_at("=A1", 99).is_some()
+}
+
+test "formula_assist_f4_with_sheets" {
+    assert fa_f4("=Sheet1!A1|") == r#"=Sheet1!$A$1|"#
+    assert fa_f4("=Sheet1!|A1") == r#"=Sheet1!$A$1|"#
+    assert fa_f4(r#"='Q1 Data'!$B|2"#) == "='Q1 Data'!B2|"
+    assert fa_f4("='Q1|'!B2") == "none"
+    assert fa_f4("=Q1|!B2") == "none"
+}
+
+test "formula_assist_f4_leaves_other_words_alone" {
+    for marked in ["=LOG10|(5)", "=LO|G10(5)", "=LOG10| (5)", "=FooA1|", "=my_A1|", "=A1_x|", "=éA1|", "=ABCD1|", "=A0|", "=A|", "=12|", "=SUM|(A1)", "=\"A1|\"", "=\"x\"\"A1|\"", "=T[A1|]", "=T1|[a]"] {
+        assert fa_f4(marked) == "none"
+    }
+    assert fa_f4("=\"A1\"&A1|") == r#"="A1"&$A$1|"#
+}
+
+// ── Autocomplete ────────────────────────────────────────────────────────────
+
+test "formula_assist_autocomplete_ranks_matches" {
+    let st = fa_query("=1+sum|")
+    assert st.open && st.selected == 0
+    assert st.query == "sum" && st.token_start == 3 && st.token_end == 6
+    assert fa_names(st) == "SUM,SUMIF,SUMIFS,SUMPRODUCT,SUMSQ,Summary_Rate"
+    assert st.items[0].signature == "SUM(number1, [number2], ...)"
+    assert st.items[5] == AutocompleteItem { kind: .DefinedName, name: "Summary_Rate", signature: "Defined name", summary: "Workbook or sheet name" }
+    // Names that start with the query come before names that contain it
+    let rate = fa_query("=rate|")
+    assert fa_names(rate) == "Rates,Summary_Rate,TaxRate"
+    assert rate.items[0] == AutocompleteItem { kind: .Table, name: "Rates", signature: "Table", summary: "Structured table" }
+    assert fa_names(fa_query("=taxrate|")) == "TaxRate"
+    assert fa_names(fa_query("=mode.s|")) == "MODE.SNGL"
+    assert fa_query("=S|").items.len() == 8
+}
+
+test "formula_assist_autocomplete_stays_closed" {
+    for marked in ["sum|", "=|", "=\"sum|\"", "=Sheet1!su|", "='su|'!A1", "=Sales[su|]", "=1su|", r#"=$su|"#, "=#n|", "=zzzz|", "=sum(|", "|=sum"] {
+        let st = fa_query(marked)
+        assert !st.open && st.items.is_empty()
+    }
+    assert fa_query("=\"x\"&su|").open
+}
+
+test "formula_assist_autocomplete_moves_around" {
+    let st = fa_query("=rate|")
+    formula_autocomplete_move(mut st, -1)
+    assert st.selected == 2
+    formula_autocomplete_move(mut st, 1)
+    assert st.selected == 0
+    formula_autocomplete_move(mut st, 7)
+    assert st.selected == 1
+    formula_autocomplete_move(mut st, -8)
+    assert st.selected == 2
+    let closed = formula_autocomplete_closed()
+    formula_autocomplete_move(mut closed, 1)
+    assert closed.selected == 0 && !closed.open
+}
+
+test "formula_assist_autocomplete_accept" {
+    assert fa_accept("=1+su|*2", "SUMIF") == "=1+SUMIF(|*2"
+    assert fa_accept("=su|(A1)", "SUM") == "=SUM|(A1)"
+    assert fa_accept("=tax|+1", "TaxRate") == "=TaxRate|+1"
+    assert fa_accept("=SUM(sal|)", "Sales") == "=SUM(Sales|)"
+    assert formula_autocomplete_accept("=su", formula_autocomplete_closed()).is_none()
+    // The formula changed since the query
+    assert formula_autocomplete_accept("=", fa_query("=sum|")).is_none()
+}
+
+// ── Signature Hint ──────────────────────────────────────────────────────────
+
+test "formula_assist_call_hint_counts_arguments" {
+    assert fa_hint("=IF(|") == "IF 0"
+    assert fa_hint("=if(A1,|") == "IF 1"
+    assert fa_hint("=IF(A1,B1,C|1)") == "IF 2"
+    assert fa_hint("=IF(A|1,B1,C1)") == "IF 0"
+    assert fa_hint("=ROUND (1,|") == "ROUND 1"
+    assert fa_hint("=STDEV.P(1,|") == "STDEV.P 1"
+    match formula_active_call_hint("=ROUND(", 7) {
+        .Some((help, _)) => { assert help.signature == "ROUND(number, [digits])" }
+        .None => { assert false }
+    }
+}
+
+test "formula_assist_call_hint_nesting" {
+    assert fa_hint("=IF(SUM(1,2,|3),4,5)") == "SUM 2"
+    assert fa_hint("=IF(SUM(1,2,3)|,4,5)") == "IF 0"
+    assert fa_hint("=IF(SUM(1,2,3),|4,5)") == "IF 1"
+    assert fa_hint("=IF(1,(2+|3))") == "IF 1"
+    assert fa_hint("=INDEX({1,2;3,4},|1)") == "INDEX 1"
+    assert fa_hint("=INDEX({1,2|;3,4},1)") == "INDEX 0"
+    assert fa_hint("=SUM(1,NOPE(2,|") == "none"
+}
+
+test "formula_assist_call_hint_ignores_quoted_text" {
+    assert fa_hint("=IF(\"a,b(\",|") == "IF 1"
+    assert fa_hint("=IF(A1,\"x, \"\"y|") == "IF 1"
+    assert fa_hint("=SUM('a,(b'!A1,|") == "SUM 1"
+    assert fa_hint("=SUM(Sales[a,b],|") == "SUM 1"
+    for marked in ["=SUM|(1)", "=SUM(1)|", "=(1,|", "=A1|", "SUM(|", "=\"SUM(|", "|=SUM(1)"] {
+        assert fa_hint(marked) == "none"
+    }
+}

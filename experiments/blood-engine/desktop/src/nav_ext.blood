@@ -1,0 +1,372 @@
+/// Headless helpers for finding one's way around a sheet: Ctrl+Arrow and Ctrl+PgUp/PgDn, text that
+/// runs on into empty cells beside it, column widths that fit their content, and zoom. Nothing here
+/// touches `DesktopApp` or draws.
+namespace desktop
+
+// ── Ctrl+Arrow ──────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+pub enum NavDir { Up, Down, Left, Right }
+
+/// Where a merge lies on the row or column one moves along, and its first cell, which has the content.
+@derive(Copy, Eq)
+priv struct NavSpan {
+    first: u32
+    last: u32
+    top_row: u32
+    top_col: u32
+}
+
+/// The row or column one moves along: its number, how many cells it has, and what is in the way.
+priv struct NavLine {
+    vertical: bool
+    forward: bool
+    /// The column when moving up or down, else the row
+    at: u32
+    count: u32
+    /// In order, never overlapping
+    spans: Vec<NavSpan>
+}
+
+priv fn nav_spans(merges: Vec<engine.CellMerge>, vertical: bool, at: u32) -> Vec<NavSpan> {
+    let out: Vec<NavSpan> = Vec.new()
+    for m in merges {
+        if vertical {
+            if at >= m.c0 && at <= m.c1 { out.push(NavSpan { first: m.r0, last: m.r1, top_row: m.r0, top_col: m.c0 }) }
+        } else if at >= m.r0 && at <= m.r1 {
+            out.push(NavSpan { first: m.c0, last: m.c1, top_row: m.r0, top_col: m.c0 })
+        }
+    }
+    out.sort_by { a, b => if a.first < b.first { Ordering.Less } else if a.first > b.first { Ordering.Greater } else { Ordering.Equal } }
+    out
+}
+
+/// The span that has a position, by binary search: a jump asks this for each cell it passes.
+priv fn nav_span_at(spans: Vec<NavSpan>, pos: u32) -> Option<NavSpan> {
+    let lo: u64 = 0
+    let hi = spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if spans[mid].last < pos { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < spans.len() && spans[lo].first <= pos { return .Some(spans[lo]) }
+    .None
+}
+
+/// The next shown position, past all of the merge that `pos` is in.
+priv fn nav_next(line: NavLine, pos: u32, hidden: Set<u32>) -> Option<u32> {
+    let (first, last) = match nav_span_at(line.spans, pos) {
+        .Some(m) => (m.first, m.last)
+        .None => (pos, pos)
+    }
+    if line.forward {
+        if last >= line.count || last + 1 >= line.count { return .None }
+        return shown_from(last + 1, line.count, hidden)
+    }
+    let end = std.num.min<u32>(first, line.count)
+    if end == 0 { return .None }
+    shown_up_to(end - 1, 0, hidden)
+}
+
+/// The cell whose content shows at a position: itself, or the first one of its merge.
+priv fn nav_content_cell(line: NavLine, pos: u32) -> (u32, u32) {
+    match nav_span_at(line.spans, pos) {
+        .Some(m) => (m.top_row, m.top_col)
+        .None => if line.vertical { (pos, line.at) } else { (line.at, pos) }
+    }
+}
+
+/// Where Ctrl+Arrow ends, with `filled` telling which cells have content.
+priv fn nav_jump(line: NavLine, start: u32, hidden: Set<u32>, filled: (u32, u32) -> bool) -> u32 {
+    let .Some(found) = nav_next(line, start, hidden) else { return start }
+    let (row, col) = nav_content_cell(line, start)
+    let (next_row, next_col) = nav_content_cell(line, found)
+    let next_filled = filled(next_row, next_col)
+    // Within a block of content: to its end. Otherwise over the gap, to the next content
+    let in_block = next_filled && filled(row, col)
+    if next_filled && !in_block { return found }
+    while true {
+        let .Some(pos) = nav_next(line, found, hidden) else { break }
+        let (r, c) = nav_content_cell(line, pos)
+        let has = filled(r, c)
+        if in_block && !has { break }
+        found = pos
+        if !in_block && has { break }
+    }
+    found
+}
+
+priv fn nav_line(row: u32, col: u32, dir: NavDir, total_rows: u32, total_cols: u32, merges: Vec<engine.CellMerge>) -> NavLine {
+    let vertical = dir == NavDir.Up || dir == NavDir.Down
+    let at = if vertical { col } else { row }
+    NavLine {
+        vertical,
+        forward: dir == NavDir.Down || dir == NavDir.Right,
+        at,
+        count: if vertical { total_rows } else { total_cols },
+        spans: nav_spans(merges, vertical, at),
+    }
+}
+
+/// Whether a cell has a formula, whatever that shows, or a value.
+pub fn is_cell_non_empty_local(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32) -> bool {
+    if engine.workbook_is_formula(wb, sheet, row, col) { return true }
+    !(engine.workbook_get_value(wb, sheet, row, col) is .Empty)
+}
+
+/// The cell Ctrl+Arrow goes to, as in Excel: the end of the block of content one is in, or else the next
+/// content, or else the last shown cell. Hidden rows and columns are passed over, and a merge counts as
+/// one cell. Arriving at a merge gives its first shown cell on the way, so that the row or column moved
+/// along stays the same; `app_merge_at` has the rest of it.
+pub fn ctrl_jump_local(
+    wb: engine.Workbook,
+    sheet: engine.SheetId,
+    row: u32,
+    col: u32,
+    dir: NavDir,
+    total_rows: u32,
+    total_cols: u32,
+    hidden_rows: Set<u32>,
+    hidden_cols: Set<u32>,
+    merges: Vec<engine.CellMerge>,
+) -> (u32, u32) {
+    let line = nav_line(row, col, dir, total_rows, total_cols, merges)
+    if line.vertical {
+        return (nav_jump(line, row, hidden_rows, { (r: u32, c: u32) -> bool => is_cell_non_empty_local(wb, sheet, r, c) }), col)
+    }
+    (row, nav_jump(line, col, hidden_cols, { (r: u32, c: u32) -> bool => is_cell_non_empty_local(wb, sheet, r, c) }))
+}
+
+/// `ctrl_jump_local` over rows that were read before. Cells that are not among them count as empty, so
+/// the jump is only right if `rows` cover the way: for one that leaves them, read more first.
+pub fn ctrl_jump_in_viewport(
+    rows: Vec<engine.ViewportRow>,
+    row: u32,
+    col: u32,
+    dir: NavDir,
+    total_rows: u32,
+    total_cols: u32,
+    hidden_rows: Set<u32>,
+    hidden_cols: Set<u32>,
+    merges: Vec<engine.CellMerge>,
+) -> (u32, u32) {
+    let line = nav_line(row, col, dir, total_rows, total_cols, merges)
+    let row_at: Map<u32, u64> = Map.new()
+    for i in 0..rows.len() { row_at.insert(rows[i].row, i) }
+    if line.vertical {
+        return (nav_jump(line, row, hidden_rows, { (r: u32, c: u32) -> bool => nav_row_has(rows, row_at, r, c) }), col)
+    }
+    (row, nav_jump(line, col, hidden_cols, { (r: u32, c: u32) -> bool => nav_row_has(rows, row_at, r, c) }))
+}
+
+priv fn nav_row_has(rows: Vec<engine.ViewportRow>, row_at: Map<u32, u64>, row: u32, col: u32) -> bool {
+    let .Some(i) = row_at.lookup(row) else { return false }
+    for j in 0..rows[i].cells.len() {
+        if rows[i].cells[j].col == col { return rows[i].cells[j].is_formula || !(rows[i].cells[j].value is .Empty) }
+    }
+    false
+}
+
+// ── Ctrl+PgUp & Ctrl+PgDn ───────────────────────────────────────────────────
+
+/// The shown sheet after the active one, or before it, going around at the ends. `.None` if fewer than
+/// two sheets are shown. If the active sheet is not among `tabs`, this is the first or last one shown.
+pub fn next_visible_sheet_tab(tabs: Vec<SheetTabInfo>, active_sheet: engine.SheetId, forward: bool) -> Option<engine.SheetId> {
+    let n = tabs.len()
+    let shown: u64 = 0
+    // An unknown sheet counts as just outside the tabs, so that the first step enters them
+    let at = if forward && n > 0 { n - 1 } else { 0u64 }
+    for i in 0..n {
+        if !tabs[i].hidden { shown = shown + 1 }
+        if tabs[i].id == active_sheet { at = i }
+    }
+    if shown < 2 { return .None }
+    for _ in 0..n {
+        at = if forward { (at + 1) % n } else { (at + n - 1) % n }
+        if !tabs[at].hidden { return .Some(tabs[at].id) }
+    }
+    .None
+}
+
+// ── Text Overflow ───────────────────────────────────────────────────────────
+
+/// How wide the text of a cell may be drawn: its column, and for left-aligned text that does not wrap
+/// also the empty cells to the right, as many as it takes. `text_width_px` should include the padding of
+/// the cell. The result covers whole columns, so it may be more than the text needs.
+///
+/// `cell_col_pos` is an index into `col_order`, the drawn columns from left to right, and `col_widths`
+/// has their widths. Merges are ordered as in `DesktopApp.merges`. Columns next to each other in
+/// `col_order` count as neighbors: frozen ones and those scrolled away from them go in separate calls.
+pub fn text_overflow_width(
+    row_cells: Vec<engine.ViewportCell>,
+    col_order: Vec<u32>,
+    col_widths: Vec<f32>,
+    cell_col_pos: u64,
+    text_width_px: f32,
+    wrapped: bool,
+    is_left_aligned_text: bool,
+    merges: Vec<engine.CellMerge>,
+    row: u32,
+) -> f32 {
+    if cell_col_pos >= col_widths.len() { return 0.0 }
+    let total = col_widths[cell_col_pos]
+    if wrapped || !is_left_aligned_text || text_width_px <= total || cell_col_pos >= col_order.len() { return total }
+    if merge_among(merges, row, col_order[cell_col_pos]) is .Some(m) {
+        if m.c1 > m.c0 { return total }
+    }
+    for i in cell_col_pos + 1..std.num.min<u64>(col_order.len(), col_widths.len()) {
+        if total >= text_width_px { break }
+        if !shows_nothing(row_cells, col_order[i]) || merge_among(merges, row, col_order[i]).is_some() { break }
+        total = total + col_widths[i]
+    }
+    total
+}
+
+/// Whether a cell leaves its place free for text from the left. Sparklines have no text, but do not.
+priv fn shows_nothing(cells: Vec<engine.ViewportCell>, col: u32) -> bool {
+    for i in 0..cells.len() {
+        if cells[i].col == col { return !cells[i].has_sparkline && engine.format_cell_value(cells[i].value, cells[i].fmt).is_empty() }
+    }
+    true
+}
+
+// ── Column Auto-Fit ─────────────────────────────────────────────────────────
+
+/// Widths of characters at the default size, in pixels.
+const GLYPH_THIN_W: f32 = 3.75
+const GLYPH_W: f32 = 7.5
+const GLYPH_WIDE_W: f32 = 11.0
+/// Any character outside ASCII; those of East Asian scripts are about this wide.
+const GLYPH_MULTIBYTE_W: f32 = 12.5
+const BOLD_WIDEN: f32 = 1.07
+const DEFAULT_FONT_PT: f32 = 11.0
+/// What a column has beside its text, for padding and grid lines.
+const AUTOFIT_PAD_W: f32 = 20.0
+
+/// Roughly how wide text is drawn, for when no font is at hand to measure it. Of several lines, this is
+/// the widest. Size 0 is the default, as in `CellFormat.font_size`.
+pub fn estimate_text_width_px(text: str, font_size_pt: u8, bold: bool) -> f32 {
+    let widest: f32 = 0.0
+    let w: f32 = 0.0
+    for ch in text.chars() {
+        let c: u32 = ch
+        if c == 10 {
+            widest = std.num.max<f32>(widest, w)
+            w = 0.0
+        } else {
+            w = w + glyph_width(c)
+        }
+    }
+    let pt = if font_size_pt == 0 { DEFAULT_FONT_PT } else { font_size_pt.to_f32() }
+    let weight: f32 = if bold { BOLD_WIDEN } else { 1.0 }
+    std.num.max<f32>(widest, w) * (pt / DEFAULT_FONT_PT) * weight
+}
+
+priv fn glyph_width(c: u32) -> f32 {
+    if c >= 128 { return GLYPH_MULTIBYTE_W }
+    match c {
+        // A carriage return ends a line and takes no room
+        13 => 0.0
+        // i l I 1 ! | . , : ; ' and space
+        105 | 108 | 73 | 49 | 33 | 124 | 46 | 44 | 58 | 59 | 39 | 32 => GLYPH_THIN_W
+        // W M @ G O Q %
+        87 | 77 | 64 | 71 | 79 | 81 | 37 => GLYPH_WIDE_W
+        _ => GLYPH_W
+    }
+}
+
+priv fn autofit_text_w(text: str, font_size_pt: u8, bold: bool) -> f32 { estimate_text_width_px(text, font_size_pt, bold) + AUTOFIT_PAD_W }
+
+priv fn autofit_clamp(w: f32, min_w: f32, max_w: f32) -> f32 { std.num.max<f32>(min_w, std.num.min<f32>(w, max_w)) }
+
+/// Width that fits the header of a column and all samples: text, size in points, and whether it is bold.
+pub fn autofit_col_width_from_samples(col_header: str, samples: Vec<(str, u8, bool)>, min_w: f32, max_w: f32) -> f32 {
+    let w = autofit_text_w(col_header, 11, true)
+    for i in 0..samples.len() { w = std.num.max<f32>(w, autofit_text_w(samples[i].0, samples[i].1, samples[i].2)) }
+    autofit_clamp(w, min_w, max_w)
+}
+
+/// Merges over more than one column: their text is no reason to widen any single one.
+priv fn wide_merge_spans(merges: Vec<engine.CellMerge>, col: u32) -> Vec<NavSpan> {
+    let wide = [m for m in merges if m.c1 > m.c0]
+    nav_spans(wide, true, col)
+}
+
+/// Width that fits what a column shows in the first `max_scan_rows` rows that are not hidden.
+pub fn autofit_col_width_local(
+    wb: engine.Workbook,
+    sheet: engine.SheetId,
+    col: u32,
+    hidden_rows: Set<u32>,
+    merges: Vec<engine.CellMerge>,
+    max_scan_rows: u32,
+) -> f32 {
+    let w = autofit_text_w(engine.col_index_to_letters(col), 11, true)
+    let spans = wide_merge_spans(merges, col)
+    let scanned: u32 = 0
+    for row in 0..engine.workbook_sheet_row_count(wb, sheet) {
+        // No text makes the column wider than this
+        if scanned >= max_scan_rows || w >= APP_MAX_COL_W { break }
+        if hidden_rows.contains(row) { continue }
+        scanned = scanned + 1
+        if nav_span_at(spans, row).is_some() { continue }
+        let text = engine.workbook_format_value(wb, sheet, row, col)
+        if text.is_empty() { continue }
+        let fmt = engine.workbook_get_cell_format(wb, sheet, row, col)
+        w = std.num.max<f32>(w, autofit_text_w(text, fmt.font_size, fmt.bold))
+    }
+    autofit_clamp(w, APP_MIN_COL_W, APP_MAX_COL_W)
+}
+
+/// The same for the rows that were read, when the document is on the server. Custom number formats are
+/// unknown here, and their cells count with the plain format they fall back to.
+pub fn autofit_col_width_from_viewport(col: u32, rows: Vec<engine.ViewportRow>, merges: Vec<engine.CellMerge>) -> f32 {
+    let w = autofit_text_w(engine.col_index_to_letters(col), 11, true)
+    let spans = wide_merge_spans(merges, col)
+    for i in 0..rows.len() {
+        if rows[i].hidden || nav_span_at(spans, rows[i].row).is_some() { continue }
+        for j in 0..rows[i].cells.len() {
+            if rows[i].cells[j].col != col { continue }
+            let fmt = rows[i].cells[j].fmt
+            let text = engine.format_cell_value(rows[i].cells[j].value, fmt)
+            if !text.is_empty() { w = std.num.max<f32>(w, autofit_text_w(text, fmt.font_size, fmt.bold)) }
+            break
+        }
+    }
+    autofit_clamp(w, APP_MIN_COL_W, APP_MAX_COL_W)
+}
+
+// ── Zoom ────────────────────────────────────────────────────────────────────
+
+pub const ZOOM_MIN_PCT: u16 = 50
+pub const ZOOM_MAX_PCT: u16 = 200
+pub const ZOOM_DEFAULT_PCT: u16 = 100
+/// What zooming in and out goes through, in order.
+pub const ZOOM_STEPS: [u16; 9] = [50, 67, 75, 90, 100, 110, 125, 150, 200]
+
+pub fn zoom_clamp(pct: u16) -> u16 { std.num.clamp<u16>(pct, ZOOM_MIN_PCT, ZOOM_MAX_PCT) }
+
+/// The next larger or smaller of `ZOOM_STEPS`, also from a zoom in between, or the last one at the end.
+pub fn zoom_step(current_pct: u16, zoom_in: bool) -> u16 {
+    let found = if zoom_in { ZOOM_MAX_PCT } else { ZOOM_MIN_PCT }
+    for pct in ZOOM_STEPS {
+        if zoom_in && pct > current_pct { return pct }
+        if !zoom_in && pct < current_pct { found = pct }
+    }
+    found
+}
+
+/// Factor of a zoom, which is clamped first and so never 0.
+pub fn zoom_scale(zoom_pct: u16) -> f32 { zoom_clamp(zoom_pct).to_f32() / 100.0 }
+
+/// Size on screen of a size at 100%.
+pub fn zoom_px(base_px: f32, zoom_pct: u16) -> f32 { base_px * zoom_scale(zoom_pct) }
+
+/// Size at 100% of a size on screen.
+pub fn unzoom_px(screen_px: f32, zoom_pct: u16) -> f32 { screen_px / zoom_scale(zoom_pct) }
+
+/// Font size on screen in points, 6 to 96. Size 0 is the default, as in `CellFormat.font_size`.
+pub fn zoom_font_size(base_pt: u8, zoom_pct: u16) -> f32 {
+    let pt = if base_pt == 0 { DEFAULT_FONT_PT } else { base_pt.to_f32() }
+    std.num.clamp<f32>(pt * zoom_scale(zoom_pct), 6.0, 96.0)
+}

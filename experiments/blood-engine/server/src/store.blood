@@ -203,7 +203,7 @@ pub fn ServerStore.list(st: ServerStore) -> protocol.ListDocsResp {
 // ── Opening ─────────────────────────────────────────────────────────────────
 
 pub fn ServerStore.open(st: ServerStore, req: protocol.OpenDocReq) -> protocol.OpenDocResp
-    needs { std.sys.Fs } fails { ApiError } {
+    needs { std.sys.Fs, std.sys.Clock } fails { ApiError } {
     match req.mode {
         "blank" => {
             let wb = engine.workbook_new()
@@ -234,7 +234,7 @@ pub fn ServerStore.open(st: ServerStore, req: protocol.OpenDocReq) -> protocol.O
 
 /// Registers a document. With `reuse`, another one that got the file open in the meantime wins.
 priv fn ServerStore.add(st: ServerStore, move loaded: LoadedWorkbook, path: Option<str>, title: str, reuse: bool) -> protocol.OpenDocResp
-    fails { ApiError } {
+    needs { std.sys.Clock } fails { ApiError } {
     let LoadedWorkbook { wb, summary } = move loaded
     let first = if wb.sheets.is_empty() {
         engine.workbook_create_sheet(mut wb, "Sheet1", NEW_SHEET_ROWS, NEW_SHEET_COLS)
@@ -245,6 +245,7 @@ priv fn ServerStore.add(st: ServerStore, move loaded: LoadedWorkbook, path: Opti
         reg.next_doc = reg.next_doc + 1
         reg.next_doc - 1
     }
+    protocol.start_clock(mut wb, number)
     let session = DocSession {
         doc_id: "doc_${st.seed}_$number",
         wb: move wb,
@@ -455,10 +456,20 @@ pub fn load_snapshot(bytes: [u8]) -> engine.Workbook fails { ApiError } {
     }
 }
 
+/// A snapshot of `old`, or of what it was earlier, with the clock and the random numbers that `old`
+/// has now. A snapshot keeps neither.
+pub fn reload_snapshot(old: engine.Workbook, bytes: [u8]) -> engine.Workbook fails { ApiError } {
+    let wb = load_snapshot(bytes)?
+    wb.clock_serial = old.clock_serial
+    wb.rng_state = old.rng_state
+    let _ = engine.workbook_recalc_volatile(mut wb)
+    wb
+}
+
 /// Go to the workbook of a checkpoint. Gives the checkpoint that leads back.
 priv fn doc_swap_checkpoint(mut d: DocSession, move to: Checkpoint) -> Checkpoint fails { ApiError } {
     let Checkpoint { snapshot, undo, redo, active_sheet } = move to
-    let wb = load_snapshot(snapshot.view_of())?
+    let wb = reload_snapshot(d.wb, snapshot.view_of())?
     wb.history.undo_stack = move undo
     wb.history.redo_stack = move redo
     let back = Checkpoint {
@@ -605,6 +616,35 @@ priv fn ServerStore.plan_save(st: ServerStore, d: DocSession, given: Option<str>
         .Err(reason) => {
             std.sync.Mutex.with<DocRegistry, ()>(st.registry) { mut reg => reg.settle(d.doc_id, false) }
             fail ApiError { status: 422, code: "cannot_save", message: reason }
+        }
+    }
+}
+
+// ── PDF ─────────────────────────────────────────────────────────────────────
+
+/// Write a sheet as PDF. The document is only locked while the bytes are made, and stays as it is.
+pub fn ServerStore.export_pdf(st: ServerStore, doc_id: str, req: protocol.ExportPdfReq) -> protocol.ExportPdfResp
+    needs { std.sys.Fs } fails { ApiError } {
+    let entry = st.find(doc_id)?
+    defer drop_entry(move entry)
+    let path = canonical_path(req.path)?
+    if !path_has_ext(path, ".pdf") { fail bad_request("cannot export to ${path_file_name(path)}: use .pdf") }
+    let made = std.sync.Shared.with<DocEntry, Result<(Vec<u8>, str), ApiError>>(entry) { e => try pdf_of(e, req) }
+    let (bytes, sheet) = (move made)?
+    match write_workbook_file(path, bytes.view_of()) {
+        .Ok(_) => protocol.ExportPdfResp { path, bytes: bytes.len(), sheet }
+        .Err(reason) => { fail ApiError { status: 422, code: "cannot_export", message: reason.clone() } }
+    }
+}
+
+/// The PDF and the name of its sheet.
+priv fn pdf_of(e: DocEntry, req: protocol.ExportPdfReq) -> (Vec<u8>, str) fails { ApiError } {
+    std.sync.Mutex.with<DocSession, (Vec<u8>, str)>(e.session) { mut d =>
+        doc_enter(d)?
+        let sheet = resolve_sheet(d, req.sheet, req.sheet_id)?
+        match move engine.workbook_export_pdf(d.wb, sheet) {
+            .Ok(bytes) => (move bytes, sheet_name(d.wb, sheet))
+            .Err(reason) => { fail ApiError { status: 422, code: "cannot_export", message: "cannot export the sheet: $reason" } }
         }
     }
 }

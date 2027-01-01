@@ -1,0 +1,403 @@
+/// Typed values, the clock, replacing, special pastes, sorting below headers and PDF files.
+namespace server
+
+/// What a range shows on a sheet by name: columns split by `|`, rows by `/`.
+priv fn shown_on(st: ServerStore, sheet: str, range: str) -> str fails { ApiError } {
+    let resp = doc_read(peek(st, 0)?, protocol.ReadRangeReq { sheet: .Some(sheet.clone()), range: .Some(range.clone()) })?
+    std.text.join([std.text.join([resp.rows[r][c].display.clone() for c in 0..resp.rows[r].len()], "|") for r in 0..resp.rows.len()], "/")
+}
+
+priv fn formula_at(st: ServerStore, cell: str) -> str fails { ApiError } {
+    doc_read(peek(st, 0)?, protocol.ReadRangeReq { range: .Some(cell.clone()) })?.rows[0][0].formula.clone() ?? ""
+}
+
+/// Value without its format.
+priv fn raw_at(st: ServerStore, cell: str) -> str fails { ApiError } {
+    doc_read(peek(st, 0)?, protocol.ReadRangeReq { range: .Some(cell.clone()) })?.rows[0][0].raw.clone()
+}
+
+priv fn dry(st: ServerStore, ops: str) -> protocol.PatchResp fails { ApiError } {
+    patch_first(st, decode_body<protocol.PatchReq>("{\"dry_run\":true,\"ops\":$ops}")?)?
+}
+
+// ── Typed Values ────────────────────────────────────────────────────────────
+
+test "store: typed values get a type and a format, in one undo step" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, """
+            [{"op":"set_table","rows":[["2026-01-15","01/15/2026","Jan 15, 2026"],["14:30","2:30 PM","12.5%"],
+                                       ["$$1,234.50","€99","(42.50)"],["1,234","'00123","plain"]]}]
+            """)?
+        assert shown(st, "A1:C4")? == "2026-01-15|Jan 15, 2026|Jan 15, 2026/14:30|14:30|12.5%/$$1,234.50|€99.00|-42.5/1,234|00123|plain"
+        assert raw_at(st, "A1")? == "46037" && raw_at(st, "C2")? == "0.125" && raw_at(st, "A3")? == "1234.5" && raw_at(st, "C3")? == "-42.5"
+        assert format_of(st, "A1")?.num_fmt == "date_iso" && format_of(st, "A2")?.custom_num_fmt == .Some("hh:mm")
+        assert doc_eval(peek(st, 0)?, protocol.EvalReq { formulas: ["=A1+1", "=ISTEXT(B4)"] })?.results[0].raw == "46038"
+        // Values and formats go together
+        let undone = step(st, "a", true)?
+        assert !undone.can_undo && shown(st, "A1:C1")? == "||" && format_of(st, "A1")?.num_fmt == "general"
+        let _ = step(st, "a", false)?
+        assert shown(st, "A1")? == "2026-01-15" && shown(st, "C2")? == "12.5%"
+    }
+}
+
+test "store: a typed value never replaces a format" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, """
+            [{"op":"set_format","range":"A1","num_fmt":"decimal2"},{"op":"set_format","range":"A2","custom_num_fmt":"0.000"},
+             {"op":"set_col_format","col":"B","num_fmt":"date_short"},{"op":"set_format","range":"C1","bold":true}]
+            """)?
+        let _ = patch(st, """
+            [{"op":"set_cell","cell":"A1","value":"12.5%"},{"op":"set_cell","cell":"A2","value":"$$5"},
+             {"op":"set_cell","cell":"B1","value":"2026-01-15"},{"op":"set_cell","cell":"C1","value":"12.5%"}]
+            """)?
+        assert shown(st, "A1:C1")? == "0.13|Jan 15, 2026|12.5%" && shown(st, "A2")? == "5.000"
+        // The rest of the format stays
+        assert format_of(st, "C1")?.bold
+        // In one patch: the last write to a cell counts, and a format given later wins
+        let _ = patch(st, """
+            [{"op":"set_cell","cell":"E1","value":"12%"},{"op":"set_cell","cell":"E1","value":"$$5"},
+             {"op":"set_cell","cell":"E2","value":"12%"},{"op":"set_cell","cell":"E2","value":"7"},
+             {"op":"set_cell","cell":"E3","value":"12%"},{"op":"set_format","range":"E3","num_fmt":"general"}]
+            """)?
+        assert shown(st, "E1:E3")? == "$$5.00/7/0.12"
+        // On two sheets at once, and pasted
+        let _ = patch(st, """
+            [{"op":"add_sheet","name":"Two"},{"op":"set_cell","sheet":"Two","cell":"A1","value":"5%"},{"op":"set_cell","cell":"F1","value":"6%"},
+             {"op":"set_cell","sheet":"Two","cell":"A2","value":"7%"},{"op":"paste_tsv","start":"G1","tsv":"1/2/2026\\t8%\\n'9%\\t=F1"}]
+            """)?
+        assert shown_on(st, "Two", "A1:A2")? == "5.0%/7.0%" && shown(st, "F1:H1")? == "6.0%|Jan 2, 2026|8.0%"
+        assert shown(st, "G2:H2")? == "9%|0.06"
+        assert dry(st, "[{\"op\":\"set_cell\",\"cell\":\"J1\",\"value\":\"5%\"}]")?.dirty_count == 1 && shown(st, "J1")? == ""
+
+        // Text that looks like a number comes back with its quote when it is edited
+        let d = peek(st, 0)?
+        let text = doc_cell_input(d, protocol.CellInputReq { sheet: d.active_sheet.raw, row: 1, col: 6 })?.text
+        assert text == "'9%"
+    }
+}
+
+// ── Clock ───────────────────────────────────────────────────────────────────
+
+/// A request as the server handles it, without a connection.
+priv fn ask(st: HttpState, route: u32, doc_id: str, body: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match serve(st, Asked { route, request_id: 1, doc_id: doc_id.clone(), body: body.clone() }, 0) {
+        .Json { body: text, .. } => text.clone()
+        _ => ""
+    }
+}
+
+priv fn checked_clock(st: HttpState) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl } fails { ApiError } {
+    std.sys.Clock.TestControl.advance(std.time.millis(3600000 * 24 * 20468))
+    let id = blank(st.store)?
+    let _ = ask(st, ROUTE_PATCH, id, "{\"ops\":[{\"op\":\"set_table\",\"rows\":[[\"=TODAY()\",\"=A1+1\",\"=5*2\"]]}]}")
+    assert shown(st.store, "A1:C1")? == "46037|46038|10"
+    let before = st.store.revision_of(id)?
+    // The same day: nothing to tell anybody
+    std.sys.Clock.TestControl.advance(std.time.millis(3600000 * 1))
+    let same: protocol.PatchResp = decode_body<protocol.PatchResp>(ask(st, ROUTE_RECALC, id, "{}"))?
+    assert same.revision == before && same.dirty_count == 0 && st.store.event_after(id, before)?.is_none()
+    std.sys.Clock.TestControl.advance(std.time.millis(3600000 * 24))
+    let next: protocol.PatchResp = decode_body<protocol.PatchResp>(ask(st, ROUTE_RECALC, id, "{\"actor\":\"timer\"}"))?
+    assert next.revision == before + 1 && next.dirty_count == 2 && shown(st.store, "A1:C1")? == "46038|46039|10"
+    let .Some(ev) = st.store.event_after(id, before)? else { return false }
+    assert ev.actor == "timer" && ev.dirty_count == 2 && !ev.structural_changed
+    // An edit, a calculation and a trial take the time of now as well
+    std.sys.Clock.TestControl.advance(std.time.millis(3600000 * 24))
+    assert ask(st, ROUTE_EVAL, id, "{\"formulas\":[\"=TODAY()\",\"=A1\"]}").split("46039").len() > 2
+    assert shown(st.store, "A1")? == "46038"
+    let _ = ask(st, ROUTE_PATCH, id, "{\"ops\":[{\"op\":\"set_cell\",\"cell\":\"E1\",\"value\":1}]}")
+    assert shown(st.store, "A1")? == "46039"
+    // A checkpoint is a snapshot, which has no clock of its own
+    let _ = ask(st, ROUTE_PATCH, id, "{\"ops\":[{\"op\":\"add_sheet\",\"name\":\"X\"}]}")
+    let _ = ask(st, ROUTE_UNDO, id, "{}")
+    assert shown(st.store, "A1")? == "46039"
+    let _ = ask(st, ROUTE_PATCH, id, "{\"ops\":[{\"op\":\"add_sheet\",\"name\":\"X\"},{\"op\":\"delete_sheet\",\"sheet\":\"none\"}]}")
+    assert shown(st.store, "A1:C1")? == "46039|46040|10"
+    true
+}
+
+test "store: volatile formulas follow the clock" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let state = HttpState.new("x", "t", 1)
+        let done: Result<bool, ApiError> = std.sync.Shared.with<HttpState, Result<bool, ApiError>>(state) { st => try checked_clock(st) }
+        release_state(move state)
+        assert done == .Ok(true)
+    }
+}
+
+test "store: every workbook gets the time and random numbers of its own" {
+    provide { std.sys.Host } {
+        let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(temp, "blood-sheets-clock-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = std.path.join(dir, "a.pswb")
+        let wb = engine.workbook_new()
+        let sheet = engine.workbook_create_sheet(mut wb, "Saved", 10, 5)
+        let _ = engine.workbook_set_cell(mut wb, sheet, 0, 0, .Formula { source: "=TODAY()" })
+        let _ = engine.workbook_set_cell(mut wb, sheet, 1, 0, .Formula { source: "=RAND()" })
+        std.sys.Fs.write(path, engine.workbook_save_snapshot(wb))?
+        let before = std.f64.floor(protocol.clock_serial(std.sys.Clock.wall())).to_i64()
+        let st = ServerStore.new("t")
+        defer st.release()
+        for _ in 0..2 {
+            let _ = st.open(protocol.OpenDocReq { path: .Some(path.clone()), reuse_existing: false })?
+        }
+        let after = std.f64.floor(protocol.clock_serial(std.sys.Clock.wall())).to_i64()
+        let draws: Vec<str> = []
+        for i in 0u64..2 {
+            let d = peek(st, i)?
+            assert engine.workbook_get_value(d.wb, sheet, 0, 0) is .Int { val } && val >= before && val <= after
+            assert !d.unsaved && d.revision == 1 && !doc_can_undo(d)
+            draws.push(engine.workbook_format_value(d.wb, sheet, 1, 0))
+        }
+        assert draws[0] != draws[1] && draws[0] != engine.workbook_format_value(wb, sheet, 1, 0)
+    }
+}
+
+// ── Replace All ─────────────────────────────────────────────────────────────
+
+test "store: replacing text, with case, whole cells and formulas" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, """
+            [{"op":"set_table","rows":[["Apple","apple pie","5 pcs"],["=\\"apple\\"&1","pineapple","x"]]},
+             {"op":"add_sheet","name":"Two"},{"op":"set_cell","sheet":"Two","cell":"A1","value":"apple"}]
+            """)?
+        let tried = dry(st, "[{\"op\":\"replace_all\",\"query\":\"apple\",\"replacement\":\"fig\"}]")?
+        assert tried.replaced_count == .Some(4) && tried.dry_run && tried.summary == "replace_all (4 cells replaced)"
+        assert shown(st, "A1:B1")? == "Apple|apple pie"
+
+        let all = patch(st, "[{\"op\":\"replace_all\",\"query\":\"apple\",\"replacement\":\"fig\"}]")?
+        assert all.replaced_count == .Some(4) && all.can_undo
+        assert shown(st, "A1:B2")? == "fig|fig pie/apple1|pinefig" && shown_on(st, "Two", "A1")? == "fig"
+        let _ = step(st, "a", true)?
+        assert shown(st, "A1:B2")? == "Apple|apple pie/apple1|pineapple" && shown_on(st, "Two", "A1")? == "apple"
+        let _ = step(st, "a", false)?
+        assert shown(st, "A1")? == "fig"
+        let _ = step(st, "a", true)?
+
+        assert patch(st, "[{\"op\":\"replace_all\",\"sheet\":\"Sheet1\",\"query\":\"apple\",\"replacement\":\"fig\",\"match_case\":true}]")?.replaced_count == .Some(2)
+        assert shown(st, "A1:B1")? == "Apple|fig pie" && shown_on(st, "Two", "A1")? == "apple"
+        assert patch(st, "[{\"op\":\"replace_all\",\"query\":\"APPLE\",\"replacement\":\"kiwi\",\"whole_cell\":true}]")?.replaced_count == .Some(2)
+        assert shown(st, "A1:B1")? == "kiwi|fig pie" && shown_on(st, "Two", "A1")? == "kiwi"
+        assert patch(st, "[{\"op\":\"replace_all\",\"query\":\"apple\",\"replacement\":\"plum\",\"in_formulas\":true}]")?.replaced_count == .Some(1)
+        assert shown(st, "A2")? == "plum1" && formula_at(st, "A2")? == "=\"plum\"&1"
+        // The rest is read as if typed
+        let _ = patch(st, "[{\"op\":\"replace_all\",\"query\":\" pcs\",\"replacement\":\"%\"}]")?
+        assert raw_at(st, "C1")? == "0.05" && shown(st, "C1")? == "5.0%"
+
+        // Nothing found is no change; a summary of one's own stays
+        let revision = peek(st, 0)?.revision
+        let none = patch_first(st, decode_body<protocol.PatchReq>("{\"summary\":\"Mine\",\"ops\":[{\"op\":\"replace_all\",\"query\":\"zzz\",\"replacement\":\"\"}]}")?)?
+        assert none.replaced_count == .Some(0) && none.revision == revision && none.summary == "Mine"
+        assert patch(st, "[{\"op\":\"set_cell\",\"cell\":\"J1\",\"value\":1}]")?.replaced_count.is_none()
+        let (status, reason) = refused_with(st, "{\"op\":\"replace_all\",\"query\":\"\",\"replacement\":\"x\"}")
+        assert status == 400 && std.text.contains(reason, "empty")
+        assert refused_with(st, "{\"op\":\"replace_all\",\"sheet\":\"Nope\",\"query\":\"a\",\"replacement\":\"x\"}").0 == 404
+    }
+}
+
+// ── Paste Special ───────────────────────────────────────────────────────────
+
+test "store: special pastes" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, """
+            [{"op":"set_table","rows":[["1","2","=A1+B1"],["3","4","=A2+B2"]]},{"op":"set_format","range":"C1:C2","num_fmt":"currency","bold":true},
+             {"op":"add_sheet","name":"Two"}]
+            """)?
+        let _ = patch(st, "[{\"op\":\"paste_special\",\"src_range\":\"C1:C2\",\"dest_range\":\"E1\",\"mode\":\"values\"}]")?
+        assert shown(st, "E1:E2")? == "3/7" && formula_at(st, "E1")? == "" && !format_of(st, "E1")?.bold
+        let _ = patch(st, "[{\"op\":\"paste_special\",\"src_range\":\"C1:C2\",\"dest_range\":\"E1\",\"mode\":\"formats\"}]")?
+        assert shown(st, "E1:E2")? == "$$3.00/$$7.00" && format_of(st, "E1")?.bold
+        let _ = patch(st, "[{\"op\":\"paste_special\",\"src_range\":\"C1\",\"dest_range\":\"F1:F2\",\"mode\":\"formulas\"}]")?
+        assert formula_at(st, "F2")? == "=D2+E2" && format_of(st, "F1")?.num_fmt == "general"
+
+        // Everything, turned, onto another sheet, as one step
+        let tried = dry(st, "[{\"op\":\"paste_special\",\"sheet\":\"Two\",\"src_sheet\":\"Sheet1\",\"src_range\":\"A1:C2\",\"dest_range\":\"B2\",\"transpose\":true}]")?
+        assert tried.dirty_count == 6 && shown_on(st, "Two", "B2")? == ""
+        let _ = patch(st, "[{\"op\":\"paste_special\",\"sheet\":\"Two\",\"src_sheet\":\"Sheet1\",\"src_range\":\"A1:C2\",\"dest_range\":\"B2\",\"transpose\":true}]")?
+        assert shown_on(st, "Two", "B2:C4")? == "1|3/2|4/$$3.00|$$7.00"
+        let _ = step(st, "a", true)?
+        assert shown_on(st, "Two", "B2:C4")? == "|/|/|"
+        let _ = step(st, "a", false)?
+        assert shown_on(st, "Two", "B2:C4")? == "1|3/2|4/$$3.00|$$7.00"
+        // A range can name its sheet; without one, the source is where the destination is
+        let _ = patch(st, "[{\"op\":\"paste_special\",\"src_range\":\"Two!B2:B3\",\"dest_range\":\"H1\"},{\"op\":\"paste_special\",\"src_range\":\"B2\",\"dest_range\":\"Two!E1\"}]")?
+        assert shown(st, "H1:H2")? == "1/2" && shown_on(st, "Two", "E1")? == "1"
+        // It sees what the patch wrote before, and may overlap
+        let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"J1\",\"value\":9},{\"op\":\"paste_special\",\"src_range\":\"J1:J2\",\"dest_range\":\"J2\"}]")?
+        assert shown(st, "J1:J3")? == "9/9/"
+
+        for (op, part) in [
+            ("\"src_range\":\"A1\",\"dest_range\":\"B1\",\"mode\":\"nope\"", "mode"),
+            ("\"src_range\":\"?\",\"dest_range\":\"B1\"", "not a range"),
+            ("\"src_range\":\"A1:B2\",\"dest_range\":\"XFD1\"", "do not fit"),
+            ("\"src_range\":\"A1:B2\",\"dest_range\":\"A1048576\"", "do not fit"),
+            ("\"src_range\":\"A1:C1000000\",\"dest_range\":\"E1\"", "at most"),
+            ("\"src_range\":\"A1:B600000\",\"dest_range\":\"E1\"", "at most"),
+            ("\"src_range\":\"A1\",\"dest_range\":\"A1:C1000000\"", "at most"),
+        ] {
+            let (status, reason) = refused_with(st, "{\"op\":\"paste_special\",$op}")
+            assert status == 400 && std.text.contains(reason, part)
+        }
+    }
+}
+
+// ── Sorting Below Headers ───────────────────────────────────────────────────
+
+/// Column A after a sort of a fresh table, which is then undone.
+priv fn sorted_by(st: ServerStore, fields: str) -> str fails { ApiError } {
+    let done = patch(st, "[{\"op\":\"sort_col\",\"col\":\"A\"$fields}]")?
+    let out = shown(st, "A1:A4")?
+    if done.structural_changed { let _ = step(st, "a", true)? }
+    out
+}
+
+test "store: a sort leaves the header where it is" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, "[{\"op\":\"set_table\",\"rows\":[[\"Name\",\"Qty\"],[\"pear\",3],[\"apple\",1],[\"zoo\",2]]}]")?
+        assert sorted_by(st, "")? == "Name/apple/pear/zoo"
+        assert sorted_by(st, ",\"has_header\":true")? == "Name/apple/pear/zoo"
+        assert sorted_by(st, ",\"has_header\":false")? == "apple/Name/pear/zoo"
+        assert sorted_by(st, ",\"skip_frozen\":false")? == "apple/Name/pear/zoo"
+        assert sorted_by(st, ",\"header_rows\":0")? == "apple/Name/pear/zoo"
+        assert sorted_by(st, ",\"header_rows\":2,\"has_header\":false")? == "Name/pear/apple/zoo"
+        // Frozen rows go before what the cells look like
+        let _ = patch(st, "[{\"op\":\"set_freeze\",\"rows\":2}]")?
+        for fields in ["", ",\"has_header\":true", ",\"has_header\":false"] { assert sorted_by(st, fields)? == "Name/pear/apple/zoo" }
+        // Without titles every row moves
+        let _ = patch(st, "[{\"op\":\"set_freeze\",\"rows\":0},{\"op\":\"set_cell\",\"cell\":\"B1\",\"value\":9}]")?
+        assert sorted_by(st, "")? == "apple/Name/pear/zoo"
+        assert sorted_by(st, ",\"has_header\":true")? == "Name/apple/pear/zoo"
+    }
+}
+
+// ── PDF ─────────────────────────────────────────────────────────────────────
+
+priv fn is_pdf(bytes: [u8]) -> bool {
+    if bytes.len() < 100 { return false }
+    let first: str = std.bytes.to_str(bytes[0..8]) ?? ""
+    let last: str = std.bytes.to_str(bytes[bytes.len() - 6..bytes.len()]) ?? ""
+    first == "%PDF-1.4" && last.contains("%%EOF")
+}
+
+test "store: a PDF is a copy" {
+    provide { std.sys.Host } {
+        let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(temp, "blood-sheets-pdf-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let st = ServerStore.new("t")
+        defer st.release()
+        let id = blank(st)?
+        let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"Hello\"},{\"op\":\"add_sheet\",\"name\":\"Two\"}]")?
+        let path = std.path.join(dir, "a.pdf")
+        let made = st.export_pdf(id, protocol.ExportPdfReq { path: path.clone(), sheet: .Some("two") })?
+        assert made.sheet == "Two" && made.bytes == std.sys.Fs.read(path)?.len() && is_pdf(std.sys.Fs.read(path)?.view_of())
+        assert st.export_pdf(id, protocol.ExportPdfReq { path: path.clone() })?.sheet == "Sheet1"
+        let d = peek(st, 0)?
+        assert d.path.is_none() && d.unsaved && d.revision == 2 && d.title == "Untitled"
+        for (req, status) in [
+            (protocol.ExportPdfReq { path: "a.pdf" }, 400u16),
+            (protocol.ExportPdfReq { path: std.path.join(dir, "a.xlsx") }, 400u16),
+            (protocol.ExportPdfReq { path: path.clone(), sheet: .Some("Nope") }, 404u16),
+            (protocol.ExportPdfReq { path: path.clone(), sheet_id: .Some(99) }, 404u16),
+        ] {
+            let refused: Result<protocol.ExportPdfResp, ApiError> = try st.export_pdf(id, req)
+            let .Err(e) = refused else { assert false; return }
+            assert e.status == status
+        }
+        let before = std.sys.Fs.read(path)?
+        provide { StuckDisk } {
+            let refused: Result<protocol.ExportPdfResp, ApiError> = try st.export_pdf(id, protocol.ExportPdfReq { path: path.clone() })
+            let .Err(e) = refused else { assert false; return }
+            assert e.code == "cannot_export" && e.status == 422
+        }
+        assert std.sys.Fs.read(path)? == before && std.sys.Fs.list(dir)?.len() == 1
+    }
+}
+
+// ── Over HTTP ───────────────────────────────────────────────────────────────
+
+priv fn tools_client(base: str, path: str) -> Result<(), str> needs { protocol.Transport, std.sys.Clock } {
+    let client = protocol.Client.new(base, TEST_TOKEN)
+    let id = client.open_doc(protocol.OpenDocReq { mode: "blank" })?.doc.doc_id.clone()
+    let today = std.f64.floor(protocol.clock_serial(std.sys.Clock.wall())).to_i64()
+    let _ = edit(client, id, "{\"op\":\"set_table\",\"rows\":[[\"Day\",\"Share\"],[\"2026-01-15\",\"12.5%\"],[\"1/2/2026\",\"$$5\"],[\"=TODAY()\",\"=RAND()\"]]}")?
+    assert cells_of(client, id, "A2:B3")? == "2026-01-15|12.5%/Jan 2, 2026|$$5.00"
+    let live = client.read_range(id, protocol.ReadRangeReq { range: .Some("A4:B4") })?
+    let shown_day: i64 = std.num.parse_i64(live.rows[0][0].raw) ?? 0
+    assert shown_day == today || shown_day == today + 1
+
+    let revision = client.doc_state(id)?.doc.revision
+    let again = client.recalc(id)?
+    assert again.revision == revision + 1 && again.dirty_count >= 1 && again.can_undo
+    assert client.read_range(id, protocol.ReadRangeReq { range: .Some("B4") })?.rows[0][0].raw != live.rows[0][1].raw
+    let .Some(ev) = protocol.wait_event(client, id, revision, 1000)? else { return .Err("no event for the recalculation") }
+    assert ev.summary == "Recalculated" && ev.revision == again.revision
+    assert client.recalc("doc_none", "x").is_err()
+
+    let replaced = edit(client, id, "{\"op\":\"replace_all\",\"query\":\"share\",\"replacement\":\"Part\"}")?
+    assert replaced.replaced_count == .Some(1) && cells_of(client, id, "B1")? == "Part"
+    let (status, _) = raw_request(base, true, "/v1/docs/$id/patch", TEST_TOKEN, .Some("{\"ops\":[{\"op\":\"replace_all\",\"query\":\"\",\"replacement\":\"\"}]}"))
+    assert status == 400
+    let _ = edit(client, id, "{\"op\":\"paste_special\",\"src_range\":\"A1:B2\",\"dest_range\":\"D1\",\"mode\":\"values\",\"transpose\":true}")?
+    assert cells_of(client, id, "D1:E2")? == "Day|46037/Part|0.125"
+    let _ = edit(client, id, "{\"op\":\"clear_range\",\"range\":\"A4:B4\"},{\"op\":\"clear_range\",\"range\":\"D1:E2\"},{\"op\":\"sort_col\",\"col\":\"A\"}")?
+    assert cells_of(client, id, "A1:A3")? == "Day/Jan 2, 2026/2026-01-15"
+
+    let state = client.doc_state(id)?.doc.clone()
+    let made = client.export_pdf(id, protocol.ExportPdfReq { path: path.clone() })?
+    assert made.sheet == "Sheet1" && made.bytes > 100 && client.doc_state(id)?.doc == state
+    assert client.export_pdf(id, protocol.ExportPdfReq { path: "relative.pdf" }).is_err()
+
+    assert std.text.contains(mcp_tool(base, "sheets_recalc", "{}"), "\"dirty_count\":0")
+    assert std.text.contains(mcp_tool(base, "sheets_export_pdf", "{\"path\":${std.json.encode(path)},\"sheet\":\"Sheet1\"}"), "\"bytes\":${made.bytes}")
+    assert std.text.contains(mcp_tool(base, "sheets_patch", "{\"ops\":[{\"op\":\"replace_all\",\"query\":\"Part\",\"replacement\":\"Q\"}]}"), "\"replaced_count\":1")
+    let (_, tools) = raw_request(base, true, "/mcp", TEST_TOKEN, .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"))
+    let listed: std.json.Value = std.json.Value.parse(tools) ?? .Null
+    assert listed.is_object()
+    for name in ["sheets_recalc", "sheets_export_pdf", "replace_all", "paste_special", "has_header"] { assert std.text.contains(tools, name) }
+    .Ok(())
+}
+
+test "http: typed values, recalculation, replacing, special pastes and PDF" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(temp, "blood-sheets-tools-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = std.path.join(dir, "out.pdf")
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(0)?
+        defer handle.release()
+        let base = "http://127.0.0.1:${srv.port()}"
+        let state = HttpState.new(TEST_TOKEN, "t", 42)
+        let (ran, outcome) = scope {
+            let client = fork {
+                let outcome = tools_client(base, path)
+                let _ = protocol.Client.new(base, TEST_TOKEN).shutdown()
+                outcome
+            }
+            let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
+            (ran, std.tasks.Task.join<Result<(), str>, std.tasks.NoError>(move client).ok() ?? .Err("the client crashed"))
+        }
+        release_state(move state)
+        if outcome is .Err(reason) { assert reason == "" }
+        assert ran && is_pdf(std.sys.Fs.read(path)?.view_of())
+    }
+}

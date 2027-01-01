@@ -1,0 +1,281 @@
+/// Headless tests of the internal clipboard, paste special, pasted text, colors and font sizes.
+namespace desktop
+
+/// A1 is 5 and B1 `=A1*2`, bold with three decimals and a fill; A2 is "x" and B2 1234.5.
+priv fn rc_book() -> (engine.Workbook, engine.SheetId) {
+    let s = desktop_app_new_blank()
+    let sheet = s.active_sheet
+    let DesktopApp { wb, .. } = move s
+    let _ = engine.workbook_set_cell(mut wb, sheet, 0, 0, .Int { val: 5 })
+    let _ = engine.workbook_set_cell(mut wb, sheet, 0, 1, .Formula { source: "=A1*2" })
+    let _ = engine.workbook_set_cell(mut wb, sheet, 1, 0, .Text { val: "x" })
+    let _ = engine.workbook_set_cell(mut wb, sheet, 1, 1, .Float { val: 1234.5 })
+    let id = engine.workbook_intern_num_fmt(mut wb, "0.000")
+    let fmt = engine.CellFormat { bold: true, custom_num_fmt_id: id, fill_rgb: .Some(0xFEF08A) }
+    let _ = engine.workbook_set_cell_formats(mut wb, sheet, [engine.CellFormatEdit { row: 0, col: 1, fmt }])
+    (move wb, sheet)
+}
+
+priv fn rc_value(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32) -> str {
+    engine.cell_value_to_display(engine.workbook_get_value(wb, sheet, row, col))
+}
+
+priv fn rc_formula(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32) -> str {
+    engine.workbook_get_formula_text(wb, sheet, row, col) ?? ""
+}
+
+priv fn rc_bold(wb: engine.Workbook, sheet: engine.SheetId, row: u32, col: u32) -> bool {
+    engine.workbook_get_cell_format(wb, sheet, row, col).bold
+}
+
+/// Address and input of pasted cells, in order; `-` for a blank.
+priv fn rc_cells(cells: Vec<TsvPasteCell>) -> str {
+    let parts: Vec<str> = Vec.new()
+    for c in cells {
+        let text = match c.parsed.input {
+            .Empty => "-"
+            .Int { val } => "$val"
+            .Float { val } => "$val"
+            .Bool { val } => "$val"
+            .Text { val } => "'$val"
+            .Formula { source } => source.clone()
+        }
+        parts.push("${cell_ref_label(c.row, c.col)}:$text")
+    }
+    std.text.join(parts, " ")
+}
+
+// ── Internal clipboard ──────────────────────────────────────────────────────
+
+test "rich_clip_empty_matches_nothing" {
+    let clip = internal_clip_empty()
+    assert !clip.active && clip.cells.is_empty() && clip.tsv_snapshot == ""
+    assert !internal_clip_matches_os(clip, "")
+    assert !internal_clip_matches_os(clip, "x")
+}
+
+test "rich_clip_capture_local_normalizes_corners" {
+    let (wb, sheet) = rc_book()
+    let clip = internal_clip_capture_local(wb, sheet, 1, 0, 0, 1, "snap")
+    assert clip.active && clip.source_sheet == sheet && clip.tsv_snapshot == "snap"
+    assert (clip.r0, clip.c0, clip.r1, clip.c1) == (0, 0, 1, 1)
+    assert clip.cells.len() == 2 && clip.cells[0].len() == 2
+    assert clip.cells[0][1].input == engine.CellInput.Formula { source: "=A1*2" }
+    assert engine.cell_value_to_display(clip.cells[0][1].value) == "10"
+    assert clip.cells[0][1].fmt.bold && (clip.cells[0][1].custom_num_fmt ?? "") == "0.000"
+}
+
+test "rich_clip_capture_of_a_missing_sheet_is_inactive" {
+    let (wb, _) = rc_book()
+    let clip = internal_clip_capture_local(wb, engine.SheetId { raw: 99 }, 0, 0, 1, 1, "snap")
+    assert !clip.active && !internal_clip_matches_os(clip, "snap")
+}
+
+test "rich_clip_capture_remote_keeps_only_the_range" {
+    let sheet = engine.SheetId { raw: 3 }
+    let clip = internal_clip_capture_remote(sheet, 9, 4, 2, 7, "a\tb")
+    assert clip.active && clip.source_sheet == sheet && clip.cells.is_empty()
+    assert (clip.r0, clip.c0, clip.r1, clip.c1) == (2, 4, 9, 7)
+    assert internal_clip_matches_os(clip, "a\tb")
+}
+
+test "rich_clip_other_os_text_falls_back" {
+    let (wb, sheet) = rc_book()
+    let tsv = encode_range_tsv(wb, sheet, 0, 1, 0, 1)
+    let clip = internal_clip_capture_local(wb, sheet, 0, 0, 1, 1, tsv)
+    assert internal_clip_matches_os(clip, tsv)
+    for other in ["", "from another app", "5"] { assert !internal_clip_matches_os(clip, other) }
+    assert !internal_clip_matches_os(clip, "$tsv ")
+}
+
+// ── Paste special ───────────────────────────────────────────────────────────
+
+test "rich_clip_paste_mode_names" {
+    let modes: Vec<engine.PasteMode> = [.All, .Values, .Formats, .Formulas]
+    let labels: Vec<str> = ["Paste All", "Paste Values Only", "Paste Formats Only", "Paste Formulas Only"]
+    let names: Vec<str> = ["all", "values", "formats", "formulas"]
+    for i in 0..modes.len() {
+        assert paste_mode_label(modes[i]) == labels[i]
+        assert paste_mode_protocol_name(modes[i]) == names[i]
+        assert parse_paste_mode(names[i]) == .Some(modes[i])
+    }
+    for bad in ["", "All", "styles"] { assert parse_paste_mode(bad).is_none() }
+}
+
+test "rich_clip_paste_all" {
+    let (wb, sheet) = rc_book()
+    let clip = internal_clip_capture_local(wb, sheet, 0, 0, 1, 1, "")
+    let cs = apply_local_paste_special(mut wb, sheet, 4, 2, 4, 2, clip, .All, false)
+    assert cs.dirty_cells.len() == 4
+    assert rc_formula(wb, sheet, 4, 3) == "=C5*2" && rc_value(wb, sheet, 4, 3) == "10"
+    assert rc_value(wb, sheet, 5, 2) == "x" && rc_value(wb, sheet, 5, 3) == "1234.5"
+    assert engine.workbook_format_value(wb, sheet, 4, 3) == "10.000"
+    assert rc_bold(wb, sheet, 4, 3) && engine.workbook_get_cell_format(wb, sheet, 4, 3).fill_rgb == .Some(0xFEF08A)
+    let _ = engine.workbook_undo(mut wb)
+    assert rc_value(wb, sheet, 4, 3) == "" && !rc_bold(wb, sheet, 4, 3)
+}
+
+test "rich_clip_paste_values" {
+    let (wb, sheet) = rc_book()
+    let clip = internal_clip_capture_local(wb, sheet, 0, 0, 0, 1, "")
+    let _ = apply_local_paste_special(mut wb, sheet, 4, 2, 4, 2, clip, .Values, false)
+    assert rc_formula(wb, sheet, 4, 3) == "" && rc_value(wb, sheet, 4, 3) == "10"
+    assert !rc_bold(wb, sheet, 4, 3)
+}
+
+test "rich_clip_paste_formats" {
+    let (wb, sheet) = rc_book()
+    let _ = engine.workbook_set_cell(mut wb, sheet, 4, 3, .Int { val: 7 })
+    let clip = internal_clip_capture_local(wb, sheet, 0, 1, 0, 1, "")
+    let _ = apply_local_paste_special(mut wb, sheet, 4, 3, 4, 3, clip, .Formats, false)
+    assert rc_value(wb, sheet, 4, 3) == "7" && rc_formula(wb, sheet, 4, 3) == ""
+    assert rc_bold(wb, sheet, 4, 3) && engine.workbook_format_value(wb, sheet, 4, 3) == "7.000"
+}
+
+test "rich_clip_paste_formulas" {
+    let (wb, sheet) = rc_book()
+    let clip = internal_clip_capture_local(wb, sheet, 0, 0, 0, 1, "")
+    let _ = apply_local_paste_special(mut wb, sheet, 4, 2, 4, 2, clip, .Formulas, false)
+    assert rc_formula(wb, sheet, 4, 3) == "=C5*2" && rc_value(wb, sheet, 4, 3) == "10"
+    assert !rc_bold(wb, sheet, 4, 3)
+}
+
+test "rich_clip_paste_transposed" {
+    let (wb, sheet) = rc_book()
+    let clip = internal_clip_capture_local(wb, sheet, 0, 0, 0, 1, "")
+    let _ = apply_local_paste_special(mut wb, sheet, 4, 2, 4, 2, clip, .All, true)
+    assert rc_value(wb, sheet, 4, 2) == "5" && rc_formula(wb, sheet, 5, 2) == "=C5*2"
+    assert rc_value(wb, sheet, 5, 2) == "10" && rc_bold(wb, sheet, 5, 2)
+    assert rc_value(wb, sheet, 4, 3) == ""
+}
+
+test "rich_clip_one_cell_fills_the_selection" {
+    let (wb, sheet) = rc_book()
+    let clip = internal_clip_capture_local(wb, sheet, 0, 1, 0, 1, "")
+    // The corners of the destination are swapped
+    let _ = apply_local_paste_special(mut wb, sheet, 5, 4, 3, 3, clip, .All, false)
+    for row in 3u32..=5 {
+        for col in 3u32..=4 {
+            assert rc_formula(wb, sheet, row, col) == "=${cell_ref_label(row, col - 1)}*2"
+            assert rc_bold(wb, sheet, row, col)
+        }
+    }
+    assert rc_formula(wb, sheet, 6, 3) == "" && rc_formula(wb, sheet, 3, 5) == ""
+}
+
+test "rich_clip_remote_capture_pastes_nothing_locally" {
+    let (wb, sheet) = rc_book()
+    let before = wb.revision
+    let clip = internal_clip_capture_remote(sheet, 0, 0, 1, 1, "")
+    assert apply_local_paste_special(mut wb, sheet, 4, 2, 4, 2, clip, .All, false).dirty_cells.is_empty()
+    assert wb.revision == before
+}
+
+// ── Text from other apps ────────────────────────────────────────────────────
+
+test "rich_clip_tsv_reads_typed_input" {
+    let cells = build_tsv_paste_cells("$$1,234.50\t2026-01-15\t12.5%\r\n=A1*2\t'007\tplain\r\n", 2, 1, 2, 1, false)
+    assert cells.len() == 6
+    assert cells[0].parsed.input == engine.CellInput.Float { val: 1234.5 }
+    assert cells[0].parsed.suggested_fmt == .Some(engine.NumberFormat.Currency)
+    assert cells[1].parsed.input == engine.CellInput.Int { val: 46037 }
+    assert cells[1].parsed.suggested_fmt == .Some(engine.NumberFormat.DateIso)
+    assert cells[2].parsed.input == engine.CellInput.Float { val: 0.125 }
+    assert cells[2].parsed.suggested_fmt == .Some(engine.NumberFormat.Percent)
+    assert cells[3].parsed.input == engine.CellInput.Formula { source: "=A1*2" }
+    assert cells[4].parsed.input == engine.CellInput.Text { val: "007" }
+    assert (cells[2].row, cells[2].col) == (2, 3) && (cells[5].row, cells[5].col) == (3, 3)
+}
+
+test "rich_clip_tsv_transposed" {
+    assert rc_cells(build_tsv_paste_cells("1\t2\t3\n4\t\t6", 1, 1, 1, 1, false)) == "B2:1 C2:2 D2:3 B3:4 C3:- D3:6"
+    assert rc_cells(build_tsv_paste_cells("1\t2\t3\n4\t\t6", 1, 1, 1, 1, true)) == "B2:1 B3:2 B4:3 C2:4 C3:- C4:6"
+    // Rows of unequal length
+    assert rc_cells(build_tsv_paste_cells("1\n2\t3", 0, 0, 0, 0, true)) == "A1:1 B1:2 B2:3"
+}
+
+test "rich_clip_tsv_one_value_fills_the_selection" {
+    assert rc_cells(build_tsv_paste_cells("7\n", 2, 2, 1, 1, false)) == "B2:7 C2:7 B3:7 C3:7"
+    assert rc_cells(build_tsv_paste_cells("7", 1, 1, 2, 2, true)) == "B2:7 C2:7 B3:7 C3:7"
+    // More than one value goes in once
+    assert rc_cells(build_tsv_paste_cells("7\t8", 0, 0, 3, 3, false)) == "A1:7 B1:8"
+}
+
+test "rich_clip_tsv_edges" {
+    assert build_tsv_paste_cells("", 0, 0, 4, 4, false).is_empty()
+    let last_row = (engine.MAX_REF_ROWS - 1).to_u32()
+    let last_col = (engine.MAX_REF_COLS - 1).to_u32()
+    assert build_tsv_paste_cells("1\t2\n3\t4", last_row, last_col, last_row, last_col, false).len() == 1
+    assert build_tsv_paste_cells("1", last_row, last_col, std.u32.MAX, std.u32.MAX, false).len() == 1
+    assert build_tsv_paste_cells("1", last_row + 1, 0, last_row + 1, 0, false).is_empty()
+    // Selections too large to fill get the value once
+    assert build_tsv_paste_cells("1", 0, 0, std.u32.MAX, std.u32.MAX, false).len() == 1
+}
+
+// ── Colors ──────────────────────────────────────────────────────────────────
+
+test "rich_clip_hex_colors_parse" {
+    assert color_picker_parse_hex("#abc") == .Some(0xAABBCC)
+    assert color_picker_parse_hex("F08") == .Some(0xFF0088)
+    assert color_picker_parse_hex("1a2b3c") == .Some(0x1A2B3C)
+    assert color_picker_parse_hex("  #FF0088 ") == .Some(0xFF0088)
+    assert color_picker_parse_hex("#000") == .Some(0) && color_picker_parse_hex("fff") == .Some(0xFFFFFF)
+    for bad in ["", "#", "#ab", "#abcd", "12345", "#1234567", "#12345g", "xyz", "##abc", "##12345", "##ab", "# abc", "€", "#€", "€€"] {
+        assert color_picker_parse_hex(bad).is_none()
+    }
+}
+
+test "rich_clip_hex_colors_format" {
+    assert color_picker_format_hex(0x1A2B3C) == "#1A2B3C"
+    assert color_picker_format_hex(0xFF) == "#0000FF"
+    for rgb in PICKER_SWATCHES { assert color_picker_parse_hex(color_picker_format_hex(rgb)) == .Some(rgb) }
+}
+
+test "rich_clip_swatches_are_distinct" {
+    for i in 0..PICKER_SWATCHES.len() {
+        assert !PICKER_SWATCH_NAMES[i].is_empty()
+        for k in 0..i {
+            assert PICKER_SWATCHES[i] != PICKER_SWATCHES[k]
+            assert PICKER_SWATCH_NAMES[i] != PICKER_SWATCH_NAMES[k]
+        }
+    }
+}
+
+test "rich_clip_color_picker_state" {
+    let closed = color_picker_closed()
+    assert !closed.open && closed.target == .Fill && closed.hex_input == "" && closed.error.is_none()
+    let text = color_picker_open(.Text, .Some(0x2563EB))
+    assert text.open && text.target == .Text && text.hex_input == "#2563EB" && text.error.is_none()
+    let fill = color_picker_open(.Fill, .None)
+    assert fill.open && fill.target == .Fill && fill.hex_input == ""
+}
+
+test "rich_clip_text_palette_follows_the_theme" {
+    let dark = palette(.Dark)
+    let light = palette(.Light)
+    assert text_color_palette(dark, 0).is_none() && text_color_palette(light, 7).is_none()
+    for idx in 1u8..=6 {
+        let d = text_color_palette(dark, idx) ?? dark.canvas
+        let l = text_color_palette(light, idx) ?? light.canvas
+        // Lighter ink on the dark canvas
+        assert d.r + d.g + d.b > l.r + l.g + l.b
+    }
+}
+
+// ── Font sizes ──────────────────────────────────────────────────────────────
+
+test "rich_clip_font_size_steps" {
+    for i in 1..FONT_SIZE_PRESETS.len() {
+        assert next_font_size(FONT_SIZE_PRESETS[i - 1], true) == FONT_SIZE_PRESETS[i]
+        assert next_font_size(FONT_SIZE_PRESETS[i], false) == FONT_SIZE_PRESETS[i - 1]
+    }
+    assert next_font_size(0, true) == 12 && next_font_size(0, false) == 10
+    assert next_font_size(13, true) == 14 && next_font_size(13, false) == 12
+    assert next_font_size(28, true) == 28 && next_font_size(8, false) == 8
+    assert next_font_size(72, true) == 28 && next_font_size(6, false) == 8
+}
+
+test "rich_clip_font_size_clamp" {
+    assert clamp_font_size(0) == 0 && clamp_font_size(1) == 6 && clamp_font_size(6) == 6
+    assert clamp_font_size(11) == 11 && clamp_font_size(72) == 72 && clamp_font_size(255) == 72
+}

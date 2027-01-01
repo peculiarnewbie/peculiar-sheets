@@ -3,11 +3,22 @@ namespace server
 
 /// Most cells one edit may write or format.
 const MAX_EDIT_CELLS: u64 = 2000000
+/// Most cells of one `paste_special`. The engine would cut a larger area short without a word.
+const MAX_PASTE_CELLS: u64 = 1048576
 /// Longest lists in a `PatchResp`; the counts beside them are complete.
 const MAX_DIRTY_LISTED: u64 = 500
 const MAX_ERRORS_LISTED: u64 = 100
 /// Pixels
 const MAX_SIZE: f64 = 4096.0
+
+/// A number format that came with a typed value.
+priv struct SuggestedFormat {
+    /// Place of the value in `PatchRun.pending`
+    write: u64
+    preset: Option<engine.NumberFormat>
+    /// Goes before `preset`
+    code: Option<str>
+}
 
 /// What the edits of a patch have done so far.
 pub struct PatchRun {
@@ -17,6 +28,10 @@ pub struct PatchRun {
     pub errors_before: Map<engine.StableCellKey, engine.CellError>
     /// Cell writes not made yet: consecutive ones recalculate together
     pub pending: Vec<engine.CellWriteOp>
+    /// Formats for cells among `pending` that have none
+    suggested: Vec<SuggestedFormat> = []
+    /// Cells changed by `replace_all`, if there was one
+    pub replaced: Option<u64> = .None
     /// Hold `set_cell` to the validations
     pub enforce: bool = false
 }
@@ -31,6 +46,14 @@ pub fn PatchRun.note(mut run: PatchRun, cs: engine.ChangeSet) {
         let c = cs.dirty_cells[i]
         let _ = run.dirty.insert(engine.StableCellKey { sheet: c.sheet, row_id: c.row_id, col: c.col })
     }
+}
+
+/// Queue a value that was typed, with the format it suggests.
+priv fn PatchRun.type_in(mut run: PatchRun, sheet: engine.SheetId, row: u32, col: u32, move parsed: engine.ParsedInput) {
+    if parsed.suggested_custom_fmt.is_some() || parsed.suggested_fmt.is_some() {
+        run.suggested.push(SuggestedFormat { write: run.pending.len(), preset: parsed.suggested_fmt, code: parsed.suggested_custom_fmt.clone() })
+    }
+    run.pending.push(engine.CellWriteOp { sheet, row, col, input: parsed.input.clone() })
 }
 
 /// Keep the keys collected so far on their cells while columns move.
@@ -80,7 +103,7 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
         run.enforce = req.enforce_validation
         run.errors_before = collect_errors(copy.wb)
         apply_ops(mut copy, req.ops, mut run)?
-        let resp = patch_response(copy, run, new_errors(copy.wb, run.errors_before), summary, true)
+        let resp = patch_response(copy, run, new_errors(copy.wb, run.errors_before), with_replaced(req, summary, run), true)
         resp.can_undo = doc_can_undo(d)
         resp.can_redo = doc_can_redo(d)
         return resp
@@ -110,7 +133,7 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
     }
     if failure is .Some(e) {
         if whole {
-            d.wb = load_snapshot(snapshot.view_of())?
+            d.wb = reload_snapshot(d.wb, snapshot.view_of())?
         } else {
             while engine.workbook_undo(mut d.wb) is .Some(_) {}
         }
@@ -139,6 +162,7 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
         engine.history_end_group(mut d.wb.history)
         d.future.clear()
     }
+    summary = with_replaced(req, summary, run)
     if changed {
         d.unsaved = true
         doc_commit(mut d, if req.actor.is_empty() { "agent" } else { req.actor.clone() }, summary, run.structural, run.dirty.len())
@@ -146,11 +170,34 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
     patch_response(d, run, new_errors(d.wb, run.errors_before), summary, false)
 }
 
+/// A summary made up for the patch also says how many cells were replaced.
+priv fn with_replaced(req: protocol.PatchReq, summary: str, run: PatchRun) -> str {
+    if req.summary.is_some() { return summary.clone() }
+    match run.replaced {
+        .Some(1) => "$summary (1 cell replaced)"
+        .Some(n) => "$summary ($n cells replaced)"
+        .None => summary.clone()
+    }
+}
+
+/// Evaluate the volatile formulas with the clock as it is now. Neither an undo step nor something to
+/// save, as the formulas stay the same.
+pub fn doc_recalc(mut d: DocSession, actor: str) -> protocol.PatchResp {
+    let run = PatchRun.new()
+    run.errors_before = collect_errors(d.wb)
+    let cs = engine.workbook_recalc_volatile(mut d.wb)
+    run.note(cs)
+    let changed = run.structural || run.dirty.len() > 0
+    let summary = if changed { "Recalculated" } else { "Nothing to recalculate" }
+    if changed { doc_commit(mut d, if actor.is_empty() { "agent" } else { actor.clone() }, summary, run.structural, run.dirty.len()) }
+    patch_response(d, run, new_errors(d.wb, run.errors_before), summary, false)
+}
+
 /// A document of its own to try things on. It has no history.
 pub fn doc_copy(d: DocSession) -> DocSession fails { ApiError } {
     DocSession {
         doc_id: d.doc_id.clone(),
-        wb: load_snapshot(engine.workbook_save_snapshot(d.wb).view_of())?,
+        wb: reload_snapshot(d.wb, engine.workbook_save_snapshot(d.wb).view_of())?,
         path: d.path.clone(),
         title: d.title.clone(),
         revision: d.revision,
@@ -195,6 +242,7 @@ pub fn patch_response(
         unsaved: d.unsaved,
         summary: summary.clone(),
         dry_run,
+        replaced_count: run.replaced,
     }
 }
 
@@ -230,6 +278,8 @@ priv fn op_name(op: protocol.PatchOp) -> str {
         .SetName { .. } => "set_name"
         .DeleteName { .. } => "delete_name"
         .PasteTsv { .. } => "paste_tsv"
+        .ReplaceAll { .. } => "replace_all"
+        .PasteSpecial { .. } => "paste_special"
         .SetAutoFilter { .. } => "set_auto_filter"
         .SetColFilter { .. } => "set_col_filter"
         .ReapplyAutoFilter { .. } => "reapply_auto_filter"
@@ -280,8 +330,60 @@ priv fn apply_ops(mut d: DocSession, ops: Vec<protocol.PatchOp>, mut run: PatchR
 priv fn flush(mut d: DocSession, mut run: PatchRun) {
     if run.pending.is_empty() { return }
     let writes = std.mem.replace(mut run.pending, Vec.new())
+    let suggested = std.mem.replace(mut run.suggested, Vec.new())
+    let targets = suggested_targets(writes, suggested)
     let cs = engine.workbook_set_cells(mut d.wb, move writes)
     run.note(cs)
+    apply_suggested(mut d, suggested, targets, mut run)
+}
+
+/// The cell of each suggestion; `.None` where a later write to the same cell counts instead.
+priv fn suggested_targets(writes: Vec<engine.CellWriteOp>, suggested: Vec<SuggestedFormat>) -> Vec<Option<engine.CellAddr>> {
+    if suggested.is_empty() { return [] }
+    let last: Map<engine.CellAddr, u64> = Map.new()
+    for s in suggested {
+        let w = writes[s.write]
+        last.insert(engine.CellAddr { sheet: w.sheet, row: w.row, col: w.col }, s.write)
+    }
+    for i in suggested[0].write..writes.len() {
+        let at = engine.CellAddr { sheet: writes[i].sheet, row: writes[i].row, col: writes[i].col }
+        if last.contains(at) { last.insert(at, i) }
+    }
+    let out: Vec<Option<engine.CellAddr>> = Vec.with_capacity(suggested.len())
+    for s in suggested {
+        let w = writes[s.write]
+        let at = engine.CellAddr { sheet: w.sheet, row: w.row, col: w.col }
+        out.push(if last.lookup(at) == .Some(s.write) { .Some(at) } else { .None })
+    }
+    out
+}
+
+/// Give typed values their number format, in cells that have none, be it their own or the column's.
+priv fn apply_suggested(mut d: DocSession, suggested: Vec<SuggestedFormat>, targets: Vec<Option<engine.CellAddr>>, mut run: PatchRun) {
+    let edits: Vec<engine.CellFormatEdit> = Vec.new()
+    let sheet: Option<engine.SheetId> = .None
+    for i in 0..suggested.len() {
+        let .Some(at) = targets[i] else { continue }
+        let fmt = engine.workbook_get_cell_format(d.wb, at.sheet, at.row, at.col)
+        if fmt.num_fmt != .General || fmt.custom_num_fmt_id != 0 { continue }
+        if suggested[i].code is .Some(code) {
+            fmt.custom_num_fmt_id = engine.workbook_intern_num_fmt(mut d.wb, code)
+        } else if suggested[i].preset is .Some(preset) {
+            fmt.num_fmt = preset
+        }
+        if sheet is .Some(s) {
+            if s != at.sheet {
+                let cs = engine.workbook_set_cell_formats(mut d.wb, s, std.mem.replace(mut edits, Vec.new()))
+                run.note(cs)
+            }
+        }
+        sheet = .Some(at.sheet)
+        edits.push(engine.CellFormatEdit { row: at.row, col: at.col, fmt })
+    }
+    if sheet is .Some(s) {
+        let cs = engine.workbook_set_cell_formats(mut d.wb, s, move edits)
+        run.note(cs)
+    }
 }
 
 /// Queue the cell writes among `cmds`, which is all that the helpers of `protocol` build.
@@ -310,9 +412,9 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
     match op {
         .SetCell { sheet, sheet_id, cell, row, col, value } => {
             let (sid, r, c) = resolve_cell(d, sheet, sheet_id, cell, row, col_of(col))?
-            let input = protocol.parse_user_input(value.text)
-            if run.enforce { check_input(mut d, sid, r, c, input, mut run)? }
-            run.pending.push(engine.CellWriteOp { sheet: sid, row: r, col: c, input: move input })
+            let parsed = engine.parse_typed_input(value.text)
+            if run.enforce { check_input(mut d, sid, r, c, parsed.input, mut run)? }
+            run.type_in(sid, r, c, move parsed)
         }
         .SetTable { sheet, sheet_id, start, row, col, rows } => {
             let (sid, r0, c0) = resolve_start(d, sheet, sheet_id, start, row, col_of(col))?
@@ -323,9 +425,7 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
                 check_size(cells)?
                 check_cell((r0.to_u64() + i).to_u32(), (c0.to_u64() + rows[i].len() - 1).to_u32())?
                 for k in 0..rows[i].len() {
-                    run.pending.push(engine.CellWriteOp {
-                        sheet: sid, row: r0 + i.to_u32(), col: c0 + k.to_u32(), input: protocol.parse_user_input(rows[i][k].text),
-                    })
+                    run.type_in(sid, r0 + i.to_u32(), c0 + k.to_u32(), engine.parse_typed_input(rows[i][k].text))
                 }
             }
         }
@@ -378,11 +478,11 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
             let cs = engine.workbook_delete_cols(mut d.wb, sid, at, actual)
             run.note(cs)
         }
-        .SortCol { sheet, sheet_id, col, ascending, skip_frozen, header_rows } => {
+        .SortCol { sheet, sheet_id, col, ascending, skip_frozen, header_rows, has_header } => {
             let sid = resolve_sheet(d, sheet, sheet_id)?
             check_cell(0, col.index)?
             let (frozen_rows, _) = engine.workbook_get_freeze(d.wb, sid)
-            let first: u32 = header_rows ?? (if skip_frozen { frozen_rows } else { 0 })
+            let first: u32 = header_rows ?? rows_kept(d.wb, sid, if skip_frozen { .Some(frozen_rows) } else { .None }, has_header)
             let order = protocol.build_sort_row_order_from(d.wb, sid, col.index, ascending, first)
             let sorted = true
             for i in 0..order.len() {
@@ -545,6 +645,36 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         .PasteTsv { sheet, sheet_id, start, row, col, tsv, origin_row, origin_col, cut_bounds } => {
             let (sid, r0, c0) = resolve_start(d, sheet, sheet_id, start, row, col_of(col))?
             apply_paste(mut d, sid, r0, c0, tsv, origin_row, origin_col, cut_bounds, mut run)?
+        }
+        .ReplaceAll { sheet, sheet_id, query, replacement, match_case, whole_cell, in_formulas } => {
+            if query.is_empty() { fail bad_request("the query is empty") }
+            let only: Option<engine.SheetId> = if sheet.is_some() || sheet_id.is_some() { .Some(resolve_sheet(d, sheet, sheet_id)?) } else { .None }
+            let done = engine.workbook_replace_all(mut d.wb, engine.ReplaceOptions {
+                query: query.clone(), replacement: replacement.clone(), match_case, whole_cell, in_formulas, sheet: only,
+            })
+            run.note(done.changes)
+            run.replaced = .Some((run.replaced ?? 0) + done.replaced_count)
+        }
+        .PasteSpecial { sheet, sheet_id, src_sheet, src_sheet_id, src_range, dest_range, mode, transpose } => {
+            let how: engine.PasteMode = match mode {
+                "all" => .All
+                "values" => .Values
+                "formats" => .Formats
+                "formulas" => .Formulas
+                _ => { fail bad_request("unknown mode \"$mode\": use all, values, formats or formulas") }
+            }
+            let to = resolve_area(d, sheet, sheet_id, dest_range)?
+            let from = if src_sheet.is_some() || src_sheet_id.is_some() {
+                resolve_area(d, src_sheet, src_sheet_id, src_range)?
+            } else {
+                resolve_area(d, .None, .Some(to.sheet.raw), src_range)?
+            }
+            check_paste(from, to, transpose)?
+            let cells = engine.workbook_copy_cells(d.wb, from.sheet, from.r0, from.c0, from.r1, from.c1)
+            let cs = engine.workbook_paste_special(
+                mut d.wb, to.sheet, to.r0, to.c0, to.r1, to.c1, from.r0, from.c0, cells, how, transpose,
+            )
+            run.note(cs)
         }
         .SetAutoFilter { sheet, sheet_id, range, r0, c0, r1, c1, clear } => {
             let (sid, filter): (engine.SheetId, Option<engine.AutoFilter>) = if clear {
@@ -725,6 +855,35 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
     }
 }
 
+/// How many rows at the top a sort leaves in place. `frozen` is `.None` if it may move frozen rows.
+priv fn rows_kept(wb: engine.Workbook, sheet: engine.SheetId, frozen: Option<u32>, has_header: Option<bool>) -> u32 {
+    let rows = frozen ?? 0
+    if has_header is .Some(header) { return if header { std.num.max<u32>(rows, 1) } else { rows } }
+    // Whoever lets frozen rows move means every row
+    if rows > 0 || frozen.is_none() { return rows }
+    if engine.workbook_detect_header_row(wb, sheet) { 1 } else { 0 }
+}
+
+/// Refuse a paste that is too large, or that would leave the sheet.
+priv fn check_paste(from: Area, to: Area, transpose: bool) fails { ApiError } {
+    let (down, across) = (from.r1 - from.r0 + 1, from.c1 - from.c0 + 1)
+    let rows = if transpose { across } else { down }
+    let cols = if transpose { down } else { across }
+    let cells = area_cells(from)
+    let (wide, high) = (to.c1 - to.c0 + 1, to.r1 - to.r0 + 1)
+    // Else the block is pasted once
+    if high % rows == 0 && wide % cols == 0 {
+        rows = high
+        cols = wide
+        cells = std.num.max<u64>(cells, area_cells(to))
+    }
+    check_size(cells)?
+    if cells > MAX_PASTE_CELLS { fail bad_request("one paste can copy at most $MAX_PASTE_CELLS cells, not $cells") }
+    if to.r0.to_u64() + rows.to_u64() > MAX_ROWS.to_u64() || to.c0.to_u64() + cols.to_u64() > MAX_COLS.to_u64() {
+        fail bad_request("the pasted cells do not fit into the sheet")
+    }
+}
+
 /// The top left cell of a table; A1 if none is given.
 priv fn resolve_start(
     d: DocSession, sheet: Option<str>, sheet_id: Option<u32>, start: Option<str>, row: Option<u32>, col: Option<u32>,
@@ -881,7 +1040,10 @@ priv fn apply_paste(
             origin = .Some((r, c))
         }
     }
-    queue(mut run, protocol.build_paste_commands(d.wb, sheet, r0, c0, tsv, origin))
+    for cell in move protocol.build_paste_inputs(d.wb, sheet, r0, c0, tsv, origin) {
+        let protocol.PasteInput { row, col, parsed } = move cell
+        run.type_in(sheet, row, col, move parsed)
+    }
 }
 
 /// Fill `area` from `source`, or from its own first cells.

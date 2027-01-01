@@ -68,14 +68,17 @@ test "args: mistakes are refused" {
 }
 
 test "args: every command has help" {
-    for name in ["docs", "open", "close", "inspect", "audit", "read", "set", "fill", "format", "freeze", "merge", "unmerge", "hide", "unhide", "outline", "filter", "cond-format", "validate", "link", "comment", "table", "chart", "pivot", "patch", "eval", "find", "undo", "redo", "save", "convert", "server", "mcp"] {
+    for name in ["docs", "open", "close", "inspect", "audit", "read", "set", "fill", "replace", "paste-special", "format", "freeze", "merge", "unmerge", "hide", "unhide", "outline", "filter", "cond-format", "validate", "link", "comment", "table", "chart", "pivot", "patch", "eval", "find", "undo", "redo", "recalc", "save", "export-pdf", "convert", "server", "mcp"] {
         assert own_flags(name).is_some()
         assert help_text(name).starts_with("Usage: ps_cli $name")
         assert help_text("").contains(name)
     }
     for op in ["set_auto_filter", "set_col_filter", "reapply_auto_filter", "add_cond_format", "remove_cond_format", "clear_cond_formats",
         "set_validation", "clear_validations", "set_hyperlink", "set_comment", "add_table", "remove_table", "add_chart", "update_chart", "remove_chart",
-        "create_pivot", "refresh_pivot", "remove_pivot"] { assert help_text("patch").contains(op) }
+        "create_pivot", "refresh_pivot", "remove_pivot", "replace_all", "paste_special"] { assert help_text("patch").contains(op) }
+    for name in ["replace", "paste-special", "export-pdf"] {
+        for flag in own_flags(name) ?? [] { if flag != "--active" && flag != "--target" { assert help_text(name).contains(flag) } }
+    }
     for name in ["filter", "cond-format", "validate", "link", "comment"] {
         for flag in rule_flags(name) { assert help_text(name).contains(flag) }
         for flag in ["--sheet", "--dry-run", "--save", "--summary"] { assert help_text(name).contains(flag) }
@@ -383,6 +386,25 @@ test "args: pivot" {
     for bad in refused { assert op_json(bad).starts_with("refused") }
 }
 
+test "args: replace and paste-special" {
+    let o = CliArgs { sheet: .Some("Data"), match_case: true, in_formulas: true }
+    match replace_op(o, "a", "") {
+        .Ok(op) => assert op is .ReplaceAll { sheet: .Some(name), query: "a", replacement: "", match_case: true, whole_cell: false, in_formulas: true, .. } && name == "Data"
+        .Err(e) => assert e == ""
+    }
+    assert replace_op(o, "", "b").is_err()
+    let turned = CliArgs { src_sheet: .Some("Raw"), mode: .Some("values"), transpose: true }
+    match paste_special_op(turned, "A1:B2", "Data!D1") {
+        .Ok(op) => assert op is .PasteSpecial { sheet: .None, src_sheet: .Some(name), mode: "values", transpose: true, src_range: "A1:B2", dest_range: "Data!D1", .. } && name == "Raw"
+        .Err(e) => assert e == ""
+    }
+    assert paste_special_op(CliArgs {}, "A1", "B1").is_ok()
+    assert paste_special_op(CliArgs { mode: .Some("nope") }, "A1", "B1").is_err()
+    assert paste_special_op(CliArgs {}, "A1", "there").is_err()
+    assert args_refusal(["recalc", "--dry-run"]) == "recalc has no option --dry-run"
+    assert args_refusal(["paste-special", "A1", "B1", "--mode"]).contains("needs a value")
+}
+
 test "args: CELL=VALUE" {
     assert parse_assignment("A1=5") == .Some(("A1", "5"))
     assert parse_assignment("A1=") == .Some(("A1", ""))
@@ -442,6 +464,13 @@ test "args: which word is the workbook" {
         assert split_of(["eval", "doc_1", "A1"]) == "doc_1|A1"
         assert split_of(["find", "a.xlsx"]) == "-|a.xlsx"
         assert split_of(["find", "doc_1", "bolt"]) == "doc_1|bolt"
+        assert split_of(["replace", "b.xlsx", "c"]) == "-|b.xlsx|c"
+        assert split_of(["replace", "b.xlsx", "b", "c"]) == "b.xlsx|b|c"
+        assert split_of(["paste-special", "A1:B2", "D1"]) == "-|A1:B2|D1"
+        assert split_of(["paste-special", "doc_1", "A1:B2", "D1"]) == "doc_1|A1:B2|D1"
+        assert split_of(["export-pdf", "out.pdf"]) == "-|out.pdf"
+        assert split_of(["export-pdf", "b.xlsx", "out.pdf"]) == "b.xlsx|out.pdf"
+        assert split_of(["recalc", "doc_1"]) == "doc_1"
         assert split_of(["save", "new.xlsx"]) == "-|new.xlsx"
         assert split_of(["save", "doc_1"]) == "doc_1"
         assert split_of(["inspect", "--active"]) == "-"
@@ -617,7 +646,7 @@ test "convert: csv to xlsx to pswb to xlsx to csv" {
 }
 
 test "convert: tsv in, a chosen sheet out, and refusals" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
         std.sys.Fs.make_dir_all("/w")?
         std.sys.write_text("/w/a.tsv", "a\tb,c\n1\t2\n")?
         assert convert_file("/w/a.tsv", "/w/a.csv", .None).is_ok()
@@ -633,8 +662,31 @@ test "convert: tsv in, a chosen sheet out, and refusals" {
         assert store_book(mut book, "/w/x.xlsx", .Some("Second")).is_err()
 
         assert convert_file("/w/none.csv", "/w/b.xlsx", .None).is_err()
-        assert convert_file("/w/a.csv", "/w/b.pdf", .None).is_err()
+        assert convert_file("/w/a.csv", "/w/b.odt", .None).is_err()
+        assert convert_file("/w/a.csv", "/w/b.pdf", .None).is_ok()
         assert convert_file("/w/a.pdf", "/w/b.csv", .None).is_err()
+    }
+}
+
+test "convert: to PDF, with the time of now" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.TestControl.advance(std.time.millis(1768478400000))
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.csv", "Day,Hour\n=TODAY(),=NOW()\n")?
+        assert convert_file("/w/a.csv", "/w/b.csv", .None).is_ok()
+        assert std.sys.Fs.read_text("/w/b.csv")?.replace("\r", "").trim() == "Day,Hour\n46037,46037.5"
+
+        let book = engine.workbook_new()
+        for name in ["One", "Two"] {
+            let sheet = engine.workbook_create_sheet(mut book, name.clone(), 10, 5)
+            let _ = engine.workbook_set_cell(mut book, sheet, 0, 0, .Text { val: "Sheet $name" })
+        }
+        match store_book(mut book, "/w/first.pdf", .None) { .Ok(lost) => assert lost.len() == 1, .Err(e) => assert e == "" }
+        assert store_book(mut book, "/w/second.PDF", .Some("two")) == .Ok([])
+        let first = std.sys.Fs.read("/w/first.pdf")?
+        let second = std.sys.Fs.read("/w/second.PDF")?
+        assert (std.bytes.to_str(first[0..8]) ?? "") == "%PDF-1.4" && (std.bytes.to_str(second[0..8]) ?? "") == "%PDF-1.4" && first != second
+        assert store_book(mut book, "/w/x.pdf", .Some("Third")).is_err() && !std.sys.Fs.exists("/w/x.pdf")?
     }
 }
 
@@ -858,6 +910,88 @@ test "daemon: set, fill, patch, audit, undo, redo and save" {
         let rig = new_rig("edit")?
         let outcome = check_editing(rig)
         rig.finish()
+        assert outcome == .Ok(())
+    }
+}
+
+priv fn check_tools(rig: Rig) -> Result<(), str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let (csv, id) = open_parts(rig)?
+    // A header stays above sorted rows
+    let _ = rig.ok(["patch", "--file", write_json(rig, "[{\"op\":\"sort_col\",\"col\":\"B\",\"ascending\":false}]")?])?
+    same(rig.ok(["read", "A1:B4", "--csv"])?, "Item,Qty\nNut,7\nBolt,5\nGear,2\n")?
+    let _ = rig.ok(["undo"])?
+    let _ = rig.ok(["set", "E1=2026-01-15", "E2=12.5%", "E3=$$1,234.50", "E4='007"])?
+    want(rig.ok(["read", "E1:E4"])?, "| 1 | 2026-01-15 |\n| 2 | 12.5% |\n| 3 | $$1,234.50 |\n| 4 | 007 |")?
+    same(rig.ok(["eval", "=E1+1"])?, "46038\n")?
+
+    // Replace
+    want(rig.ok(["replace", "nut", "Washer", "--match-case"])?, "replace_all (0 cells replaced)")?
+    want(rig.ok(["replace", csv.clone(), "nut", "Washer", "--dry-run"])?, "Dry run, nothing changed: replace_all (1 cell replaced)")?
+    same(rig.ok(["read", "A3", "--csv"])?, "Nut\n")?
+    same(json_field(rig.ok(["replace", "nut", "Washer", "--sheet", "Parts", "--summary", "Rename", "--json"])?, "replaced_count"), "1")?
+    same(rig.ok(["read", "A3", "--csv"])?, "Washer\n")?
+    let _ = rig.ok(["replace", "B", "C", "--whole-cell"])?
+    same(rig.ok(["read", "A2", "--csv"])?, "Bolt\n")?
+    let _ = rig.ok(["set", "F1==B2*2"])?
+    let _ = rig.ok(["replace", "B2", "B3", "--in-formulas"])?
+    same(rig.ok(["read", "F1", "--csv"])?, "14\n")?
+    want(rig.refused(["replace", "", "x"])?, "empty")?
+    want(rig.refused(["replace", "x"])?, "a text and its replacement")?
+    want(rig.refused(["replace", "x", "y", "--sheet", "Nope"])?, "no sheet")?
+
+    // Paste special
+    want(rig.ok(["paste-special", "A1:B2", "H1", "--transpose", "--dry-run"])?, "4 cells would change")?
+    let _ = rig.ok(["paste-special", id.clone(), "Parts!A1:B2", "H1", "--transpose"])?
+    same(rig.ok(["read", "H1:I2", "--csv"])?, "Item,Bolt\nQty,5\n")?
+    let _ = rig.ok(["paste-special", "F1", "G5", "--mode", "values"])?
+    want(rig.ok(["read", "G5", "--formulas"])?, "| 5 | 14 |")?
+    let _ = rig.ok(["paste-special", "E2", "B2:B4", "--mode", "formats"])?
+    want(rig.ok(["read", "B2"])?, "500.0%")?
+    let _ = rig.ok(["undo"])?
+    if rig.ok(["read", "B2"])?.contains("%") { return .Err("undo left the format") }
+    want(rig.refused(["paste-special", "F1", "G5", "--mode", "x"])?, "--mode is")?
+
+    // The clock
+    want(rig.ok(["recalc"])?, "Nothing to recalculate")?
+    let _ = rig.ok(["set", "K1==RAND()", "K2==TODAY()"])?
+    let drawn = rig.ok(["read", "K1", "--csv"])?
+    want(rig.ok(["recalc", id.clone()])?, "Recalculated\n$id: revision")?
+    if rig.ok(["read", "K1", "--csv"])? == drawn { return .Err("recalc drew the same number") }
+    let today = std.f64.floor(protocol.clock_serial(std.sys.Clock.wall())).to_i64()
+    let day: i64 = std.num.parse_i64(rig.ok(["read", "K2", "--csv"])?.trim()) ?? 0
+    if day != today && day + 1 != today { return .Err("TODAY() is $day, not $today") }
+
+    // PDF, from the server and without one
+    let pdf = std.path.join(rig.dir, "out.pdf")
+    want(rig.ok(["export-pdf", pdf.clone()])?, "Exported Parts to ")?
+    let size = json_field(rig.ok(["export-pdf", csv.clone(), pdf.clone(), "--sheet", "parts", "--json"])?, "bytes")
+    let alone = std.path.join(rig.dir, "alone.pdf")
+    want(rig.ok(["convert", csv, alone.clone(), "--sheet", "Parts"])?, "Converted")?
+    for path in [pdf, alone] {
+        let bytes: Vec<u8> = std.sys.Fs.read(path) ?? return .Err("there is no $path")
+        if (std.bytes.to_str(bytes[0..8]) ?? "") != "%PDF-1.4" { return .Err("$path is no PDF") }
+        if path.ends_with("out.pdf") { same("${bytes.len()}", size)? }
+    }
+    want(rig.refused(["export-pdf", "out.xlsx"])?, "use .pdf")?
+    // The workbook is still the CSV file, with changes to save
+    want(rig.ok(["docs"])?, "| $id | Parts.csv |")?
+    want(rig.refused(["close"])?, "unsaved changes")
+}
+
+priv fn write_json(rig: Rig, text: str) -> Result<str, str> needs { std.sys.Fs } {
+    let file = std.path.join(rig.dir, "ops.json")
+    if (try std.sys.write_text(file, text)).is_err() { return .Err("cannot write $file") }
+    .Ok(file)
+}
+
+@timeout(ms: 60000)
+test "daemon: typed values, replace, paste-special, recalc and export-pdf" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let rig = new_rig("tools")?
+        let outcome = check_tools(rig)
+        rig.finish()
+        if outcome is .Err(reason) { assert reason == "" }
         assert outcome == .Ok(())
     }
 }
