@@ -1,0 +1,201 @@
+namespace engine
+
+priv const CT: SheetId = SheetId { raw: 0 }
+
+priv fn ct_load(text: str, opts: CsvImportOptions) -> Workbook { ct_bytes(std.bytes.of_str(text), opts) }
+
+priv fn ct_bytes(data: [u8], opts: CsvImportOptions) -> Workbook {
+    match move workbook_from_csv_bytes_with_options(data, opts) {
+        .Ok(wb) => move wb,
+        .Err(_) => workbook_new(),
+    }
+}
+
+priv fn ct_shown(wb: Workbook, row: u32, col: u32) -> str { workbook_format_value(wb, CT, row, col) }
+
+priv fn ct_preview(text: str, opts: CsvImportOptions) -> CsvPreview { csv_preview_bytes(std.bytes.of_str(text), opts, 100) }
+
+test "csv_import_detects_delimiters" {
+    assert csv_detect_delimiter("a,b,c\n1,2,3\n") == CsvDelimiter.Comma
+    assert csv_detect_delimiter("a;b;c\n1;2;3\n") == CsvDelimiter.Semicolon
+    assert csv_detect_delimiter("a\tb\n1\t2\n") == CsvDelimiter.Tab
+    assert csv_detect_delimiter("a|b|c\r\n1|2|3\r\n") == CsvDelimiter.Pipe
+    // Decimal commas, in some rows or in all
+    assert csv_detect_delimiter("Name;Preis;Menge\nTee;1,50;2\nBrot;2,75;1\n") == CsvDelimiter.Semicolon
+    assert csv_detect_delimiter("1,5;2,5;3,5\n4,5;5,5;6,5\n") == CsvDelimiter.Semicolon
+    // Delimiters in quotes do not count
+    assert csv_detect_delimiter("\"a;b;c\",x\n\"d;e;f\",y\n\"g;h;i\",z\n") == CsvDelimiter.Comma
+    assert csv_detect_delimiter("id;text\n1;\"a, b\nc, d, e\"\n2;\"f, g\"\n") == CsvDelimiter.Semicolon
+    // Something in a column that splits evenly as well
+    assert csv_detect_delimiter("a|b,1,2,3\nc|d,4,5,6\n") == CsvDelimiter.Comma
+    // Text with a few commas
+    assert csv_detect_delimiter("note\tn\nhello, world\t1\nplain\t2\n") == CsvDelimiter.Tab
+    assert csv_detect_delimiter("a;b\n\n\n1;2\n") == CsvDelimiter.Semicolon
+    assert csv_detect_delimiter("\u{FEFF}\"x;y\",z\n") == CsvDelimiter.Comma
+    for text in ["", "\n\n", "single", "one\ntwo\nthree"] { assert csv_detect_delimiter(text) == CsvDelimiter.Comma }
+}
+
+test "csv_import_decodes_bytes" {
+    let (marked, utf8) = csv_decode_bytes(b"\xEF\xBB\xBFcaf\xC3\xA9", CsvEncoding.Auto)
+    assert marked == "café" && utf8 == CsvEncoding.Utf8
+    let (ansi, windows) = csv_decode_bytes(b"\x80 5 caf\xE9 \x97 \x93q\x94 \x91s\x92 \x96 \x99", CsvEncoding.Auto)
+    assert ansi == "€ 5 café — “q” ‘s’ – ™" && windows == CsvEncoding.Windows1252
+    // 0x81 is no character of Windows-1252
+    let (latin, iso) = csv_decode_bytes(b"\x81\xE9", CsvEncoding.Auto)
+    assert latin == "\u{81}é" && iso == CsvEncoding.Latin1
+    let (given, _) = csv_decode_bytes(b"\x80\xFF", CsvEncoding.Latin1)
+    assert given == "\u{80}ÿ"
+    let (forced, _) = csv_decode_bytes(b"\xC3\xA9", CsvEncoding.Windows1252)
+    assert forced == "Ã©"
+    let (broken, still) = csv_decode_bytes(b"a\xFFb", CsvEncoding.Utf8)
+    assert broken == "a\u{FFFD}b" && still == CsvEncoding.Utf8
+    let (plain, ascii) = csv_decode_bytes(b"abc", CsvEncoding.Auto)
+    assert plain == "abc" && ascii == CsvEncoding.Utf8
+    let (nothing, _) = csv_decode_bytes(b"", CsvEncoding.Auto)
+    assert nothing == ""
+}
+
+test "csv_import_every_byte_has_a_character" {
+    let all: Vec<u8> = Vec.new()
+    for i in 1u32..256 { all.push(i.to_u8()) }
+    for enc in [CsvEncoding.Auto, CsvEncoding.Utf8, CsvEncoding.Latin1, CsvEncoding.Windows1252] {
+        let (text, _) = csv_decode_bytes(all.view_of(), enc)
+        assert !text.is_empty()
+        let _ = ct_bytes(all.view_of(), CsvImportOptions { encoding: enc })
+    }
+}
+
+test "csv_import_reads_quotes_and_line_ends" {
+    let p = ct_preview("a,\"b,1\",\"say \"\"hi\"\"\"\r\n\"two\r\nlines\",,x\n\n\"open, to the end", csv_default_options())
+    assert p.rows.len() == 4
+    assert p.rows[0] == ["a", "b,1", "say \"hi\""]
+    assert p.rows[1] == ["two\nlines", "", "x"]
+    assert p.rows[2] == [""]
+    assert p.rows[3] == ["open, to the end"]
+    assert p.col_count == 3
+    // CR alone, an empty last field, and text behind a quote or with one inside
+    let odd = ct_preview("a,b\r\"c\"d,5\" wide\re,", csv_default_options())
+    assert odd.rows == [["a", "b"], ["cd", "5\" wide"], ["e", ""]]
+    let single = ct_preview("'a,b',c\n'it''s',d", CsvImportOptions { quote_char: 39 })
+    assert single.rows == [["a,b", "c"], ["it's", "d"]]
+    let none = ct_preview("\"a,b\"\n", CsvImportOptions { quote_char: 0 })
+    assert none.rows == [["\"a", "b\""]]
+}
+
+test "csv_import_european_file_in_windows_1252" {
+    let data = b"Artikel;Preis;Notiz\r\nCaf\xE9;\x80 5;a \x97 b\r\nTee;\x80 2.50;\"x;y\"\r\n"
+    let p = csv_preview_bytes(data, csv_default_options(), 2)
+    assert p.detected_delimiter == CsvDelimiter.Semicolon
+    assert p.detected_encoding == CsvEncoding.Windows1252
+    assert p.total_rows_sampled == 2 && p.col_count == 3 && p.rows.len() == 2
+    assert p.rows[1] == ["Café", "€ 5", "a — b"]
+    let wb = ct_bytes(data, csv_default_options())
+    assert sheet_row_count(wb.sheets[0]) == 3 && wb.sheets[0].col_count == 3
+    assert ct_shown(wb, 1, 0) == "Café"
+    assert cell_value_exact_eq(workbook_get_value(wb, CT, 1, 1), CellValue.Int { val: 5 })
+    assert ct_shown(wb, 2, 1) == "€2.50"
+    assert ct_shown(wb, 2, 2) == "x;y"
+}
+
+test "csv_import_types_values" {
+    let text = "n,pct,money,date,time,flag,sum,quote\n\"1,234\",12.5%,$$1.50,2026-01-31,14:30,true,=A2*2,'90s\n"
+    let wb = ct_load(text, csv_default_options())
+    let shown = ["1,234", "12.5%", "$$1.50", "2026-01-31", "14:30", "TRUE", "2468", "'90s"]
+    for i in 0..shown.len() { std.test.assert_eq("column ${i}", ct_shown(wb, 1, i.to_u32()), shown[i]) }
+    assert cell_value_exact_eq(workbook_get_value(wb, CT, 1, 0), CellValue.Int { val: 1234 })
+    assert cell_value_exact_eq(workbook_get_value(wb, CT, 1, 3), CellValue.Int { val: 46053 })
+    assert workbook_get_cell_format(wb, CT, 1, 2).num_fmt == NumberFormat.Currency
+    assert xt_formula(wb, CT, 1, 6) == "=A2*2"
+    assert !workbook_can_undo(wb)
+
+    let plain = ct_load(text, CsvImportOptions { typed_values: false })
+    let raw = ["1,234", "12.5%", "$$1.50", "2026-01-31", "14:30", "true", "=A2*2", "'90s"]
+    for i in 0..raw.len() {
+        assert xt_text(plain, CT, 1, i.to_u32(), raw[i])
+        assert cell_format_is_default(workbook_get_cell_format(plain, CT, 1, i.to_u32()))
+    }
+    assert !workbook_is_formula(plain, CT, 1, 6)
+}
+
+test "csv_import_makes_the_header_bold" {
+    let wb = ct_load("a,,2026-01-31\n1,2,3\n", csv_default_options())
+    assert workbook_get_cell_format(wb, CT, 0, 0).bold
+    let date = workbook_get_cell_format(wb, CT, 0, 2)
+    assert date.bold && date.num_fmt == NumberFormat.DateIso
+    assert !workbook_get_cell_format(wb, CT, 1, 0).bold
+    let none = ct_load("a,b\n1,2\n", CsvImportOptions { has_header: false })
+    assert !workbook_get_cell_format(none, CT, 0, 0).bold
+}
+
+test "csv_import_skips_rows" {
+    let text = "Report \"2026, unfinished\r\nmade, by, hand\r\na;b\r\n1;2\r\n"
+    let opts = CsvImportOptions { skip_rows: 2 }
+    let p = ct_preview(text, opts)
+    assert p.detected_delimiter == CsvDelimiter.Semicolon
+    assert p.rows == [["a", "b"], ["1", "2"]]
+    let wb = ct_load(text, opts)
+    assert ct_shown(wb, 0, 1) == "b"
+    assert workbook_get_cell_format(wb, CT, 0, 1).bold
+    assert ct_preview(text, CsvImportOptions { skip_rows: 4 }).rows.is_empty()
+    assert ct_preview(text, CsvImportOptions { skip_rows: 4000000000 }).rows.is_empty()
+}
+
+test "csv_import_trims_spaces" {
+    let text = " a , \" b \" ,c  \n"
+    assert ct_preview(text, csv_default_options()).rows == [[" a ", " \" b \" ", "c  "]]
+    assert ct_preview(text, CsvImportOptions { trim_spaces: true }).rows == [["a", " b ", "c"]]
+    let wb = ct_load(" a ,  12 \n", CsvImportOptions { trim_spaces: true, typed_values: false })
+    assert xt_text(wb, CT, 0, 0, "a") && xt_text(wb, CT, 0, 1, "12")
+}
+
+test "csv_import_follows_given_options" {
+    // A given delimiter wins over what it looks like
+    assert ct_preview("a;b,c\n", CsvImportOptions { delimiter: .Comma }).rows == [["a;b", "c"]]
+    assert ct_preview("a|b\n", CsvImportOptions { delimiter: .Pipe }).rows == [["a", "b"]]
+    let tabs = ct_load("x\ty\n1\t2\n", CsvImportOptions { delimiter: .Tab, sheet_name: "Import" })
+    assert tabs.sheets[0].name == "Import"
+    assert ct_shown(tabs, 1, 1) == "2"
+    assert ct_load("x", CsvImportOptions { sheet_name: "  " }).sheets[0].name == "Sheet1"
+    // Excel's hint is not data
+    let hint = ct_preview("sep=;\r\na,b;c\r\n", csv_default_options())
+    assert hint.detected_delimiter == CsvDelimiter.Semicolon && hint.rows == [["a,b", "c"]]
+    assert ct_preview("sep=x\n", csv_default_options()).rows.len() == 1
+}
+
+test "csv_import_handles_empty_and_unfit_files" {
+    let nothing = ct_load("", csv_default_options())
+    assert nothing.sheets.len() == 1 && sheet_row_count(nothing.sheets[0]) == 0
+    assert ct_preview("", csv_default_options()).total_rows_sampled == 0
+    assert csv_preview_bytes(b"a\nb", csv_default_options(), 0).rows.is_empty()
+    assert workbook_from_csv_bytes_with_options(b"\xFF\xFEa\x00", csv_default_options()) is .Err(_)
+    assert workbook_from_csv_bytes_with_options(std.bytes.of_str(xt_repeat(",", 18278)), csv_default_options()) is .Err(_)
+    // Too deep to evaluate, so it stays text
+    assert ct_load("=${xt_repeat("(", 5000)}", csv_default_options()).sheets.len() == 1
+}
+
+test "csv_import_survives_any_bytes" (seed: u64) {
+    let marks = b",;\t|\"\r\n'= a1%\x80\xC3\xA9\xFF"
+    let state = seed * 7919 + 3
+    for _ in 0..60 {
+        let data: Vec<u8> = Vec.new()
+        for _ in 0..50 {
+            state = (state * 1103515245 + 12345) % 2147483648
+            data.push(marks[state / 65536 % marks.len()])
+        }
+        for trim in [false, true] {
+            let p = csv_preview_bytes(data.view_of(), CsvImportOptions { trim_spaces: trim }, 1000)
+            let wb = ct_bytes(data.view_of(), CsvImportOptions { trim_spaces: trim })
+            assert wb.sheets.len() == 1
+            assert sheet_row_count(wb.sheets[0]).to_u64() == p.rows.len()
+        }
+    }
+}
+
+test "csv_import_of_20000_rows" {
+    let text = std.bytes.Bytes.new()
+    for i in 0u64..20000 { text.push_str("${i};Customer ${i % 100};${i}.25;2026-01-31\n") }
+    let wb = ct_bytes(text.view_of(), CsvImportOptions { has_header: false })
+    assert sheet_row_count(wb.sheets[0]) == 20000
+    assert ct_shown(wb, 19999, 2) == "19999.25"
+    assert ct_shown(wb, 19999, 3) == "2026-01-31"
+}

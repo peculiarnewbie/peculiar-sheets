@@ -1,0 +1,362 @@
+namespace engine
+
+// Importing CSV and other delimited text from bytes: what separates the fields, and in which encoding
+// the text is, can be given or found out. `workbook_import_csv` is the plain counterpart for text that
+// this engine has written.
+
+@derive(Copy, Eq, Show)
+pub enum CsvDelimiter { Auto, Comma, Semicolon, Tab, Pipe }
+
+@derive(Copy, Eq, Show)
+pub enum CsvEncoding { Auto, Utf8, Latin1, Windows1252 }
+
+pub struct CsvImportOptions {
+    pub delimiter: CsvDelimiter = .Auto
+    pub encoding: CsvEncoding = .Auto
+    /// An ASCII character, `"` by default. 0 for text without quoting
+    pub quote_char: u8 = 34
+    /// Lines to leave out at the top, before anything else is looked at
+    pub skip_rows: u32 = 0
+    /// Make the first row bold
+    pub has_header: bool = true
+    /// Read dates, percentages, currencies, numbers and formulas like `parse_typed_input`. If false,
+    /// every field is text.
+    pub typed_values: bool = true
+    /// Drop spaces around fields; those inside quotes stay
+    pub trim_spaces: bool = false
+    pub sheet_name: str = "Sheet1"
+}
+
+/// The first rows, as text.
+pub struct CsvPreview {
+    /// Never `Auto`
+    pub detected_delimiter: CsvDelimiter
+    pub detected_encoding: CsvEncoding
+    pub total_rows_sampled: u32
+    /// Fields of the longest of these rows
+    pub col_count: u32
+    pub rows: Vec<Vec<str>>
+}
+
+/// Records looked at to find the delimiter
+const CSV_SAMPLE_ROWS: u64 = 20
+
+pub fn csv_default_options() -> CsvImportOptions { CsvImportOptions {} }
+
+// ── Encoding ────────────────────────────────────────────────────────────────
+
+/// Characters of the bytes 0x80 to 0x9F in Windows-1252. The five bytes that have none stay control
+/// characters, as in browsers.
+const CSV_WINDOWS_1252: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+]
+
+/// Text of a file, and the encoding it was read in, which is never `Auto`. A byte order mark is
+/// dropped. `Auto` takes what is valid UTF-8 as such and the rest as Windows-1252, or as Latin-1 if it
+/// has bytes that Windows-1252 leaves undefined. `Utf8` shows invalid bytes as U+FFFD.
+pub fn csv_decode_bytes(bytes: [u8], enc: CsvEncoding) -> (str, CsvEncoding) {
+    let marked = bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
+    let used = enc
+    if enc == CsvEncoding.Auto {
+        let valid: Result<(), std.Malformed> = try std.bytes.validate_utf8(bytes)
+        used = if marked || valid.is_ok() { CsvEncoding.Utf8 } else { csv_single_byte_encoding(bytes) }
+    }
+    if used == CsvEncoding.Utf8 {
+        let body = if marked { bytes[3..bytes.len()] } else { bytes }
+        return (std.text.from_utf8_lossy(body), used)
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + bytes.len() / 8)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let start = at
+        while at < bytes.len() && bytes[at] < 128 { at = at + 1 }
+        if at > start { out.push_bytes(bytes[start..at]) }
+        if at == bytes.len() { break }
+        let b = bytes[at]
+        let special = used == CsvEncoding.Windows1252 && b < 0xA0
+        let _ = out.push_scalar(if special { CSV_WINDOWS_1252[b.to_u64() - 128] } else { b.to_u32() })
+        at = at + 1
+    }
+    (std.bytes.Bytes.into_str_lossy(move out), used)
+}
+
+priv fn csv_single_byte_encoding(bytes: [u8]) -> CsvEncoding {
+    for b in bytes {
+        if b == 0x81 || b == 0x8D || b == 0x8F || b == 0x90 || b == 0x9D { return CsvEncoding.Latin1 }
+    }
+    CsvEncoding.Windows1252
+}
+
+// ── Records ─────────────────────────────────────────────────────────────────
+
+/// How text is split into fields.
+@derive(Copy)
+priv struct CsvDialect {
+    delimiter: u8
+    /// 0 for none
+    quote: u8
+    trim: bool
+}
+
+/// What ends a field.
+@derive(Copy, Eq)
+priv enum CsvEnd { Delimiter, Line, Text }
+
+priv fn csv_delimiter_byte(d: CsvDelimiter) -> u8 {
+    match d {
+        CsvDelimiter.Auto | CsvDelimiter.Comma => 44,
+        CsvDelimiter.Semicolon => 59,
+        CsvDelimiter.Tab => 9,
+        CsvDelimiter.Pipe => 124,
+    }
+}
+
+/// Lines end with CRLF, LF, or CR alone.
+priv fn csv_is_line_end(b: u8) -> bool { b == 10 || b == 13 }
+
+/// Position after the line end at `at`.
+priv fn csv_after_line(text: str, at: u64) -> u64 {
+    if text.byte(at) == 13 && at + 1 < text.len() && text.byte(at + 1) == 10 { at + 2 } else { at + 1 }
+}
+
+/// Put the field at `at` into `out`, move `at` to what follows it, and say what ended it. Quotes count
+/// only at the start of a field. Malformed quoting is read as literally as possible.
+priv fn csv_next_field(text: str, mut at: u64, d: CsvDialect, mut out: std.bytes.Bytes) -> CsvEnd {
+    out.clear()
+    let len = text.len()
+    if d.trim { while at < len && text.byte(at) == 32 && d.delimiter != 32 { at = at + 1 } }
+    if d.quote != 0 && at < len && text.byte(at) == d.quote {
+        at = at + 1
+        while at < len {
+            let b = text.byte(at)
+            if b == d.quote {
+                at = at + 1
+                if at >= len || text.byte(at) != d.quote { break }
+                out.push_bytes(std.bytes.of_str(text)[at..at + 1])
+                at = at + 1
+            } else if b == 13 {
+                // Lines in a cell are separated by LF
+                out.push_byte(10)
+                at = csv_after_line(text, at)
+            } else {
+                let start = at
+                while at < len && text.byte(at) != d.quote && text.byte(at) != 13 { at = at + 1 }
+                out.push_str_range(text, start, at - start)
+            }
+        }
+    }
+    let start = at
+    while at < len && text.byte(at) != d.delimiter && !csv_is_line_end(text.byte(at)) { at = at + 1 }
+    let end = at
+    if d.trim { while end > start && text.byte(end - 1) == 32 { end = end - 1 } }
+    if end > start { out.push_str_range(text, start, end - start) }
+    if at >= len { return CsvEnd.Text }
+    if text.byte(at) == d.delimiter {
+        at = at + 1
+        return CsvEnd.Delimiter
+    }
+    at = csv_after_line(text, at)
+    CsvEnd.Line
+}
+
+/// Position behind the first `count` lines, whatever quotes are in them.
+priv fn csv_skip_lines(text: str, count: u32) -> u64 {
+    let at: u64 = 0
+    for _ in 0..count {
+        while at < text.len() && !csv_is_line_end(text.byte(at)) { at = at + 1 }
+        if at >= text.len() { return at }
+        at = csv_after_line(text, at)
+    }
+    at
+}
+
+/// Where the records begin and how to read them. In a first line `sep=;`, as Excel knows it, the file
+/// itself says what separates its fields.
+priv fn csv_start(text: str, opts: CsvImportOptions) -> (u64, CsvDelimiter) {
+    let at = csv_skip_lines(text, opts.skip_rows)
+    if opts.delimiter != CsvDelimiter.Auto { return (at, opts.delimiter) }
+    if at + 5 <= text.len() && text.is_char_boundary(at + 4) && std.text.eq_ignore_ascii_case(text[at..at + 4], "sep=") {
+        let after = at + 5
+        if after == text.len() || csv_is_line_end(text.byte(after)) {
+            for d in [CsvDelimiter.Comma, CsvDelimiter.Semicolon, CsvDelimiter.Tab, CsvDelimiter.Pipe] {
+                if text.byte(at + 4) == csv_delimiter_byte(d) {
+                    return (if after == text.len() { after } else { csv_after_line(text, after) }, d)
+                }
+            }
+        }
+    }
+    (at, csv_find_delimiter(text, at, csv_quote(opts)))
+}
+
+/// A quote that cannot work is none.
+priv fn csv_quote(opts: CsvImportOptions) -> u8 {
+    if opts.quote_char >= 128 || csv_is_line_end(opts.quote_char) { 0 } else { opts.quote_char }
+}
+
+// ── Delimiter ───────────────────────────────────────────────────────────────
+
+/// What a delimiter makes of the sample.
+@derive(Copy)
+priv struct CsvScore {
+    /// Records that have the most frequent number of fields, and all
+    alike: u64
+    records: u64
+    cols: u64
+    /// Whether it always stands between two digits, as decimal commas do
+    in_numbers: bool
+}
+
+/// Find out what separates the fields from the first 20 records: what splits most of them into equally
+/// many fields, and among those what gives the most. Comma if nothing does.
+pub fn csv_detect_delimiter(text: str) -> CsvDelimiter {
+    csv_find_delimiter(text, if text.starts_with("\u{FEFF}") { 3 } else { 0 }, 34)
+}
+
+priv fn csv_find_delimiter(text: str, from: u64, quote: u8) -> CsvDelimiter {
+    let best = CsvDelimiter.Comma
+    let best_score = csv_score(text, from, CsvDialect { delimiter: 44, quote, trim: false })
+    for d in [CsvDelimiter.Semicolon, CsvDelimiter.Tab, CsvDelimiter.Pipe] {
+        let byte = csv_delimiter_byte(d)
+        if byte == quote { continue }
+        let score = csv_score(text, from, CsvDialect { delimiter: byte, quote, trim: false })
+        if score.cols < 2 { continue }
+        // Shares of records, compared without dividing
+        let own = score.alike * best_score.records
+        let other = best_score.alike * score.records
+        let decimals = best == CsvDelimiter.Comma && best_score.in_numbers && own >= other
+        if best_score.cols < 2 || own > other || decimals || (own == other && score.cols > best_score.cols) {
+            best = d
+            best_score = score
+        }
+    }
+    best
+}
+
+priv fn csv_score(text: str, from: u64, d: CsvDialect) -> CsvScore {
+    let counts: Vec<u64> = Vec.new()
+    let field = std.bytes.Bytes.new()
+    let in_numbers = true
+    let at = from
+    let cols: u64 = 1
+    while at < text.len() && counts.len() < CSV_SAMPLE_ROWS {
+        let end = csv_next_field(text, mut at, d, mut field)
+        if end == CsvEnd.Delimiter {
+            cols = cols + 1
+            let between = at >= 2 && is_digit(text.byte(at - 2)) && at < text.len() && is_digit(text.byte(at))
+            if !between { in_numbers = false }
+            continue
+        }
+        // Empty lines say nothing
+        if cols > 1 || !field.is_empty() { counts.push(cols) }
+        cols = 1
+    }
+    if cols > 1 && counts.len() < CSV_SAMPLE_ROWS { counts.push(cols) }
+    let out = CsvScore { alike: 0, records: std.num.max(counts.len(), 1), cols: 1, in_numbers }
+    for i in 0..counts.len() {
+        let alike: u64 = 0
+        for k in 0..counts.len() { if counts[k] == counts[i] { alike = alike + 1 } }
+        // One field per record is no split at all
+        let better = alike > out.alike || (alike == out.alike && counts[i] > out.cols)
+        if counts[i] > 1 && better {
+            out.alike = alike
+            out.cols = counts[i]
+        }
+    }
+    out
+}
+
+// ── Preview ─────────────────────────────────────────────────────────────────
+
+/// The first `max_rows` rows as they would be split, for a dialog that lets the user choose.
+pub fn csv_preview_bytes(bytes: [u8], opts: CsvImportOptions, max_rows: u32) -> CsvPreview {
+    let (text, encoding) = csv_decode_bytes(bytes, opts.encoding)
+    let (at, delimiter) = csv_start(text, opts)
+    let d = CsvDialect { delimiter: csv_delimiter_byte(delimiter), quote: csv_quote(opts), trim: opts.trim_spaces }
+    let out = CsvPreview { detected_delimiter: delimiter, detected_encoding: encoding, total_rows_sampled: 0, col_count: 0, rows: Vec.new() }
+    let field = std.bytes.Bytes.new()
+    while at < text.len() && out.rows.len() < max_rows.to_u64() {
+        let row: Vec<str> = Vec.new()
+        loop {
+            let end = csv_next_field(text, mut at, d, mut field)
+            row.push(std.text.from_utf8_lossy(field.view_of()))
+            if end != CsvEnd.Delimiter { break }
+        }
+        out.col_count = std.num.max(out.col_count, row.len().to_u32())
+        out.rows.push(move row)
+    }
+    out.total_rows_sampled = out.rows.len().to_u32()
+    out
+}
+
+// ── Import ──────────────────────────────────────────────────────────────────
+
+/// A new workbook with one sheet that has the content of the file, and nothing to undo. `.Err` for
+/// UTF-16 text and for more rows or columns than a sheet can have.
+pub fn workbook_from_csv_bytes_with_options(bytes: [u8], opts: CsvImportOptions) -> Result<Workbook, str> {
+    if bytes.len() >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF)) {
+        return .Err("the file is in UTF-16: save it as UTF-8")
+    }
+    let (text, _) = csv_decode_bytes(bytes, opts.encoding)
+    let (at, delimiter) = csv_start(text, opts)
+    let d = CsvDialect { delimiter: csv_delimiter_byte(delimiter), quote: csv_quote(opts), trim: opts.trim_spaces }
+
+    let wb = workbook_new()
+    let name = opts.sheet_name.trim()
+    let sheet = workbook_create_sheet(mut wb, if name.is_empty() { "Sheet1" } else { move name }, 0, 0)
+    let formulas: Vec<SavedFormula> = Vec.new()
+    let field = std.bytes.Bytes.new()
+    let row: u64 = 0
+    while at < text.len() {
+        if row >= MAX_REF_ROWS { return .Err("the file has more than ${MAX_REF_ROWS} rows") }
+        let row_id = sheet_append_empty_row(mut wb.sheets[0])
+        let slot = wb.sheets[0].phys_to_slot[row].to_u64()
+        let bold = opts.has_header && row == 0
+        let col: u64 = 0
+        loop {
+            let end = csv_next_field(text, mut at, d, mut field)
+            if col >= MAX_REF_COLS { return .Err("row ${row + 1} has more than ${MAX_REF_COLS} columns") }
+            if !field.is_empty() {
+                let content = std.text.from_utf8_lossy(field.view_of())
+                let fmt = CellFormat { bold }
+                let input = csv_input(mut wb, move content, opts.typed_values, mut fmt)
+                let cell = match input {
+                    CellInput.Empty => packed_empty(),
+                    CellInput.Int { val } => packed_int(val),
+                    CellInput.Float { val } => xlsx_number(val),
+                    CellInput.Bool { val } => packed_bool(val),
+                    CellInput.Text { val } => packed_text(string_pool_intern(mut wb.strings, val)),
+                    CellInput.Formula { source } => {
+                        formulas.push(SavedFormula { key: StableCellKey { sheet, row_id, col: col.to_u32() }, source: source.clone() })
+                        packed_empty()
+                    },
+                }
+                if !cell.is_empty() { let _ = slot_put(mut wb.sheets[0], slot, col.to_u32(), cell) }
+                if !cell_format_is_default(fmt) {
+                    let style = workbook_intern_style(mut wb, fmt)
+                    let _ = set_slot_style(mut wb.sheets[0], slot, col.to_u32(), style)
+                }
+            }
+            col = col + 1
+            if end != CsvEnd.Delimiter { break }
+        }
+        wb.sheets[0].col_count = std.num.max(wb.sheets[0].col_count, col.to_u32())
+        row = row + 1
+    }
+    install_saved_formulas(mut wb, move formulas, [])
+    history_clear(mut wb.history)
+    .Ok(move wb)
+}
+
+/// What a field means, with its number format put into `fmt`.
+priv fn csv_input(mut wb: Workbook, move text: str, typed: bool, mut fmt: CellFormat) -> CellInput {
+    // An apostrophe marks text only for someone typing; in a file it belongs to the text
+    if !typed || text.starts_with("'") { return CellInput.Text { val: move text } }
+    let parsed = parse_typed_input(text)
+    if parsed.input is CellInput.Formula { source } {
+        if !xlsx_formula_fits(source) { return CellInput.Text { val: move text } }
+    }
+    if parsed.suggested_fmt is .Some(preset) { fmt.num_fmt = preset }
+    if parsed.suggested_custom_fmt is .Some(code) { fmt.custom_num_fmt_id = workbook_intern_num_fmt(mut wb, code) }
+    cell_input_clone(parsed.input)
+}

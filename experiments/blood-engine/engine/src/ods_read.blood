@@ -1,0 +1,1729 @@
+namespace engine
+
+// Reading OpenDocument spreadsheets, `.ods` (ODF 1.2 to 1.4), as LibreOffice, Excel and Google Sheets
+// write them. The walk over ZIP and XML is that of the `.xlsx` reader. The input is untrusted: what
+// repeat counts can blow up is charged to a budget, and repeats at the end of a sheet, which only fill
+// it up to its last row and column, are dropped.
+
+/// What did not come along, one sentence each.
+pub struct OdsLoadReport {
+    pub warnings: Vec<str>
+}
+
+/// Read an `.ods` file and evaluate its formulas. The sheets are as large as their used range, and there
+/// is nothing to undo. Data that is no valid spreadsheet gives `.Err` with the reason. Formulas that
+/// cannot be expressed here leave the value the file has for them, and a warning.
+pub fn workbook_from_ods_bytes(bytes: [u8]) -> Result<(Workbook, OdsLoadReport), str> {
+    match move try ods_read(bytes) {
+        .Ok(loaded) => .Ok(move loaded),
+        .Err(err) => {
+            // Errors of the shared package and XML code
+            let other = "invalid xlsx: "
+            if err.reason.starts_with(other) { return .Err("invalid ods: ${err.reason[other.len()..err.reason.len()]}") }
+            .Err(err.reason.clone())
+        },
+    }
+}
+
+priv fn bad_ods(reason: str) -> XlsxError {
+    XlsxError { reason: "invalid ods: ${reason}" }
+}
+
+/// Memory that repeated rows and cells may take
+const ODS_EXTRA_BYTES: u64 = 268435456
+const ODS_ROW_BYTES: u64 = 64
+const ODS_CELL_BYTES: u64 = 16
+
+/// Rows and cells with nothing but a format, repeated more often than this at the end of a sheet or a
+/// row, are its unused rest.
+const ODS_MAX_BLANK_REPEAT: u64 = 1000
+
+/// Nesting of row and column groups, and of styles
+const ODS_MAX_GROUPS: u64 = 32
+const ODS_MAX_PARENTS: u64 = 32
+
+/// From this length on, `<text:s text:c="1000"/>` adds no more spaces to a text.
+const ODS_MAX_SPACED_TEXT: u64 = 1048576
+
+const ODS_PX_PER_INCH: f64 = 96.0
+
+// ── Styles ──────────────────────────────────────────────────────────────────
+
+/// Automatic, as opposed to a color: no fill, or the usual text color
+const ODS_NO_COLOR: u32 = 0xFFFFFFFF
+
+/// What a cell style says itself. The rest comes from its parent.
+@derive(Copy)
+priv struct OdsProps {
+    bold: Option<bool> = .None
+    italic: Option<bool> = .None
+    underline: Option<bool> = .None
+    strike: Option<bool> = .None
+    /// Points
+    size: Option<f64> = .None
+    color: Option<u32> = .None
+    fill: Option<u32> = .None
+    align: Option<CellAlign> = .None
+    /// False if the alignment goes by the type of the value
+    align_fixed: Option<bool> = .None
+    valign: Option<VerticalAlign> = .None
+    wrap: Option<bool> = .None
+    top: Option<BorderSide> = .None
+    right: Option<BorderSide> = .None
+    bottom: Option<BorderSide> = .None
+    left: Option<BorderSide> = .None
+}
+
+priv struct OdsCellStyle {
+    parent: str
+    data_style: str
+    props: OdsProps
+}
+
+/// A number style as a format code, which other ones replace under conditions.
+priv struct OdsNumStyle {
+    code: str
+    /// Condition and name of the style
+    maps: Vec<(str, str)>
+}
+
+priv struct OdsStyles {
+    cells: Vec<OdsCellStyle>
+    cell_at: Map<str, u64>
+    base: OdsProps
+    col_widths: Map<str, f64>
+    row_heights: Map<str, f64>
+    hidden_tables: Map<str, bool>
+    numbers: Map<str, OdsNumStyle>
+}
+
+priv fn ods_or<T: Copy>(own: Option<T>, other: Option<T>) -> Option<T> {
+    if own.is_some() { own } else { other }
+}
+
+priv fn ods_props_over(a: OdsProps, b: OdsProps) -> OdsProps {
+    OdsProps {
+        bold: ods_or(a.bold, b.bold),
+        italic: ods_or(a.italic, b.italic),
+        underline: ods_or(a.underline, b.underline),
+        strike: ods_or(a.strike, b.strike),
+        size: ods_or(a.size, b.size),
+        color: ods_or(a.color, b.color),
+        fill: ods_or(a.fill, b.fill),
+        align: ods_or(a.align, b.align),
+        align_fixed: ods_or(a.align_fixed, b.align_fixed),
+        valign: ods_or(a.valign, b.valign),
+        wrap: ods_or(a.wrap, b.wrap),
+        top: ods_or(a.top, b.top),
+        right: ods_or(a.right, b.right),
+        bottom: ods_or(a.bottom, b.bottom),
+        left: ods_or(a.left, b.left),
+    }
+}
+
+/// A length such as `2.258cm` in pixels.
+priv fn ods_length_px(text: str) -> Option<f64> {
+    let s = text.trim()
+    if s.len() < 3 || !std.bytes.is_ascii(s) { return .None }
+    let per_inch = match s[s.len() - 2..s.len()].clone() {
+        "in" => 1.0,
+        "cm" => 2.54,
+        "mm" => 25.4,
+        "pt" => 72.0,
+        "pc" => 6.0,
+        "px" => ODS_PX_PER_INCH,
+        _ => return .None,
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(s[0..s.len() - 2].trim())
+    let value = parsed?
+    if !std.f64.is_finite(value) || value < 0.0 { return .None }
+    .Some(value / per_inch * ODS_PX_PER_INCH)
+}
+
+/// `#rrggbb`, or `ODS_NO_COLOR` for `transparent` and the like.
+priv fn ods_color(text: str) -> u32 {
+    if text.len() != 7 || text.byte(0) != 35 { return ODS_NO_COLOR }
+    let rgb: u32 = 0
+    for i in 1..text.len() {
+        let .Some(digit) = xlsx_hex_digit(text.byte(i)) else { return ODS_NO_COLOR }
+        rgb = rgb * 16 + digit
+    }
+    rgb
+}
+
+/// Width, style and color, such as `0.74pt solid #000000`, in any order.
+priv fn ods_border(text: str) -> BorderSide {
+    let side = BorderSide {}
+    let width: f64 = 0.0
+    let kind = BorderStyle.None
+    for part in text.split(" ") {
+        match part {
+            "solid" | "groove" | "ridge" | "inset" | "outset" => { kind = BorderStyle.Thin },
+            "double" | "double-thin" => { kind = BorderStyle.Double },
+            "dotted" => { kind = BorderStyle.Dotted },
+            "dashed" | "fine-dashed" | "dash-dot" | "dash-dot-dot" => { kind = BorderStyle.Dashed },
+            "thin" => { width = 1.0 },
+            "medium" => { width = 2.3 },
+            "thick" => { width = 3.3 },
+            _ => {
+                if part.starts_with("#") {
+                    let rgb = ods_color(part)
+                    if rgb != ODS_NO_COLOR { side.rgb = .Some(rgb) }
+                } else {
+                    width = ods_length_px(part) ?? width
+                }
+            },
+        }
+    }
+    if kind == BorderStyle.None || width <= 0.0 { return BorderSide {} }
+    // LibreOffice has 0.75, 1.5 or 1.75, and 2.5 points
+    let points = width * 0.75
+    side.style = if kind != BorderStyle.Thin {
+        kind
+    } else if points < 1.25 {
+        BorderStyle.Thin
+    } else if points < 2.25 {
+        BorderStyle.Medium
+    } else {
+        BorderStyle.Thick
+    }
+    side
+}
+
+/// Read the styles in an `<office:styles>` or `<office:automatic-styles>`.
+priv fn ods_read_styles(mut ld: OdsLoad, mut x: XlsxXml, list: XlsxNode) fails { XlsxError } {
+    while xlsx_child(mut x, list)? is .Some(node) {
+        let is_default = xlsx_named(x, node, "default-style")
+        if is_default || xlsx_named(x, node, "style") {
+            let family = xlsx_attr(x, node, "family") ?? ""
+            let name = xlsx_attr(x, node, "name") ?? ""
+            if family == "table-cell" {
+                let style = OdsCellStyle {
+                    parent: xlsx_attr(x, node, "parent-style-name") ?? "",
+                    data_style: xlsx_attr(x, node, "data-style-name") ?? "",
+                    props: OdsProps {},
+                }
+                while xlsx_child(mut x, node)? is .Some(child) {
+                    if xlsx_named(x, child, "map") { ods_warn(mut ld, "Conditional formats were not imported.") }
+                    ods_read_props(x, child, mut style.props)
+                }
+                if is_default {
+                    ld.styles.base = style.props
+                } else if !name.is_empty() {
+                    ld.styles.cell_at.insert(move name, ld.styles.cells.len())
+                    ld.styles.cells.push(move style)
+                    ld.looks.push(.None)
+                }
+            } else if family == "table-column" || family == "table-row" || family == "table" {
+                while xlsx_child(mut x, node)? is .Some(child) {
+                    if xlsx_named(x, child, "table-column-properties") {
+                        if ods_length_px(xlsx_attr(x, child, "column-width") ?? "") is .Some(px) {
+                            ld.styles.col_widths.insert(name.clone(), std.f64.clamp(xlsx_snap_px(px), 20.0, 800.0))
+                        }
+                    } else if xlsx_named(x, child, "table-row-properties") {
+                        // Else it follows from the content
+                        if xlsx_attr_bool(x, child, "use-optimal-row-height", false) { continue }
+                        if ods_length_px(xlsx_attr(x, child, "row-height") ?? "") is .Some(px) {
+                            ld.styles.row_heights.insert(name.clone(), std.f64.clamp(xlsx_snap_px(px), 14.0, 400.0))
+                        }
+                    } else if xlsx_named(x, child, "table-properties") {
+                        if !xlsx_attr_bool(x, child, "display", true) { ld.styles.hidden_tables.insert(name.clone(), true) }
+                    }
+                }
+            }
+            continue
+        }
+        let kind: OdsNumKind = if xlsx_named(x, node, "number-style") || xlsx_named(x, node, "currency-style") {
+            OdsNumKind.Number
+        } else if xlsx_named(x, node, "percentage-style") {
+            OdsNumKind.Percent
+        } else if xlsx_named(x, node, "date-style") || xlsx_named(x, node, "time-style") {
+            OdsNumKind.Date
+        } else if xlsx_named(x, node, "text-style") || xlsx_named(x, node, "boolean-style") {
+            OdsNumKind.Text
+        } else {
+            continue
+        }
+        let name = xlsx_attr(x, node, "name") ?? ""
+        let style = ods_read_num_style(mut x, node, kind)?
+        ld.styles.numbers.insert(move name, move style)
+    }
+}
+
+/// Take what one `<style:*-properties>` says.
+priv fn ods_read_props(x: XlsxXml, node: XlsxNode, mut p: OdsProps) {
+    if xlsx_named(x, node, "text-properties") {
+        if xlsx_attr(x, node, "font-weight") is .Some(weight) {
+            let number = xlsx_u64(weight) ?? 0
+            p.bold = .Some(weight == "bold" || number >= 600)
+        }
+        if xlsx_attr(x, node, "font-style") is .Some(slant) { p.italic = .Some(slant == "italic" || slant == "oblique") }
+        if xlsx_attr(x, node, "text-underline-style") is .Some(line) { p.underline = .Some(line != "none") }
+        if xlsx_attr(x, node, "text-line-through-style") is .Some(line) { p.strike = .Some(line != "none") }
+        if xlsx_attr(x, node, "font-size") is .Some(size) {
+            if ods_length_px(size) is .Some(px) { p.size = .Some(px * 0.75) }
+        }
+        if xlsx_attr(x, node, "color") is .Some(color) { p.color = .Some(ods_color(color)) }
+        if xlsx_attr_bool(x, node, "use-window-font-color", false) { p.color = .Some(ODS_NO_COLOR) }
+    } else if xlsx_named(x, node, "paragraph-properties") {
+        if xlsx_attr(x, node, "text-align") is .Some(align) {
+            p.align = .Some(match align {
+                "start" | "left" => CellAlign.Left,
+                "center" => CellAlign.Center,
+                "end" | "right" => CellAlign.Right,
+                _ => CellAlign.Auto,
+            })
+        }
+    } else if xlsx_named(x, node, "table-cell-properties") {
+        if xlsx_attr(x, node, "background-color") is .Some(color) { p.fill = .Some(ods_color(color)) }
+        if xlsx_attr(x, node, "text-align-source") is .Some(source) { p.align_fixed = .Some(source != "value-type") }
+        if xlsx_attr(x, node, "wrap-option") is .Some(wrap) { p.wrap = .Some(wrap == "wrap") }
+        if xlsx_attr(x, node, "vertical-align") is .Some(align) {
+            p.valign = .Some(match align {
+                "top" => VerticalAlign.Top,
+                "bottom" => VerticalAlign.Bottom,
+                _ => VerticalAlign.Middle,
+            })
+        }
+        if xlsx_attr(x, node, "border") is .Some(all) {
+            let side = ods_border(all)
+            p.top = .Some(side)
+            p.right = .Some(side)
+            p.bottom = .Some(side)
+            p.left = .Some(side)
+        }
+        if xlsx_attr(x, node, "border-top") is .Some(line) { p.top = .Some(ods_border(line)) }
+        if xlsx_attr(x, node, "border-right") is .Some(line) { p.right = .Some(ods_border(line)) }
+        if xlsx_attr(x, node, "border-bottom") is .Some(line) { p.bottom = .Some(ods_border(line)) }
+        if xlsx_attr(x, node, "border-left") is .Some(line) { p.left = .Some(ods_border(line)) }
+    }
+}
+
+// ── Number Styles ───────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+priv enum OdsNumKind {
+    Number
+    Percent
+    Date
+    Text
+}
+
+/// Put a number style into a format code like those of Excel.
+priv fn ods_read_num_style(mut x: XlsxXml, node: XlsxNode, kind: OdsNumKind) -> OdsNumStyle fails { XlsxError } {
+    let code = std.bytes.Bytes.new()
+    let maps: Vec<(str, str)> = Vec.new()
+    // Hours past the day go on counting
+    let elapsed = !xlsx_attr_bool(x, node, "truncate-on-overflow", true)
+    let buf = std.bytes.Bytes.new()
+    while xlsx_child(mut x, node)? is .Some(part) {
+        let long = (xlsx_attr(x, part, "style") ?? "") == "long"
+        if xlsx_named(x, part, "text") {
+            buf.clear()
+            xlsx_text(mut x, part, mut buf)?
+            ods_push_literal(mut code, std.text.from_utf8_lossy(buf.view_of()), kind)
+        } else if xlsx_named(x, part, "currency-symbol") {
+            buf.clear()
+            xlsx_text(mut x, part, mut buf)?
+            let symbol = std.text.from_utf8_lossy(buf.view_of())
+            if symbol == "$$" { code.push_str(symbol) } else { ods_push_literal(mut code, symbol, OdsNumKind.Number) }
+        } else if xlsx_named(x, part, "number") {
+            ods_push_digits(mut code, x, part)
+        } else if xlsx_named(x, part, "scientific-number") {
+            ods_push_digits(mut code, x, part)
+            code.push_str("E+")
+            for _ in 0..ods_places(x, part, "min-exponent-digits", 2, 1) { code.push_byte(48) }
+        } else if xlsx_named(x, part, "fraction") {
+            code.push_str("# ")
+            for _ in 0..ods_places(x, part, "min-numerator-digits", 1, 1) { code.push_byte(63) }
+            code.push_byte(47)
+            for _ in 0..ods_places(x, part, "min-denominator-digits", 1, 1) { code.push_byte(63) }
+        } else if xlsx_named(x, part, "text-content") {
+            code.push_byte(64)
+        } else if xlsx_named(x, part, "year") {
+            code.push_str(if long { "yyyy" } else { "yy" })
+        } else if xlsx_named(x, part, "month") {
+            let textual = xlsx_attr_bool(x, part, "textual", false)
+            code.push_str(if textual { if long { "mmmm" } else { "mmm" } } else if long { "mm" } else { "m" })
+        } else if xlsx_named(x, part, "day") {
+            code.push_str(if long { "dd" } else { "d" })
+        } else if xlsx_named(x, part, "day-of-week") {
+            code.push_str(if long { "dddd" } else { "ddd" })
+        } else if xlsx_named(x, part, "hours") {
+            ods_push_time(mut code, if long { "hh" } else { "h" }, mut elapsed)
+        } else if xlsx_named(x, part, "minutes") {
+            ods_push_time(mut code, if long { "mm" } else { "m" }, mut elapsed)
+        } else if xlsx_named(x, part, "seconds") {
+            ods_push_time(mut code, if long { "ss" } else { "s" }, mut elapsed)
+            let places = ods_places(x, part, "decimal-places", 0, 0)
+            if places > 0 { code.push_byte(46) }
+            for _ in 0..places { code.push_byte(48) }
+        } else if xlsx_named(x, part, "am-pm") {
+            code.push_str("AM/PM")
+        } else if xlsx_named(x, part, "text-properties") {
+            code.push_str(match xlsx_attr(x, part, "color") ?? "" {
+                "#ff0000" => "[Red]",
+                "#0000ff" => "[Blue]",
+                "#00ff00" => "[Green]",
+                "#ffff00" => "[Yellow]",
+                "#ff00ff" => "[Magenta]",
+                "#00ffff" => "[Cyan]",
+                "#ffffff" => "[White]",
+                "#000000" => "[Black]",
+                _ => "",
+            })
+        } else if xlsx_named(x, part, "map") {
+            maps.push((xlsx_attr(x, part, "condition") ?? "", xlsx_attr(x, part, "apply-style-name") ?? ""))
+        }
+    }
+    OdsNumStyle { code: std.text.from_utf8_lossy(code.view_of()), maps: move maps }
+}
+
+/// The first unit of an elapsed time goes in brackets.
+priv fn ods_push_time(mut code: std.bytes.Bytes, unit: str, mut elapsed: bool) {
+    if elapsed { code.push_byte(91) }
+    code.push_str(unit)
+    if elapsed { code.push_byte(93) }
+    elapsed = false
+}
+
+/// A count of digits, limited to what makes sense.
+priv fn ods_places(x: XlsxXml, node: XlsxNode, name: str, missing: u64, least: u64) -> u64 {
+    std.num.clamp(xlsx_attr_u64(x, node, name) ?? missing, least, 20)
+}
+
+priv fn ods_push_digits(mut code: std.bytes.Bytes, x: XlsxXml, node: XlsxNode) {
+    let grouped = xlsx_attr_bool(x, node, "grouping", false)
+    let least = ods_places(x, node, "min-integer-digits", 1, 0)
+    let fixed = xlsx_attr(x, node, "decimal-places") is .Some(_)
+    if !fixed && !grouped && least <= 1 && xlsx_named(x, node, "number") && xlsx_attr(x, node, "display-factor").is_none() {
+        // As many decimals as the number has
+        code.push_str("General")
+        return
+    }
+    let width = if grouped { std.num.max(least, 4) } else { std.num.max(least, 1) }
+    for i in 0..width {
+        let left = width - i
+        code.push_byte(if left <= least { 48 } else { 35 })
+        if grouped && left > 1 && (left - 1) % 3 == 0 { code.push_byte(44) }
+    }
+    let places = ods_places(x, node, "decimal-places", 0, 0)
+    let always = std.num.min(ods_places(x, node, "min-decimal-places", places, 0), places)
+    if places > 0 { code.push_byte(46) }
+    for i in 0..places { code.push_byte(if i < always { 48 } else { 35 }) }
+    // Shown in thousands or millions
+    let factor = xlsx_attr_f64(x, node, "display-factor") ?? 1.0
+    while factor >= 1000.0 {
+        code.push_byte(44)
+        factor = factor / 1000.0
+    }
+}
+
+/// Text around the digits, in quotes where a code would take it for something else.
+priv fn ods_push_literal(mut code: std.bytes.Bytes, text: str, kind: OdsNumKind) {
+    if text.is_empty() { return }
+    let plain = true
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let safe = b == 32 || b == 45 || b == 40 || b == 41 || b == 43 || b >= 128 // space - ( ) +
+        // % , . / :
+        if kind == OdsNumKind.Percent && b == 37 { safe = true }
+        if kind == OdsNumKind.Date && (b == 44 || b == 46 || b == 47 || b == 58) { safe = true }
+        if !safe { plain = false }
+    }
+    if plain {
+        code.push_str(text)
+        return
+    }
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == 34 {
+            code.push_str(r#"\""#)
+            at = at + 1
+            continue
+        }
+        let end = at
+        while end < text.len() && text.byte(end) != 34 { end = end + 1 }
+        let piece: view str = text[at..end]
+        if kind == OdsNumKind.Percent && piece == "%" {
+            code.push_str("%")
+        } else {
+            code.push_byte(34)
+            code.push_str(piece)
+            code.push_byte(34)
+        }
+        at = end
+    }
+}
+
+/// Code of a number style with those it turns to for some numbers, or "" for none.
+priv fn ods_num_code(styles: OdsStyles, name: str) -> str {
+    let .Some(own) = styles.numbers.get_view_str(name) else { return "" }
+    let conditions: Vec<str> = [m.0.replace(" ", "") for m in own.maps]
+    // The sections of a code stand for these conditions
+    let usual = match own.maps.len() {
+        1 => conditions[0] == "value()>=0",
+        2 => conditions[0] == "value()>0" && conditions[1] == "value()<0",
+        3 => conditions[0] == "value()>0" && conditions[1] == "value()<0" && conditions[2] == "value()=0",
+        _ => false,
+    }
+    if !usual { return own.code.clone() }
+    let out = ""
+    for m in own.maps {
+        let .Some(other) = styles.numbers.get_view_str(m.1) else { return own.code.clone() }
+        out.push(other.code)
+        out.push(";")
+    }
+    out.push(own.code)
+    out
+}
+
+// ── Cell Formats ────────────────────────────────────────────────────────────
+
+/// A cell style as the engine has it.
+@derive(Copy)
+priv struct OdsLook {
+    fmt: CellFormat
+    /// Style id of the workbook
+    id: u32
+}
+
+/// Number of a cell style from 1, or 0 for none.
+priv fn ods_style_ref(ld: OdsLoad, name: str) -> u32 {
+    if name.is_empty() { return 0 }
+    match ld.styles.cell_at.get_view_str(name) {
+        .Some(at) => at.to_u32() + 1,
+        .None => 0,
+    }
+}
+
+priv fn ods_look(mut ld: OdsLoad, style: u32) -> OdsLook {
+    if style == 0 { return OdsLook { fmt: cell_format_default(), id: 0 } }
+    let at = style.to_u64() - 1
+    if ld.looks[at] is .Some(known) { return known }
+    let (props, data_style) = ods_style_chain(ld.styles, .Some(at))
+    let (usual, _) = ods_style_chain(ld.styles, ld.styles.cell_at.lookup_str("Default"))
+    let fmt = ods_cell_format(props, usual.size ?? XLSX_FONT_SIZE.to_f64())
+    let code = ods_num_code(ld.styles, data_style)
+    ods_set_code(mut ld.wb, mut fmt, code)
+    let look = OdsLook { fmt, id: workbook_intern_style(mut ld.wb, fmt) }
+    ld.looks[at] = .Some(look)
+    look
+}
+
+/// Properties of a style and all it inherits from, and the name of its number style.
+priv fn ods_style_chain(styles: OdsStyles, first: Option<u64>) -> (OdsProps, str) {
+    let props = OdsProps {}
+    let data_style = ""
+    let next = first
+    for _ in 0..ODS_MAX_PARENTS {
+        let .Some(at) = next else { break }
+        props = ods_props_over(props, styles.cells[at].props)
+        if data_style.is_empty() { data_style = styles.cells[at].data_style.clone() }
+        next = styles.cell_at.lookup_str(styles.cells[at].parent)
+    }
+    (ods_props_over(props, styles.base), data_style)
+}
+
+/// `usual_size` is the font size of cells without a style, which is the default one here.
+priv fn ods_cell_format(p: OdsProps, usual_size: f64) -> CellFormat {
+    let fmt = CellFormat {
+        bold: p.bold ?? false,
+        italic: p.italic ?? false,
+        underline: p.underline ?? false,
+        strikethrough: p.strike ?? false,
+        wrap_text: p.wrap ?? false,
+        valign: p.valign ?? VerticalAlign.Middle,
+        borders: CellBorders {
+            top: p.top ?? BorderSide {},
+            right: p.right ?? BorderSide {},
+            bottom: p.bottom ?? BorderSide {},
+            left: p.left ?? BorderSide {},
+        },
+    }
+    if p.align_fixed ?? true { fmt.align = p.align ?? CellAlign.Auto }
+    let size = p.size ?? usual_size
+    if std.f64.abs(size - usual_size) > 0.01 { fmt.font_size = std.f64.clamp(std.f64.round(size), 6.0, 72.0).to_u8() }
+    let color = p.color ?? ODS_NO_COLOR
+    // Black is what text is by default
+    if color != ODS_NO_COLOR && color != 0 {
+        fmt.text_color_idx = xlsx_exact_color(color, XLSX_TEXT_COLORS)
+        if fmt.text_color_idx == 0 { fmt.text_rgb = .Some(color) }
+    }
+    let fill = p.fill ?? ODS_NO_COLOR
+    if fill != ODS_NO_COLOR {
+        fmt.fill_idx = xlsx_exact_color(fill, XLSX_FILLS)
+        if fmt.fill_idx == 0 { fmt.fill_rgb = .Some(fill) }
+    }
+    fmt
+}
+
+/// Set the number format by its code: a preset if one does the same, else a custom one.
+priv fn ods_set_code(mut wb: Workbook, mut fmt: CellFormat, code: str) {
+    fmt.num_fmt = NumberFormat.General
+    fmt.custom_num_fmt_id = 0
+    if code.is_empty() { return }
+    if xlsx_preset_format(code) is .Some(preset) {
+        fmt.num_fmt = preset
+        return
+    }
+    fmt.custom_num_fmt_id = workbook_intern_num_fmt(mut wb, code)
+    if fmt.custom_num_fmt_id != 0 { fmt.num_fmt = xlsx_number_format(code) }
+}
+
+/// Format code for a value of this type whose style has none.
+priv fn ods_code_for(kind: OdsKind, currency: str, value: f64) -> str {
+    match kind {
+        OdsKind.Currency => match currency {
+            "" | "USD" => "$$#,##0.00",
+            "EUR" => "€#,##0.00",
+            "GBP" => "£#,##0.00",
+            "JPY" => "¥#,##0",
+            _ => {
+                let known = currency.len() == 3
+                for i in 0..currency.len() { known = known && std.text.is_ascii_alpha(currency.byte(i)) }
+                if known { "\"${currency}\" #,##0.00" } else { "#,##0.00" }
+            },
+        },
+        OdsKind.Percent => "0.0%",
+        OdsKind.Date => if value == std.f64.floor(value) { "yyyy-mm-dd" } else { "yyyy-mm-dd hh:mm:ss" },
+        OdsKind.Time => if value >= 0.0 && value < 1.0 { "hh:mm:ss" } else { "[h]:mm:ss" },
+        _ => "",
+    }
+}
+
+// ── Loading ─────────────────────────────────────────────────────────────────
+
+/// Columns with the same style.
+@derive(Copy)
+priv struct OdsColumn {
+    first: u64
+    end: u64
+    width: Option<f64>
+    hidden: bool
+    level: u8
+    style: u32
+}
+
+/// One row, or several that are alike. Cells come with how many of them there are.
+priv struct OdsRow {
+    row: u64
+    count: u64
+    height: Option<f64> = .None
+    hidden: bool = false
+    level: u8 = 0
+    cells: Vec<(u32, u32, PackedCell)> = []
+    formulas: Vec<(u32, u32, str)> = []
+    /// Style ids
+    styles: Vec<(u32, u32, u32)> = []
+    links: Vec<(u32, u32, CellHyperlink)> = []
+    notes: Vec<(u32, CellComment)> = []
+}
+
+/// The table under way.
+priv struct OdsTable {
+    sidx: u64
+    name: str
+    next_row: u64 = 0
+    next_col: u64 = 0
+    columns: Vec<OdsColumn> = []
+    /// Style of each column
+    col_styles: Vec<u32> = []
+    /// Rows without content, which count only if some with content follow
+    blank: Vec<OdsRow> = []
+    merges: Vec<CellMerge> = []
+    /// Cells that array formulas fill, as first and last row, first and last column
+    arrays: Vec<(u64, u64, u64, u64)> = []
+}
+
+/// A named range or expression, to be entered when all sheets are there.
+priv struct OdsName {
+    name: str
+    sheet: Option<u64>
+    /// Cells if it stands for some, else ""
+    range: str
+    expression: str
+    base: str
+}
+
+priv struct OdsLoad {
+    wb: Workbook
+    styles: OdsStyles
+    /// By cell style, once it has been used
+    looks: Vec<Option<OdsLook>>
+    formulas: Vec<SavedFormula>
+    names: Vec<OdsName>
+    filters: Vec<(str, AutoFilter)>
+    warnings: Vec<str>
+    /// Formulas that stayed values
+    values_only: u64 = 0
+    extra_left: u64
+}
+
+priv fn ods_warn(mut ld: OdsLoad, text: str) {
+    if !ld.warnings.contains(text) { ld.warnings.push(text.clone()) }
+}
+
+priv fn ods_charge(mut ld: OdsLoad, bytes: u64) fails { XlsxError } {
+    if bytes > ld.extra_left { fail bad_ods("content takes too much memory") }
+    ld.extra_left = ld.extra_left - bytes
+}
+
+priv fn ods_read(data: [u8]) -> (Workbook, OdsLoadReport) fails { XlsxError } {
+    let opts = zip.Options {
+        max_entry_bytes: XLSX_MAX_PART_BYTES,
+        max_inflate_bytes: XLSX_MAX_PART_BYTES,
+        // Includes pictures, which are never inflated
+        max_inflated_bytes: 1073741824,
+    }
+    let archive = zip.Archive.from_bytes_with(data, opts) catch { err => fail bad_ods("${err}") }
+    let pkg = XlsxPackage { archive: move archive, bytes_left: XLSX_MAX_TOTAL_BYTES }
+    if xlsx_find_part(pkg, "META-INF/manifest.xml") is .Some(part) {
+        let manifest: Option<Vec<u8>> = try xlsx_part_bytes(mut pkg, part)
+        if move manifest is .Some(text) {
+            let end = text.len()
+            if std.bytes.find(text.view_of(), 0, end, std.bytes.of_str("encryption-data")) != end {
+                fail XlsxError { reason: "the file is protected with a password" }
+            }
+        }
+    }
+    let content = xlsx_find_part(pkg, "content.xml") ?? fail bad_ods("no content.xml")
+
+    let ld = OdsLoad {
+        wb: workbook_new(),
+        styles: OdsStyles {
+            cells: Vec.new(),
+            cell_at: Map.new(),
+            base: OdsProps {},
+            col_widths: Map.new(),
+            row_heights: Map.new(),
+            hidden_tables: Map.new(),
+            numbers: Map.new(),
+        },
+        looks: Vec.new(),
+        formulas: Vec.new(),
+        names: Vec.new(),
+        filters: Vec.new(),
+        warnings: Vec.new(),
+        extra_left: ODS_EXTRA_BYTES,
+    }
+    // Cells are of use without the styles they share
+    if xlsx_find_part(pkg, "styles.xml") is .Some(part) {
+        let done: Result<(), XlsxError> = try ods_read_common(mut ld, mut pkg, part)
+        if done.is_err() { ods_warn(mut ld, "The shared styles are damaged and were not imported.") }
+    }
+    ods_read_content(mut ld, mut pkg, content)?
+    if ld.wb.sheets.is_empty() { fail bad_ods("no sheets") }
+    ensure_visible_sheet(mut ld.wb)
+    if xlsx_find_part(pkg, "settings.xml") is .Some(part) {
+        let done: Result<(), XlsxError> = try ods_read_settings(mut ld, mut pkg, part)
+        if done.is_err() { ods_warn(mut ld, "The view settings are damaged and were not imported.") }
+    }
+    ods_add_names(mut ld)?
+    ods_add_filters(mut ld)
+    if ld.values_only == 1 {
+        ods_warn(mut ld, "1 formula could not be converted and was imported as its value.")
+    } else if ld.values_only > 1 {
+        ods_warn(mut ld, "${ld.values_only} formulas could not be converted and were imported as their values.")
+    }
+
+    let OdsLoad { wb, formulas, warnings, .. } = move ld
+    install_saved_formulas(mut wb, move formulas, [])
+    let subtotals = apply_loaded_filters(mut wb)
+    if !subtotals.is_empty() { recalc_formulas(mut wb, subtotals.view_of()) }
+    history_clear(mut wb.history)
+    (move wb, OdsLoadReport { warnings: move warnings })
+}
+
+/// Of `styles.xml` only the styles that are for cells as well; its automatic ones are for page headers.
+priv fn ods_read_common(mut ld: OdsLoad, mut pkg: XlsxPackage, part: u64) fails { XlsxError } {
+    let x = xlsx_stream_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "document-styles")?
+    while xlsx_child(mut x, root)? is .Some(node) {
+        if xlsx_named(x, node, "styles") { ods_read_styles(mut ld, mut x, node)? }
+    }
+    xlsx_finish(mut x)?
+}
+
+priv fn ods_read_content(mut ld: OdsLoad, mut pkg: XlsxPackage, part: u64) fails { XlsxError } {
+    let x = xlsx_stream_part(mut pkg, part)?
+    let root = xlsx_root(mut x, "document-content")?
+    while xlsx_child(mut x, root)? is .Some(node) {
+        if xlsx_named(x, node, "automatic-styles") {
+            ods_read_styles(mut ld, mut x, node)?
+        } else if xlsx_named(x, node, "body") {
+            while xlsx_child(mut x, node)? is .Some(body) {
+                if !xlsx_named(x, body, "spreadsheet") { fail bad_ods("this is another kind of document, not a spreadsheet") }
+                while xlsx_child(mut x, body)? is .Some(child) { ods_read_body_part(mut ld, mut x, child)? }
+            }
+        }
+    }
+    xlsx_finish(mut x)?
+}
+
+priv fn ods_read_body_part(mut ld: OdsLoad, mut x: XlsxXml, node: XlsxNode) fails { XlsxError } {
+    if xlsx_named(x, node, "table") {
+        ods_read_table(mut ld, mut x, node)?
+    } else if xlsx_named(x, node, "named-expressions") {
+        ods_read_names(mut ld, mut x, node, .None)?
+    } else if xlsx_named(x, node, "database-ranges") {
+        while xlsx_child(mut x, node)? is .Some(range) {
+            if xlsx_named(x, range, "database-range") { ods_read_filter(mut ld, mut x, range)? }
+        }
+    } else if xlsx_named(x, node, "calculation-settings") {
+        while xlsx_child(mut x, node)? is .Some(child) {
+            if !xlsx_named(x, child, "iteration") { continue }
+            let usual = CalcSettings {}
+            let steps = xlsx_attr_u64(x, child, "steps") ?? usual.max_iterations.to_u64()
+            ld.wb.calc_settings = calc_settings_valid(CalcSettings {
+                iterative: (xlsx_attr(x, child, "status") ?? "") == "enable",
+                max_iterations: std.num.min<u64>(steps, std.u32.MAX.to_u64()).to_u32(),
+                max_change: xlsx_attr_f64(x, child, "maximum-difference") ?? usual.max_change,
+            })
+        }
+    } else if xlsx_named(x, node, "content-validations") {
+        ods_warn(mut ld, "Data validation was not imported.")
+    } else if xlsx_named(x, node, "data-pilot-tables") {
+        ods_warn(mut ld, "Pivot tables were imported as plain cells.")
+    }
+}
+
+// ── Tables ──────────────────────────────────────────────────────────────────
+
+priv fn ods_read_table(mut ld: OdsLoad, mut x: XlsxXml, node: XlsxNode) fails { XlsxError } {
+    let name = xlsx_attr(x, node, "name") ?? ""
+    let style = xlsx_attr(x, node, "style-name") ?? ""
+    // Copies of cells in other files, for formulas that refer to them
+    if style == "ta_extref" || (name.starts_with("'") && std.text.contains(name, "'#")) { return }
+    if name.is_empty() { name = "Sheet${ld.wb.sheets.len() + 1}" }
+    if workbook_find_sheet_id(ld.wb, name).is_some() { fail bad_ods("two sheets are named \"${name}\"") }
+    let hidden = ld.styles.hidden_tables.contains(style) || !xlsx_attr_bool(x, node, "display", true)
+    let sidx = ld.wb.sheets.len()
+    let _ = workbook_create_sheet(mut ld.wb, name.clone(), 0, 0)
+    ld.wb.sheets[sidx].hidden = hidden
+
+    let t = OdsTable { sidx, name: move name }
+    ods_read_group(mut ld, mut t, mut x, node, 0, false, 0)?
+    for row in std.mem.replace(mut t.blank, Vec.new()) {
+        if row.count <= ODS_MAX_BLANK_REPEAT { ods_put_row(mut ld, t, row)? }
+    }
+    for m in disjoint_merges(std.mem.replace(mut t.merges, Vec.new())) {
+        ods_ensure_rows(mut ld, sidx, m.r1.to_u64() + 1)?
+        ld.wb.sheets[sidx].col_count = std.num.max(ld.wb.sheets[sidx].col_count, m.c1 + 1)
+        ld.wb.sheets[sidx].merges.push(m)
+    }
+    ods_put_columns(mut ld, t)
+}
+
+/// Rows and columns of a table or of a group in it.
+priv fn ods_read_group(
+    mut ld: OdsLoad,
+    mut t: OdsTable,
+    mut x: XlsxXml,
+    parent: XlsxNode,
+    level: u8,
+    hidden: bool,
+    depth: u64,
+) fails { XlsxError } {
+    if depth > ODS_MAX_GROUPS { fail xlsx_bad_part(x, "too many groups inside each other") }
+    while xlsx_child(mut x, parent)? is .Some(node) {
+        if xlsx_named(x, node, "table-row") {
+            ods_read_row(mut ld, mut t, mut x, node, level, hidden)?
+        } else if xlsx_named(x, node, "table-column") {
+            ods_read_column(ld, mut t, x, node, level, hidden)
+        } else if xlsx_named(x, node, "table-row-group") || xlsx_named(x, node, "table-column-group") {
+            let folded = hidden || !xlsx_attr_bool(x, node, "display", true)
+            ods_read_group(mut ld, mut t, mut x, node, std.num.min(level + 1, MAX_OUTLINE_LEVEL), folded, depth + 1)?
+        } else if xlsx_named(x, node, "table-rows") || xlsx_named(x, node, "table-columns")
+            || xlsx_named(x, node, "table-header-rows") || xlsx_named(x, node, "table-header-columns") {
+            ods_read_group(mut ld, mut t, mut x, node, level, hidden, depth + 1)?
+        } else if xlsx_named(x, node, "named-expressions") {
+            ods_read_names(mut ld, mut x, node, .Some(t.sidx))?
+        } else if xlsx_named(x, node, "shapes") {
+            ods_warn(mut ld, "Charts, pictures and shapes were not imported.")
+        } else if xlsx_named(x, node, "conditional-formats") {
+            ods_warn(mut ld, "Conditional formats were not imported.")
+        }
+    }
+}
+
+priv fn ods_repeat(text: Option<str>) -> u64 {
+    std.num.max(xlsx_u64((text ?? "1").trim()) ?? 1, 1)
+}
+
+priv fn ods_is_hidden(visibility: str) -> bool { visibility == "collapse" || visibility == "filter" }
+
+priv fn ods_read_column(ld: OdsLoad, mut t: OdsTable, x: XlsxXml, node: XlsxNode, level: u8, hidden: bool) {
+    let first = t.next_col
+    if first >= XLSX_MAX_COLS { return }
+    let end = first + std.num.min(ods_repeat(xlsx_attr(x, node, "number-columns-repeated")), XLSX_MAX_COLS - first)
+    let style = ods_style_ref(ld, xlsx_attr(x, node, "default-cell-style-name") ?? "")
+    t.next_col = end
+    t.columns.push(OdsColumn {
+        first,
+        end,
+        width: ld.styles.col_widths.lookup_str(xlsx_attr(x, node, "style-name") ?? ""),
+        hidden: hidden || ods_is_hidden(xlsx_attr(x, node, "visibility") ?? ""),
+        level,
+        style,
+    })
+    for _ in first..end { t.col_styles.push(style) }
+}
+
+/// Columns in use, and others unless they just fill up the sheet.
+priv fn ods_put_columns(mut ld: OdsLoad, t: OdsTable) {
+    let used = ld.wb.sheets[t.sidx].col_count.to_u64()
+    for c in t.columns {
+        let end = if c.end - c.first > ODS_MAX_BLANK_REPEAT { std.num.min(c.end, used) } else { c.end }
+        let fmt = ods_look(mut ld, c.style).fmt
+        for at in c.first..end {
+            let col = at.to_u32()
+            if c.width is .Some(px) { if px != DEFAULT_COL_WIDTH { ld.wb.sheets[t.sidx].col_widths.insert(col, px) } }
+            if !cell_format_is_default(fmt) { let _ = sheet_set_col_format(mut ld.wb.sheets[t.sidx], col, fmt) }
+            if c.hidden { sheet_set_col_hidden(mut ld.wb.sheets[t.sidx], col, true) }
+            if c.level > 0 { sheet_set_col_outline(mut ld.wb.sheets[t.sidx], col, c.level) }
+        }
+    }
+}
+
+priv fn ods_ensure_rows(mut ld: OdsLoad, sidx: u64, rows: u64) fails { XlsxError } {
+    let have = ld.wb.sheets[sidx].row_ids.len()
+    if rows <= have { return }
+    ods_charge(mut ld, (rows - have) * ODS_ROW_BYTES)?
+    for _ in have..rows { let _ = sheet_append_empty_row(mut ld.wb.sheets[sidx]) }
+}
+
+priv fn ods_read_row(mut ld: OdsLoad, mut t: OdsTable, mut x: XlsxXml, node: XlsxNode, level: u8, hidden: bool) fails { XlsxError } {
+    let first = t.next_row
+    let count = ods_repeat(xlsx_attr(x, node, "number-rows-repeated"))
+    if first >= XLSX_MAX_ROWS {
+        ods_warn(mut ld, "Rows beyond 1048576 were left out.")
+        return
+    }
+    count = std.num.min(count, XLSX_MAX_ROWS - first)
+    t.next_row = first + count
+    let row = OdsRow {
+        row: first,
+        count,
+        height: ld.styles.row_heights.lookup_str(xlsx_attr(x, node, "style-name") ?? ""),
+        hidden: hidden || ods_is_hidden(xlsx_attr(x, node, "visibility") ?? ""),
+        level,
+    }
+    let style = ods_style_ref(ld, xlsx_attr(x, node, "default-cell-style-name") ?? "")
+    let merges = t.merges.len()
+    let col: u64 = 0
+    while xlsx_child(mut x, node)? is .Some(cell) {
+        if !xlsx_named(x, cell, "table-cell") && !xlsx_named(x, cell, "covered-table-cell") { continue }
+        if col >= XLSX_MAX_COLS {
+            ods_warn(mut ld, "Columns beyond XFD were left out.")
+            break
+        }
+        col = ods_read_cell(mut ld, mut t, mut x, cell, mut row, col, style)?
+    }
+    // Styles of the unused rest of the row
+    if row.styles.len() > 0 {
+        let (from, cells, _) = row.styles[row.styles.len() - 1]
+        let filled = row.cells.len() > 0 && row.cells[row.cells.len() - 1].0 >= from
+        let computed = row.formulas.len() > 0 && row.formulas[row.formulas.len() - 1].0 >= from
+        if cells.to_u64() > ODS_MAX_BLANK_REPEAT && !filled && !computed { row.styles.truncate(row.styles.len() - 1) }
+    }
+
+    let content = !row.cells.is_empty() || !row.formulas.is_empty() || !row.links.is_empty() || !row.notes.is_empty()
+    if content || t.merges.len() > merges {
+        for blank in std.mem.replace(mut t.blank, Vec.new()) { ods_put_row(mut ld, t, blank)? }
+        ods_put_row(mut ld, t, row)?
+    } else if row.height.is_some() || row.hidden || row.level > 0 || !row.styles.is_empty() {
+        t.blank.push(move row)
+    }
+}
+
+/// Enter a row as often as it is there.
+priv fn ods_put_row(mut ld: OdsLoad, t: OdsTable, r: OdsRow) fails { XlsxError } {
+    ods_ensure_rows(mut ld, t.sidx, r.row + r.count)?
+    let sheet = ld.wb.sheets[t.sidx].id
+    let width: u32 = 0
+    for c in r.cells { width = std.num.max(width, c.0 + c.1) }
+    for c in r.formulas { width = std.num.max(width, c.0 + c.1) }
+    for c in r.styles { width = std.num.max(width, c.0 + c.1) }
+    for c in r.links { width = std.num.max(width, c.0 + c.1) }
+    for c in r.notes { width = std.num.max(width, c.0 + 1) }
+    ld.wb.sheets[t.sidx].col_count = std.num.max(ld.wb.sheets[t.sidx].col_count, width)
+
+    for row in r.row..r.row + r.count {
+        let row_id = ld.wb.sheets[t.sidx].row_ids[row]
+        let slot = ld.wb.sheets[t.sidx].phys_to_slot[row].to_u64()
+        if r.height.is_some() { let _ = row_metrics_set_height(mut ld.wb.sheets[t.sidx].metrics, row_id, r.height) }
+        if r.hidden { sheet_set_row_hidden(mut ld.wb.sheets[t.sidx], row_id, true) }
+        if r.level > 0 { sheet_set_row_outline(mut ld.wb.sheets[t.sidx], row_id, r.level) }
+        for (first, count, cell) in r.cells {
+            ods_charge(mut ld, count.to_u64() * ODS_CELL_BYTES)?
+            for col in first..first + count {
+                // The array formula gives these values again
+                if !t.arrays.is_empty() && xlsx_in_array(t.arrays, row, col.to_u64()) { continue }
+                ods_charge(mut ld, cell_padding(ld.wb.sheets[t.sidx], slot, col))?
+                let _ = slot_put(mut ld.wb.sheets[t.sidx], slot, col, cell)
+            }
+        }
+        for (first, count, style) in r.styles {
+            // Lists of styles are as long as the last column with one
+            ods_charge(mut ld, style_padding(ld.wb.sheets[t.sidx], slot, first) + count.to_u64() * 2 + 32)?
+            for col in first..first + count { let _ = set_slot_style(mut ld.wb.sheets[t.sidx], slot, col, style) }
+        }
+        for i in 0..r.formulas.len() {
+            let (first, count, source) = r.formulas[i]
+            ods_charge(mut ld, count.to_u64() * (source.len() + 64))?
+            for col in first..first + count {
+                ld.formulas.push(SavedFormula { key: StableCellKey { sheet, row_id, col }, source: source.clone() })
+            }
+        }
+        for i in 0..r.links.len() {
+            let (first, count, link) = r.links[i]
+            ods_charge(mut ld, count.to_u64() * (link.url.len() + 64))?
+            for col in first..first + count {
+                sheet_set_hyperlink(mut ld.wb.sheets[t.sidx], CellFmtKey { row_id, col }, .Some(link.clone()))
+            }
+        }
+        for i in 0..r.notes.len() {
+            let (col, note) = r.notes[i]
+            ods_charge(mut ld, note.text.len() + note.author.len() + 64)?
+            sheet_set_comment(mut ld.wb.sheets[t.sidx], CellFmtKey { row_id, col }, .Some(note.clone()))
+        }
+    }
+}
+
+// ── Cells ───────────────────────────────────────────────────────────────────
+
+/// Type of a value, from `office:value-type`.
+@derive(Copy, Eq)
+priv enum OdsKind {
+    None
+    Number
+    Currency
+    Percent
+    Date
+    Time
+    Bool
+    Text
+}
+
+priv fn ods_kind(name: str) -> OdsKind {
+    match name {
+        "float" => OdsKind.Number,
+        "currency" => OdsKind.Currency,
+        "percentage" => OdsKind.Percent,
+        "date" => OdsKind.Date,
+        "time" => OdsKind.Time,
+        "boolean" => OdsKind.Bool,
+        "string" => OdsKind.Text,
+        _ => OdsKind.None,
+    }
+}
+
+/// Read a cell into `row` and return the column after it.
+priv fn ods_read_cell(
+    mut ld: OdsLoad,
+    mut t: OdsTable,
+    mut x: XlsxXml,
+    node: XlsxNode,
+    mut row: OdsRow,
+    col: u64,
+    row_style: u32,
+) -> u64 fails { XlsxError } {
+    let kind = OdsKind.None
+    let value = ""
+    let string_value: Option<str> = .None
+    let currency = ""
+    let formula: Option<str> = .None
+    let style: u32 = 0
+    let styled = false
+    let repeat: u64 = 1
+    let cols_merged: u64 = 1
+    let rows_merged: u64 = 1
+    let cols_filled: u64 = 0
+    let rows_filled: u64 = 0
+    let buffer = x.scanner.buffer()
+    let attrs = node.tag.attrs(buffer)
+    while attrs.next(buffer) is .Some(attr) {
+        // LibreOffice repeats the type in a namespace of its own, where there are others
+        if std.bytes.eq(attr.prefix(buffer), "calcext") { continue }
+        if attr.named(buffer, "style-name") {
+            style = ods_style_ref(ld, attr.value(buffer))
+            styled = true
+        } else if attr.named(buffer, "value-type") {
+            kind = ods_kind(attr.value(buffer))
+        } else if attr.named(buffer, "value") || attr.named(buffer, "date-value")
+            || attr.named(buffer, "time-value") || attr.named(buffer, "boolean-value") {
+            value = attr.value(buffer)
+        } else if attr.named(buffer, "string-value") {
+            string_value = .Some(attr.value(buffer))
+        } else if attr.named(buffer, "currency") {
+            currency = attr.value(buffer)
+        } else if attr.named(buffer, "formula") {
+            formula = .Some(attr.value(buffer))
+        } else if attr.named(buffer, "number-columns-repeated") {
+            repeat = ods_repeat(.Some(attr.value(buffer)))
+        } else if attr.named(buffer, "number-columns-spanned") {
+            cols_merged = ods_repeat(.Some(attr.value(buffer)))
+        } else if attr.named(buffer, "number-rows-spanned") {
+            rows_merged = ods_repeat(.Some(attr.value(buffer)))
+        } else if attr.named(buffer, "number-matrix-columns-spanned") {
+            cols_filled = ods_repeat(.Some(attr.value(buffer)))
+        } else if attr.named(buffer, "number-matrix-rows-spanned") {
+            rows_filled = ods_repeat(.Some(attr.value(buffer)))
+        }
+    }
+
+    // Paragraphs, a link in them, and the note
+    let text = std.bytes.Bytes.new()
+    let paragraphs: u64 = 0
+    let link = ""
+    let note: Option<CellComment> = .None
+    while xlsx_child(mut x, node)? is .Some(child) {
+        if xlsx_named(x, child, "p") || xlsx_named(x, child, "h") {
+            if paragraphs > 0 { text.push_byte(10) }
+            paragraphs = paragraphs + 1
+            ods_paragraph(mut x, child, mut text, mut link)?
+        } else if xlsx_named(x, child, "annotation") {
+            note = .Some(ods_read_note(mut x, child)?)
+        } else if xlsx_named(x, child, "frame") || xlsx_named(x, child, "custom-shape") {
+            ods_warn(mut ld, "Charts, pictures and shapes were not imported.")
+        }
+    }
+    ods_charge(mut ld, text.len() / 2)?
+
+    repeat = std.num.min(repeat, XLSX_MAX_COLS - col)
+    let at = col.to_u32()
+    let count = repeat.to_u32()
+    let shown = std.text.from_utf8_lossy(text.view_of())
+    let number: Option<f64> = ods_number(kind, value)
+    let cell = packed_empty()
+    if number is .Some(val) {
+        cell = xlsx_number(val)
+    } else if kind == OdsKind.Bool && !value.is_empty() {
+        cell = packed_bool(value.trim() == "true")
+    } else if kind == OdsKind.Text || paragraphs > 0 {
+        // Also numbers and dates that are none
+        let content = if paragraphs > 0 { move shown } else { string_value ?? "" }
+        if kind == OdsKind.Text || !content.is_empty() {
+            cell = packed_text(string_pool_intern(mut ld.wb.strings, content))
+        }
+    } else if kind != OdsKind.None && !value.is_empty() {
+        cell = packed_text(string_pool_intern(mut ld.wb.strings, value))
+    }
+
+    let source: Option<str> = .None
+    if formula is .Some(raw) {
+        source = ods_formula(raw, t.name)
+        if source is .Some(converted) { if !xlsx_formula_fits(converted) { source = .None } }
+        if source.is_none() { ld.values_only = ld.values_only + 1 }
+    }
+    if source is .Some(converted) {
+        row.formulas.push((at, count, converted.clone()))
+        if rows_filled * cols_filled > 1 {
+            let open: Vec<(u64, u64, u64, u64)> = [a for a in t.arrays if a.1 >= row.row]
+            let bottom = std.num.min(row.row + std.num.min(rows_filled, XLSX_MAX_ROWS) - 1, XLSX_MAX_ROWS - 1)
+            let right = std.num.min(col + std.num.min(cols_filled, XLSX_MAX_COLS) - 1, XLSX_MAX_COLS - 1)
+            if open.len() < XLSX_MAX_OPEN_ARRAYS { open.push((row.row, bottom, col, right)) }
+            t.arrays = move open
+        }
+    } else if !cell.is_empty() {
+        row.cells.push((at, count, cell))
+    }
+
+    if cols_merged > 1 || rows_merged > 1 {
+        let bottom = std.num.min(row.row + std.num.min(rows_merged, XLSX_MAX_ROWS) - 1, XLSX_MAX_ROWS - 1)
+        let right = std.num.min(col + std.num.min(cols_merged, XLSX_MAX_COLS) - 1, XLSX_MAX_COLS - 1)
+        let m = CellMerge { r0: row.row.to_u32(), c0: at, r1: bottom.to_u32(), c1: right.to_u32() }
+        if !merge_is_one_cell(m) { t.merges.push(m) }
+    }
+    if !link.is_empty() { row.links.push((at, count, CellHyperlink { url: ods_link(link, t.name) })) }
+    if move note is .Some(n) { if !n.text.is_empty() { row.notes.push((at, move n)) } }
+
+    // Without a style of its own, a cell has that of its row, else that of its column
+    let end = col + repeat
+    let from = col
+    while from < end {
+        let col_style: u32 = if from < t.col_styles.len() { t.col_styles[from] } else { 0 }
+        let to = from + 1
+        while to < end && (if to < t.col_styles.len() { t.col_styles[to] } else { 0 }) == col_style { to = to + 1 }
+        let chosen = if styled { style } else if row_style != 0 { row_style } else { col_style }
+        let look = ods_look(mut ld, chosen)
+        let under = ods_look(mut ld, col_style)
+        if look.fmt.num_fmt == NumberFormat.General && look.fmt.custom_num_fmt_id == 0 {
+            let code = ods_code_for(kind, currency, number ?? 0.0)
+            if !code.is_empty() {
+                ods_set_code(mut ld.wb, mut look.fmt, code)
+                look.id = workbook_intern_style(mut ld.wb, look.fmt)
+            }
+        }
+        if look.fmt != under.fmt {
+            if look.id == 0 {
+                // No format of its own would show that of the column, so name the default size
+                look.id = workbook_intern_style(mut ld.wb, CellFormat { font_size: XLSX_FONT_SIZE })
+            }
+            row.styles.push((from.to_u32(), (to - from).to_u32(), look.id))
+        }
+        from = to
+    }
+    end
+}
+
+/// Number of a value that has one: dates and times as Excel counts them.
+priv fn ods_number(kind: OdsKind, value: str) -> Option<f64> {
+    match kind {
+        OdsKind.Number | OdsKind.Currency | OdsKind.Percent => {
+            let parsed: Option<f64> = try std.num.parse_f64(value.trim())
+            let val = parsed?
+            if std.f64.is_finite(val) { .Some(val) } else { .None }
+        },
+        OdsKind.Date => ods_date_serial(value.trim()),
+        OdsKind.Time => ods_duration_days(value.trim()),
+        _ => .None,
+    }
+}
+
+/// `2026-01-31`, or with a time `2026-01-31T14:30:00.5`.
+priv fn ods_date_serial(text: str) -> Option<f64> {
+    if !std.bytes.is_ascii(text) || text.len() < 10 { return .None }
+    let day = date_parse_text(text[0..10])?.to_f64()
+    if text.len() == 10 { return .Some(day) }
+    if text.byte(10) != 84 && text.byte(10) != 32 { return .None }
+    let time = text[11..text.len()].clone()
+    if time.ends_with("Z") { time = time[0..time.len() - 1].clone() }
+    let parts = time.split(":")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let hours = date_digits(parts[0], 2)?
+    let minutes = date_digits(parts[1], 2)?
+    let seconds = if parts.len() == 3 { ods_decimal(parts[2])? } else { 0.0 }
+    if hours > 24 || minutes > 59 || seconds >= 61.0 { return .None }
+    .Some(day + ((hours * 3600 + minutes * 60).to_f64() + seconds) / 86400.0)
+}
+
+/// A decimal number without a sign.
+priv fn ods_decimal(text: str) -> Option<f64> {
+    if text.is_empty() { return .None }
+    for i in 0..text.len() { if !is_digit(text.byte(i)) && text.byte(i) != 46 && text.byte(i) != 44 { return .None } }
+    let parsed: Option<f64> = try std.num.parse_f64(text.replace(",", "."))
+    parsed
+}
+
+/// A duration such as `PT14H30M00S` or `-P1DT2H` in days. Months and years have no fixed length.
+priv fn ods_duration_days(text: str) -> Option<f64> {
+    if !std.bytes.is_ascii(text) { return .None }
+    let at: u64 = 0
+    let negative = text.starts_with("-")
+    if negative { at = 1 }
+    if at >= text.len() || text.byte(at) != 80 { return .None }
+    at = at + 1
+    let in_time = false
+    let any = false
+    let seconds = 0.0
+    while at < text.len() {
+        if text.byte(at) == 84 && !in_time {
+            in_time = true
+            at = at + 1
+            continue
+        }
+        let start = at
+        while at < text.len() && !is_alpha(text.byte(at)) { at = at + 1 }
+        if at == text.len() { return .None }
+        let amount = ods_decimal(text[start..at])?
+        let unit = match text.byte(at) {
+            68 => if in_time { return .None } else { 86400.0 },
+            72 => if in_time { 3600.0 } else { return .None },
+            77 => if in_time { 60.0 } else { return .None },
+            83 => if in_time { 1.0 } else { return .None },
+            _ => return .None,
+        }
+        seconds = seconds + amount * unit
+        any = true
+        at = at + 1
+    }
+    if !any || !std.f64.is_finite(seconds) { return .None }
+    .Some((if negative { -seconds } else { seconds }) / 86400.0)
+}
+
+// ── Text ────────────────────────────────────────────────────────────────────
+
+/// Append the text of a paragraph, and take the address of the first link in it. Spaces are kept as
+/// LibreOffice writes them; line breaks and tabs in the XML are only its layout.
+priv fn ods_paragraph(mut x: XlsxXml, node: XlsxNode, mut out: std.bytes.Bytes, mut link: str) fails { XlsxError } {
+    if node.empty { return }
+    let start = out.len()
+    // Layout that stands for a space, if more text follows
+    let gap = false
+    // An element that is not part of the text
+    let skip: u64 = 0
+    while xlsx_token(mut x)? is .Some(tag) {
+        let depth = x.open.len()
+        if depth < node.depth { return }
+        if skip > 0 {
+            if depth < skip { skip = 0 }
+            continue
+        }
+        let buffer = x.scanner.buffer()
+        if tag.kind is .StartTag | .EmptyTag {
+            let spaces: u64 = 0
+            if tag.named(buffer, "s") {
+                spaces = 1
+                if tag.attr(buffer, "c") is .Some(c) { spaces = std.num.clamp(xlsx_u64(c.value(buffer)) ?? 1, 0, 1000) }
+                if out.len() > ODS_MAX_SPACED_TEXT { spaces = 0 }
+            }
+            let mark: u8 = if tag.named(buffer, "tab") { 9 } else if tag.named(buffer, "line-break") { 10 } else { 0 }
+            if spaces > 0 || mark != 0 {
+                if gap { out.push_byte(32) }
+                gap = false
+                for _ in 0..spaces { out.push_byte(32) }
+                if mark != 0 { out.push_byte(mark) }
+            } else if tag.named(buffer, "a") {
+                if link.is_empty() { if tag.attr(buffer, "href") is .Some(href) { link = href.value(buffer) } }
+            } else if tag.named(buffer, "annotation") || tag.named(buffer, "ruby-text") || tag.named(buffer, "note") {
+                if tag.kind is .StartTag { skip = depth }
+            }
+        } else if tag.kind is .Text | .Cdata {
+            let raw = tag.content(buffer)
+            let at: u64 = 0
+            while at < raw.len() {
+                let from = at
+                let layout = false
+                while at < raw.len() && ods_is_space(raw[at]) {
+                    if raw[at] != 32 { layout = true }
+                    at = at + 1
+                }
+                if layout {
+                    gap = out.len() > start
+                } else if at > from {
+                    if !gap { out.push_bytes(raw[from..at]) }
+                }
+                from = at
+                while at < raw.len() && !ods_is_space(raw[at]) { at = at + 1 }
+                if at == from { continue }
+                if gap { out.push_byte(32) }
+                gap = false
+                if tag.kind is .Cdata { out.push_bytes(raw[from..at]) } else { xml.decode_into(raw[from..at], mut out) }
+            }
+        }
+    }
+}
+
+priv fn ods_is_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+priv fn ods_read_note(mut x: XlsxXml, node: XlsxNode) -> CellComment fails { XlsxError } {
+    let author = std.bytes.Bytes.new()
+    let text = std.bytes.Bytes.new()
+    let link = ""
+    let paragraphs: u64 = 0
+    while xlsx_child(mut x, node)? is .Some(child) {
+        if xlsx_named(x, child, "creator") {
+            xlsx_text(mut x, child, mut author)?
+        } else if xlsx_named(x, child, "p") {
+            if paragraphs > 0 { text.push_byte(10) }
+            paragraphs = paragraphs + 1
+            ods_paragraph(mut x, child, mut text, mut link)?
+        }
+    }
+    CellComment { author: std.text.from_utf8_lossy(author.view_of()), text: std.text.from_utf8_lossy(text.view_of()) }
+}
+
+/// Address of a link. Places in the document, `#Sheet2.A1`, get the form they have here.
+priv fn ods_link(href: str, here: str) -> str {
+    if !href.starts_with("#") { return href.clone() }
+    let place = href[1..href.len()].clone()
+    if !std.text.contains(place, ".") { return href.clone() }
+    match ods_reference(place, here) {
+        .Some(found) => "#${found}",
+        .None => href.clone(),
+    }
+}
+
+// ── Formulas ────────────────────────────────────────────────────────────────
+
+/// One corner of a reference: `.A1`, `$Sheet2.$A$1` or `'My Sheet'.A1`.
+priv struct OdsCorner {
+    sheet: Option<str>
+    cell: str
+}
+
+/// The corner at `at`, and the position of the `:` or end behind it. `.None` for cells in other files.
+priv fn ods_corner(text: str, at: u64) -> Option<(OdsCorner, u64)> {
+    let pos = at
+    // Some write a dot before the sheet as well, `.'My Sheet'.A1`
+    if pos + 1 < text.len() && text.byte(pos) == 46 && (text.byte(pos + 1) == 39 || text.byte(pos + 1) == 36) {
+        if text.byte(pos + 1) == 39 || (pos + 2 < text.len() && text.byte(pos + 2) == 39) { pos = pos + 1 }
+    }
+    if pos + 1 < text.len() && text.byte(pos) == 36 && text.byte(pos + 1) == 39 { pos = pos + 1 }
+    if pos < text.len() && text.byte(pos) == 39 {
+        let name = std.bytes.Bytes.new()
+        pos = pos + 1
+        loop {
+            if pos >= text.len() { return .None }
+            let b = text.byte(pos)
+            pos = pos + 1
+            if b == 39 {
+                if pos >= text.len() || text.byte(pos) != 39 { break }
+                pos = pos + 1
+            }
+            name.push_byte(b)
+        }
+        if pos >= text.len() || text.byte(pos) != 46 { return .None }
+        let start = pos + 1
+        let end = ods_corner_end(text, start)
+        return .Some((OdsCorner { sheet: .Some(std.text.from_utf8_lossy(name.view_of())), cell: text[start..end].clone() }, end))
+    }
+    let end = ods_corner_end(text, pos)
+    let dot = end
+    for i in pos..end { if text.byte(i) == 46 { dot = i } }
+    if dot == end { return .Some((OdsCorner { sheet: .None, cell: text[pos..end].clone() }, end)) }
+    if pos < dot && text.byte(pos) == 36 { pos = pos + 1 }
+    let sheet: Option<str> = if pos < dot { Option.Some(text[pos..dot].clone()) } else { Option.None }
+    .Some((OdsCorner { sheet: move sheet, cell: text[dot + 1..end].clone() }, end))
+}
+
+priv fn ods_corner_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && text.byte(at) != 58 { at = at + 1 }
+    at
+}
+
+/// Whether this is `A1`, `$A` or `$1`, as far as its characters go.
+priv fn ods_is_cell(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !is_alpha(b) && !is_digit(b) && b != 36 { return false }
+    }
+    true
+}
+
+/// A reference in the notation of this engine, from what stands between its brackets. `here` is the sheet
+/// of the formula. `.None` for what has no counterpart.
+priv fn ods_reference(text: str, here: str) -> Option<str> {
+    // Something that was deleted
+    if std.text.contains(text, "#REF!") { return .Some("#REF!") }
+    let (first, colon) = ods_corner(text, 0)?
+    if !ods_is_cell(first.cell) { return .None }
+    let out = std.bytes.Bytes.new()
+    if colon == text.len() {
+        // Alone it has to be a cell
+        if parse_a1_ref(first.cell).is_none() { return .None }
+        if first.sheet is .Some(name) { push_sheet_prefix(mut out, name) }
+        out.push_str(first.cell)
+        return .Some(std.text.from_utf8_lossy(out.view_of()))
+    }
+    let (last, end) = ods_corner(text, colon + 1)?
+    if end != text.len() || !ods_is_cell(last.cell) { return .None }
+    let same = match last.sheet {
+        .Some(name) => std.text.eq_ignore_ascii_case(name, first.sheet ?? here),
+        .None => true,
+    }
+    if same {
+        if first.sheet is .Some(name) { push_sheet_prefix(mut out, name) }
+        out.push_str(first.cell)
+        out.push_byte(58)
+        out.push_str(last.cell)
+        return .Some(std.text.from_utf8_lossy(out.view_of()))
+    }
+    push_sheet_name(mut out, first.sheet ?? here)
+    out.push_byte(58)
+    push_sheet_prefix(mut out, last.sheet ?? here)
+    out.push_str(first.cell)
+    if first.cell != last.cell {
+        out.push_byte(58)
+        out.push_str(last.cell)
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Prefixes of functions that OpenFormula itself does not have, or has in an older form
+const ODS_FN_PREFIXES: [str; 4] = ["COM.MICROSOFT.", "ORG.OPENOFFICE.", "ORG.LIBREOFFICE.", "LEGACY."]
+
+const ODS_ERRORS: [str; 6] = ["#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!"]
+
+/// Turn an OpenFormula expression, `of:=SUM([.A1:.B2];1)`, into one of this engine with its `=`. `.None`
+/// if it has something without a counterpart: unions, intersections, other files, or another language.
+priv fn ods_formula(raw: str, here: str) -> Option<str> {
+    let s = raw.trim()
+    // Excel's own notation
+    if s.starts_with("msoxl:") { return .Some(xlsx_prefix_functions(s[6..s.len()].clone(), false)) }
+    for prefix in ["of:", "oooc:"] { if s.starts_with(prefix) { s = s[prefix.len()..s.len()].clone() } }
+    if !s.starts_with("=") { return .None }
+    // A second one asks to always calculate
+    let at: u64 = if s.starts_with("==") { 2 } else { 1 }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    out.push_byte(61)
+    let in_array = false
+    while at < s.len() {
+        let b = s.byte(at)
+        let start = at
+        if b == 34 {
+            // A doubled quote just starts the next piece
+            at = at + 1
+            while at < s.len() && s.byte(at) != 34 { at = at + 1 }
+            if at == s.len() { return .None }
+            at = at + 1
+            out.push_str_range(s, start, at - start)
+        } else if b == 91 {
+            // Behind a name these are columns of a table
+            if start > 0 && is_ident_cont(s.byte(start - 1)) { return .None }
+            let end = ods_bracket_end(s, at)?
+            out.push_str(ods_reference(s[at + 1..end], here)?)
+            at = end + 1
+        } else if b == 35 {
+            let length: u64 = 0
+            for known in ODS_ERRORS { if s[at..s.len()].starts_with(known) { length = known.len() } }
+            if length == 0 { return .None }
+            out.push_str_range(s, at, length)
+            at = at + length
+        } else if b == 126 || b == 33 || b == 39 {
+            // ~ and ! join references, and ' begins a label
+            return .None
+        } else if b == 123 || b == 125 {
+            in_array = b == 123
+            out.push_byte(b)
+            at = at + 1
+        } else if b == 59 {
+            out.push_byte(44)
+            at = at + 1
+        } else if b == 124 {
+            if !in_array { return .None }
+            out.push_byte(59)
+            at = at + 1
+        } else if is_ident_cont(b) {
+            while at < s.len() && is_ident_cont(s.byte(at)) { at = at + 1 }
+            if at < s.len() && s.byte(at) == 40 {
+                for prefix in ODS_FN_PREFIXES {
+                    if at - start > prefix.len() && std.text.eq_ignore_ascii_case(s[start..start + prefix.len()], prefix) {
+                        start = start + prefix.len()
+                    }
+                }
+            }
+            out.push_str_range(s, start, at - start)
+        } else {
+            out.push_byte(b)
+            at = at + 1
+        }
+    }
+    .Some(xlsx_prefix_functions(std.text.from_utf8_lossy(out.view_of()), false))
+}
+
+/// Position of the `]` for the `[` at `at`, past quoted sheet names.
+priv fn ods_bracket_end(s: str, at: u64) -> Option<u64> {
+    let quoted = false
+    for i in at + 1..s.len() {
+        let b = s.byte(i)
+        if b == 39 { quoted = !quoted }
+        if b == 93 && !quoted { return .Some(i) }
+    }
+    .None
+}
+
+// ── Names & Filters ─────────────────────────────────────────────────────────
+
+priv fn ods_read_names(mut ld: OdsLoad, mut x: XlsxXml, node: XlsxNode, sheet: Option<u64>) fails { XlsxError } {
+    while xlsx_child(mut x, node)? is .Some(entry) {
+        let name = xlsx_attr(x, entry, "name") ?? ""
+        if name.is_empty() { continue }
+        ld.names.push(OdsName {
+            name: move name,
+            sheet,
+            range: xlsx_attr(x, entry, "cell-range-address") ?? "",
+            expression: xlsx_attr(x, entry, "expression") ?? "",
+            base: xlsx_attr(x, entry, "base-cell-address") ?? "",
+        })
+    }
+}
+
+/// Enter the names, before the formulas that use them.
+priv fn ods_add_names(mut ld: OdsLoad) fails { XlsxError } {
+    for n in std.mem.replace(mut ld.names, Vec.new()) {
+        // References without a sheet are to that of the base cell
+        let here = ld.wb.sheets[n.sheet ?? 0].name.clone()
+        if ods_corner(n.base, 0) is .Some((base, _)) { if base.sheet is .Some(name) { here = name.clone() } }
+        let formula: Option<str> = if !n.range.is_empty() {
+            match ods_reference(n.range, here) {
+                .Some(cells) => Option.Some("=${cells}"),
+                .None => Option.None,
+            }
+        } else {
+            let text = n.expression.clone()
+            if !std.text.contains(text, ":=") && !text.starts_with("=") { text = "=${text}" }
+            ods_formula(text, here)
+        }
+        let fits = match formula {
+            .Some(source) => xlsx_formula_fits(source),
+            .None => false,
+        }
+        if !fits {
+            ods_warn(mut ld, "The name ${n.name} could not be converted.")
+            continue
+        }
+        let scope: Option<SheetId> = match n.sheet {
+            .Some(at) => Option.Some(ld.wb.sheets[at].id),
+            .None => Option.None,
+        }
+        let _ = load_name(mut ld.wb, DefinedName { name: n.name.clone(), scope, formula: formula ?? "" })
+    }
+    // Every formula gets its own copy of the names it uses
+    let largest: u64 = 0
+    for i in 0..ld.wb.name_records.len() {
+        let owner = ld.wb.name_records[i].scope ?? ld.wb.sheets[0].id
+        largest = std.num.max(largest, expand_names(ld.wb, owner, ld.wb.name_records[i].ast).ast.nodes.len())
+    }
+    if largest > XLSX_SMALL_NAME { ods_charge(mut ld, largest * XLSX_NODE_BYTES)? }
+    if largest <= XLSX_SMALL_NAME { return }
+    for i in 0..ld.formulas.len() {
+        if ods_has_name(ld.formulas[i].source) { ods_charge(mut ld, std.num.min(largest, MAX_EXPANDED_NODES) * XLSX_NODE_BYTES)? }
+    }
+}
+
+/// Whether a formula can have a defined name in it: a word that is neither a cell nor a function.
+priv fn ods_has_name(source: str) -> bool {
+    let at: u64 = 0
+    while at < source.len() {
+        let start = at
+        while at < source.len() && is_ident_cont(source.byte(at)) { at = at + 1 }
+        if at == start {
+            at = at + 1
+            continue
+        }
+        let called = at < source.len() && source.byte(at) == 40
+        if !called && !is_digit(source.byte(start)) && parse_a1_ref(source[start..at]).is_none() { return true }
+    }
+    false
+}
+
+/// A `<table:database-range>` that shows filter buttons.
+priv fn ods_read_filter(mut ld: OdsLoad, mut x: XlsxXml, node: XlsxNode) fails { XlsxError } {
+    if !xlsx_attr_bool(x, node, "display-filter-buttons", false) { return }
+    let address = xlsx_attr(x, node, "target-range-address") ?? ""
+    let .Some((first, colon)) = ods_corner(address, 0) else { return }
+    let last = if colon < address.len() { (ods_corner(address, colon + 1) ?? return).0 } else { OdsCorner { sheet: .None, cell: first.cell.clone() } }
+    let .Some(from) = xlsx_cell_ref(first.cell) else { return }
+    let .Some(to) = xlsx_cell_ref(last.cell) else { return }
+    let filter = AutoFilter {
+        r0: std.num.min(from.0, to.0).to_u32(),
+        c0: std.num.min(from.1, to.1).to_u32(),
+        r1: std.num.max(from.0, to.0).to_u32(),
+        c1: std.num.max(from.1, to.1).to_u32(),
+        col_filters: Vec.new(),
+    }
+    let known = true
+    while xlsx_child(mut x, node)? is .Some(child) {
+        if !xlsx_named(x, child, "filter") { continue }
+        while xlsx_child(mut x, child)? is .Some(part) {
+            if xlsx_named(x, part, "filter-condition") {
+                known = ods_read_condition(mut x, part, mut filter.col_filters)? && known
+            } else if xlsx_named(x, part, "filter-and") {
+                while xlsx_child(mut x, part)? is .Some(condition) {
+                    let plain = xlsx_named(x, condition, "filter-condition")
+                    known = plain && ods_read_condition(mut x, condition, mut filter.col_filters)? && known
+                }
+            } else {
+                known = false
+            }
+        }
+    }
+    if !known || filter_problem(filter).is_some() {
+        filter.col_filters.clear()
+        ods_warn(mut ld, "Some filter conditions were not imported. The rows they hide are still hidden.")
+    }
+    ld.filters.push((first.sheet ?? "", move filter))
+}
+
+/// Add a condition, or give false if there is none like it.
+priv fn ods_read_condition(mut x: XlsxXml, node: XlsxNode, mut out: Vec<ColFilter>) -> bool fails { XlsxError } {
+    let field = xlsx_attr_u64(x, node, "field-number") ?? 0
+    let value = xlsx_attr(x, node, "value") ?? ""
+    let operator = xlsx_attr(x, node, "operator") ?? "="
+    let values: Vec<str> = Vec.new()
+    while xlsx_child(mut x, node)? is .Some(item) {
+        if xlsx_named(x, item, "filter-set-item") { values.push(xlsx_attr(x, item, "value") ?? "") }
+    }
+    if field >= XLSX_MAX_COLS { return false }
+    let col_offset = field.to_u32()
+    if !values.is_empty() {
+        if operator != "=" { return false }
+        let include_blanks = values.contains("")
+        out.push(ColFilter { col_offset, criteria: FilterCriteria.Values { values: move values, include_blanks } })
+        return true
+    }
+    let op = match operator {
+        "=" => FilterOp.Eq,
+        "!=" => FilterOp.Ne,
+        "<" => FilterOp.Lt,
+        "<=" => FilterOp.Le,
+        ">" => FilterOp.Gt,
+        ">=" => FilterOp.Ge,
+        "contains" => FilterOp.Contains,
+        "!contains" | "does-not-contain" => FilterOp.NotContains,
+        "begins-with" => FilterOp.StartsWith,
+        "ends-with" => FilterOp.EndsWith,
+        "empty" => {
+            value = ""
+            FilterOp.Eq
+        },
+        "!empty" => {
+            value = ""
+            FilterOp.Ne
+        },
+        _ => return false,
+    }
+    out.push(ColFilter { col_offset, criteria: FilterCriteria.Compare { op, value: move value } })
+    true
+}
+
+/// Give the sheets their filters, the first one each.
+priv fn ods_add_filters(mut ld: OdsLoad) {
+    let filters = std.mem.replace(mut ld.filters, Vec.new())
+    for entry in move filters {
+        let (name, filter) = move entry
+        let .Some(sheet) = workbook_find_sheet_id(ld.wb, name) else { continue }
+        let .Some(sidx) = ld.wb.sheet_index_by_id.lookup(sheet) else { continue }
+        if ld.wb.sheets[sidx].auto_filter.is_none() { ld.wb.sheets[sidx].auto_filter = .Some(move filter) }
+    }
+}
+
+// ── View Settings ───────────────────────────────────────────────────────────
+
+/// Frozen rows and columns, from the entries of `Tables` in the first view.
+priv fn ods_read_settings(mut ld: OdsLoad, mut pkg: XlsxPackage, part: u64) fails { XlsxError } {
+    let x = xlsx_stream_part(mut pkg, part)?
+    let _ = xlsx_root(mut x, "document-settings")?
+    let tables: u64 = 0
+    let done = false
+    while xlsx_token(mut x)? is .Some(tag) {
+        let depth = x.open.len()
+        if tables > 0 && depth < tables {
+            tables = 0
+            done = true
+        }
+        if done || !(tag.kind is .StartTag) { continue }
+        let node = XlsxNode { tag, depth, empty: false }
+        if tables == 0 {
+            if xlsx_named(x, node, "config-item-map-named") && (xlsx_attr(x, node, "name") ?? "") == "Tables" { tables = depth }
+            continue
+        }
+        if depth != tables + 1 || !xlsx_named(x, node, "config-item-map-entry") { continue }
+        let sheet = workbook_find_sheet_id(ld.wb, xlsx_attr(x, node, "name") ?? "")
+        // Mode 2 is frozen, 1 a split that can be moved, where positions are in pixels
+        let (col_mode, row_mode, cols, rows) = (0u64, 0u64, 0u64, 0u64)
+        let buf = std.bytes.Bytes.new()
+        while xlsx_child(mut x, node)? is .Some(item) {
+            let name = xlsx_attr(x, item, "name") ?? ""
+            buf.clear()
+            xlsx_text(mut x, item, mut buf)?
+            let value = xlsx_u64(std.text.from_utf8_lossy(buf.view_of()).trim()) ?? 0
+            match name {
+                "HorizontalSplitMode" => { col_mode = value },
+                "VerticalSplitMode" => { row_mode = value },
+                "HorizontalSplitPosition" => { cols = value },
+                "VerticalSplitPosition" => { rows = value },
+                _ => {},
+            }
+        }
+        let .Some(id) = sheet else { continue }
+        let .Some(sidx) = ld.wb.sheet_index_by_id.lookup(id) else { continue }
+        if row_mode == 2 { ld.wb.sheets[sidx].freeze_rows = std.num.min(rows, XLSX_MAX_ROWS - 1).to_u32() }
+        if col_mode == 2 { ld.wb.sheets[sidx].freeze_cols = std.num.min(cols, XLSX_MAX_COLS - 1).to_u32() }
+    }
+}
