@@ -15,7 +15,7 @@ pub const APP_GUTTER_W: f32 = 56.0
 /// Height of everything around the rows: menu bar, ribbon, formula bar, column header, horizontal
 /// scroll bar, tabs and status bar.
 /// The window code should keep these in step with what it draws.
-pub const APP_CHROME_H: f32 = 160.0
+pub const APP_CHROME_H: f32 = 162.0
 pub const APP_DEFAULT_COL_W: f32 = 128.0
 pub const APP_MIN_COL_W: f32 = 40.0
 pub const APP_MAX_COL_W: f32 = 800.0
@@ -26,17 +26,45 @@ pub const APP_MAX_ROW_H: f32 = 400.0
 pub const APP_SCROLLBAR_W: f32 = 12.0
 /// A sheet shows at least this many columns, also when it has fewer.
 pub const APP_MIN_DISPLAY_COLS: u32 = 26
-/// Most columns drawn at once.
-pub const APP_MAX_VISIBLE_COLS: u32 = 64
+/// Most columns drawn at once. More than fit any screen, unless they are made very narrow.
+pub const APP_MAX_VISIBLE_COLS: u32 = 512
+/// Blank columns past the last one that can be selected.
+pub const APP_BLANK_TRAILING_COLS: u32 = 64
 /// Highest `CellFormat.fill_idx`.
 pub const APP_FILL_COLORS: u8 = 6
 /// Most rows or columns one wheel event may cross.
 const APP_MAX_WHEEL_STEPS: i64 = 100000
+/// What Windows reports for one notch of a wheel at its usual three lines, in points
+pub const WHEEL_NOTCH: f32 = 100.0
+const WHEEL_NOTCH_ROWS: f32 = 3.0
+/// Notches the same way that follow each other this closely belong to one spin, which gets faster.
+const WHEEL_SPIN_MS: u64 = 180
+const WHEEL_EVEN_NOTCHES: u32 = 3
+const WHEEL_MAX_BOOST: f32 = 8.0
+/// Time between two steps while a drag is held outside the grid
+pub const AUTO_SCROLL_MS: i64 = 50
 
 pub const SAMPLE_ROWS: u32 = 50000
 pub const SAMPLE_FORMULA_ROWS: u32 = 1000
 
 // ── Types ───────────────────────────────────────────────────────────────────
+
+/// A drag held outside the grid goes on by so many rows and columns with each tick.
+@derive(Copy, Eq)
+pub struct AutoScroll {
+    pub drow: i32
+    pub dcol: i32
+    /// Of the ticks that belong to it. Those of an earlier drag do nothing.
+    pub gen: u64
+    /// A tick is under way
+    pub waiting: bool = false
+    /// `app_update_live` has to ask for one
+    pub due: bool = true
+}
+
+/// A scroll bar being dragged, and how far from the start of its thumb it was taken.
+@derive(Copy, Eq)
+pub struct ThumbHold { pub vertical: bool, pub offset: f32 }
 
 @derive(Copy, Eq)
 pub enum ThemeMode { Dark, Light }
@@ -302,12 +330,41 @@ pub struct DesktopApp {
     /// Wheel distance not yet worth a whole row or column, in points.
     pub wheel_rest_y: f32
     pub wheel_rest_x: f32
+    /// Wheel events since the last `FlushWheel`, in points to scroll. One turn of the event loop can bring
+    /// many, and they move the view once.
+    pub pending_wheel_dx: f32 = 0.0
+    pub pending_wheel_dy: f32 = 0.0
+    /// Of the last event: a touchpad, or a wheel without notches
+    pub pending_wheel_precise: bool = false
+    pub last_wheel_ms: u64 = 0
+    /// Notches so far in the current spin, and its way: 1 down, 2 right, or the negative
+    pub wheel_streak: u32 = 0
+    pub wheel_dir: i32 = 0
+    /// Distance of Ctrl+wheel or a pinch not yet worth a zoom step
+    pub pending_zoom_dy: f32 = 0.0
+    /// The view may stay scrolled this far right, past where it would end for the current cell.
+    priv col_room: u32 = 0
+    pub auto_scroll: Option<AutoScroll> = .None
+    priv auto_scroll_gen: u64 = 0
+    pub thumb_hold: Option<ThumbHold> = .None
+    /// For what is under the pointer
+    pub cursor: ui.PointerCursor = .Default
 }
 
 pub enum AppMsg {
     // Window and scrolling; the selection stays
     Resized { w: f32, h: f32 }
-    Wheel { dx: f32, dy: f32, shift: bool }
+    /// Without `precise` at least one row or column per notch
+    Wheel { dx: f32, dy: f32, shift: bool, precise: bool = true }
+    /// What the window gets from the wheel. Only adds it up for `FlushWheel`, which the window sends once per
+    /// turn of its event loop.
+    WheelQueued { dx: f32, dy: f32, precise: bool, at_ms: u64 }
+    ZoomQueued { dy: f32, precise: bool }
+    FlushWheel
+    /// The pointer is over something else now.
+    HoverCursor { cursor: ui.PointerCursor }
+    GrabThumb { vertical: bool, hold: f32 }
+    DropThumb
     ScrollRows { delta: i32 }
     ScrollCols { delta: i32 }
     /// Scroll so that this cell is at the top left.
@@ -315,6 +372,10 @@ pub enum AppMsg {
 
     // Selection
     SelectCell { row: u32, col: u32, extend: bool }
+    /// A drag left the grid: extend the selection to this cell, and go on by so much until it returns or ends.
+    DragEdge { row: u32, col: u32, drow: i32, dcol: i32 }
+    AutoScrollTick { gen: u64 }
+    StopAutoScroll
     MoveCursor { drow: i32, dcol: i32, extend: bool }
     /// First column, or A1 with `ctrl`.
     Home { ctrl: bool }
@@ -1009,7 +1070,7 @@ priv fn app_sync_sheet(mut s: DesktopApp) {
     s.display_col_count = std.num.max<u32>(s.total_cols, APP_MIN_DISPLAY_COLS)
     let last_row = std.u32.saturating_sub(s.total_rows, 1)
     // A wide window shows blank columns past the last one, and those can be selected as well
-    let last_col = std.num.min<u32>(s.display_col_count + APP_MAX_VISIBLE_COLS, engine.MAX_REF_COLS.to_u32()) - 1
+    let last_col = std.num.min<u32>(s.display_col_count + APP_BLANK_TRAILING_COLS, engine.MAX_REF_COLS.to_u32()) - 1
     s.anchor_row = std.num.min<u32>(s.anchor_row, last_row)
     s.focus_row = std.num.min<u32>(s.focus_row, last_row)
     s.anchor_col = std.num.min<u32>(s.anchor_col, last_col)
@@ -1160,7 +1221,7 @@ priv fn app_fit_view(mut s: DesktopApp) needs { protocol.Transport } {
     app_need_heights(mut s, 0, false)
     app_need_heights(mut s, std.u32.saturating_sub(s.total_rows, 1), true)
     s.scroll_row = std.num.min<u32>(app_past_frozen(s.scroll_row, s.freeze_rows), app_max_scroll_row(s))
-    s.scroll_col = std.num.min<u32>(app_past_frozen(s.scroll_col, s.freeze_cols), app_max_scroll_col(s))
+    s.scroll_col = std.num.min<u32>(app_past_frozen(s.scroll_col, s.freeze_cols), std.num.max<u32>(app_max_scroll_col(s), s.col_room))
     if s.scroll_row > 0 { s.scroll_row = shown_from(s.scroll_row, s.total_rows, s.hidden_rows) ?? s.scroll_row }
     if s.scroll_col > 0 { s.scroll_col = shown_from(s.scroll_col, engine.MAX_REF_COLS.to_u32(), s.hidden_cols) ?? s.scroll_col }
 
@@ -1301,7 +1362,7 @@ priv fn app_max_scroll_row(s: DesktopApp) -> u32 {
     app_top_row_for(s, shown_up_to(last, 0, s.hidden_rows) ?? last)
 }
 priv fn app_max_scroll_col(s: DesktopApp) -> u32 {
-    let last = std.num.max<u32>(s.display_col_count - 1, s.focus_col)
+    let last = std.num.max<u32>(s.display_col_count - 1, std.num.max<u32>(s.anchor_col, s.focus_col))
     app_left_col_for(s, shown_up_to(last, 0, s.hidden_cols) ?? last)
 }
 
@@ -1422,8 +1483,7 @@ priv fn app_open_sheet(mut s: DesktopApp, sheet: engine.SheetId) needs { protoco
     s.active_sheet = sheet
     s.scroll_row = 0
     s.scroll_col = 0
-    s.wheel_rest_x = 0.0
-    s.wheel_rest_y = 0.0
+    app_drop_wheel(mut s)
     s.rename_open = false
     // The cursor depends on what is merged and hidden there
     app_sync_sheet(mut s)
@@ -2013,7 +2073,8 @@ priv fn app_after_save(mut s: DesktopApp) -> AppEffect needs { protocol.Transpor
 
 /// Whole steps in `distance`, and the rest, so that slow trackpad scrolling still moves.
 priv fn app_wheel_steps(distance: f32, step: f32) -> (i64, f32) {
-    let steps = std.num.clamp<i64>((distance / step).to_i64(), -APP_MAX_WHEEL_STEPS, APP_MAX_WHEEL_STEPS)
+    // Three rows in points must not fall short of three by rounding
+    let steps = std.num.clamp<i64>((distance / step + (if distance < 0.0 { -0.001f32 } else { 0.001f32 })).to_i64(), -APP_MAX_WHEEL_STEPS, APP_MAX_WHEEL_STEPS)
     if steps == APP_MAX_WHEEL_STEPS || steps == -APP_MAX_WHEEL_STEPS { return (steps, 0.0) }
     (steps, distance - steps.to_f32() * step)
 }
@@ -2021,20 +2082,138 @@ priv fn app_wheel_steps(distance: f32, step: f32) -> (i64, f32) {
 /// Scroll position `delta` steps from `at`. The first `frozen` rows or columns count as scrolled past from
 /// the start, so that the first step already moves something.
 priv fn app_scrolled(at: u32, delta: i64, count: u32, frozen: u32, hidden: Set<u32>) -> u32 {
+    if delta == 0 { return at }
     let first = if hidden.is_empty() { frozen } else { shown_from(frozen, count, hidden) ?? frozen }
     let to = step_shown(if delta > 0 { std.num.max<u32>(at, first) } else { at }, delta, count, hidden)
     if to <= first { 0 } else { to }
 }
 
-priv fn app_wheel(mut s: DesktopApp, dx: f32, dy: f32, shift: bool) {
-    // Shift turns a vertical wheel sideways
-    let (x, y) = if shift { (dx + dy, 0.0f32) } else { (dx, dy) }
-    let (rows, rest_y) = app_wheel_steps(s.wheel_rest_y + y, app_zoomed(s, engine.DEFAULT_ROW_HEIGHT.to_f32()))
-    let (cols, rest_x) = app_wheel_steps(s.wheel_rest_x + x, app_zoomed(s, s.default_col_w))
-    s.wheel_rest_y = rest_y
-    s.wheel_rest_x = rest_x
-    s.scroll_row = app_scrolled(s.scroll_row, rows, s.total_rows, s.freeze_rows, s.hidden_rows)
-    s.scroll_col = app_scrolled(s.scroll_col, cols, s.display_col_count, s.freeze_cols, s.hidden_cols)
+/// Columns the view can scroll over sideways. Blank ones that are selected or already shown count.
+priv fn app_scroll_col_count(s: DesktopApp) -> u32 {
+    std.num.max<u32>(s.display_col_count, std.num.max<u32>(std.num.max<u32>(s.anchor_col, s.focus_col), s.scroll_col) + 1)
+}
+
+priv fn app_row_step(s: DesktopApp) -> f32 { app_zoomed(s, engine.DEFAULT_ROW_HEIGHT.to_f32()) }
+priv fn app_col_step(s: DesktopApp) -> f32 { app_zoomed(s, s.default_col_w) }
+
+/// How far notches of a wheel scroll. Down it is as many rows at any zoom, and sideways at least a column.
+priv fn app_notch_distance(s: DesktopApp, dx: f32, dy: f32) -> (f32, f32) {
+    let x = if dx == 0.0 { 0.0f32 } else if dx < 0.0 { std.num.min<f32>(dx, -app_col_step(s)) } else { std.num.max<f32>(dx, app_col_step(s)) }
+    (x, dy / WHEEL_NOTCH * WHEEL_NOTCH_ROWS * app_row_step(s))
+}
+
+/// Forget scrolling that has not shown yet.
+priv fn app_drop_wheel(mut s: DesktopApp) {
+    s.wheel_rest_x = 0.0
+    s.wheel_rest_y = 0.0
+    s.pending_wheel_dx = 0.0
+    s.pending_wheel_dy = 0.0
+    s.wheel_streak = 0
+    s.wheel_dir = 0
+}
+
+/// Rows and columns for a distance in points. An axis without any keeps its place.
+priv fn app_wheel(mut s: DesktopApp, x: f32, y: f32) {
+    if y != 0.0 {
+        let (rows, rest) = app_wheel_steps(s.wheel_rest_y + y, app_row_step(s))
+        s.wheel_rest_y = rest
+        let to = app_scrolled(s.scroll_row, rows, s.total_rows, s.freeze_rows, s.hidden_rows)
+        if rows != 0 { s.scroll_row = std.num.min<u32>(to, app_max_scroll_row(s)) }
+    }
+    if x != 0.0 {
+        let (cols, rest) = app_wheel_steps(s.wheel_rest_x + x, app_col_step(s))
+        s.wheel_rest_x = rest
+        let to = app_scrolled(s.scroll_col, cols, app_scroll_col_count(s), s.freeze_cols, s.hidden_cols)
+        if cols != 0 { s.scroll_col = std.num.min<u32>(to, std.num.max<u32>(app_max_scroll_col(s), s.scroll_col)) }
+    }
+}
+
+/// How much further a notch goes late in a spin.
+pub fn wheel_boost(streak: u32) -> f32 {
+    std.num.min<f32>(1.0 + std.u32.saturating_sub(streak, WHEEL_EVEN_NOTCHES).to_f32() * 0.5, WHEEL_MAX_BOOST)
+}
+
+priv fn app_queue_wheel(mut s: DesktopApp, dx: f32, dy: f32, precise: bool, at_ms: u64) {
+    if dx == 0.0 && dy == 0.0 { return }
+    let (x, y) = (dx, dy)
+    if precise {
+        s.wheel_streak = 0
+        s.wheel_dir = 0
+    } else {
+        let dir: i32 = if dy > 0.0 { 1 } else if dy < 0.0 { -1 } else if dx > 0.0 { 2 } else { -2 }
+        let spins = dir == s.wheel_dir && std.u64.saturating_sub(at_ms, s.last_wheel_ms) <= WHEEL_SPIN_MS
+        // Turning back takes effect at once
+        if dir == -s.wheel_dir { app_drop_wheel(mut s) }
+        s.wheel_streak = if spins { s.wheel_streak + 1 } else { 1 }
+        s.wheel_dir = dir
+        let boost = wheel_boost(s.wheel_streak)
+        let (far_x, far_y) = app_notch_distance(s, dx, dy)
+        let (page_x, page_y) = (std.num.max<f32>(app_grid_w(s), app_col_step(s)), std.num.max<f32>(app_grid_h(s), app_row_step(s)))
+        x = std.f32.clamp(far_x * boost, -page_x, page_x)
+        y = std.f32.clamp(far_y * boost, -page_y, page_y)
+        // What was left over before must not add to or take from the first notch
+        if !spins {
+            s.wheel_rest_x = 0.0
+            s.wheel_rest_y = 0.0
+        }
+    }
+    s.pending_wheel_precise = precise
+    s.last_wheel_ms = at_ms
+    s.pending_wheel_dx += x
+    s.pending_wheel_dy += y
+}
+
+priv fn app_queue_zoom(mut s: DesktopApp, dy: f32, precise: bool) {
+    if dy * s.pending_zoom_dy < 0.0 { s.pending_zoom_dy = 0.0 }
+    s.pending_zoom_dy += if !precise && dy >= 90.0 { WHEEL_NOTCH } else if !precise && dy <= -90.0 { -WHEEL_NOTCH } else { dy }
+}
+
+/// Whether `FlushWheel` has something to do.
+pub fn app_wheel_pending(s: DesktopApp) -> bool {
+    s.pending_wheel_dx != 0.0 || s.pending_wheel_dy != 0.0 || std.f32.abs(s.pending_zoom_dy) >= WHEEL_NOTCH
+}
+
+priv fn app_flush_wheel(mut s: DesktopApp) needs { protocol.Transport } {
+    let (x, y) = (s.pending_wheel_dx, s.pending_wheel_dy)
+    s.pending_wheel_dx = 0.0
+    s.pending_wheel_dy = 0.0
+    app_wheel(mut s, x, y)
+    while std.f32.abs(s.pending_zoom_dy) >= WHEEL_NOTCH {
+        let zoom_in = s.pending_zoom_dy < 0.0
+        s.pending_zoom_dy += if zoom_in { WHEEL_NOTCH } else { -WHEEL_NOTCH }
+        s.col_room = 0
+        app_set_zoom(mut s, zoom_step(s.zoom_pct, zoom_in))
+    }
+}
+
+// ── Auto-Scroll ─────────────────────────────────────────────────────────────
+
+priv fn app_start_auto_scroll(mut s: DesktopApp, drow: i32, dcol: i32) {
+    if s.auto_scroll is .Some(a) {
+        s.auto_scroll = .Some(AutoScroll { drow, dcol, due: !a.waiting, ..a })
+        return
+    }
+    s.auto_scroll_gen += 1
+    s.auto_scroll = .Some(AutoScroll { drow, dcol, gen: s.auto_scroll_gen })
+}
+
+/// One step further. At the end of the sheet no other tick follows, until the pointer moves.
+priv fn app_auto_scroll(mut s: DesktopApp, gen: u64) needs { protocol.Transport } {
+    let .Some(a) = s.auto_scroll else { return }
+    if a.gen != gen { return }
+    let last_col = if s.view_cols.is_empty() { s.focus_col } else { std.num.max<u32>(s.focus_col, s.view_cols[s.view_cols.len() - 1]) }
+    let row = step_shown(s.focus_row, a.drow.to_i64(), s.total_rows, s.hidden_rows)
+    let col = step_shown(s.focus_col, a.dcol.to_i64(), std.num.max<u32>(s.display_col_count, last_col + 1), s.hidden_cols)
+    let moves = (row, col) != (s.focus_row, s.focus_col)
+    s.auto_scroll = .Some(AutoScroll { waiting: false, due: moves, ..a })
+    if !moves { return }
+    s.remote.reuse_view = true
+    s.col_room = s.scroll_col
+    app_select(mut s, row, col, true)
+    app_refresh_viewport(mut s)
+    app_find_spills(mut s)
+    // The statistics follow when the drag ends
+    if !s.name_box_editing { s.name_box_input = app_selection_label(s) }
 }
 
 // ── Update ──────────────────────────────────────────────────────────────────
@@ -2057,7 +2236,7 @@ priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
         .InsertToday if s.editing => .KeepsEdit
         .Builder { msg: .Open { .. } | .OpenChart { .. } } => .CommitsEdit
         .Builder { .. } => .KeepsEdit
-        .Resized { .. } | .Wheel { .. } | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
+        .Resized { .. } | .Wheel { .. } | .FlushWheel | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
             | .UpdateColResize { .. } | .UpdateRowResize { .. } | .DragChart { .. } | .DragChartCorner { .. }
             | .StepZoom { .. } | .SetZoom { .. } => .View
         .EditFormulaField { .. } | .PickFormulaCell { .. } | .CycleFormulaRef
@@ -2071,7 +2250,7 @@ priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
             | .ToggleFilterValue { .. } | .FilterSelectAll | .FilterSelectNone
             | .UpdateFilterSearch { .. } | .SetFilterMode { .. } | .SetFilterOp { .. } | .UpdateFilterValue { .. } | .PickValidationOption { .. }
             | .UpdateNoteInput { .. } | .CancelNote | .UpdateLinkInput { .. } | .CancelLink
-            | .FileError { .. } | .ServerNews { .. } => .KeepsEdit
+            | .FileError { .. } | .ServerNews { .. } | .StopAutoScroll => .KeepsEdit
         .NewBlank | .LoadSample50k | .TriggerOpen | .RequestCloseWindow
             | .ConfirmSaveAndContinue | .ConfirmDiscardAndContinue | .CancelConfirm
             | .FileLoaded { .. } | .FileSaved { .. } | .ServerDocOpened { .. } => .Document
@@ -2083,8 +2262,8 @@ priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
 /// not listed here reads them first, which is only slower if there was no need.
 priv fn app_spares_clip(msg: AppMsg) -> bool {
     match msg {
-        .Resized { .. } | .Wheel { .. } | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
-            | .SelectCell { .. } | .MoveCursor { .. } | .Home { .. } | .End { .. } | .Page { .. } | .JumpCursor { .. }
+        .Resized { .. } | .Wheel { .. } | .FlushWheel | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
+            | .DragEdge { .. } | .StopAutoScroll | .SelectCell { .. } | .MoveCursor { .. } | .Home { .. } | .End { .. } | .Page { .. } | .JumpCursor { .. }
             | .SelectCol { .. } | .SelectRow { .. } | .SelectAll | .UpdateNameBox { .. } | .CommitNameBox | .CancelNameBox => true
         // `app_write_typed` writes what was typed
         .StartEdit | .StartEditWithChar { .. } | .UpdateFormulaInput { .. } | .EditFormulaField { .. } | .PickFormulaCell { .. }
@@ -2121,6 +2300,7 @@ priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
     if !(msg is .Resized { .. } | .TogglePasteTranspose) { s.paste_special_open = false }
     if !(msg is .Resized { .. } | .UpdateColorHex { .. } | .ApplyColorHex | .PickColor { .. }) { s.color_picker = color_picker_closed() }
     if view_only { return }
+    if !(msg is .DragEdge { .. }) { s.auto_scroll = .None }
     if !(msg is .MoveSuggestion { .. } | .AcceptSuggestion { .. }) { s.autocomplete = formula_autocomplete_closed() }
     if !(msg is .UpdateNameBox { .. } | .CommitNameBox) { s.name_box_editing = false }
     if !(msg is .UpdateFillDrag { .. } | .EndFillDrag) { s.fill_drag_active = false }
@@ -2134,6 +2314,28 @@ priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
     if !(msg is .ServerDocOpened { .. }) { s.remote.discard = false }
 }
 
+/// Whether a message only notes something down, which the sheet does not show.
+priv fn app_only_notes(msg: AppMsg) -> bool {
+    msg is .WheelQueued { .. } | .ZoomQueued { .. } | .HoverCursor { .. } | .GrabThumb { .. } | .DropThumb
+}
+
+priv fn app_note(mut s: DesktopApp, msg: AppMsg) {
+    match msg {
+        .WheelQueued { dx, dy, precise, at_ms } => app_queue_wheel(mut s, dx, dy, precise, at_ms)
+        .ZoomQueued { dy, precise } => app_queue_zoom(mut s, dy, precise)
+        .HoverCursor { cursor } => { s.cursor = cursor }
+        .GrabThumb { vertical, hold } => { s.thumb_hold = .Some(ThumbHold { vertical, offset: hold }) }
+        .DropThumb => { s.thumb_hold = .None }
+        _ => {}
+    }
+}
+
+/// Messages that move the cursor and change no cell, unless they commit an edit.
+priv fn app_moves_cursor(msg: AppMsg) -> bool {
+    msg is .SelectCell { .. } | .DragEdge { .. } | .StopAutoScroll | .MoveCursor { .. } | .Home { .. } | .End { .. } | .Page { .. } | .JumpCursor { .. }
+        | .SelectCol { .. } | .SelectRow { .. } | .SelectAll
+}
+
 /// `app_apply` for a document in this process.
 pub fn app_apply_msg(mut s: DesktopApp, move msg: AppMsg) -> AppEffect { provide { NoServer } { app_apply(mut s, move msg) } }
 
@@ -2141,7 +2343,20 @@ pub fn app_apply_msg(mut s: DesktopApp, move msg: AppMsg) -> AppEffect { provide
 pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { protocol.Transport } {
     // Not something the user did, so it ends nothing that the user is doing
     if msg is .ServerNews { events, lost } { return app_server_news(mut s, events, lost) }
+    if app_only_notes(msg) {
+        app_note(mut s, msg)
+        return .None
+    }
+    if msg is .AutoScrollTick { gen } {
+        app_auto_scroll(mut s, gen)
+        return .None
+    }
+    if msg is .FlushWheel && !app_wheel_pending(s) { return .None }
     let kind = app_msg_kind(s, msg)
+    s.remote.reuse_view = kind is .View || app_moves_cursor(msg)
+    s.col_room = if s.remote.reuse_view && !(msg is .Resized { .. } | .StepZoom { .. } | .SetZoom { .. }) { s.scroll_col } else { 0 }
+    let wheels = msg is .Wheel { .. } | .FlushWheel
+    let was_at = (s.scroll_row, s.scroll_col, s.zoom_pct)
     app_update_clock(mut s)
     app_end_transients(mut s, msg, kind is .View)
     if kind is .CommitsEdit && !app_commit_pending(mut s) {
@@ -2154,6 +2369,8 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
     let effect = app_dispatch(mut s, move msg)
     match kind {
         .Document => app_refresh_all(mut s)
+        // Not worth a row or a column yet, or at the end of the sheet
+        .View if wheels && was_at == (s.scroll_row, s.scroll_col, s.zoom_pct) => {}
         .View => {
             app_refresh_viewport(mut s)
             app_find_spills(mut s)
@@ -2174,15 +2391,30 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             s.window_w = w
             s.window_h = h
         }
-        .Wheel { dx, dy, shift } => app_wheel(mut s, dx, dy, shift)
+        .Wheel { dx, dy, shift, precise } => {
+            // Shift turns a vertical wheel sideways
+            let (right, down) = if shift { (dx + dy, 0.0f32) } else { (dx, dy) }
+            let (x, y) = if precise { (right, down) } else { app_notch_distance(s, right, down) }
+            app_wheel(mut s, x, y)
+        }
+        .FlushWheel => app_flush_wheel(mut s)
         .ScrollRows { delta } => { s.scroll_row = app_scrolled(s.scroll_row, delta.to_i64(), s.total_rows, s.freeze_rows, s.hidden_rows) }
-        .ScrollCols { delta } => { s.scroll_col = app_scrolled(s.scroll_col, delta.to_i64(), s.display_col_count, s.freeze_cols, s.hidden_cols) }
+        .ScrollCols { delta } => { s.scroll_col = app_scrolled(s.scroll_col, delta.to_i64(), app_scroll_col_count(s), s.freeze_cols, s.hidden_cols) }
         .JumpTo { row, col } => {
             s.scroll_row = row
             s.scroll_col = col
+            s.wheel_rest_x = 0.0
+            s.wheel_rest_y = 0.0
         }
 
         .SelectCell { row, col, extend } => app_select(mut s, row, col, extend)
+        .DragEdge { row, col, drow, dcol } => {
+            app_select(mut s, row, col, true)
+            app_start_auto_scroll(mut s, drow, dcol)
+        }
+        // Like any message, it has ended that already
+        .StopAutoScroll => {}
+        .WheelQueued { .. } | .ZoomQueued { .. } | .HoverCursor { .. } | .GrabThumb { .. } | .DropThumb | .AutoScrollTick { .. } => {}
         .MoveCursor { drow, dcol, extend } => app_move_cursor(mut s, drow.to_i64(), dcol.to_i64(), extend)
         .Home { ctrl } => {
             let (first_row, first_col) = app_first_cell(s)
@@ -2479,7 +2711,7 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .UpdateFillDrag { row, col } => {
             if s.fill_drag_active {
                 let to_row = std.num.min<u32>(row, s.total_rows - 1)
-                let to_col = std.num.min<u32>(col ?? c1, s.display_col_count - 1)
+                let to_col = std.num.min<u32>(col ?? c1, std.num.max<u32>(s.display_col_count - 1, std.num.max<u32>(c1, if s.view_cols.is_empty() { 0 } else { s.view_cols[s.view_cols.len() - 1] })))
                 let (end_row, end_col) = app_fill_preview(s, to_row, to_col)
                 s.fill_preview_end_row = end_row
                 s.fill_preview_end_col = end_col

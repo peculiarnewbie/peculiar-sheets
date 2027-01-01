@@ -1,0 +1,453 @@
+/// Scrolling, wide sheets and looks: one fetch and one layout per turn of the wheel, cells kept beyond
+/// the window, columns past Z, scroll bars, colors, fonts and pointers.
+namespace desktop
+
+/// A wheel event over the grid, as the window queues it. `Scene.input_with` cannot carry modifiers or a time.
+priv fn queue(mut r: Rig, dx: f32, dy: f32, precise: bool, at_ms: u64, mods: ui.Mods) {
+    let e = ui.InputEvent { time_ns: at_ms * 1000000, mods, ..grid_event(r, .Wheel { dx, dy, precise }, 300.0, 300.0, false) }
+    if grid_input(r.st.app, move e) is .Send(msg) { send(mut r, move msg) }
+}
+
+priv fn notch(mut r: Rig, dy: f32, at_ms: u64) -> i64 {
+    let from = r.st.app.scroll_row.to_i64()
+    queue(mut r, 0.0, dy, false, at_ms, ui.Mods {})
+    send(mut r, .FlushWheel)
+    r.st.app.scroll_row.to_i64() - from
+}
+
+// ── Wheel ───────────────────────────────────────────────────────────────────
+
+test "ux1: wheel events of one turn add up and scroll once" {
+    let r = rig(desktop_app_new_sample_50k())
+    for i in 0..5u64 { queue(mut r, 0.0, 14.0, true, i, ui.Mods {}) }
+    assert r.st.app.scroll_row == 0 && r.st.app.pending_wheel_dy == 70.0 && app_wheel_pending(r.st.app)
+    send(mut r, .FlushWheel)
+    // The frozen header counts as scrolled past, and half a row is left for the next time
+    assert r.st.app.scroll_row == 3 && r.st.app.wheel_rest_y == 14.0 && !app_wheel_pending(r.st.app)
+    queue(mut r, 0.0, 14.0, true, 9, ui.Mods {})
+    send(mut r, .FlushWheel)
+    assert r.st.app.scroll_row == 4
+    // Without anything queued it does nothing at all
+    let menu = r.st.app.open_menu
+    send(mut r, .ToggleMenu { menu: .Edit })
+    send(mut r, .FlushWheel)
+    assert r.st.app.open_menu == .Edit && menu == .None
+}
+
+test "ux1: a notch is three rows at any zoom, and a long spin gets faster" {
+    let r = blank()
+    // What a touchpad left over does not count
+    queue(mut r, 0.0, 27.0, true, 0, ui.Mods {})
+    send(mut r, .FlushWheel)
+    assert notch(mut r, 100.0, 1000) == 3
+    send(mut r, .SetZoom { pct: 200 })
+    assert notch(mut r, 100.0, 5000) == 3
+    send(mut r, .SetZoom { pct: 50 })
+    assert notch(mut r, 100.0, 9000) == 3
+    send(mut r, .SetZoom { pct: 100 })
+
+    let last: i64 = 0
+    for i in 0..20u64 {
+        let rows = notch(mut r, 100.0, 20000 + i * 30)
+        if i < 3 { assert rows == 3 }
+        // Parts of a row carry over, which can take one from a step
+        assert rows + 1 >= last && rows <= r.st.app.visible_rows.to_i64()
+        last = rows
+    }
+    assert last >= 20
+    assert wheel_boost(1) == 1.0 && wheel_boost(5) == 2.0 && wheel_boost(9) == 4.0 && wheel_boost(17) == 8.0 && wheel_boost(99) == 8.0
+    // Turning back or a pause begins again
+    assert notch(mut r, -100.0, 20600) == -3
+    assert notch(mut r, -100.0, 20630) == -3
+    for i in 0..9u64 { let _ = notch(mut r, 100.0, 20700 + i * 30) }
+    assert notch(mut r, 100.0, 30000) <= 4 && r.st.app.wheel_streak == 1
+    // A touchpad is never sped up
+    for i in 0..9u64 { queue(mut r, 0.0, 28.0, true, 40000 + i, ui.Mods {}) }
+    assert r.st.app.pending_wheel_dy == 9.0 * 28.0
+}
+
+test "ux1: Shift and the wheel go at least one column per notch" {
+    let r = blank()
+    send(mut r, .SetZoom { pct: 200 })
+    let shift = ui.Mods { shift: true }
+    for want in 1..=3u32 {
+        queue(mut r, 0.0, 100.0, false, want.to_u64() * 1000, shift)
+        send(mut r, .FlushWheel)
+        assert r.st.app.scroll_col == want && r.st.app.scroll_row == 0
+    }
+    queue(mut r, -100.0, 0.0, false, 9000, ui.Mods {})
+    send(mut r, .FlushWheel)
+    assert r.st.app.scroll_col == 2
+    // A direct message as well, but small moves of a touchpad add up first
+    send(mut r, .Wheel { dx: 100.0, dy: 0.0, shift: false, precise: false })
+    assert r.st.app.scroll_col == 3
+    send(mut r, .Wheel { dx: 100.0, dy: 0.0, shift: false })
+    assert r.st.app.scroll_col == 3
+}
+
+test "ux1: a pinch adds up to zoom steps, and a notch is one" {
+    let r = blank()
+    let ctrl = ui.Mods { ctrl: true }
+    for _ in 0..4 { queue(mut r, 0.0, -24.0, true, 0, ctrl) }
+    send(mut r, .FlushWheel)
+    assert r.st.app.zoom_pct == 100 && r.st.app.pending_zoom_dy == -96.0
+    queue(mut r, 0.0, -24.0, true, 0, ctrl)
+    send(mut r, .FlushWheel)
+    let up = zoom_step(100, true)
+    assert r.st.app.zoom_pct == up && r.st.app.pending_zoom_dy == -20.0
+    // The other way starts from nothing
+    queue(mut r, 0.0, 60.0, true, 0, ctrl)
+    assert r.st.app.pending_zoom_dy == 60.0
+    queue(mut r, 0.0, -100.0, false, 0, ctrl)
+    queue(mut r, 0.0, -100.0, false, 0, ctrl)
+    send(mut r, .FlushWheel)
+    assert r.st.app.zoom_pct == zoom_step(zoom_step(up, true), true) && r.st.app.pending_zoom_dy == 0.0
+    assert r.st.app.scroll_row == 0
+}
+
+// ── Cells Beyond the Window ─────────────────────────────────────────────────
+
+priv fn live_queue(mut r: Rig, dx: f32, dy: f32) needs { protocol.Transport } {
+    let e = grid_event(r, .Wheel { dx, dy, precise: true }, 300.0, 300.0, false)
+    if grid_input(r.st.app, move e) is .Send(msg) { live_send(mut r, move msg) }
+}
+
+test "remote: ux1: scrolling asks the server only when it leaves the cells it has" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let srv = start_server("ux1-overscan")?
+        let r = live_rig(new_doc(srv.client, "sample_50k"))
+        let doc = r.st.app.remote.doc_id.clone()
+        live_send(mut r, .JumpTo { row: 1000, col: 0 })
+        let asked = r.st.app.remote.view_requests
+        // Each event alone asks nothing, nor does less than a row
+        for _ in 0..9 { live_queue(mut r, 0.0, 3.0) }
+        assert r.st.app.remote.view_requests == asked
+        live_send(mut r, .FlushWheel)
+        assert r.st.app.scroll_row == 1000 && r.st.app.remote.view_requests == asked
+        for _ in 0..8 {
+            live_queue(mut r, 0.0, 84.0)
+            live_send(mut r, .FlushWheel)
+        }
+        assert r.st.app.scroll_row == 1024 && r.st.app.remote.view_requests == asked
+        assert drawn(r, 1025, 0).contains("1,025") && drawn(r, 1025, 8) != "" && is_drawn(r, frozen_id())
+        for _ in 0..12 {
+            live_queue(mut r, 0.0, -84.0)
+            live_send(mut r, .FlushWheel)
+        }
+        assert r.st.app.scroll_row == 989 && r.st.app.remote.view_requests == asked && drawn(r, 989, 0).contains("989")
+        // (the rest of a row is left over) Sideways and with the cursor too
+        live_queue(mut r, 2.0 * APP_DEFAULT_COL_W, 0.0)
+        live_send(mut r, .FlushWheel)
+        assert r.st.app.scroll_col == 2 && r.st.app.remote.view_requests == asked && drawn(r, 989, 8) != ""
+        live_pick(mut r, 990, 3)
+        assert r.st.app.remote.view_requests == asked
+        // Far away it has to, and one request is enough for the cells
+        live_send(mut r, .JumpTo { row: 30000, col: 0 })
+        assert r.st.app.remote.view_requests > asked && r.st.app.remote.view_requests <= asked + 2 && drawn(r, 30001, 0).contains("30,001")
+
+        // Another revision makes the cells stale
+        let _ = agent_does(srv.client, doc, "Changed it", [agent_sets("A30003", "fresh")])
+        asked = r.st.app.remote.view_requests
+        live_send(mut r, .CloseOverlays)
+        assert r.st.app.remote.view_requests > asked && drawn(r, 30002, 0).contains("fresh")
+        live_queue(mut r, 0.0, 28.0)
+        live_send(mut r, .FlushWheel)
+        assert r.st.app.scroll_row == 30001 && drawn(r, 30002, 0).contains("fresh")
+        // So does an edit of one's own, and the next scroll has it
+        live_pick(mut r, 30004, 0)
+        live_enter(mut r, "mine")
+        live_queue(mut r, 0.0, 28.0)
+        live_send(mut r, .FlushWheel)
+        assert drawn(r, 30004, 0).contains("mine")
+        assert stop_server(move srv)
+    }
+}
+
+test "remote: ux1: frozen columns stay right while the cells come from memory" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let srv = start_server("ux1-frozen")?
+        let r = live_rig(new_doc(srv.client, "sample_50k"))
+        live_send(mut r, .SetFreeze { rows: 1, cols: 1 })
+        for (row, col) in [(0u32, 0u32), (200, 0), (200, 2), (210, 3), (0, 3), (400, 0), (400, 1)] {
+            live_send(mut r, .JumpTo { row, col })
+            let (rows, left, corner) = (r.st.app.rows.len(), r.st.app.frozen_cols_rows.clone(), r.st.app.frozen_corner_rows.clone())
+            assert left.len() == (if r.st.app.scroll_col > 0 { rows } else { 0 })
+            if left.len() > 2 { assert left[2].row == r.st.app.rows[2].row && left[2].cells.len() == 1 && left[2].cells[0].col == 0 }
+            assert corner.len() == (if row > 0 || col > 0 { 1 } else { 0 })
+            if !corner.is_empty() { assert corner[0].cells.len() == 1 && corner[0].cells[0].value is .Text { val: "ID" } }
+            if row > 0 { assert r.st.app.frozen_rows.len() == 1 && r.st.app.frozen_rows[0].cells[0].col == r.st.app.scroll_col }
+            assert r.st.app.rows[0].cells[0].col == r.st.app.scroll_col && r.st.app.rows[0].row == r.st.app.scroll_row
+            assert r.st.app.rows[0].cells.len() == r.st.app.view_cols.len()
+        }
+        assert stop_server(move srv)
+    }
+}
+
+// ── Wide Sheets ─────────────────────────────────────────────────────────────
+
+test "ux1: a wide window fills with more than 64 columns" {
+    let r = blank()
+    resize(mut r, 5120.0, 1440.0)
+    send(mut r, .SetZoom { pct: 50 })
+    assert r.st.app.view_cols.len() > 75 && is_drawn(r, cell_id(0, 75))
+    // A drag past column Z selects up to where it is released
+    drag(mut r, cell_point(r, 2, 1), cell_point(r, 4, 30))
+    assert label(r) == "B3:AE5"
+    assert grid_drag_cell(r.st.app, 5000.0, 100.0, false).1 > 64
+}
+
+test "ux1: past column Z the wheel keeps the columns in place" {
+    let r = blank()
+    pick_cell(mut r, 0, 40)
+    let col = r.st.app.scroll_col
+    assert col > 26
+    assert notch(mut r, 100.0, 1000) == 3 && r.st.app.scroll_col == col
+    // Nor does picking a cell there pull the view back
+    pick_cell(mut r, 6, col + 1)
+    assert r.st.app.scroll_col == col
+    assert notch(mut r, 100.0, 5000) == 3 && r.st.app.scroll_col == col
+    pick_cell(mut r, 0, 0)
+    assert r.st.app.scroll_col == 0
+}
+
+test "ux1: a drag held outside the grid goes on until it is released" {
+    let r = blank()
+    let from = cell_point(r, 3, 1)
+    input(mut r, .Down { x: from.0, y: from.1 })
+    input(mut r, .Move { x: 200.0, y: APP_DEFAULT_H - 2.0 })
+    let .Some(a) = r.st.app.auto_scroll else { assert false; return }
+    assert a.drow >= 1 && a.dcol == 0 && a.waiting && !a.due
+    let row = r.st.app.focus_row
+    for i in 1..=3u32 {
+        send(mut r, .AutoScrollTick { gen: a.gen })
+        assert r.st.app.focus_row == row + i * a.drow.to_u32() && is_drawn(r, row_id(r.st.app.focus_row.to_u64()))
+    }
+    assert r.st.app.anchor_row == 3 && r.st.app.name_box_input == label(r)
+    input(mut r, .Up { x: 200.0, y: APP_DEFAULT_H - 2.0 })
+    assert r.st.app.auto_scroll.is_none()
+    // A tick still under way finds nothing to do
+    let end = r.st.app.focus_row
+    send(mut r, .AutoScrollTick { gen: a.gen })
+    assert r.st.app.focus_row == end
+
+    // Back inside it stops as well, and so does cancelling
+    send(mut r, .JumpTo { row: 0, col: 0 })
+    for cancels in [false, true] {
+        // Not where the last press was, or it would be a double click
+        input(mut r, .Down { x: from.0 + (if cancels { 40.0f32 } else { 20.0f32 }), y: from.1 })
+        input(mut r, .Move { x: 200.0, y: APP_DEFAULT_H - 2.0 })
+        assert r.st.app.auto_scroll.is_some()
+        input(mut r, if cancels { .Cancel } else { .Move { x: 300.0, y: 300.0 } })
+        assert r.st.app.auto_scroll.is_none()
+        input(mut r, .Up { x: 300.0, y: 300.0 })
+        send(mut r, .JumpTo { row: 0, col: 0 })
+    }
+    assert grid_edge_speed(r.st.app, 300.0, 300.0) == (0, 0) && grid_edge_speed(r.st.app, 300.0, 5000.0) == (EDGE_MAX, 0)
+    assert grid_edge_speed(r.st.app, 10.0, -5.0) == (-1, -2)
+}
+
+// ── Scroll Bars ─────────────────────────────────────────────────────────────
+
+test "ux1: a press beside the thumb pages, with Shift it jumps" {
+    let r = rig(desktop_app_new_sample_50k())
+    send(mut r, .JumpTo { row: 20000, col: 0 })
+    let .Some(track) = r.scene.rect_of(vscroll_id()) else { assert false; return }
+    let page = r.st.app.visible_rows - 1
+    click(mut r, (track.x + 6.0, track.y + track.h - 2.0))
+    assert r.st.app.scroll_row == 20000 + page
+    click(mut r, (track.x + 6.0, track.y + 2.0))
+    assert r.st.app.scroll_row == 20000
+    bar_press(mut r, true, track.h / 2.0, true)
+    assert r.st.app.scroll_row > 24500 && r.st.app.scroll_row < 25500
+
+    let b = blank()
+    let .Some(bar) = b.scene.rect_of(hscroll_id()) else { assert false; return }
+    assert bar.h == HSCROLL_H && HSCROLL_H == 12.0
+    let shown = b.st.app.visible_cols
+    click(mut b, (bar.x + bar.w - 2.0, bar.y + 6.0))
+    assert b.st.app.scroll_col == shown - 1
+    bar_press(mut b, false, 1.0, true)
+    assert b.st.app.scroll_col == 0
+    // The wheel works over both of them
+    input(mut b, .Wheel { x: bar.x + 50.0, y: bar.y + 6.0, dy: 100.0 })
+    assert b.st.app.scroll_col == 1 && b.st.app.scroll_row == 0
+    input(mut b, .Wheel { x: track.x + 6.0, y: track.y + 50.0, dy: 100.0 })
+    assert b.st.app.scroll_row == 3
+}
+
+test "ux1: the thumb is grabbed at the very edge of the screen and says its row" {
+    let r = rig(desktop_app_new_sample_50k())
+    let .Some(thumb) = r.scene.rect_of(vscroll_id().child("thumb")) else { assert false; return }
+    let x = APP_DEFAULT_W - 0.5
+    assert x > thumb.x + thumb.w
+    let badge = app_id().child("thumb_badge").child("card").child("row")
+    input(mut r, .Down { x, y: thumb.y + 5.0 })
+    assert r.st.app.thumb_hold == .Some(ThumbHold { vertical: true, offset: 5.0 }) && r.st.app.scroll_row == 0
+    // Off the bar to the side it is still held
+    input(mut r, .Move { x: x - 200.0, y: thumb.y + 105.0 })
+    assert r.st.app.scroll_row > 1000
+    assert r.scene.a11y.speak(badge).contains("Row ${r.st.app.scroll_row + 1}")
+    input(mut r, .Move { x, y: thumb.y + 5.0 })
+    assert r.st.app.scroll_row == 0
+    input(mut r, .Up { x, y: thumb.y + 5.0 })
+    assert r.st.app.thumb_hold.is_none() && !is_drawn(r, badge)
+}
+
+test "ux1: in a small cell the button of a list wins over the fill handle" {
+    let r = blank()
+    put_validation(mut r, stop_list("stop"))
+    pick_cell(mut r, 0, 0)
+    for (pct, corner) in [(100u16, GridZone.FillHandle), (50, .ListButton)] {
+        send(mut r, .SetZoom { pct })
+        let .Some(b) = cell_frame(r.st.app, 0, 0) else { assert false; return }
+        assert grid_zone_at(r.st.app, b.x + b.w - 8.0, b.y + 7.0) == .ListButton
+        assert grid_zone_at(r.st.app, b.x + b.w - 2.0, b.y + b.h - 1.0) == corner
+    }
+    // Without a button the handle is there, but leaves most of the cell
+    pick_cell(mut r, 8, 2)
+    let .Some(b) = cell_frame(r.st.app, 8, 2) else { assert false; return }
+    assert grid_zone_at(r.st.app, b.x + b.w - 2.0, b.y + b.h - 2.0) == .FillHandle
+    assert grid_zone_at(r.st.app, b.x + b.w - 2.0, b.y + b.h / 2.0) == .Cell { row: 8, col: 2 }
+}
+
+// ── Looks ───────────────────────────────────────────────────────────────────
+
+/// Whether a field shows its hint in the color for it.
+priv fn hinted(r: Rig, p: Palette) -> bool {
+    for st in r.scene.slab.v.decl.styles {
+        if st.caret_ink.is_some() { if st.color is .Some(c) && same_color(c, p.placeholder) { return true } }
+    }
+    false
+}
+
+test "ux1: formula results are plain, and numbers have a face of their own" {
+    let r = blank()
+    enter(mut r, "=1+1")
+    for mode in [ThemeMode.Dark, .Light] {
+        let p = palette(mode)
+        let c = r.st.app.rows[0].cells[0].clone()
+        assert c.is_formula && same_color(cell_color(p, c), p.text) && !same_color(cell_color(p, c), p.positive)
+    }
+    let plain = engine.cell_format_default()
+    assert cell_font(true, plain) == ui.Font.sized(CELL_FONT_PT, FACE_NUMBER)
+    assert cell_font(true, engine.CellFormat { bold: true, ..plain }) == ui.Font.sized(CELL_FONT_PT, FACE_NUMBER_BOLD)
+    assert cell_font(false, plain) == ui.Font.sized(CELL_FONT_PT, ui.FACE_REGULAR)
+    // No green is left on the screen, while editing either
+    press(mut r, .F { n: 2 })
+    let p = palette(r.st.app.theme)
+    assert paint_count(r, p.positive) == 0 && !frame_uses_bg(r, p.positive)
+    for st in r.scene.slab.v.decl.styles {
+        if st.color is .Some(c) { assert !same_color(c, p.positive) }
+        if st.border is .Some(c) { assert !same_color(c, p.positive) }
+    }
+}
+
+test "ux1: empty fields have a dim hint, and the formula bar none" {
+    let r = blank()
+    let p = palette(r.st.app.theme)
+    let bar = r.scene.a11y.speak(formula_field_id())
+    assert bar.contains("Formula bar") && !bar.contains("Enter a value")
+    // With text in the cell no field is empty, and then each opens with its hint
+    enter(mut r, "text")
+    press(mut r, .Up)
+    assert !hinted(r, p)
+    send(mut r, .ToggleReplace)
+    assert hinted(r, p)
+    send(mut r, .UpdateFindInput { text: "x" })
+    assert hinted(r, p)
+    send(mut r, .UpdateReplaceInput { text: "y" })
+    assert !hinted(r, p)
+    send(mut r, .UpdateFindInput { text: "" })
+    assert hinted(r, p)
+    send(mut r, .CloseFind)
+    assert !hinted(r, p)
+    for opens in [AppMsg.OpenNoteEditor, .OpenLinkEditor] {
+        send(mut r, opens.clone())
+        assert hinted(r, p)
+        send(mut r, .CloseOverlays)
+        send(mut r, if r.st.app.note_editor_open { .CancelNote } else { .CancelLink })
+        assert !hinted(r, p)
+    }
+    send(mut r, .OpenColorPicker { target: .Fill })
+    send(mut r, .UpdateColorHex { text: "" })
+    assert hinted(r, p)
+    send(mut r, .UpdateColorHex { text: "#123456" })
+    assert !hinted(r, p)
+}
+
+priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+/// The contrast of WCAG 2. Colors are kept in linear light.
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y) = (luminance(a), luminance(b))
+    (std.num.max<f32>(x, y) + 0.05) / (std.num.min<f32>(x, y) + 0.05)
+}
+
+test "ux1: texts and controls stand out enough in both themes" {
+    for mode in [ThemeMode.Dark, .Light] {
+        let p = palette(mode)
+        assert contrast(p.on_accent, p.accent_fill) >= 4.5
+        assert contrast(p.placeholder, p.field) >= 4.5
+        assert contrast(p.error, p.canvas) >= 4.5
+        assert contrast(p.unsaved, ui.Color.over_srgb(p.chrome, p.unsaved, 0.16)) >= 4.5
+        assert contrast(p.selection_grid, p.selection) >= 1.5
+    }
+    let light = palette(.Light)
+    assert contrast(light.scroll_thumb, light.chrome) >= 3.0
+}
+
+test "ux1: grid lines show inside a selection, and frozen panes cast a shade" {
+    let r = blank()
+    let p = palette(r.st.app.theme)
+    assert paint_count(r, p.selection_grid) == 0 && !is_drawn(r, app_id().child("freeze_shadow"))
+    pick_range(mut r, 1, 1, 3, 2)
+    // Two lines in each cell but the active one
+    assert paint_count(r, p.selection_grid) == 10
+    send(mut r, .SetFreeze { rows: 1, cols: 1 })
+    let shade = app_id().child("freeze_shadow")
+    let (Option.Some(below), Option.Some(beside)) = (r.scene.rect_of(shade.child("rows").child("shade")), r.scene.rect_of(shade.child("cols").child("shade"))) else { assert false; return }
+    let .Some(grid) = r.scene.rect_of(grid_id()) else { assert false; return }
+    assert below.y == grid.y + COL_HEADER_H + 28.0 && beside.x == APP_GUTTER_W + APP_DEFAULT_COL_W
+    // It takes no presses
+    click(mut r, (beside.x + 2.0, below.y + 2.0))
+    assert label(r) == "B2"
+}
+
+// ── Pointers ────────────────────────────────────────────────────────────────
+
+test "ux1: the pointer shows what a press would do" {
+    let r = blank()
+    send(mut r, .OpenLinkEditor)
+    send(mut r, .UpdateLinkInput { text: "https://example.com" })
+    send(mut r, .CommitLink)
+    enter(mut r, "link")
+    let .Some(grid) = r.scene.rect_of(grid_id()) else { assert false; return }
+    let edge_x = APP_GUTTER_W + APP_DEFAULT_COL_W - 2.0
+    let plain = cell_point(r, 4, 2)
+    let places: [((f32, f32), ui.PointerCursor); 6] = [
+        ((edge_x, grid.y + 8.0), .ResizeEW), (plain, .Default), ((10.0, grid.y + COL_HEADER_H + 27.0), .ResizeNS),
+        (cell_point(r, 0, 0), .Pointer), (plain, .Default), ((400.0, grid.y - FORMULA_H / 2.0), .Text),
+    ]
+    for (at, want) in places {
+        input(mut r, .Move { x: at.0, y: at.1 })
+        assert r.st.app.cursor == want
+    }
+    // Leaving the field for the grid
+    input(mut r, .Move { x: plain.0, y: plain.1 })
+    assert r.st.app.cursor == .Default
+    // The cell being edited is a field too
+    write(mut r, "abc")
+    let at = cell_point(r, 1, 0)
+    input(mut r, .Move { x: at.0, y: at.1 })
+    assert r.st.app.cursor == .Text
+    press(mut r, .Escape)
+    // While a column is resized the pointer stays, wherever it goes
+    input(mut r, .Down { x: edge_x, y: grid.y + 8.0 })
+    input(mut r, .Move { x: edge_x + 40.0, y: grid.y + 60.0 })
+    assert grid_cursor(r.st.app, 300.0, 300.0) == .ResizeEW
+    input(mut r, .Up { x: edge_x + 40.0, y: grid.y + 60.0 })
+    assert app_col_width(r.st.app, 0) == APP_DEFAULT_COL_W + 40.0
+    // Moving within the same zone sends nothing
+    send(mut r, .HoverCursor { cursor: .Default })
+    assert grid_input(r.st.app, grid_event(r, .Move, 300.0, 300.0, false)) is .Pass
+}

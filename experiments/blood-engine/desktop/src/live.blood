@@ -10,11 +10,18 @@ namespace desktop
 pub const LIVE_ACTOR: str = "desktop"
 
 /// Rows whose heights are fetched together.
-const HEIGHT_CHUNK: u32 = 200
+const HEIGHT_CHUNK: u32 = 384
+/// Of these, how many lie before the row that was missing, or after it when going up.
+const HEIGHT_MARGIN: u32 = 128
 /// The server sends no more than this many rows at once.
 const MAX_VIEW_ROWS: u32 = 500
 /// And no more than this many columns.
 const MAX_VIEW_COLS: u32 = 200
+/// While scrolling, this many screens of rows are read at once, or `OVERSCAN_MIN_ROWS` if that is more.
+const OVERSCAN_SCREENS: u32 = 4
+const OVERSCAN_MIN_ROWS: u32 = 120
+/// And this many more columns on each side.
+const OVERSCAN_COLS: u32 = 8
 /// Reads of a view that the document changes under, before showing it as it is.
 const VIEW_TRIES: u32 = 3
 /// The most matches the server gives.
@@ -24,9 +31,26 @@ const COPY_ROWS: u32 = 20000
 /// Longest part of someone's summary that the status bar shows.
 const NOTE_BYTES: u64 = 96
 
+/// Cells read beyond the window, so that most steps of scrolling need no request. They hold for one
+/// revision of one sheet.
+priv struct Overscan {
+    sheet: engine.SheetId
+    row: u32
+    rows: u32
+    col: u32
+    cols: u32
+    view: protocol.ViewportResp
+}
+
 /// The open document as this window last read it. The rest is in the caches of `DesktopApp`.
 pub struct RemoteDoc {
     pub live: bool
+    priv overscan: Option<Overscan> = .None
+    /// Set while a message is applied that changes no cell, such as scrolling: the view may then come from
+    /// `overscan`. Everything else reads it anew, so that it also sees what others did.
+    pub reuse_view: bool = false
+    /// Requests for cells and row heights so far.
+    pub view_requests: u64 = 0
     pub client: protocol.Client
     pub doc_id: str
     /// Opened by this window as a new document or sample, not from a file or by someone else.
@@ -124,7 +148,10 @@ priv fn remote_take_state(mut s: DesktopApp, move state: protocol.DocStateResp) 
     let protocol.DocStateResp { doc, sheets, can_undo, can_redo, defined_names, calc_settings, .. } = move state
     s.remote.calc = calc_settings.clone()
     s.remote.names = [defined_names[i].name.clone() for i in 0..defined_names.len()]
-    if doc.revision != s.revision { s.remote.row_heights = Map.new() }
+    if doc.revision != s.revision {
+        s.remote.row_heights = Map.new()
+        s.remote.overscan = .None
+    }
     s.remote.lost = .None
     s.remote.sheets = move sheets
     s.hidden_at = .None
@@ -228,18 +255,25 @@ priv fn remote_rgb(hex: Option<str>) -> Option<u32> {
 }
 
 /// The first `max_rows` rows of a pane, with their first `max_cols` cells, without what is hidden.
-priv fn remote_rows(mut s: DesktopApp, pane: Vec<protocol.ViewportRowDto>, max_rows: u32, max_cols: u32) -> Vec<engine.ViewportRow> {
-    let rows = remote_read_rows(mut s, pane, max_rows, max_cols)
+priv fn remote_rows(mut s: DesktopApp, pane: Vec<protocol.ViewportRowDto>, max_rows: u32, max_cols: u32, skip_rows: u32 = 0, skip_cols: u32 = 0) -> Vec<engine.ViewportRow> {
+    let rows = remote_read_part(mut s, pane, skip_rows, max_rows, skip_cols, max_cols)
     drop_hidden(s, move rows)
 }
 
 priv fn remote_read_rows(mut s: DesktopApp, pane: Vec<protocol.ViewportRowDto>, max_rows: u32, max_cols: u32) -> Vec<engine.ViewportRow> {
+    remote_read_part(mut s, pane, 0, max_rows, 0, max_cols)
+}
+
+/// The same after leaving out the first rows, and the first cells of each.
+priv fn remote_read_part(
+    mut s: DesktopApp, pane: Vec<protocol.ViewportRowDto>, skip_rows: u32, max_rows: u32, skip_cols: u32, max_cols: u32,
+) -> Vec<engine.ViewportRow> {
     let out: Vec<engine.ViewportRow> = Vec.new()
-    for i in 0..std.num.min<u64>(pane.len(), max_rows.to_u64()) {
+    for i in skip_rows.to_u64()..std.num.min<u64>(pane.len(), skip_rows.to_u64() + max_rows.to_u64()) {
         let row = pane[i].row
-        let count = std.num.min<u64>(pane[i].cells.len(), max_cols.to_u64())
-        let cells: Vec<engine.ViewportCell> = Vec.with_capacity(count)
-        for j in 0..count {
+        let end = std.num.min<u64>(pane[i].cells.len(), skip_cols.to_u64() + max_cols.to_u64())
+        let cells: Vec<engine.ViewportCell> = Vec.with_capacity(std.num.min<u64>(end, max_cols.to_u64()))
+        for j in skip_cols.to_u64()..end {
             let col = pane[i].cells[j].col
             if pane[i].cells[j].kind != "empty" { s.remote.displays.insert(remote_cell_key(row, col), pane[i].cells[j].display.clone()) }
             let has_sparkline = false
@@ -270,6 +304,7 @@ priv fn remote_read_rows(mut s: DesktopApp, pane: Vec<protocol.ViewportRowDto>, 
 priv fn remote_load_heights(mut s: DesktopApp, from: u32) needs { protocol.Transport } {
     let req = protocol.ViewportReq { sheet: s.active_sheet.raw, start_row: from, row_count: HEIGHT_CHUNK, col_count: 0 }
     if s.remote.lost.is_none() {
+        s.remote.view_requests += 1
         match s.remote.client.viewport(s.remote.doc_id, req) {
             .Ok(view) => for r in view.rows { s.remote.row_heights.insert(r.row, r.height.to_f32()) }
             .Err(reason) => remote_lost(mut s, reason)
@@ -282,7 +317,8 @@ priv fn remote_load_heights(mut s: DesktopApp, from: u32) needs { protocol.Trans
 }
 
 /// Fetch the heights of a window full of rows that ends (`up`) or begins with `row`. Hidden rows take
-/// no room, whatever their height.
+/// no room, whatever their height. Each request also covers rows on the other side, so that turning
+/// around or going on in small steps does not ask again at once.
 /// Does nothing without a server: the workbook has them.
 priv fn app_need_heights(mut s: DesktopApp, row: u32, up: bool) needs { protocol.Transport } {
     if !s.remote.live || s.total_rows == 0 { return }
@@ -290,7 +326,7 @@ priv fn app_need_heights(mut s: DesktopApp, row: u32, up: bool) needs { protocol
     let used: f32 = 0.0
     while used <= app_grid_h(s) {
         if !s.hidden_rows.contains(at) {
-            if !s.remote.row_heights.contains(at) { remote_load_heights(mut s, if up { std.u32.saturating_sub(at, HEIGHT_CHUNK - 1) } else { at }) }
+            if !s.remote.row_heights.contains(at) { remote_load_heights(mut s, std.u32.saturating_sub(at, if up { HEIGHT_CHUNK - HEIGHT_MARGIN } else { HEIGHT_MARGIN })) }
             used = used + app_zoomed(s, s.remote.row_heights.lookup(at) ?? 0.0)
         }
         if up {
@@ -316,16 +352,27 @@ priv fn remote_panes(mut s: DesktopApp, mut fresh: bool) -> Result<ViewPanes, st
         // One request has all panes
         let (row, row_count) = row_runs[0]
         let (col, col_count) = col_runs[0]
-        let view = s.remote.client.viewport(s.remote.doc_id, protocol.ViewportReq {
-            sheet: s.active_sheet.raw, start_row: row, row_count, start_col: col, col_count, include_frozen_panes: true,
-        })?
-        if view.revision != s.revision { fresh = false }
+        let kept = std.mem.replace(mut s.remote.overscan, .None)
+        let got = match move kept {
+            .Some(o) if s.remote.reuse_view && overscan_covers(s, o, row, row_count, col, col_count) => move o
+            _ => remote_fetch_view(mut s, row, row_count, col, col_count)?
+        }
+        if got.view.revision != s.revision { fresh = false }
         let (above, _) = app_fit_frozen_rows(s)
         let (beside, _) = app_fit_frozen_cols(s)
-        panes.main = remote_rows(mut s, view.rows, row_count, col_count)
-        panes.above = remote_rows(mut s, view.frozen_rows, above, col_count)
-        panes.beside = remote_rows(mut s, view.frozen_cols_rows, row_count, beside)
-        panes.corner = remote_rows(mut s, view.frozen_corner_rows, above, beside)
+        let (skip_rows, skip_cols) = (row - got.row, col - got.col)
+        panes.main = remote_rows(mut s, got.view.rows, row_count, col_count, skip_rows, skip_cols)
+        panes.above = remote_rows(mut s, got.view.frozen_rows, above, col_count, 0, skip_cols)
+        // The server sends no pane for frozen columns that are among the cells already
+        if s.scroll_col > 0 {
+            panes.beside = if got.col == 0 {
+                remote_rows(mut s, got.view.rows, row_count, beside, skip_rows, 0)
+            } else { remote_rows(mut s, got.view.frozen_cols_rows, row_count, beside, skip_rows, 0) }
+        }
+        panes.corner = if got.col == 0 {
+            remote_rows(mut s, got.view.frozen_rows, above, beside)
+        } else { remote_rows(mut s, got.view.frozen_corner_rows, above, beside) }
+        if fresh && s.remote.reuse_view { s.remote.overscan = .Some(move got) }
     } else {
         // Much is hidden in between
         panes.main = remote_pane(mut s, rows, cols, mut fresh)?
@@ -337,6 +384,36 @@ priv fn remote_panes(mut s: DesktopApp, mut fresh: bool) -> Result<ViewPanes, st
     .Ok(move panes)
 }
 
+/// Whether `o` has these cells as they are in the revision that the window shows.
+priv fn overscan_covers(s: DesktopApp, o: Overscan, row: u32, rows: u32, col: u32, cols: u32) -> bool {
+    o.sheet == s.active_sheet && o.view.revision == s.revision
+        && row >= o.row && row + rows <= o.row + o.rows && col >= o.col && col + cols <= o.col + o.cols
+}
+
+/// Start and count of a longer stretch with these `count` from `at` in the middle, inside the first `total`.
+priv fn overscan_span(at: u32, count: u32, wanted: u32, total: u32) -> (u32, u32) {
+    let len = std.num.max<u32>(wanted, count)
+    let end = std.num.max<u32>(total, at + count)
+    let start = std.num.min<u32>(std.u32.saturating_sub(at, (len - count) / 2), std.u32.saturating_sub(end, len))
+    (start, std.num.min<u32>(len, end - start))
+}
+
+/// Ask for a part of the sheet with the frozen panes: only what is visible, or more of it while
+/// scrolling.
+priv fn remote_fetch_view(mut s: DesktopApp, row: u32, rows: u32, col: u32, cols: u32) -> Result<Overscan, str> needs { protocol.Transport } {
+    let more = s.remote.reuse_view
+    let tall = std.num.min<u32>(std.num.max<u32>(rows * OVERSCAN_SCREENS, OVERSCAN_MIN_ROWS), MAX_VIEW_ROWS)
+    let wide = std.num.min<u32>(cols + 2 * OVERSCAN_COLS, MAX_VIEW_COLS)
+    let (from, count) = if more { overscan_span(row, rows, tall, s.total_rows) } else { (row, rows) }
+    let (first_col, col_count) = if more { overscan_span(col, cols, wide, s.display_col_count) } else { (col, cols) }
+    s.remote.view_requests += 1
+    let view = s.remote.client.viewport(s.remote.doc_id, protocol.ViewportReq {
+        sheet: s.active_sheet.raw, start_row: from, row_count: count, start_col: first_col, col_count, include_frozen_panes: true,
+    })?
+    if view.revision == s.revision { for r in view.rows { s.remote.row_heights.insert(r.row, r.height.to_f32()) } }
+    .Ok(Overscan { sheet: s.active_sheet, row: from, rows: count, col: first_col, cols: col_count, view: move view })
+}
+
 /// `app_read_pane` for a document on the server.
 priv fn remote_pane(mut s: DesktopApp, rows: Vec<u32>, cols: Vec<u32>, mut fresh: bool) -> Result<Vec<engine.ViewportRow>, str> needs { protocol.Transport } {
     let out: Vec<engine.ViewportRow> = Vec.new()
@@ -344,6 +421,7 @@ priv fn remote_pane(mut s: DesktopApp, rows: Vec<u32>, cols: Vec<u32>, mut fresh
     for (row, row_count) in read_runs(rows, MAX_VIEW_ROWS) {
         let part: Vec<engine.ViewportRow> = Vec.new()
         for (col, col_count) in col_runs {
+            s.remote.view_requests += 1
             let view = s.remote.client.viewport(s.remote.doc_id, protocol.ViewportReq {
                 sheet: s.active_sheet.raw, start_row: row, row_count, start_col: col, col_count,
             })?
@@ -359,10 +437,19 @@ priv fn remote_pane(mut s: DesktopApp, rows: Vec<u32>, cols: Vec<u32>, mut fresh
 priv fn remote_tops(mut s: DesktopApp, mut fresh: bool) -> Result<Vec<engine.ViewportRow>, str> needs { protocol.Transport } {
     let out: Vec<engine.ViewportRow> = Vec.new()
     let left = app_undrawn_tops(s)
+    let kept = std.mem.replace(mut s.remote.overscan, .None)
+    if kept is .Some(o) {
+        for (row, col) in left {
+            if overscan_covers(s, o, row, 1, col, 1) { for r in move remote_read_part(mut s, o.view.rows, row - o.row, 1, col - o.col, 1) { out.push(move r) } }
+        }
+        left.retain({ at => !overscan_covers(s, o, at.0, 1, at.1, 1) })
+    }
+    s.remote.overscan = move kept
     while !left.is_empty() {
         let (first, col) = left[0]
         let last = first
         for (row, c) in left { if c == col && row >= first && row - first < MAX_VIEW_ROWS { last = std.num.max<u32>(last, row) } }
+        s.remote.view_requests += 1
         let view = s.remote.client.viewport(s.remote.doc_id, protocol.ViewportReq {
             sheet: s.active_sheet.raw, start_row: first, row_count: last - first + 1, start_col: col, col_count: 1,
         })?
@@ -480,6 +567,7 @@ priv fn app_server_news(mut s: DesktopApp, events: Vec<protocol.DocEvent>, lost:
         s.clip_cut_bounds = .None
     }
     let sheet_before = s.active_sheet
+    s.remote.reuse_view = false
     if remote_pull(mut s) {
         if !note.is_empty() {
             s.status_msg = note.clone()

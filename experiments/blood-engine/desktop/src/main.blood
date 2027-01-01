@@ -12,7 +12,7 @@ pub const MENU_H: f32 = 28.0
 pub const RIBBON_H: f32 = 34.0
 pub const FORMULA_H: f32 = 32.0
 pub const COL_HEADER_H: f32 = 26.0
-pub const HSCROLL_H: f32 = 10.0
+pub const HSCROLL_H: f32 = 12.0
 pub const BOTTOM_H: f32 = 30.0
 pub const FIND_H: f32 = 32.0
 
@@ -21,7 +21,7 @@ pub const NAME_BOX_W: f32 = 86.0
 pub const COL_EDGE_W: f32 = 6.0
 pub const ROW_EDGE_H: f32 = 5.0
 pub const FILL_HANDLE: f32 = 7.0
-/// The fill handle takes presses a little outside its square
+/// The fill handle takes presses a little outside its square, but leaves most of a small cell alone
 const FILL_HANDLE_REACH: f32 = 10.0
 /// Line after the last frozen row or column, which takes this much of it
 const FREEZE_LINE: f32 = 2.0
@@ -30,7 +30,14 @@ const GAP_LINE: f32 = 2.0
 /// Bars in a header, one for each level of the group that a row or column is in
 const LEVEL_BAR: f32 = 2.0
 const LEVEL_STEP: f32 = 3.0
+/// How far the shade of the frozen panes falls
+const FREEZE_SHADOW: f32 = 6.0
 const THUMB_MIN: f32 = 28.0
+/// Says which row comes first while the vertical scroll bar is dragged
+const THUMB_BADGE_H: f32 = 24.0
+/// Distance outside the grid that makes a drag scroll by one more with each tick, and the most it gets to
+const EDGE_STEP: f32 = 40.0
+const EDGE_MAX: i32 = 5
 
 /// The longest menu, Format, just fits the default window.
 const PANEL_ROW_H: f32 = 20.0
@@ -142,7 +149,7 @@ priv enum FocusTarget {
 /// so typing goes into the active cell and Enter does not press the last clicked button again.
 priv fn focus_target_for(msg: AppMsg) -> FocusTarget {
     match msg {
-        .Resized { .. } | .Wheel { .. } | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
+        .Resized { .. } | .Wheel { .. } | .FlushWheel | .AutoScrollTick { .. } | .StopAutoScroll | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
             | .StepZoom { .. } | .SetZoom { .. } | .EditFormulaField { .. } | .MoveSuggestion { .. } | .CloseSuggestions
             | .UpdateReplaceInput { .. } | .ToggleReplaceOption { .. } | .ReplaceAll | .UpdateColorHex { .. } | .PdfExported { .. }
             | .UpdateFormulaInput { .. } | .UpdateFindInput { .. } | .UpdateRenameInput { .. } | .RunFindOrGoto
@@ -193,6 +200,8 @@ pub fn app_update(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>
 
 /// Apply one message from the window. The effect is for the caller, which may use the OS.
 pub fn app_update_live(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<AppMsg>) -> AppEffect needs { protocol.Transport } {
+    // Noted down for later, or for the next frame
+    if app_only_notes(msg) { return app_apply(mut s, move msg) }
     let target = focus_target_for(msg)
     let start = std.perf.now_ns()
     let had_editor = s.editing && active_cell_drawn(s)
@@ -209,6 +218,11 @@ pub fn app_update_live(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<Ap
             let _ = app_apply(mut s, .Resized { w: s.window_w, h: s.window_h + bars_h - extra_bars_h(s) })
         }
         s.last_op_us = std.u64.saturating_sub(std.perf.now_ns(), start) / 1000
+    }
+
+    if s.auto_scroll is .Some(a) && a.due {
+        s.auto_scroll = .Some(AutoScroll { due: false, waiting: true, ..a })
+        cmds.after(std.time.millis(AUTO_SCROLL_MS), .AutoScrollTick { gen: a.gen })
     }
 
     if s.pending_confirm.is_some() {
@@ -356,6 +370,8 @@ priv fn has_fill_handle(s: DesktopApp, row: u32, col: u32) -> bool {
     row == r1 && col == c1
 }
 
+priv fn fill_handle_reach(w: f32, h: f32) -> f32 { std.num.min<f32>(FILL_HANDLE_REACH, std.num.min<f32>(w, h) * 0.35) }
+
 /// All of a merge is its first cell, but for the fill handle in its last corner.
 pub fn grid_zone_at(s: DesktopApp, x: f32, y: f32) -> GridZone {
     if x < 0.0 || y < 0.0 { return .Outside }
@@ -369,9 +385,10 @@ pub fn grid_zone_at(s: DesktopApp, x: f32, y: f32) -> GridZone {
         return if y >= top + h - row_edge_h(h) { .RowEdge { row } } else { .RowHeader { row } }
     }
     let .Some((col, left, w)) = grid_col_at(s, x) else { return .Outside }
-    let on_corner = x >= left + w - FILL_HANDLE_REACH && y >= top + h - FILL_HANDLE_REACH
-    if on_corner && has_fill_handle(s, row, col) { return .FillHandle }
+    // The button reaches into the corner of a small cell, and is drawn over it
     if chip_at(s, row, col, x, y) is .Some(chip) { return if chip is .Filter { col: at, .. } { .FilterButton { col: at } } else { .ListButton } }
+    let reach = fill_handle_reach(w, h)
+    if x >= left + w - reach && y >= top + h - reach && has_fill_handle(s, row, col) { return .FillHandle }
     match app_merge_at(s, row, col) {
         .Some(m) => .Cell { row: m.r0, col: m.c0 }
         .None => .Cell { row, col }
@@ -402,7 +419,43 @@ pub fn grid_drag_cell(s: DesktopApp, x: f32, y: f32, from_frozen_row: bool, from
             .None => grid_col_after(s)
         }
     }
-    (std.num.min<u32>(row, s.total_rows - 1), std.num.min<u32>(col, s.display_col_count - 1))
+    // Blank columns past the last one count as far as they are drawn
+    let last_drawn = if s.view_cols.is_empty() { 0u32 } else { s.view_cols[s.view_cols.len() - 1] }
+    (std.num.min<u32>(row, s.total_rows - 1), std.num.min<u32>(col, std.num.max<u32>(s.display_col_count - 1, last_drawn)))
+}
+
+/// Rows and columns per tick that a drag held at this point scrolls. None inside the grid.
+pub fn grid_edge_speed(s: DesktopApp, x: f32, y: f32) -> (i32, i32) {
+    (edge_speed(y, COL_HEADER_H, grid_h(s)), edge_speed(x, APP_GUTTER_W, grid_w(s)))
+}
+
+priv fn edge_speed(at: f32, start: f32, end: f32) -> i32 {
+    let out = if at < start { at - start } else if at >= end { at - end } else { return 0 }
+    let steps = std.num.min<i32>(1 + (std.f32.abs(out) / EDGE_STEP).to_i32(), EDGE_MAX)
+    if at < start { -steps } else { steps }
+}
+
+/// The pointer for what is under it.
+pub fn grid_cursor(s: DesktopApp, x: f32, y: f32) -> ui.PointerCursor {
+    // The edge may lag behind while it is dragged
+    if s.resizing_col.is_some() { return .ResizeEW }
+    if s.resizing_row.is_some() { return .ResizeNS }
+    match grid_zone_at(s, x, y) {
+        .ColEdge { .. } => .ResizeEW
+        .RowEdge { .. } => .ResizeNS
+        .FilterButton { .. } | .ListButton => .Pointer
+        .Cell { row, col } => if app_edits_here(s) && (row, col) == app_active_cell(s) { .Text } else if cell_has_link(s, row, col) { .Pointer } else { .Default }
+        _ => .Default
+    }
+}
+
+priv fn hover_reply(s: DesktopApp, cursor: ui.PointerCursor) -> ui.Reply<AppMsg> {
+    if s.cursor == cursor { .Pass } else { .Send(.HoverCursor { cursor }) }
+}
+
+/// Shows the text pointer over the field just drawn.
+priv fn hover_text(s: DesktopApp, mut v: ui.View<AppMsg>) {
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e => hover_reply(s, if e.kind is .Leave { .Default } else { .Text }) }
 }
 
 // ── Grid Input ──────────────────────────────────────────────────────────────
@@ -457,7 +510,17 @@ priv fn grid_drag_move(s: DesktopApp, start: GridZone, x: f32, y: f32) -> Option
         .ColHeader { .. } => if col == s.focus_col { .None } else { .Some(.SelectCol { col, extend: true }) }
         .RowHeader { .. } => if row == s.focus_row { .None } else { .Some(.SelectRow { row, extend: true }) }
         .Cell { .. } => {
-            if row == s.focus_row && col == s.focus_col { .None } else { .Some(.SelectCell { row, col, extend: true }) }
+            let (drow, dcol) = grid_edge_speed(s, x, y)
+            let stays = row == s.focus_row && col == s.focus_col
+            let .Some(a) = s.auto_scroll else {
+                if stays && (drow, dcol) == (0, 0) { return .None }
+                return .Some(if (drow, dcol) == (0, 0) { .SelectCell { row, col, extend: true } } else { .DragEdge { row, col, drow, dcol } })
+            }
+            if (drow, dcol) == (0, 0) { return .Some(.SelectCell { row, col, extend: true }) }
+            // The ticks move it along, not each little move of the pointer
+            let to = (if drow == 0 { row } else { s.focus_row }, if dcol == 0 { col } else { s.focus_col })
+            if to == (s.focus_row, s.focus_col) && (drow, dcol) == (a.drow, a.dcol) { return .None }
+            .Some(.DragEdge { row: to.0, col: to.1, drow, dcol })
         }
         _ => .None
     }
@@ -475,8 +538,8 @@ priv fn grid_drag(s: DesktopApp, e: ui.DragEvent) -> Option<AppMsg> {
     match e.kind {
         .Start => if picks_cell(s, start) is .Some((row, col)) { .Some(.PickFormulaCell { row, col, extend: false }) } else { grid_press(start, false) }
         .Move => grid_drag_move(s, start, e.x - e.rect.x, e.y - e.rect.y)
-        .End => if s.fill_drag_active { .Some(.EndFillDrag) } else { .None }
-        .Cancel => if s.fill_drag_active { .Some(.CloseOverlays) } else { .None }
+        .End => if s.fill_drag_active { .Some(.EndFillDrag) } else if s.auto_scroll.is_some() { .Some(.StopAutoScroll) } else { .None }
+        .Cancel => if s.fill_drag_active { .Some(.CloseOverlays) } else if s.auto_scroll.is_some() { .Some(.StopAutoScroll) } else { .None }
     }
 }
 
@@ -500,10 +563,18 @@ priv fn grid_right_press(s: DesktopApp, e: ui.InputEvent) -> ui.Reply<AppMsg> {
     .Send(.OpenContextMenu { x: e.rect.x + e.x, y: e.rect.y + e.y, row, col })
 }
 
+/// `sideways` turns a vertical wheel, as Shift does.
+priv fn queue_wheel(e: ui.InputEvent, dx: f32, dy: f32, precise: bool, sideways: bool) -> ui.Reply<AppMsg> {
+    let (x, y) = if sideways { (dx + dy, 0.0f32) } else { (dx, dy) }
+    .Send(.WheelQueued { dx: x, dy: y, precise, at_ms: e.time_ns / 1000000 })
+}
+
 priv fn grid_input(s: DesktopApp, move e: ui.InputEvent) -> ui.Reply<AppMsg> {
     match e.kind {
-        .Wheel { dy, .. } if e.mods.cmd || e.mods.ctrl => if dy == 0.0 { .Take } else { .Send(.StepZoom { zoom_in: dy < 0.0 }) }
-        .Wheel { dx, dy, .. } => .Send(.Wheel { dx, dy, shift: e.mods.shift })
+        .Wheel { dy, precise, .. } if e.mods.cmd || e.mods.ctrl => if dy == 0.0 { .Take } else { .Send(.ZoomQueued { dy, precise }) }
+        .Wheel { dx, dy, precise } => queue_wheel(e, dx, dy, precise, e.mods.shift)
+        .Move => hover_reply(s, grid_cursor(s, e.x, e.y))
+        .Leave => hover_reply(s, .Default)
         .Down { button: .Right, .. } => grid_right_press(s, e)
         // A plain press goes on to `grid_drag`, which knows about neither Shift nor double clicks
         .Down { button: .Left, clicks } => {
@@ -588,35 +659,71 @@ priv fn row_track(s: DesktopApp) -> ScrollTrack {
 }
 
 priv fn col_track(s: DesktopApp) -> ScrollTrack {
-    scroll_track(std.num.max<f32>(grid_w(s) - APP_GUTTER_W, 1.0), s.scroll_col, app_max_scroll_col(s), s.visible_cols, s.display_col_count)
+    scroll_track(std.num.max<f32>(grid_w(s) - APP_GUTTER_W, 1.0), s.scroll_col, std.num.max<u32>(app_max_scroll_col(s), s.scroll_col), s.visible_cols, app_scroll_col_count(s))
 }
 
-/// `at` is the pointer on the track. The thumb is held where it was pressed, and a press beside it
-/// centers it on the pointer.
-priv fn scroll_drag(t: ScrollTrack, at: f32, held: Option<f32>) -> u32 { scroll_track_value(t, at - (held ?? t.thumb / 2.0)) }
+/// `start` and `at` are the pointer along the track. All of the bar's width takes the thumb, so that it can be
+/// grabbed at the edge of the screen. A press beside it goes on by a page.
+priv fn scroll_drag(s: DesktopApp, t: ScrollTrack, vertical: bool, kind: ui.DragKind, start: f32, at: f32) -> Option<AppMsg> {
+    match kind {
+        .Start => if start >= t.pos && start < t.pos + t.thumb { .Some(.GrabThumb { vertical, hold: start - t.pos }) } else {
+            .Some(scroll_page(s, vertical, start >= t.pos))
+        }
+        .Move => {
+            let .Some(held) = s.thumb_hold else { return .None }
+            if held.vertical != vertical { return .None }
+            scroll_jump(s, vertical, scroll_track_value(t, at - held.offset))
+        }
+        .End | .Cancel => if s.thumb_hold.is_some() { .Some(.DropThumb) } else { .None }
+    }
+}
+
+priv fn scroll_jump(s: DesktopApp, vertical: bool, to: u32) -> Option<AppMsg> {
+    if to == (if vertical { s.scroll_row } else { s.scroll_col }) { return .None }
+    .Some(if vertical { .JumpTo { row: to, col: s.scroll_col } } else { .JumpTo { row: s.scroll_row, col: to } })
+}
+
+/// As much as is visible but one row or column, which stays as a landmark. At the start of the sheet the
+/// frozen ones are among the visible.
+priv fn scroll_page(s: DesktopApp, vertical: bool, on: bool) -> AppMsg {
+    let (shown, pinned) = if vertical {
+        (s.visible_rows, if s.scroll_row == 0 { app_frozen_row_list(s).len() } else { 0u64 })
+    } else {
+        (s.visible_cols, if s.scroll_col == 0 { app_frozen_col_list(s).len() } else { 0u64 })
+    }
+    let page = std.num.max<i32>(shown.to_i32() - pinned.to_i32() - 1, 1)
+    let delta = if on { page } else { -page }
+    if vertical { .ScrollRows { delta } } else { .ScrollCols { delta } }
+}
+
+/// The wheel over a scroll bar, and a press with Shift, which jumps to that place.
+priv fn scroll_bar_input(s: DesktopApp, t: ScrollTrack, vertical: bool, e: ui.InputEvent) -> ui.Reply<AppMsg> {
+    match e.kind {
+        .Wheel { dx, dy, precise } => queue_wheel(e, dx, dy, precise, !vertical)
+        .Down { button: .Left, .. } if e.mods.shift => {
+            let at = if vertical { e.y } else { e.x }
+            match move scroll_jump(s, vertical, scroll_track_value(t, at - t.thumb / 2.0)) {
+                .Some(msg) => .Send(msg)
+                .None => .Take
+            }
+        }
+        _ => .Pass
+    }
+}
 
 priv fn draw_vscroll(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     let t = row_track(s)
     let head = v.style(ui.Style { bg: .Some(p.header) })
     let track = v.style(ui.Style { bg: .Some(p.chrome), pad: ui.Insets.xy(2.0, 0.0), clip_children: true, snap_children: true })
-    let thumb = v.style(ui.Style {
-        bg: .Some(p.scroll_thumb), hover_bg: .Some(p.scroll_thumb_hover), pressed_bg: .Some(p.scroll_thumb_hover), radius: 4.0,
-    })
+    let thumb = v.style(thumb_look(s, p, true))
     v.col("vscroll", ui.Box { w: .Fixed(APP_SCROLLBAR_W), h: .Fill }) { mut v =>
         v.rect("head", ui.Box { h: .Fixed(COL_HEADER_H), style: head })
         v.col("track", ui.Box { h: .Fill, style: track }) { mut v =>
             v.spacer("above", .Fill, .Fixed(t.pos))
             v.rect("thumb", ui.Box { h: .Fixed(t.thumb), style: thumb })
-            v.on_drag { e =>
-                if e.kind is .Start | .End | .Cancel { return .None }
-                let top = MENU_H + RIBBON_H + FORMULA_H + COL_HEADER_H + full_window_h(s) - s.window_h
-                .Some(.JumpTo { row: scroll_drag(t, e.y - top, .Some(e.start_y - e.rect.y)), col: s.scroll_col })
-            }
         }
-        v.on_drag { e =>
-            if e.kind is .End | .Cancel { return .None }
-            .Some(.JumpTo { row: scroll_drag(t, e.y - e.rect.y, .None), col: s.scroll_col })
-        }
+        v.on_drag { e => scroll_drag(s, t, true, e.kind, e.start_y - e.rect.y, e.y - e.rect.y) }
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Wheel)) { move e => scroll_bar_input(s, t, true, e) }
         v.describe_label("Vertical scroll bar")
     }
 }
@@ -624,26 +731,43 @@ priv fn draw_vscroll(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
 priv fn draw_hscroll(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     let t = col_track(s)
     let track = v.style(ui.Style { bg: .Some(p.chrome), pad: ui.Insets.xy(0.0, 2.0), clip_children: true, snap_children: true })
-    let thumb = v.style(ui.Style {
-        bg: .Some(p.scroll_thumb), hover_bg: .Some(p.scroll_thumb_hover), pressed_bg: .Some(p.scroll_thumb_hover), radius: 3.0,
-    })
+    let thumb = v.style(thumb_look(s, p, false))
     let bar = v.style(ui.Style { bg: .Some(p.chrome) })
     v.row("hscroll", ui.Box { h: .Fixed(HSCROLL_H), style: bar }) { mut v =>
         v.spacer("gutter", .Fixed(APP_GUTTER_W), .Fill)
         v.row("track", ui.Box { h: .Fill, style: track }) { mut v =>
             v.spacer("before", .Fixed(t.pos), .Fill)
             v.rect("thumb", ui.Box { w: .Fixed(t.thumb), h: .Fill, style: thumb })
-            v.on_drag { e =>
-                if e.kind is .Start | .End | .Cancel { return .None }
-                .Some(.JumpTo { row: s.scroll_row, col: scroll_drag(t, e.x - APP_GUTTER_W, .Some(e.start_x - e.rect.x)) })
-            }
         }
-        v.on_drag { e =>
-            if e.kind is .End | .Cancel { return .None }
-            .Some(.JumpTo { row: s.scroll_row, col: scroll_drag(t, e.x - e.rect.x, .None) })
-        }
+        v.on_drag { e => scroll_drag(s, t, false, e.kind, e.start_x - e.rect.x, e.x - e.rect.x) }
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Wheel)) { move e => scroll_bar_input(s, t, false, e) }
         v.describe_label("Horizontal scroll bar")
         v.spacer("end", .Fixed(APP_SCROLLBAR_W), .Fill)
+    }
+}
+
+/// The track has the handlers, so the thumb shows itself with it.
+priv fn thumb_look(s: DesktopApp, p: Palette, vertical: bool) -> ui.Style {
+    let held = s.thumb_hold is .Some(h) && h.vertical == vertical
+    ui.Style {
+        bg: .Some(if held { p.scroll_thumb_hover } else { p.scroll_thumb }), hover_bg: .Some(p.scroll_thumb_hover), radius: 4.0, inherit_hover: true,
+    }
+}
+
+/// Beside the thumb while it is held, as the rows fly by.
+priv fn draw_thumb_badge(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let t = row_track(s)
+    let text = "Row ${s.scroll_row + 1}"
+    let font = font_semibold(UI_FONT_PT)
+    let w = v.measure_text(text, font) + 20.0
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, snap_children: true })
+    let card = v.style(ui.Style {
+        bg: .Some(p.raised), border: .Some(p.outline), border_w: 1.0, radius: 6.0, blocks_input: false, shadow_blur: 10.0, shadow_dy: 2.0, shadow_alpha: 0.2,
+    })
+    let name = ink(mut v, p.text, font)
+    let pad = ui.Insets { left: grid_w(s) - w - 8.0, top: grid_top(s) + COL_HEADER_H + std.num.max<f32>(t.pos + (t.thumb - THUMB_BADGE_H) / 2.0, 0.0) }
+    v.col("thumb_badge", ui.Box { h: .Fill, style: layer, pad }) { mut v =>
+        v.row("card", ui.Box { w: .Fixed(w), h: .Fixed(THUMB_BADGE_H), style: card, align: .Center, justify: .Center }) { mut v => v.text("row", text, name) }
     }
 }
 
@@ -658,6 +782,15 @@ priv fn quiet_button(p: Palette, color: ui.Color) -> ui.Style {
     ui.Style {
         bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), color: .Some(color),
         radius: 4.0, pad: ui.Insets.zero(), font: font_text(UI_FONT_PT), text_align: .Some(.Center),
+    }
+}
+
+/// Put over the look of a plain button, makes it the one to press.
+priv fn primary_button(p: Palette, plain: ui.Style) -> ui.Style {
+    let shade = ui.Color.from_rgb(0, 1.0)
+    ui.Style {
+        bg: .Some(p.accent_fill), hover_bg: .Some(ui.Color.over_srgb(p.accent_fill, shade, 0.12)), pressed_bg: .Some(ui.Color.over_srgb(p.accent_fill, shade, 0.22)),
+        border: .Some(p.accent_fill), color: .Some(p.on_accent), ..plain
     }
 }
 
@@ -700,9 +833,9 @@ priv fn paint_bottom_line(mut v: ui.View<AppMsg>, w: f32, color: ui.Color) {
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: 1.0 }, fill: color, pin_y: .End })
 }
 
-/// Of a field that holds `text`. Without any, its hint is muted so it does not pass for a value.
+/// Of a field that holds `text`. Without any, its hint is dimmed so it does not pass for a value.
 priv fn hinted_spec(mut v: ui.View<AppMsg>, p: Palette, w: ui.Sizing, border: ui.Color, text: str) -> ui.FieldSpec {
-    field_spec(mut v, if text.is_empty() { Palette { text: p.muted, ..p } } else { p }, w, border)
+    field_spec(mut v, if text.is_empty() { Palette { text: p.placeholder, ..p } } else { p }, w, border)
 }
 
 priv fn field_spec(mut v: ui.View<AppMsg>, p: Palette, w: ui.Sizing, border: ui.Color) -> ui.FieldSpec {
@@ -729,7 +862,7 @@ priv fn draw_menu_bar(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     let closed = v.style(base)
     let open = v.style(ui.Style { bg: .Some(p.pressed), hover_bg: .Some(p.pressed), ..base })
     let name_ink = ink(mut v, p.muted, font_text(UI_FONT_PT))
-    let state = if s.unsaved { p.unsaved } else { p.formula }
+    let state = if s.unsaved { p.unsaved } else { p.muted }
     let badge = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.chrome, state, 0.16)), radius: 9.0, pad: ui.Insets.xy(8.0, 0.0) })
     let badge_ink = ink(mut v, state, font_semibold(11.0))
     let link = if s.remote.lost.is_some() { p.error } else { p.accent }
@@ -1134,11 +1267,7 @@ priv fn draw_confirm(s: DesktopApp, p: Palette, action: PendingDiscardAction, mu
     let note = ink(mut v, p.muted, font_text(12.5))
     let plain_look = ui.Style { bg: .Some(p.raised), border: .Some(p.outline), border_w: 1.0, radius: 5.0, text_trim: .Cap, ..quiet_button(p, p.text) }
     let plain = v.style(plain_look)
-    let primary = v.style(ui.Style {
-        bg: .Some(p.accent), hover_bg: .Some(ui.Color.over_srgb(p.accent, p.on_accent, 0.12)),
-        pressed_bg: .Some(ui.Color.over_srgb(p.accent, p.on_accent, 0.2)), border: .Some(p.accent), color: .Some(p.on_accent),
-        font: font_semibold(UI_FONT_PT), ..plain_look
-    })
+    let primary = v.style(ui.Style { font: font_semibold(UI_FONT_PT), ..primary_button(p, plain_look) })
     let name = match s.file_path { .Some(path) => path_file_name(path), .None => "Untitled" }
     v.stack("confirm", ui.Box { h: .Fill, style: scrim }) { mut v =>
         v.key(.Escape, ui.Mods {}, .CancelConfirm)
@@ -1231,7 +1360,7 @@ priv fn draw_find(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     let name = ink(mut v, p.muted, font_text(UI_FONT_PT))
     let l = pill_looks(p)
     let look = ui.Style { border: .Some(p.outline), border_w: 1.0, ..l.plain }
-    let spec = field_spec(mut v, p, .Fixed(300.0), p.accent)
+    let spec = hinted_spec(mut v, p, .Fixed(300.0), p.accent, s.find_input)
     v.row("find", ui.Box { gap: 6.0, ..bar }) { mut v =>
         paint_bottom_line(mut v, s.window_w, p.divider)
         v.text("name", "Find / Go to", name)
@@ -1239,6 +1368,7 @@ priv fn draw_find(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
         // These win over the grid's Enter and Escape while the field has the focus
         v.on_key(.Enter, ui.Mods {}, .RunFindOrGoto)
         v.on_key(.Escape, ui.Mods {}, .CloseFind)
+        hover_text(s, mut v)
         draw_pill(mut v, "go", "Next", "Find next", 48.0, look, font_text(UI_FONT_PT), .RunFindOrGoto)
         draw_pill(mut v, "close", ICON_CLOSE, "Close find", 26.0, l.plain, ui.Font.sized(11.0, FACE_ICONS), .CloseFind)
     }
@@ -1246,13 +1376,13 @@ priv fn draw_find(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
 
 priv fn draw_formula_bar(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     let bar = bar_box(mut v, FORMULA_H, p.ribbon)
-    let badge = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.ribbon, p.formula, 0.16)), radius: 4.0 })
-    let fx = ink(mut v, p.formula, font_semibold(12.0))
+    let badge = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.ribbon, p.muted, 0.14)), radius: 4.0 })
+    let fx = ink(mut v, p.muted, font_semibold(12.0))
     let l = pill_looks(p)
     let button = if s.editing { l.plain } else { l.off }
     let icon = ui.Font.sized(11.0, FACE_ICONS)
-    let name_spec = field_spec(mut v, p, .Fixed(NAME_BOX_W), if s.name_box_editing { p.accent } else { p.outline })
-    let spec = field_spec(mut v, p, .Fill, if s.editing { p.formula } else { p.outline })
+    let name_spec = hinted_spec(mut v, p, .Fixed(NAME_BOX_W), if s.name_box_editing { p.accent } else { p.outline }, s.name_box_input)
+    let spec = hinted_spec(mut v, p, .Fill, if s.editing { p.accent } else { p.outline }, s.formula_input)
     v.row("formula", ui.Box { gap: 6.0, ..bar }) { mut v =>
         paint_bottom_line(mut v, s.window_w, p.divider)
         v.field("name_box", "Name box", s.name_box_input, name_spec) { move text =>
@@ -1260,9 +1390,12 @@ priv fn draw_formula_bar(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
         }
         v.on_key(.Enter, ui.Mods {}, .CommitNameBox)
         v.on_key(.Escape, ui.Mods {}, .CancelNameBox)
+        hover_text(s, mut v)
         draw_divider(mut v, p, "div_fx")
         v.row("fx", ui.Box { w: .Fixed(26.0), h: .Fixed(20.0), style: badge, align: .Center, justify: .Center }) { mut v => v.text("mark", "fx", fx) }
-        v.text_field("input", "Enter a value or =formula", s.formula_field, spec, { move change => AppMsg.EditFormulaField { change: move change, in_bar: true } })
+        v.text_field("input", "", s.formula_field, spec, { move change => AppMsg.EditFormulaField { change: move change, in_bar: true } })
+        v.describe_label("Formula bar")
+        hover_text(s, mut v)
         draw_pill(mut v, "commit", ICON_CHECK, "Commit", 26.0, button, icon, .CommitEdit { move_row: 0, move_col: 0 })
         draw_pill(mut v, "cancel", ICON_CLOSE, "Cancel", 26.0, button, icon, .CancelEdit)
     }
@@ -1289,7 +1422,8 @@ priv fn cell_color(p: Palette, c: engine.ViewportCell) -> ui.Color {
     if c.fmt.text_rgb is .Some(value) { return ui.Color.from_rgb(value, 1.0) }
     if text_color_palette(p, c.fmt.text_color_idx) is .Some(color) { return color }
     if c.has_hyperlink { return p.accent }
-    if c.is_formula && c.fmt.fill_rgb.is_none() { p.formula } else { plain_ink(p, c.fmt) }
+    // What is calculated reads like what was typed; the formula bar tells them apart
+    plain_ink(p, c.fmt)
 }
 
 priv fn cell_text_align(c: engine.ViewportCell) -> ui.TextAlign {
@@ -1414,6 +1548,10 @@ priv fn paint_cell(
     let base = fill ?? p.canvas
     let bg = if !washed { base } else if fill.is_some() { ui.Color.over_srgb(base, p.accent, 0.25) } else { p.selection }
     let _ = v.paint_rect(ui.PaintRect { at: inner, fill: bg })
+    if washed {
+        let _ = paint_block(mut v, w - 1.0, 0.0, 1.0, h, p.selection_grid)
+        let _ = paint_block(mut v, 0.0, h - 1.0, w - 1.0, 1.0, p.selection_grid)
+    }
     paint_data_bar(p, w, h, bg, c, mut v)
 
     for r in s.formula_refs {
@@ -1445,7 +1583,7 @@ priv fn paint_borders(mut v: ui.View<AppMsg>, b: ui.Rect, lines: engine.CellBord
 priv fn paint_outline(s: DesktopApp, p: Palette, l: GridLooks, at: CellSpan, w: f32, h: f32, mut v: ui.View<AppMsg>) {
     let (r0, r1, c0, c1) = l.shown
     if l.is_active(at) && app_edits_here(s) {
-        paint_sides(mut v, w, h, 2.0, p.formula, Sides {})
+        paint_sides(mut v, w, h, 2.0, p.accent, Sides {})
     } else if span_overlaps(at, r0, r1, c0, c1) {
         paint_sides(mut v, w, h, 2.0, p.accent, span_sides(at, r0, r1, c0, c1))
     }
@@ -1503,7 +1641,7 @@ priv fn grid_looks(s: DesktopApp, mut v: ui.View<AppMsg>, p: Palette) -> GridLoo
         row: v.style(ui.Style { snap_children: true }),
         head: v.style(clip),
         letter: ink(mut v, p.muted, font_semibold(11.5)),
-        letter_on: ink(mut v, p.text, font_bold(11.5)),
+        letter_on: ink(mut v, p.text, font_semibold(11.5)),
         number: ink(mut v, p.muted, number_font),
         number_on: ink(mut v, p.text, number_font),
         number_filtered: ink(mut v, p.accent, number_font),
@@ -1521,6 +1659,30 @@ priv fn ends_frozen_rows(s: DesktopApp, row: u32) -> bool { row < s.freeze_rows 
 
 priv fn paint_freeze_edge(p: Palette, w: f32, h: f32, mut v: ui.View<AppMsg>) {
     let _ = paint_block(mut v, w - FREEZE_LINE, 0.0, FREEZE_LINE, h, p.freeze_line)
+}
+
+/// The cells that scroll lie a little lower than the frozen ones.
+priv fn draw_freeze_shadow(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let (rows, down) = app_fit_frozen_rows(s)
+    let (cols, across) = app_fit_frozen_cols(s)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, clip_children: true, snap_children: true })
+    let shade = ui.Style { blocks_input: false, gradient: .Some(ui.Gradient { from: p.freeze_shadow, to: p.freeze_shadow.with_alpha(0.0), vertical: true }) }
+    let below = v.style(shade)
+    let beside = v.style(ui.Style { gradient: .Some(ui.Gradient { from: p.freeze_shadow, to: p.freeze_shadow.with_alpha(0.0) }), ..shade })
+    v.stack("freeze_shadow", ui.Box { h: .Fill, style: layer }) { mut v =>
+        let (x, y) = (APP_GUTTER_W + across, COL_HEADER_H + down)
+        if rows > 0 && y + FREEZE_SHADOW < grid_h(s) {
+            v.col("rows", ui.Box { h: .Fill, pad: ui.Insets { top: grid_top(s) + y } }) { mut v =>
+                v.rect("shade", ui.Box { w: .Fixed(grid_w(s)), h: .Fixed(FREEZE_SHADOW), style: below })
+            }
+        }
+        if cols > 0 && x + FREEZE_SHADOW < grid_w(s) {
+            v.col("cols", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: grid_top(s) } }) { mut v =>
+                v.rect("shade", ui.Box { w: .Fixed(FREEZE_SHADOW), h: .Fixed(grid_h(s)), style: beside })
+            }
+        }
+    }
+    v.decorative()
 }
 
 /// Part of a merge in one pane, by index into the rows of the pane and into their cells.
@@ -1688,7 +1850,7 @@ priv fn cell_place(valign: engine.VerticalAlign) -> ui.Align {
 /// Edits the same text as the formula bar. Enter, Escape and Tab reach the window's shortcuts.
 priv fn draw_inline_editor(s: DesktopApp, p: Palette, w: f32, h: f32, fmt: engine.CellFormat, mut v: ui.View<AppMsg>) {
     let style = v.style(ui.Style {
-        bg: .Some(p.field), color: .Some(p.text), caret_ink: .Some(p.formula), border: .Some(p.formula), border_w: 0.0,
+        bg: .Some(p.field), color: .Some(p.text), caret_ink: .Some(p.accent), border: .Some(p.accent), border_w: 0.0,
         pad: ui.Insets.xy(std.num.max<f32>(cell_pad(s) - 2.0, 0.0), 0.0), font: cell_font(false, fmt, s.zoom_pct),
     })
     let spec = ui.FieldSpec { w: .Fixed(w - 4.0), h: .Fixed(h - 4.0), style }
@@ -1845,7 +2007,7 @@ priv fn draw_col_header(s: DesktopApp, p: Palette, l: GridLooks, col: u32, on: b
     let w = app_col_width(s, col)
     v.row_ix(col.to_u64(), ui.Box { w: .Fixed(w), h: .Fixed(COL_HEADER_H), style: l.head }) { mut v =>
         paint_header(p, w, COL_HEADER_H, on, true, mut v)
-        for i in 0..(s.col_outlines.lookup(col) ?? 0) { let _ = paint_block(mut v, 0.0, LEVEL_STEP * i.to_f32(), w - 1.0, LEVEL_BAR, p.formula) }
+        for i in 0..(s.col_outlines.lookup(col) ?? 0) { let _ = paint_block(mut v, 0.0, LEVEL_STEP * i.to_f32(), w - 1.0, LEVEL_BAR, p.muted) }
         // One line on each side of where columns are hidden
         if col > 0 && s.hidden_cols.contains(col - 1) { let _ = paint_block(mut v, 0.0, 0.0, GAP_LINE, COL_HEADER_H, p.accent) }
         if s.hidden_cols.contains(col + 1) { let _ = paint_block(mut v, w - 1.0 - GAP_LINE, 0.0, GAP_LINE, COL_HEADER_H, p.accent) }
@@ -1874,7 +2036,7 @@ priv fn draw_grid_row(
         if last_frozen { let _ = paint_block(mut v, 0.0, h, s.window_w, FREEZE_LINE, p.freeze_line) }
         v.col("number", ui.Box { w: .Fixed(APP_GUTTER_W), h: .Fixed(h), style: l.head }) { mut v =>
             paint_header(p, APP_GUTTER_W, h, on, false, mut v)
-            for i in 0..(s.row_outlines.lookup(row) ?? 0) { let _ = paint_block(mut v, LEVEL_STEP * i.to_f32(), 0.0, LEVEL_BAR, h, p.formula) }
+            for i in 0..(s.row_outlines.lookup(row) ?? 0) { let _ = paint_block(mut v, LEVEL_STEP * i.to_f32(), 0.0, LEVEL_BAR, h, p.muted) }
             if row > 0 && app_row_hidden_by_hand(s, row - 1) { let _ = paint_block(mut v, 0.0, 0.0, APP_GUTTER_W, GAP_LINE, p.accent) }
             if app_row_hidden_by_hand(s, row + 1) { let _ = paint_block(mut v, 0.0, h - 1.0 - GAP_LINE, APP_GUTTER_W, GAP_LINE, p.accent) }
             v.row("name", ui.Box { h: .Fixed(h - edge_h), align: .Center, justify: .Center, pad: ui.Insets { top: edge_h } }) { mut v =>
@@ -1905,7 +2067,7 @@ priv fn draw_grid(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
             }
         }
         v.on_drag { e => grid_drag(s, e) }
-        let mask = ui.InputMask.of(.Down).with(.Wheel).with(.Key).with(.Text)
+        let mask = ui.InputMask.of(.Down).with(.Wheel).with(.Key).with(.Text).with(.Move).with(.Leave)
         v.on_input_masked(mask) { move e => grid_input(s, move e) }
         v.describe_label("Sheet ${app_active_sheet_name(s)}, ${app_selection_label(s)}")
         draw_vscroll(s, p, mut v)
@@ -1942,7 +2104,6 @@ priv fn draw_tabs(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     let line_off = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
     let l = pill_looks(p)
     let icon = ui.Font.sized(11.0, FACE_ICONS)
-    let spec = field_spec(mut v, p, .Fixed(150.0), p.accent)
     let clip = v.style(ui.Style { clip_children: true, snap_children: true })
     let shown: Vec<u64> = Vec.new()
     let active: u64 = 0
@@ -1958,9 +2119,11 @@ priv fn draw_tabs(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
             let i = shown[n]
             let on = n == active
             if on && s.rename_open {
+                let spec = hinted_spec(mut v, p, .Fixed(150.0), p.accent, s.rename_input)
                 v.field("rename_input", "Sheet name", s.rename_input, spec) { move text => .UpdateRenameInput { text: move text } }
                 v.on_key(.Enter, ui.Mods {}, .CommitRenameSheet)
                 v.on_key(.Escape, ui.Mods {}, .CancelRenameSheet)
+                hover_text(s, mut v)
                 continue
             }
             v.col_at("tab", i, ui.Box { w: .Hug, h: .Fill }) { mut v =>
@@ -2101,8 +2264,10 @@ pub fn draw(s: DesktopApp, mut v: ui.View<AppMsg>) {
             draw_bottom(s, p, mut v)
             draw_shortcuts(s, mut v)
         }
+        if s.freeze_rows > 0 || s.freeze_cols > 0 { draw_freeze_shadow(s, p, mut v) }
         draw_spills(s, p, mut v)
         if !s.charts.is_empty() { draw_charts(s, p, mut v) }
+        if s.thumb_hold is .Some(held) && held.vertical { draw_thumb_badge(s, p, mut v) }
         if s.pending_confirm is .Some(action) {
             draw_confirm(s, p, action, mut v)
         } else if app_open_builder(s) is .Some(kind) {
@@ -2336,6 +2501,8 @@ priv fn run_window(move app: DesktopApp) -> u8
     runner.font(FACE_ICONS, "Segoe MDL2 Assets")
     runner.font(FACE_ITALIC, "SegoeUI-Italic")
     runner.font(FACE_BOLD_ITALIC, "SegoeUI-BoldItalic")
+    runner.font(FACE_NUMBER, "SegoeUI")
+    runner.font(FACE_NUMBER_BOLD, "SegoeUI-Bold")
     loop {
         let inbox = LiveInbox.open()
         let end: PumpEnd = if host.app.remote.live {
@@ -2369,6 +2536,7 @@ priv fn pump_window(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, mut host: Ap
     }
     let doc_id = host.app.remote.doc_id.clone()
     let started = runner.is_open(ui.app.MAIN)
+    let cursor: Option<ui.PointerCursor> = .None
     while runner.next(
         mut host,
         { h, mut sh =>
@@ -2386,6 +2554,13 @@ priv fn pump_window(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, mut host: Ap
             started = true
             // Nothing has the focus in a new window, and typing should reach the active cell
             tell(mut runner, mut host, .CancelEdit)
+        }
+        // All wheel events of this turn at once, for the next frame
+        if app_wheel_pending(host.app) { tell(mut runner, mut host, .FlushWheel) }
+        if cursor != .Some(host.app.cursor) {
+            let now = host.app.cursor
+            cursor = .Some(now)
+            let _ = runner.with_window(ui.app.MAIN) { mut w => let _ = w.set_cursor(now) }
         }
         if move take_live_news(inbox) is .Some(news) { tell(mut runner, mut host, move news) }
         // The answer to one effect can ask for the next: a save before closing ends in `QuitApp`
