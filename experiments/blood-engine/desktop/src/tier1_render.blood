@@ -11,32 +11,81 @@ const ASSIST_HINT_H: f32 = 24.0
 
 // ── Text Overflow ───────────────────────────────────────────────────────────
 
-/// How wide the text of `cells[at]` is drawn if that is more than its column. `c` is that cell as it is
-/// drawn. The columns of a row end with the pane, or with the last frozen one while nothing is scrolled.
-priv fn cell_spill(s: DesktopApp, line: engine.ViewportRow, at: u64, c: engine.ViewportCell, mut v: ui.View<AppMsg>) -> Option<f32> {
-    if !(c.value is .Text { .. }) || c.fmt.wrap_text || cell_text_align(c) != .Left || at + 1 >= line.cells.len() { return .None }
-    if c.has_sparkline || cell_chip(s, line.row, c.col).is_some() { return .None }
-    let pad = 2.0 * cell_pad(s)
-    let own = app_col_width(s, c.col)
-    let font = cell_font(false, c.fmt, s.zoom_pct)
-    let text = cell_line(app_cell_text(s, line.row, c))
-    if !text_overflows(text, font, own - pad, mut v) { return .None }
-    let cols: Vec<u32> = Vec.new()
-    let widths: Vec<f32> = Vec.new()
-    let frozen = c.col < s.freeze_cols
-    let active = app_active_cell(s)
-    for i in at..line.cells.len() {
-        let col = line.cells[i].col
-        if i > at && ((col < s.freeze_cols) != frozen || (app_edits_here(s) && active == (line.row, col))) { break }
-        // The button of a filter or a list takes the place as well
-        if i > at && cell_chip(s, line.row, col).is_some() { break }
-        cols.push(col)
-        widths.push(app_col_width(s, col))
+/// A cell with text that may be wider than its column.
+@derive(Copy)
+pub struct SpillSpan {
+    pub col: u32
+    /// Width of its column and the empty cells after it, as far as the text can need them
+    pub reach: f32
+}
+
+/// Most that a byte of text takes, in font sizes.
+const SPILL_EM: f32 = 2.0
+
+/// Note the cells of the drawn rows whose text may run on, in `s.spills`. Drawing has the font to measure
+/// them with, so this leaves out only what surely fits or has no room beside it.
+priv fn app_find_spills(mut s: DesktopApp) {
+    let found: Map<u32, Vec<SpillSpan>> = Map.new()
+    let scrolled = s.scroll_col > 0
+    for i in 0..s.frozen_rows.len() {
+        if scrolled && i < s.frozen_corner_rows.len() { find_row_spills(s, s.frozen_corner_rows[i], mut found) }
+        find_row_spills(s, s.frozen_rows[i], mut found)
     }
-    // One point more than measured, as the last letter may be drawn over the edge
-    let want = v.measure_text(text, font) + pad + 1.0
-    let w = text_overflow_width(line.cells, cols, widths, 0, want, false, true, s.view_merges, line.row)
-    if w > own { .Some(w) } else { .None }
+    for i in 0..s.rows.len() {
+        if scrolled && i < s.frozen_cols_rows.len() { find_row_spills(s, s.frozen_cols_rows[i], mut found) }
+        find_row_spills(s, s.rows[i], mut found)
+    }
+    s.spills = move found
+}
+
+/// The columns of a row end with the pane, or with the last frozen one while nothing is scrolled.
+priv fn find_row_spills(s: DesktopApp, line: engine.ViewportRow, mut found: Map<u32, Vec<SpillSpan>>) {
+    let pad = 2.0 * cell_pad(s)
+    let spans: Vec<SpillSpan> = Vec.new()
+    for at in 0..line.cells.len() {
+        let .Text { val } = line.cells[at].value else { continue }
+        let (col, fmt) = (line.cells[at].col, line.cells[at].fmt)
+        if fmt.wrap_text || cell_text_align(line.cells[at]) != .Left || at + 1 >= line.cells.len() { continue }
+        let own = app_col_width(s, col)
+        let pt = cell_font(false, fmt, s.zoom_pct).effective_pt()
+        // A custom format can add to the text
+        let bytes = if s.remote.live {
+            match s.remote.displays.get_view(remote_cell_key(line.row, col)) {
+                .Some(text) => text.len()
+                .None => val.len()
+            }
+        } else if fmt.custom_num_fmt_id == 0 { val.len() } else { app_cell_text(s, line.row, line.cells[at]).len() }
+        if !may_overflow(bytes, pt, own - pad) { continue }
+        if line.cells[at].has_sparkline || cell_chip(s, line.row, col).is_some() || merge_among(s.view_merges, line.row, col).is_some() { continue }
+        let active: Option<u32> = if app_edits_here(s) && app_active_cell(s).0 == line.row { .Some(app_active_cell(s).1) } else { .None }
+        if active == .Some(col) { continue }
+
+        let cols: Vec<u32> = Vec.new()
+        let widths: Vec<f32> = Vec.new()
+        let frozen = col < s.freeze_cols
+        for i in at..line.cells.len() {
+            let next = line.cells[i].col
+            if i > at && ((next < s.freeze_cols) != frozen || active == .Some(next)) { break }
+            // The button of a filter or a list takes the place as well
+            if i > at && cell_chip(s, line.row, next).is_some() { break }
+            cols.push(next)
+            widths.push(app_col_width(s, next))
+        }
+        let most = bytes.to_f32() * pt * SPILL_EM + pad + 1.0
+        let reach = text_overflow_width(line.cells, cols, widths, 0, most, false, true, s.view_merges, line.row)
+        if reach > own { spans.push(SpillSpan { col, reach }) }
+    }
+    if spans.is_empty() { return }
+    // A row can have cells in two panes
+    if found.remove(line.row) is .Some(before) { for span in before { spans.push(span) } }
+    found.insert(line.row, move spans)
+}
+
+priv fn spill_of(s: DesktopApp, row: u32, col: u32) -> Option<SpillSpan> {
+    if s.spills.is_empty() { return .None }
+    let .Some(spans) = s.spills.get_view(row) else { return .None }
+    for i in 0..spans.len() { if spans[i].col == col { return .Some(spans[i]) } }
+    .None
 }
 
 /// Over the grid and below the charts: text that is wider than its cell, as far as the cells beside it
@@ -66,22 +115,28 @@ priv fn draw_row_spills(s: DesktopApp, p: Palette, line: engine.ViewportRow, lef
     let x = left
     let bottom = grid_top(s) + grid_h(s)
     let h = std.num.min<f32>(line.height.to_f32(), bottom - top)
-    if h <= 1.0 { return }
+    if h <= 1.0 || !s.spills.contains(line.row) { return }
     for at in 0..line.cells.len() {
         let cell_x = x
         x = x + app_col_width(s, line.cells[at].col)
-        if !(line.cells[at].value is .Text { .. }) { continue }
+        let .Some(span) = spill_of(s, line.row, line.cells[at].col) else { continue }
         let c = line.cells[at].clone()
-        if app_edits_here(s) && app_active_cell(s) == (line.row, c.col) { continue }
-        if merge_among(s.view_merges, line.row, c.col).is_some() { continue }
         if c.has_hyperlink { c.fmt.underline = true }
-        if table_look(s, p, line.row, c.col).bold { c.fmt.bold = true }
-        let .Some(full) = cell_spill(s, line, at, c, mut v) else { continue }
+        if table_bold(s, line.row, c.col) { c.fmt.bold = true }
+        let font = cell_font(false, c.fmt, s.zoom_pct)
+        let text = cell_line(app_cell_text(s, line.row, c))
+        let pad = 2.0 * cell_pad(s)
+        let full = app_col_width(s, c.col)
+        if !text_overflows(text, font, full - pad, mut v) { continue }
+        // One point more than measured, as the last letter may be drawn over the edge
+        let want = v.measure_text(text, font) + pad + 1.0
+        for i in at + 1..line.cells.len() {
+            if full >= want || full >= span.reach { break }
+            full = full + app_col_width(s, line.cells[i].col)
+        }
         let w = std.num.min<f32>(full, grid_w(s) - cell_x)
         if w <= 1.0 { continue }
-        let font = cell_font(false, c.fmt, s.zoom_pct)
         let color = cell_color(p, c)
-        let text = cell_line(app_cell_text(s, line.row, c))
         let ink = v.style(ui.Style { color: .Some(color), font, text_align: .Some(.Left) })
         let long = text.len().to_f32() * font.effective_pt() * 1.12
         v.col("spill_${line.row}_${c.col}", ui.Box { h: .Fill, pad: ui.Insets { left: cell_x, top } }) { mut v =>

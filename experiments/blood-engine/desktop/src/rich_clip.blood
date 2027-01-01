@@ -4,7 +4,22 @@ namespace desktop
 
 // ── Internal Clipboard ──────────────────────────────────────────────────────
 
-/// What was last copied in this window. The corners are in order, the last ones inclusive.
+/// Copies of more cells than this leave them in the sheet until they have to be read: as
+/// `ClipboardCell`s, 50,000 rows of 10 columns take about 100 MB.
+pub const LAZY_CLIP_CELL_THRESHOLD: u64 = 10000
+
+/// Cells read at a time when pasting from the sheet. Each part is written and recalculated by itself.
+const LAZY_PASTE_CELLS: u64 = 65536
+
+/// A copied cell whose value cannot be told from its input: a formula, or a cell that an array fills.
+priv struct ClipResult {
+    row: u32
+    col: u32
+    value: engine.CellValue
+}
+
+/// What was last copied in this window. The corners are in order, the last ones inclusive. The text
+/// that went to the OS clipboard with it is `DesktopApp.clip_tsv`.
 pub struct InternalClipboard {
     pub active: bool = false
     pub source_sheet: engine.SheetId
@@ -12,14 +27,20 @@ pub struct InternalClipboard {
     pub c0: u32 = 0
     pub r1: u32 = 0
     pub c1: u32 = 0
-    /// Text that went to the OS clipboard with the cells
-    pub tsv_snapshot: str = ""
-    /// Empty in Live mode, where the server copies from the source range itself
+    /// Empty in Live mode, where the server copies from the source range itself, and while `deferred`
     pub cells: Vec<Vec<engine.ClipboardCell>>
+    /// The cells are still to be read from the source range, which must not change before that:
+    /// `internal_clip_materialize` comes first.
+    pub deferred: bool = false
+    /// Last row and column to read while `deferred`. Before `r1` and `c1` where the sheet ends sooner.
+    priv end_r: u32 = 0
+    priv end_c: u32 = 0
+    /// Results at the time of copying, row by row, as edits elsewhere may change them.
+    priv results: Vec<ClipResult>
 }
 
 pub fn internal_clip_empty() -> InternalClipboard {
-    InternalClipboard { source_sheet: engine.SheetId { raw: 0 }, cells: Vec.new() }
+    InternalClipboard { source_sheet: engine.SheetId { raw: 0 }, cells: Vec.new(), results: Vec.new() }
 }
 
 /// `(first row, first column, last row, last column)` of corners in any order.
@@ -27,7 +48,8 @@ priv fn rich_clip_corners(r0: u32, c0: u32, r1: u32, c1: u32) -> (u32, u32, u32,
     (std.num.min<u32>(r0, r1), std.num.min<u32>(c0, c1), std.num.max<u32>(r0, r1), std.num.max<u32>(c0, c1))
 }
 
-/// Copy a range with its formulas, results and formats. Not active if the sheet does not exist.
+/// Copy a range with its formulas, results and formats. Not active if the sheet does not exist. With
+/// `may_defer`, a large range only keeps its place and its results.
 pub fn internal_clip_capture_local(
     wb: engine.Workbook,
     sheet: engine.SheetId,
@@ -35,9 +57,12 @@ pub fn internal_clip_capture_local(
     c0: u32,
     r1: u32,
     c1: u32,
-    tsv_snapshot: str,
+    may_defer: bool,
 ) -> InternalClipboard {
     let (min_r, min_c, max_r, max_c) = rich_clip_corners(r0, c0, r1, c1)
+    if may_defer {
+        if clip_defer(wb, sheet, (min_r, min_c, max_r, max_c)) is .Some(clip) { return clip }
+    }
     let cells = engine.workbook_copy_cells(wb, sheet, min_r, min_c, max_r, max_c)
     InternalClipboard {
         active: !cells.is_empty(),
@@ -46,9 +71,77 @@ pub fn internal_clip_capture_local(
         c0: min_c,
         r1: max_r,
         c1: max_c,
-        tsv_snapshot: tsv_snapshot.clone(),
         cells: move cells,
+        results: Vec.new(),
     }
+}
+
+/// A clipboard that leaves the cells where they are. `.None` if they are few or not there.
+priv fn clip_defer(wb: engine.Workbook, sheet: engine.SheetId, area: (u32, u32, u32, u32)) -> Option<InternalClipboard> {
+    let (r0, c0, r1, c1) = area
+    let at = wb.sheet_index_by_id.lookup(sheet)?
+    let (rows, cols) = (engine.workbook_sheet_row_count(wb, sheet), engine.workbook_sheet_col_count(wb, sheet))
+    if r0 >= rows || c0 >= cols { return .None }
+    // As `engine.workbook_copy_cells` does: only a very large area ends with the sheet
+    let whole = clip_cell_count(r0, c0, r1, c1) <= TSV_FILL_MAX_CELLS
+    let end_r = if whole { r1 } else { std.num.min<u32>(r1, rows - 1) }
+    let end_c = if whole { c1 } else { std.num.min<u32>(c1, cols - 1) }
+    if clip_cell_count(r0, c0, end_r, end_c) <= LAZY_CLIP_CELL_THRESHOLD { return .None }
+    let results: Vec<ClipResult> = Vec.new()
+    // Without formulas there are no arrays either
+    if wb.formulas.len() > 0 {
+        for row in r0..=end_r {
+            for col in c0..=end_c {
+                if !(engine.sheet_get_raw(wb.sheets[at], row, col) is .Formula | .Empty) { continue }
+                let value = engine.workbook_get_value(wb, sheet, row, col)
+                if !(value is .Empty) { results.push(ClipResult { row, col, value: move value }) }
+            }
+        }
+    }
+    .Some(InternalClipboard {
+        active: true, source_sheet: sheet, r0, c0, r1, c1, cells: Vec.new(), deferred: true, end_r, end_c, results: move results,
+    })
+}
+
+priv fn clip_cell_count(r0: u32, c0: u32, r1: u32, c1: u32) -> u64 { ((r1 - r0).to_u64() + 1) * ((c1 - c0).to_u64() + 1) }
+
+/// Whether the cells still to be read have any in this range. Never for a clipboard that holds its cells.
+pub fn internal_clip_reads(clip: InternalClipboard, sheet: engine.SheetId, r0: u32, c0: u32, r1: u32, c1: u32) -> bool {
+    clip.deferred && clip.source_sheet == sheet && r0 <= clip.end_r && r1 >= clip.r0 && c0 <= clip.end_c && c1 >= clip.c0
+}
+
+/// Read the cells of a deferred clipboard, before something changes them.
+pub fn internal_clip_materialize(mut clip: InternalClipboard, wb: engine.Workbook) {
+    if !clip.deferred { return }
+    clip.cells = clip_read_rows(clip, wb, clip.r0, clip.end_r)
+    clip.deferred = false
+    clip.results = Vec.new()
+}
+
+/// These rows of a deferred clipboard, as they were when copied.
+priv fn clip_read_rows(clip: InternalClipboard, wb: engine.Workbook, first: u32, last: u32) -> Vec<Vec<engine.ClipboardCell>> {
+    let cells = engine.workbook_copy_cells(wb, clip.source_sheet, first, clip.c0, last, clip.end_c)
+    if wb.formulas.len() == 0 && clip.results.is_empty() { return cells }
+    // The first result from `first` on
+    let (next, end) = (0u64, clip.results.len())
+    while next < end {
+        let mid = (next + end) / 2
+        if clip.results[mid].row < first { next = mid + 1 } else { end = mid }
+    }
+    for i in 0..cells.len() {
+        let row = first + i.to_u32()
+        for k in 0..cells[i].len() {
+            if !(cells[i][k].input is .Formula { .. } | .Empty) { continue }
+            let col = clip.c0 + k.to_u32()
+            if next < clip.results.len() && clip.results[next].row == row && clip.results[next].col == col {
+                cells[i][k].value = engine.cell_value_clone(clip.results[next].value)
+                next = next + 1
+            } else {
+                cells[i][k].value = .Empty
+            }
+        }
+    }
+    cells
 }
 
 /// Remember only where a range is, for a server that holds the cells.
@@ -58,7 +151,6 @@ pub fn internal_clip_capture_remote(
     c0: u32,
     r1: u32,
     c1: u32,
-    tsv_snapshot: str,
 ) -> InternalClipboard {
     let (min_r, min_c, max_r, max_c) = rich_clip_corners(r0, c0, r1, c1)
     InternalClipboard {
@@ -68,15 +160,32 @@ pub fn internal_clip_capture_remote(
         c0: min_c,
         r1: max_r,
         c1: max_c,
-        tsv_snapshot: tsv_snapshot.clone(),
         cells: Vec.new(),
+        results: Vec.new(),
     }
 }
 
-/// Whether the OS clipboard still holds what was copied here. If not, another app has copied
-/// something since, and its text is what to paste.
-pub fn internal_clip_matches_os(clip: InternalClipboard, os_text: str) -> bool {
-    clip.active && clip.tsv_snapshot == os_text
+/// Whether the OS clipboard still holds `own_text`, which was copied here. If not, another app has
+/// copied something since, and its text is what to paste.
+pub fn internal_clip_matches_os(clip: InternalClipboard, own_text: str, os_text: str) -> bool {
+    clip.active && same_but_line_ends(own_text, os_text)
+}
+
+/// Whether two texts are equal once every CRLF is an LF, without making copies for it.
+pub fn same_but_line_ends(a: str, b: str) -> bool {
+    if a == b { return true }
+    let x: [u8] = a
+    let y: [u8] = b
+    let (i, k) = (0u64, 0u64)
+    while true {
+        if i + 1 < x.len() && x[i] == CR && x[i + 1] == LF { i = i + 1 }
+        if k + 1 < y.len() && y[k] == CR && y[k + 1] == LF { k = k + 1 }
+        if i >= x.len() || k >= y.len() { break }
+        if x[i] != y[k] { return false }
+        i = i + 1
+        k = k + 1
+    }
+    i >= x.len() && k >= y.len()
 }
 
 // ── Paste Special ───────────────────────────────────────────────────────────
@@ -125,6 +234,50 @@ pub fn apply_local_paste_special(
 ) -> engine.ChangeSet {
     let (r0, c0, r1, c1) = rich_clip_corners(dest_r0, dest_c0, dest_r1, dest_c1)
     engine.workbook_paste_special(mut wb, sheet, r0, c0, r1, c1, clip.r0, clip.c0, clip.cells, mode, transpose)
+}
+
+/// The same for a deferred clipboard, in parts, so that its cells are never all in memory. Only if the
+/// destination reaches into the source are they all read first, and stay read.
+pub fn paste_deferred_clip(
+    mut wb: engine.Workbook,
+    sheet: engine.SheetId,
+    dest_r0: u32,
+    dest_c0: u32,
+    dest_r1: u32,
+    dest_c1: u32,
+    mut clip: InternalClipboard,
+    mode: engine.PasteMode,
+    transpose: bool,
+) {
+    let (r0, c0, r1, c1) = rich_clip_corners(dest_r0, dest_c0, dest_r1, dest_c1)
+    let (src_rows, src_cols) = ((clip.end_r - clip.r0).to_u64() + 1, (clip.end_c - clip.c0).to_u64() + 1)
+    let (block_rows, block_cols) = if transpose { (src_cols, src_rows) } else { (src_rows, src_cols) }
+    let (rows, cols) = paste_extent((r0, r1, c0, c1), block_rows, block_cols)
+    let last_row = (std.num.min<u64>(r0.to_u64() + rows, engine.MAX_REF_ROWS) - 1).to_u32()
+    let last_col = (std.num.min<u64>(c0.to_u64() + cols, engine.MAX_REF_COLS) - 1).to_u32()
+    if internal_clip_reads(clip, sheet, r0, c0, last_row, last_col) {
+        internal_clip_materialize(mut clip, wb)
+        let _ = apply_local_paste_special(mut wb, sheet, r0, c0, r1, c1, clip, mode, transpose)
+        return
+    }
+    let step = std.num.max<u64>(LAZY_PASTE_CELLS / src_cols, 1)
+    engine.history_begin_group(mut wb.history)
+    for part in 0..(src_rows + step - 1) / step {
+        let from = part * step
+        let first = clip.r0 + from.to_u32()
+        let cells = clip_read_rows(clip, wb, first, clip.r0 + (std.num.min<u64>(from + step, src_rows) - 1).to_u32())
+        // The block repeats to fill the destination
+        for down in 0..rows / block_rows {
+            for across in 0..cols / block_cols {
+                let row = r0.to_u64() + down * block_rows + (if transpose { 0 } else { from })
+                let col = c0.to_u64() + across * block_cols + (if transpose { from } else { 0 })
+                if row >= engine.MAX_REF_ROWS || col >= engine.MAX_REF_COLS { continue }
+                let (row, col) = (row.to_u32(), col.to_u32())
+                let _ = engine.workbook_paste_special(mut wb, sheet, row, col, row, col, first, clip.c0, cells, mode, transpose)
+            }
+        }
+    }
+    engine.history_end_group(mut wb.history)
 }
 
 // ── Text from Other Apps ────────────────────────────────────────────────────

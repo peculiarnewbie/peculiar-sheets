@@ -420,6 +420,173 @@ test "tier1: what was cut moves with its formats in one step" {
     assert rect_minus((0, 1, 0, 1), (5, 6, 0, 1)) == [(0, 1, 0, 1)] && rect_minus((1, 1, 1, 1), (0, 2, 0, 2)).is_empty()
 }
 
+// ── Large Copies ────────────────────────────────────────────────────────────
+
+/// Rows of the large copy, which has the columns A to E.
+const BIG_ROWS: u32 = 2100
+
+/// A number, a text, a bold number, `=A1*2` and `=A1+$H$1` in every row, with A to E of all rows copied.
+priv fn big_rig() -> Rig {
+    let app = desktop_app_new_blank()
+    let writes: Vec<engine.CellWriteOp> = Vec.new()
+    let edits: Vec<engine.CellFormatEdit> = Vec.new()
+    let sheet = app.active_sheet
+    for row in 0..BIG_ROWS {
+        let n = row + 1
+        writes.push(engine.CellWriteOp { sheet, row, col: 0, input: .Int { val: n.to_i64() } })
+        writes.push(engine.CellWriteOp { sheet, row, col: 1, input: .Text { val: "row $n" } })
+        writes.push(engine.CellWriteOp { sheet, row, col: 2, input: .Float { val: n.to_f64() + 0.5 } })
+        writes.push(engine.CellWriteOp { sheet, row, col: 3, input: .Formula { source: "=A$n*2" } })
+        writes.push(engine.CellWriteOp { sheet, row, col: 4, input: .Formula { source: "=A$n+$$H$$1" } })
+        edits.push(engine.CellFormatEdit { row, col: 2, fmt: engine.CellFormat { bold: true } })
+    }
+    let _ = engine.workbook_set_cells(mut app.wb, move writes)
+    let _ = engine.workbook_set_cell_formats(mut app.wb, sheet, move edits)
+    let _ = engine.workbook_create_sheet(mut app.wb, "Other", 10, 10)
+    app_refresh(mut app)
+    let r = rig(move app)
+    pick_range(mut r, 0, 0, BIG_ROWS - 1, 4)
+    press_ctrl(mut r, .Char { ch: 'c' })
+    r
+}
+
+priv fn is_lazy(r: Rig) -> bool { r.st.app.internal_clip.active && r.st.app.internal_clip.deferred && r.st.app.internal_clip.cells.is_empty() }
+
+priv fn paste_at(mut r: Rig, row: u32, col: u32) {
+    pick_cell(mut r, row, col)
+    press_ctrl(mut r, .Char { ch: 'v' })
+}
+
+/// Whether the copy of `big_rig` is at this place, with the formulas moved along.
+priv fn has_big_copy(r: Rig, row: u32, col: u32) -> bool {
+    for i in [0u32, 1, 999, BIG_ROWS - 1] {
+        let (n, at) = (i + 1, row + i)
+        if value(r, at, col) != "$n" || value(r, at, col + 1) != "row $n" || value(r, at, col + 2) != "$n.5" { return false }
+        if source(r, at, col + 3) != "=${cell_ref_label(at, col)}*2" || value(r, at, col + 3) != "${n * 2}" { return false }
+        if source(r, at, col + 4) != "=${cell_ref_label(at, col)}+$$H$$1" || !format_at(r, at, col + 2).bold || format_at(r, at, col).bold { return false }
+    }
+    true
+}
+
+test "tier1: a large copy stays in the sheet through pastes beside it" {
+    let r = big_rig()
+    assert is_lazy(r) && r.st.clipboard.starts_with("1\trow 1\t1.5\t=A1*2\t=A1+$$H$$1\n2\trow 2")
+    paste_at(mut r, 0, 9)
+    assert has_big_copy(r, 0, 9) && is_lazy(r) && said(r) == "Pasted $BIG_ROWS × 5 cells" && label(r) == "J1:N$BIG_ROWS"
+    paste_at(mut r, 5, 20)
+    assert has_big_copy(r, 5, 20) && is_lazy(r)
+    // Below itself, which makes the sheet longer, and on another sheet
+    paste_at(mut r, BIG_ROWS, 0)
+    assert has_big_copy(r, BIG_ROWS, 0) && is_lazy(r)
+    send(mut r, .StepSheet { forward: true })
+    paste_at(mut r, 1, 1)
+    assert value(r, BIG_ROWS, 2) == "row $BIG_ROWS" && source(r, 1, 4) == "=B2*2" && is_lazy(r)
+    // Each was one step
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert value(r, 1, 1) == "" && value(r, BIG_ROWS, 2) == "" && !format_at(r, 1, 3).bold
+    send(mut r, .StepSheet { forward: true })
+    assert has_big_copy(r, BIG_ROWS, 0)
+    press_ctrl(mut r, .Char { ch: 'z' })
+    press_ctrl(mut r, .Char { ch: 'z' })
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert value(r, 0, 9) == "" && value(r, 5, 20) == "" && has_big_copy(r, 0, 0)
+    // Undo could have changed what was copied, so by now it is in memory
+    assert !r.st.app.internal_clip.deferred
+    paste_at(mut r, 0, 9)
+    assert has_big_copy(r, 0, 9)
+}
+
+test "tier1: small copies and all cuts are read at once" {
+    let r = big_rig()
+    pick_range(mut r, 0, 0, 1999, 4)
+    press_ctrl(mut r, .Char { ch: 'c' })
+    assert !r.st.app.internal_clip.deferred && r.st.app.internal_clip.cells.len() == 2000
+    pick_range(mut r, 0, 0, 2000, 4)
+    press_ctrl(mut r, .Char { ch: 'c' })
+    assert is_lazy(r)
+    press_ctrl(mut r, .Char { ch: 'x' })
+    assert !r.st.app.internal_clip.deferred && r.st.app.internal_clip.cells.len() == 2001
+    paste_at(mut r, 0, 9)
+    assert value(r, 0, 0) == "" && value(r, 2000, 10) == "row 2001" && value(r, 2001, 1) == "row 2002"
+    // The cells can be copied again from where they are now
+    assert is_lazy(r)
+    paste_at(mut r, 0, 15)
+    assert value(r, 2000, 16) == "row 2001" && value(r, 2000, 10) == "row 2001"
+}
+
+test "tier1: an edit of the copied cells does not reach a large copy" {
+    let r = big_rig()
+    // Beside them it changes only results, and those were kept
+    pick_cell(mut r, 0, 7)
+    enter(mut r, "1000")
+    assert value(r, 0, 4) == "1001" && is_lazy(r)
+    pick_cell(mut r, 0, 9)
+    send(mut r, .PasteSpecial { mode: .Values, transpose: false })
+    assert value(r, 0, 13) == "1" && value(r, BIG_ROWS - 1, 13) == "$BIG_ROWS" && value(r, 1, 12) == "4" && is_lazy(r)
+    send(mut r, .RecalcVolatile)
+    assert is_lazy(r)
+    pick_cell(mut r, 1, 1)
+    enter(mut r, "changed")
+    assert value(r, 1, 1) == "changed" && !r.st.app.internal_clip.deferred
+    paste_at(mut r, 0, 20)
+    assert has_big_copy(r, 0, 20) && value(r, 1, 1) == "changed"
+    pick_cell(mut r, 0, 30)
+    send(mut r, .PasteSpecial { mode: .Values, transpose: false })
+    assert value(r, 0, 34) == "1"
+}
+
+test "tier1: whatever else changes the sheet, a large copy has what was copied" {
+    let edits: Vec<AppMsg> = [
+        .InsertRow, .DeleteRow, .InsertCol, .DeleteCol, .SortActiveCol { ascending: false }, .ToggleBold, .SetFill { fill_idx: 2 },
+        .ClearSelection, .FillDown, .Undo, .ReplaceAll, .DeleteActiveSheet, .ApplyPaste { text: "typed" },
+    ]
+    for i in 0..edits.len() {
+        let r = big_rig()
+        send(mut r, .UpdateFindInput { text: "row" })
+        send(mut r, .UpdateReplaceInput { text: "line" })
+        let before = r.st.app.wb.revision
+        pick_range(mut r, 0, 0, 3, 1)
+        send(mut r, edits[i].clone())
+        assert r.st.app.wb.revision != before && !r.st.app.internal_clip.deferred
+        if r.st.app.wb.sheets.len() > 1 { send(mut r, .StepSheet { forward: true }) }
+        pick_cell(mut r, 0, 0)
+        send(mut r, .PasteSpecial { mode: .Values, transpose: false })
+        for row in [0u32, 1, 2, 3, BIG_ROWS - 1] {
+            assert value(r, row, 0) == "${row + 1}" && value(r, row, 1) == "row ${row + 1}" && value(r, row, 3) == "${row * 2 + 2}"
+        }
+    }
+}
+
+test "tier1: a large copy pasted over part of itself" {
+    for (row, col) in [(1u32, 0u32), (0, 1), (700, 3)] {
+        let r = big_rig()
+        paste_at(mut r, row, col)
+        assert has_big_copy(r, row, col) && !r.st.app.internal_clip.deferred
+        // What was there before, also the second time
+        paste_at(mut r, 0, 9)
+        assert has_big_copy(r, 0, 9)
+        press_ctrl(mut r, .Char { ch: 'z' })
+        press_ctrl(mut r, .Char { ch: 'z' })
+        assert has_big_copy(r, 0, 0) && value(r, BIG_ROWS + 1, 0) == ""
+    }
+}
+
+test "tier1: text from another app replaces a large copy" {
+    let r = big_rig()
+    let own = r.st.clipboard.clone()
+    r.st.clipboard = own.replace("\n", "\r\n")
+    paste_at(mut r, 0, 9)
+    assert has_big_copy(r, 0, 9) && is_lazy(r)
+    // Of the same length, with one other letter far inside
+    r.st.clipboard = own.replace("row 1500", "roW 1500")
+    assert r.st.clipboard.len() == own.len()
+    paste_at(mut r, 0, 20)
+    assert value(r, 1499, 21) == "roW 1500" && !format_at(r, 0, 22).bold && source(r, 0, 23) == "=A1*2"
+    r.st.clipboard = "other"
+    paste_at(mut r, 0, 30)
+    assert value(r, 0, 30) == "other" && value(r, 1, 30) == ""
+}
+
 // ── Font Size & Colors ──────────────────────────────────────────────────────
 
 test "tier1: the font size buttons go through the presets and stop at the ends" {
@@ -568,6 +735,41 @@ test "tier1: long text runs on into empty cells only" {
     assert spill_w(r, 4, 0) == 2.0 * APP_DEFAULT_COL_W - 1.0
 }
 
+test "tier1: text runs on as far after every change of the view" {
+    let r = blank()
+    fill(mut r, 3, 1, [LONG_TEXT, LONG_TEXT, "|||x"])
+    pick_cell(mut r, 9, 0)
+    let free = spill_w(r, 3, 1)
+    assert free > 2.0 * APP_DEFAULT_COL_W && spill_w(r, 4, 1) == free && r.st.app.spills.len() == 2
+    send(mut r, .ScrollRows { delta: 1 })
+    assert spill_w(r, 3, 1) == free
+    send(mut r, .ScrollRows { delta: 3 })
+    assert !is_drawn(r, spill_id(3, 1)) && spill_w(r, 4, 1) == free && r.st.app.spills.len() == 1
+    send(mut r, .ScrollRows { delta: -4 })
+    send(mut r, .ScrollCols { delta: 1 })
+    assert spill_w(r, 3, 1) == free
+    send(mut r, .ScrollCols { delta: 1 })
+    assert !is_drawn(r, spill_id(3, 1)) && r.st.app.spills.is_empty()
+    send(mut r, .ScrollCols { delta: -2 })
+    // A dragged edge, before the sheet knows of it
+    send(mut r, .StartColResize { col: 1, x: 0.0 })
+    send(mut r, .UpdateColResize { x: 20.0 })
+    assert spill_w(r, 3, 1) == free + 20.0
+    send(mut r, .UpdateColResize { x: 400.0 })
+    assert !is_drawn(r, spill_id(3, 1))
+    send(mut r, .EndColResize)
+    send(mut r, .Undo)
+    assert spill_w(r, 3, 1) == free
+    // Text beside it takes its place
+    fill(mut r, 3, 2, ["h"])
+    assert !is_drawn(r, spill_id(3, 1)) && is_drawn(r, spill_id(4, 1))
+    send(mut r, .Undo)
+    send(mut r, .SetZoom { pct: 50 })
+    assert is_drawn(r, spill_id(3, 1)) && spill_w(r, 3, 1) < free
+    send(mut r, .SetZoom { pct: 100 })
+    assert spill_w(r, 3, 1) == free
+}
+
 test "tier1: text that runs on lets presses through to the cells" {
     let r = blank()
     enter(mut r, LONG_TEXT)
@@ -640,6 +842,57 @@ test "tier1: zoom scales cells, text and presses, and leaves the sheet as it is"
     send(mut r, .NewBlank)
     assert r.st.app.zoom_pct == 150
     assert cell_font(true, engine.cell_format_default(), 200).size_pt == 2.0 * cell_font(true, engine.cell_format_default()).size_pt
+}
+
+/// Cells of the same text everywhere, in columns of this width.
+priv fn dense_rig(text: str, width: f32) -> Rig {
+    let app = desktop_app_new_blank()
+    let sheet = app.active_sheet
+    let writes = [engine.CellWriteOp { sheet, row: i / 70, col: i % 70, input: .Text { val: text.clone() } } for i in 0u32..150 * 70]
+    let _ = engine.workbook_set_cells(mut app.wb, move writes)
+    let sizes: Vec<engine.Command> = [.SetColWidth { sheet, col, width: .Some(width.to_f64()) } for col in 0u32..70]
+    let _ = engine.workbook_apply_batch(mut app.wb, move sizes)
+    app_refresh(mut app)
+    rig(move app)
+}
+
+test "tier1: common windows fit into the reserved nodes, and a fuller one makes room" {
+    let r = dense_rig("a much longer text", APP_DEFAULT_COL_W)
+    for (w, h) in [(1280.0f32, 800.0f32), (1920.0, 1080.0)] {
+        resize(mut r, w, h)
+        for pct in [50u16, 100] {
+            send(mut r, .SetZoom { pct })
+            assert r.scene.node_count() < UI_NODE_CAPACITY
+        }
+    }
+    // The capacity is no limit: as many columns as are ever drawn, all with text
+    r = dense_rig("a much longer text", APP_MIN_COL_W)
+    resize(mut r, 1920.0, 1080.0)
+    send(mut r, .SetZoom { pct: 50 })
+    assert r.scene.node_count() > UI_NODE_CAPACITY && r.st.app.view_cols.len() == APP_MAX_VISIBLE_COLS.to_u64()
+    let last = r.st.app.rows[r.st.app.rows.len() - 1].row.to_u64()
+    assert is_drawn(r, cell_id(last, APP_MAX_VISIBLE_COLS.to_u64() - 1)) && is_drawn(r, main_id().child("bottom").child("zoom"))
+}
+
+test "tier1: hidden rows are read again only when the sheet changes" {
+    let r = blank()
+    pick_range(mut r, 2, 0, 4, 0)
+    send(mut r, .HideSelectedRows)
+    let at = r.st.app.hidden_at
+    assert r.st.app.hidden_rows.len() == 3 && at.is_some()
+    // A mark that only reading again would take away
+    let _ = r.st.app.hidden_rows.insert(900)
+    press(mut r, .Down)
+    send(mut r, .ScrollRows { delta: 2 })
+    assert r.st.app.hidden_at == at && r.st.app.hidden_rows.contains(900)
+    send(mut r, .Undo)
+    assert r.st.app.hidden_rows.is_empty() && r.st.app.hidden_at != at
+    send(mut r, .Redo)
+    assert r.st.app.hidden_rows.len() == 3
+    send(mut r, .AddSheet)
+    assert r.st.app.hidden_rows.is_empty()
+    send(mut r, .StepSheet { forward: false })
+    assert r.st.app.hidden_rows.len() == 3 && r.st.app.filtered_rows.is_empty()
 }
 
 test "tier1: a 4K window at 50% has room for all cells" {

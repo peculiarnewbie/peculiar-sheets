@@ -16,6 +16,9 @@ priv fn app_write_typed(mut s: DesktopApp, cells: Vec<TsvPasteCell>) -> engine.C
         if cells[i].parsed.input is .Empty && (row >= rows || col >= cols) { continue }
         writes.push(engine.CellWriteOp { sheet, row, col, input: cells[i].parsed.input.clone() })
     }
+    if s.internal_clip.deferred {
+        for i in 0..cells.len() { app_keep_clip_in(mut s, cells[i].row, cells[i].col, cells[i].row, cells[i].col) }
+    }
     engine.history_begin_group(mut s.wb.history)
     let changes = engine.workbook_set_cells(mut s.wb, move writes)
     let edits: Vec<engine.CellFormatEdit> = Vec.new()
@@ -285,14 +288,22 @@ pub fn paste_extent(target: (u32, u32, u32, u32), rows: u64, cols: u64) -> (u64,
     if fits { (h, w) } else { (rows, cols) }
 }
 
+/// The text of these cells is in `s.clip_tsv`. What was cut is read at once, as moving it needs it all.
 priv fn app_note_clip(mut s: DesktopApp, r0: u32, c0: u32, r1: u32, c1: u32) {
-    let text = s.clip_tsv.replace("\r\n", "\n")
     s.internal_clip = if s.remote.live {
-        internal_clip_capture_remote(s.active_sheet, r0, c0, r1, c1, text)
+        internal_clip_capture_remote(s.active_sheet, r0, c0, r1, c1)
     } else {
-        internal_clip_capture_local(s.wb, s.active_sheet, r0, c0, r1, c1, text)
+        internal_clip_capture_local(s.wb, s.active_sheet, r0, c0, r1, c1, !s.clip_is_cut)
     }
     s.clip_revision = s.revision
+}
+
+/// Before the sheets change: read what was copied, if that is still to be done.
+priv fn app_keep_clip(mut s: DesktopApp) { internal_clip_materialize(mut s.internal_clip, s.wb) }
+
+/// The same before writing to these cells of the active sheet only.
+priv fn app_keep_clip_in(mut s: DesktopApp, r0: u32, c0: u32, r1: u32, c1: u32) {
+    if internal_clip_reads(s.internal_clip, s.active_sheet, r0, c0, r1, c1) { app_keep_clip(mut s) }
 }
 
 /// Rows of fields as text for the clipboard.
@@ -325,7 +336,7 @@ pub fn transpose_tsv(tsv: str) -> str {
 /// and formats, as long as the OS clipboard still has their text; anything else is read as if typed.
 priv fn app_paste(mut s: DesktopApp, text: str) needs { protocol.Transport } {
     let ask = std.mem.replace(mut s.paste_ask, PasteAsk {})
-    let own = s.internal_clip.active && internal_clip_matches_os(s.internal_clip, text.replace("\r\n", "\n"))
+    let own = internal_clip_matches_os(s.internal_clip, s.clip_tsv, text)
     if text.is_empty() && !own {
         s.status_msg = "Nothing to paste"
         return
@@ -359,7 +370,11 @@ priv fn app_paste_cells(mut s: DesktopApp, target: (u32, u32, u32, u32), ask: Pa
     let (down, across) = if ask.transpose { (cols, rows) } else { (rows, cols) }
     let size = paste_extent(target, down, across)
     if !s.remote.live {
-        let _ = apply_local_paste_special(mut s.wb, s.active_sheet, r0, c0, r1, c1, s.internal_clip, ask.mode, ask.transpose)
+        if s.internal_clip.deferred {
+            paste_deferred_clip(mut s.wb, s.active_sheet, r0, c0, r1, c1, mut s.internal_clip, ask.mode, ask.transpose)
+        } else {
+            let _ = apply_local_paste_special(mut s.wb, s.active_sheet, r0, c0, r1, c1, s.internal_clip, ask.mode, ask.transpose)
+        }
         return .Some(size)
     }
     // The server copies from the cells as they are now. If someone has changed them since, the text has
@@ -367,7 +382,7 @@ priv fn app_paste_cells(mut s: DesktopApp, target: (u32, u32, u32, u32), ask: Pa
     if ask.mode == .All && !ask.transpose && s.revision != s.clip_revision {
         let clip = (s.internal_clip.source_sheet, s.internal_clip.r0, s.internal_clip.r1, s.internal_clip.c0, s.internal_clip.c1)
         let now: str = remote_range_tsv(s, clip, false).ok() ?? ""
-        if now.replace("\r\n", "\n") != s.internal_clip.tsv_snapshot {
+        if !same_but_line_ends(now, s.clip_tsv) {
             return if remote_paste(mut s, r0, c0, s.clip_tsv, .Some((clip.1, clip.3))) { .Some((rows, cols)) } else { .None }
         }
         s.clip_revision = s.revision
@@ -423,9 +438,9 @@ priv fn app_paste_move(mut s: DesktopApp, target: (u32, u32, u32, u32)) -> Optio
         app_move_cells(mut s, left, r0, c0)
     }
     // The cells live here now, so pasting them again copies from here
+    s.clip_is_cut = false
     app_note_clip(mut s, r0, c0, last_row, last_col)
     s.clip_origin = .Some((s.active_sheet, r0, c0))
-    s.clip_is_cut = false
     s.clip_cut_bounds = .None
     .Some((rows, cols))
 }

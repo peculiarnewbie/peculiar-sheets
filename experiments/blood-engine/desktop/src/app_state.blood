@@ -195,6 +195,8 @@ pub struct DesktopApp {
     pub auto_filter: Option<engine.AutoFilter>
     /// Those of `hidden_rows` that the filter hides.
     pub filtered_rows: Set<u32>
+    /// The sheet and revision that `hidden_rows`, `hidden_cols` and `filtered_rows` were last read for.
+    pub hidden_at: Option<(engine.SheetId, u64)>
     pub cond_format_count: u64
 
     pub tables: Vec<engine.SheetTable>
@@ -231,13 +233,14 @@ pub struct DesktopApp {
     pub link_input: str
     pub meta_bar_cell: (engine.SheetId, u32, u32)
 
-    /// What this app copied last, to tell its own text from other apps' on paste.
+    /// What this app copied last, to tell its own text from other apps' on paste. The only copy of it.
     pub clip_tsv: str
     pub clip_origin: Option<(engine.SheetId, u32, u32)>
     pub clip_is_cut: bool
     /// Sheet, first row, last row, first column, last column.
     pub clip_cut_bounds: Option<(engine.SheetId, u32, u32, u32, u32)>
-    /// The same cells with formulas and formats, and the revision they were copied in.
+    /// The same cells with formulas and formats, and the revision they were copied in. While it is
+    /// deferred, `app_keep_clip` comes before any change to them.
     pub internal_clip: InternalClipboard
     pub clip_revision: u64
     /// For the paste that waits for the OS clipboard.
@@ -266,6 +269,8 @@ pub struct DesktopApp {
     /// The merges that reach into the drawn cells, and their first cells by `remote_cell_key`.
     pub view_merges: Vec<engine.CellMerge>
     pub merge_tops: Map<u64, engine.ViewportCell>
+    /// By drawn row, its cells with text that may run on into the cells beside it.
+    pub spills: Map<u32, Vec<SpillSpan>>
     pub total_rows: u32
     pub total_cols: u32
     /// Columns to scroll through. More than `total_cols` in a narrow sheet: the rest are blank, can
@@ -624,6 +629,7 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         col_outlines: Map.new(),
         auto_filter: .None,
         filtered_rows: Set.new(),
+        hidden_at: .None,
         cond_format_count: 0,
         tables: Vec.new(),
         pivots: Vec.new(),
@@ -665,6 +671,7 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         frozen_corner_rows: Vec.new(),
         view_merges: Vec.new(),
         merge_tops: Map.new(),
+        spills: Map.new(),
         total_rows: 0,
         total_cols: 0,
         display_col_count: APP_MIN_DISPLAY_COLS,
@@ -916,6 +923,7 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
         app_sync_field(mut s)
         remote_read_meta(mut s)
         app_read_charts(mut s)
+        app_find_spills(mut s)
         return
     }
 
@@ -937,6 +945,7 @@ pub fn app_refresh_all(mut s: DesktopApp) needs { protocol.Transport } {
     app_read_meta(mut s)
     app_refresh_viewport(mut s)
     app_read_charts(mut s)
+    app_find_spills(mut s)
 }
 
 /// Sheet size, row offsets, column widths and a selection inside the sheet. Moving the view to a
@@ -974,8 +983,11 @@ priv fn app_read_sheet(mut s: DesktopApp) {
     let _ = engine.workbook_read_viewport(mut s.wb, s.active_sheet, 0, 0, 0, 0)
 
     s.merges = engine.workbook_get_merges(s.wb, s.active_sheet)
-    s.hidden_rows = index_set(engine.workbook_list_hidden_rows(s.wb, s.active_sheet))
-    s.hidden_cols = index_set(engine.workbook_list_hidden_cols(s.wb, s.active_sheet))
+    if app_hidden_changed(mut s, s.wb.revision) {
+        s.hidden_rows = index_set(engine.workbook_list_hidden_rows(s.wb, s.active_sheet))
+        s.hidden_cols = index_set(engine.workbook_list_hidden_cols(s.wb, s.active_sheet))
+        s.filtered_rows = index_set(engine.workbook_list_filtered_rows(s.wb, s.active_sheet))
+    }
     app_read_rules(mut s)
     app_read_objects(mut s)
     let widths: Map<u32, f32> = Map.new()
@@ -996,6 +1008,15 @@ priv fn app_read_sheet(mut s: DesktopApp) {
     s.col_widths = move widths
     s.row_outlines = move row_levels
     s.col_outlines = move col_levels
+}
+
+/// Whether the hidden rows and columns have to be read again in this revision of the document, which every
+/// edit changes. Moving the cursor does not, and a filter can hide many thousands of rows.
+priv fn app_hidden_changed(mut s: DesktopApp, revision: u64) -> bool {
+    let now = Option.Some((s.active_sheet, revision))
+    if s.hidden_at == now { return false }
+    s.hidden_at = now
+    true
 }
 
 priv fn index_set(indexes: Vec<u32>) -> Set<u32> {
@@ -1423,6 +1444,8 @@ priv fn app_clear_selection(mut s: DesktopApp) needs { protocol.Transport } {
     if s.remote.live { return remote_clear(mut s) }
     let cmds = app_clear_commands(s)
     s.status_msg = "Cleared ${app_count(cmds.len(), "cell")}"
+    let (r0, r1, c0, c1) = app_selection(s)
+    app_keep_clip_in(mut s, r0, c0, r1, c1)
     let _ = engine.workbook_apply_batch(mut s.wb, move cmds)
 }
 
@@ -2018,6 +2041,32 @@ priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
     }
 }
 
+/// Whether a message leaves the cells of a deferred clipboard as they are, or sees to them itself. What is
+/// not listed here reads them first, which is only slower if there was no need.
+priv fn app_spares_clip(msg: AppMsg) -> bool {
+    match msg {
+        .Resized { .. } | .Wheel { .. } | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
+            | .SelectCell { .. } | .MoveCursor { .. } | .Home { .. } | .End { .. } | .Page { .. } | .JumpCursor { .. }
+            | .SelectCol { .. } | .SelectRow { .. } | .SelectAll | .UpdateNameBox { .. } | .CommitNameBox | .CancelNameBox => true
+        // `app_write_typed` writes what was typed
+        .StartEdit | .StartEditWithChar { .. } | .UpdateFormulaInput { .. } | .EditFormulaField { .. } | .PickFormulaCell { .. }
+            | .CycleFormulaRef | .MoveSuggestion { .. } | .AcceptSuggestion { .. } | .CloseSuggestions
+            | .CommitEdit { .. } | .CancelEdit | .PickValidationOption { .. } | .ClearSelection => true
+        .Copy | .Cut | .RequestPaste | .ApplyPaste { .. } | .OpenPasteSpecial | .TogglePasteTranspose | .PasteSpecial { .. } => true
+        .StartFillDrag | .UpdateFillDrag { .. } | .StartColResize { .. } | .UpdateColResize { .. }
+            | .StartRowResize { .. } | .UpdateRowResize { .. } | .DragChart { .. } => true
+        // The results of the copied formulas have been kept
+        .RecalcVolatile => true
+        .ToggleTheme | .StepZoom { .. } | .SetZoom { .. } | .ToggleMenu { .. } | .OpenContextMenu { .. } | .CloseOverlays
+            | .SwitchSheet { .. } | .StepSheet { .. } | .OpenRenameSheet | .UpdateRenameInput { .. } | .CancelRenameSheet
+            | .ToggleFind | .UpdateFindInput { .. } | .RunFindOrGoto | .CloseFind
+            | .ToggleReplace | .UpdateReplaceInput { .. } | .ToggleReplaceOption { .. } => true
+        .TriggerSave | .TriggerSaveAs | .TriggerSaveSnapshot | .TriggerExportCsv | .TriggerExportPdf
+            | .PdfExported { .. } | .FileSaved { .. } | .FileError { .. } => true
+        _ => false
+    }
+}
+
 /// End what the message shows to be over: an open menu once something else happens, or a drag whose
 /// release never arrived. Scrolling interrupts neither a drag nor typing in the name box.
 priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
@@ -2059,12 +2108,16 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
         app_refresh_all(mut s)
         return .None
     }
+    if !app_spares_clip(msg) { app_keep_clip(mut s) }
     let before = s.wb.revision
     let edits = !(msg is .RecalcVolatile)
     let effect = app_dispatch(mut s, move msg)
     match kind {
         .Document => app_refresh_all(mut s)
-        .View => app_refresh_viewport(mut s)
+        .View => {
+            app_refresh_viewport(mut s)
+            app_find_spills(mut s)
+        }
         _ => {
             if edits && s.wb.revision != before { app_note_change(mut s) }
             app_refresh_all(mut s)
