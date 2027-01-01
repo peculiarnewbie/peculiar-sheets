@@ -19,6 +19,9 @@ pub struct BiArgs {
     pub width: Option<f64> = .None
     pub height: Option<f64> = .None
     pub legend: Option<bool> = .None
+    pub x_title: Option<str> = .None
+    pub y_title: Option<str> = .None
+    pub data_labels: Option<bool> = .None
     pub dest: Option<str> = .None
     pub rows: Vec<str> = []
     pub cols: Vec<str> = []
@@ -27,7 +30,7 @@ pub struct BiArgs {
     pub no_col_totals: bool = false
 }
 
-const CHART_KINDS: str = "column, bar, line, area, pie or scatter"
+const CHART_KINDS: str = "column, bar, line, area, pie, scatter, stacked_column, stacked_bar or donut"
 const PIVOT_AGGS: str = "sum, count, average, min or max"
 const MAX_CHART_PX: u32 = 100000
 /// Points of a chart that `chart list` prints; `--json` has all
@@ -39,8 +42,8 @@ const MAX_LISTED_POINTS: u64 = 50
 priv fn verb_flags(command: str, verb: str) -> Vec<str> {
     match "$command $verb" {
         "table add" => ["--no-header", "--totals", "--no-banded", "--banded-cols", "--style"]
-        "chart add" => ["--series", "--categories", "--title", "--at", "--width", "--height", "--legend", "--no-legend"]
-        "chart update" => ["--kind", "--series", "--categories", "--title", "--at", "--width", "--height", "--legend", "--no-legend"]
+        "chart add" => ["--kind", "--series", "--categories", "--title", "--x-title", "--y-title", "--data-labels", "--at", "--width", "--height", "--legend", "--no-legend"]
+        "chart update" => ["--kind", "--series", "--categories", "--title", "--x-title", "--y-title", "--data-labels", "--at", "--width", "--height", "--legend", "--no-legend"]
         "pivot create" => ["--source", "--dest", "--rows", "--cols", "--values", "--no-row-totals", "--no-col-totals"]
         _ => []
     }
@@ -58,7 +61,7 @@ pub fn bi_flags(command: str) -> Vec<str> {
 pub fn is_bi_value(flag: str) -> bool {
     match flag {
         "--style" | "--kind" | "--series" | "--categories" | "--title" | "--at" | "--width" | "--height" | "--dest" | "--rows" | "--cols"
-            | "--values" => true
+            | "--values" | "--x-title" | "--y-title" | "--data-labels" => true
         _ => false
     }
 }
@@ -89,10 +92,18 @@ priv fn pixels(flag: str, value: str) -> Result<Option<f64>, str> {
 pub fn set_bi_value(mut b: BiArgs, flag: str, value: str) -> Result<(), str> {
     match flag {
         "--style" => b.style = .Some(value.clone())
-        "--kind" => b.kind = .Some(chart_kind(value)?)
+        // `fill-series` has kinds of its own, so each command checks the name itself
+        "--kind" => b.kind = .Some(value.clone())
         "--series" => b.series.push(parse_series(value)?)
         "--categories" => b.categories = .Some(value.clone())
         "--title" => b.title = .Some(value.clone())
+        "--x-title" => b.x_title = .Some(value.clone())
+        "--y-title" => b.y_title = .Some(value.clone())
+        "--data-labels" => b.data_labels = .Some(match value {
+            "on" => true
+            "off" => false
+            _ => return .Err("--data-labels is on or off, not \"$value\"")
+        })
         "--at" | "--dest" => {
             if !is_cell_word(value) { return .Err("$flag takes a cell such as G2 or Report!G2, not \"$value\"") }
             if flag == "--at" { b.at = .Some(value.clone()) } else { b.dest = .Some(value.clone()) }
@@ -208,7 +219,9 @@ pub fn bi_op(o: CliArgs, words: Vec<str>, owner: Option<u32>) -> Result<Option<p
     }
     if words.is_empty() || !is_bi_word(o.command, words[0]) { return .Err(usage) }
     let verb = words[0].clone()
-    let wanted: u64 = if verb == "list" { 1 } else if o.command == "table" && verb == "add" { 3 } else { 2 }
+    // The kind of a new chart can be a word or an option
+    let kind_named = o.command == "chart" && verb == "add" && o.bi.kind.is_some()
+    let wanted: u64 = if verb == "list" || kind_named { 1 } else if o.command == "table" && verb == "add" { 3 } else { 2 }
     if words.len() != wanted { return .Err(usage) }
     let b = o.bi
     let own = verb_flags(o.command, verb)
@@ -227,13 +240,14 @@ pub fn bi_op(o: CliArgs, words: Vec<str>, owner: Option<u32>) -> Result<Option<p
         }
         "table remove" => .Ok(.Some(protocol.PatchOp.RemoveTable { sheet, sheet_id: owner, table_name: .Some(words[1].clone()), name: .None }))
         "chart add" => {
-            let kind = chart_kind(words[1])?
+            let kind = chart_kind(b.kind.clone() ?? words[1].clone())?
             if b.series.is_empty() { return .Err("a chart needs values: --series Data!E2:E10 or --series Revenue=Data!E2:E10") }
             let (col, row) = anchor_of(b.at)
             if b.at is .Some(cell) { if sheet_in(cell) is .Some(name) { sheet = .Some(name) } }
             .Ok(.Some(protocol.PatchOp.AddChart {
                 sheet, sheet_id: .None, chart_kind: .Some(kind), title: b.title.clone(), categories_ref: b.categories.clone(),
                 series: b.series.clone(), anchor_col: col, anchor_row: row, width_px: b.width, height_px: b.height, show_legend: b.legend,
+                x_axis_title: b.x_title.clone() ?? "", y_axis_title: b.y_title.clone() ?? "", show_data_labels: b.data_labels ?? false,
             }))
         }
         "chart update" => {
@@ -241,9 +255,14 @@ pub fn bi_op(o: CliArgs, words: Vec<str>, owner: Option<u32>) -> Result<Option<p
             if b.given.is_empty() { return .Err("say what to change: ${std.text.join(own, ", ")}") }
             if b.at is .Some(cell) { if sheet_in(cell).is_some() { return .Err("a chart stays on its sheet, so give --at a cell without one") } }
             let (col, row) = anchor_of(b.at)
+            let kind: Option<str> = match b.kind {
+                .Some(name) => .Some(chart_kind(name)?)
+                .None => .None
+            }
             .Ok(.Some(protocol.PatchOp.UpdateChart {
-                sheet, sheet_id: owner, chart_id: .Some(id), chart_kind: b.kind.clone(), title: b.title.clone(), categories_ref: b.categories.clone(),
+                sheet, sheet_id: owner, chart_id: .Some(id), chart_kind: kind, title: b.title.clone(), categories_ref: b.categories.clone(),
                 series: b.series.clone(), anchor_col: col, anchor_row: row, width_px: b.width, height_px: b.height, show_legend: b.legend,
+                x_axis_title: b.x_title.clone(), y_axis_title: b.y_title.clone(), show_data_labels: b.data_labels,
             }))
         }
         "chart remove" => .Ok(.Some(protocol.PatchOp.RemoveChart { sheet, sheet_id: owner, chart_id: .Some(id_word(o, words[1])?) }))
@@ -431,7 +450,9 @@ pub fn charts_text(items: Vec<ChartItem>) -> str {
         let e = items[i].shown
         if i > 0 { out.push("\n") }
         out.push("## Chart ${c.id}: ${if c.title.is_empty() { "(no title)" } else { md_cell(c.title) }}\n\n")
-        out.push("${c.kind} at ${md_cell(items[i].anchor)}, ${number_text(.Some(c.width_px))} x ${number_text(.Some(c.height_px))} px${if c.show_legend { "" } else { ", no legend" }}\n")
+        out.push("${c.kind} at ${md_cell(items[i].anchor)}, ${number_text(.Some(c.width_px))} x ${number_text(.Some(c.height_px))} px${if c.show_legend { "" } else { ", no legend" }}${if c.show_data_labels { ", data labels" } else { "" }}\n")
+        if !c.x_axis_title.is_empty() { out.push("X axis: ${md_cell(c.x_axis_title)}\n") }
+        if !c.y_axis_title.is_empty() { out.push("Y axis: ${md_cell(c.y_axis_title)}\n") }
         if !c.categories_ref.is_empty() { out.push("Categories: ${md_cell(c.categories_ref)}\n") }
         let header: Vec<str> = [""]
         let points = e.categories.len()

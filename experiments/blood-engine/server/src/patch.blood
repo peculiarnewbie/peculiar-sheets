@@ -8,6 +8,8 @@ const MAX_PASTE_CELLS: u64 = 1048576
 /// Longest lists in a `PatchResp`; the counts beside them are complete.
 const MAX_DIRTY_LISTED: u64 = 500
 const MAX_ERRORS_LISTED: u64 = 100
+/// Edits of a patch that a summary tells the outcome of
+const MAX_NOTES_TOLD: u64 = 5
 /// Pixels
 const MAX_SIZE: f64 = 4096.0
 
@@ -41,6 +43,8 @@ pub struct PatchRun {
     suggested: Vec<SuggestedFormat> = []
     /// Cells changed by `replace_all`, if there was one
     pub replaced: Option<u64> = .None
+    /// What single edits have done, for the summary
+    notes: Vec<str> = []
     /// Hold `set_cell` to the validations
     pub enforce: bool = false
 }
@@ -157,7 +161,7 @@ pub fn doc_patch(mut d: DocSession, req: protocol.PatchReq) -> protocol.PatchRes
         engine.history_end_group(mut d.wb.history)
         d.future.clear()
     }
-    summary = with_replaced(req, summary, run)
+    summary = with_outcome(req, summary, run)
     if changed {
         d.unsaved = true
         doc_commit(mut d, if req.actor.is_empty() { "agent" } else { req.actor.clone() }, summary, run.structural, run.dirty.len())
@@ -173,7 +177,7 @@ priv fn try_on_copy(d: DocSession, req: protocol.PatchReq, summary: str) -> prot
     let run = PatchRun.new()
     run.enforce = req.enforce_validation
     apply_ops(mut copy, req.ops, mut run)?
-    let resp = patch_response(copy, run, new_errors(copy, run), with_replaced(req, summary, run), true)
+    let resp = patch_response(copy, run, new_errors(copy, run), with_outcome(req, summary, run), true)
     resp.can_undo = doc_can_undo(d)
     resp.can_redo = doc_can_redo(d)
     resp
@@ -196,7 +200,7 @@ priv fn try_in_place(mut d: DocSession, req: protocol.PatchReq, summary: str) ->
     run.enforce = req.enforce_validation
     let tried: Result<protocol.PatchResp, ApiError> = try {
         apply_ops(mut d, req.ops, mut run)?
-        patch_response(d, run, new_errors(d, run), with_replaced(req, summary, run), true)
+        patch_response(d, run, new_errors(d, run), with_outcome(req, summary, run), true)
     }
 
     while engine.workbook_undo(mut d.wb) is .Some(_) {}
@@ -217,14 +221,14 @@ priv fn try_in_place(mut d: DocSession, req: protocol.PatchReq, summary: str) ->
     resp
 }
 
-/// A summary made up for the patch also says how many cells were replaced.
-priv fn with_replaced(req: protocol.PatchReq, summary: str, run: PatchRun) -> str {
+/// A summary made up for the patch also says what its edits have done, as far as they tell.
+priv fn with_outcome(req: protocol.PatchReq, summary: str, run: PatchRun) -> str {
     if req.summary.is_some() { return summary.clone() }
-    match run.replaced {
-        .Some(1) => "$summary (1 cell replaced)"
-        .Some(n) => "$summary ($n cells replaced)"
-        .None => summary.clone()
-    }
+    if req.ops.len() == 1 && run.notes.len() == 1 { return run.notes[0].clone() }
+    let done = run.notes.slice(0, std.num.min<u64>(run.notes.len(), MAX_NOTES_TOLD))
+    if run.notes.len() > MAX_NOTES_TOLD { done.push("…") }
+    if run.replaced is .Some(n) { done.push(if n == 1 { "1 cell replaced" } else { "$n cells replaced" }) }
+    if done.is_empty() { summary.clone() } else { "$summary (${std.text.join(done, "; ")})" }
 }
 
 /// Evaluate the volatile formulas with the clock as it is now. Neither an undo step nor something to
@@ -394,6 +398,14 @@ priv fn op_name(op: protocol.PatchOp) -> str {
         .RefreshPivot { .. } => "refresh_pivot"
         .RemovePivot { .. } => "remove_pivot"
         .SetCalcSettings { .. } => "set_calc_settings"
+        .RemoveValidation { .. } => "remove_validation"
+        .SortRange { .. } => "sort_range"
+        .RemoveDuplicates { .. } => "remove_duplicates"
+        .TextToColumns { .. } => "text_to_columns"
+        .FillDirection { .. } => "fill_direction"
+        .FillSeries { .. } => "fill_series"
+        .SetDefinedName { .. } => "set_defined_name"
+        .DeleteDefinedName { .. } => "delete_defined_name"
     }
 }
 
@@ -863,6 +875,44 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
             let cs = engine.workbook_clear_validations(mut d.wb, a.sheet, a.r0, a.c0, a.r1, a.c1)
             run.note(cs)
         }
+        .RemoveValidation { sheet, sheet_id, index } => {
+            let sid = resolve_sheet(d, sheet, sheet_id)?
+            let count = engine.workbook_get_validations(d.wb, sid).len()
+            if index >= count { fail bad_request("there is no validation $index; the sheet has $count, counted from 0") }
+            let cs = engine.workbook_remove_validation_at(mut d.wb, sid, index)
+            run.note(cs)
+        }
+        .SortRange { sheet, sheet_id, range, keys, has_header } => apply_sort_range(mut d, data_area(d, sheet, sheet_id, range)?, keys, has_header, mut run)?
+        .RemoveDuplicates { sheet, sheet_id, range, key_cols, has_header } => {
+            apply_remove_duplicates(mut d, data_area(d, sheet, sheet_id, range)?, key_cols, has_header, mut run)?
+        }
+        .TextToColumns { sheet, sheet_id, range, delimiter, consecutive_as_one, parse_typed } => {
+            let opts = engine.TextToColumnsOptions { delimiter: delimiter.clone(), consecutive_as_one, parse_typed }
+            apply_text_to_columns(mut d, data_area(d, sheet, sheet_id, range)?, opts, mut run)?
+        }
+        .FillDirection { sheet, sheet_id, range, direction } => {
+            apply_fill_direction(mut d, data_area(d, sheet, sheet_id, range)?, direction, mut run)?
+        }
+        .FillSeries { sheet, sheet_id, range, direction, kind, step } => {
+            apply_fill_series(mut d, data_area(d, sheet, sheet_id, range)?, direction, kind, step, mut run)?
+        }
+        .SetDefinedName { name, formula, sheet, sheet_id } => {
+            let scope = name_scope(d, sheet, sheet_id)?
+            let cs = checked(engine.workbook_set_defined_name(mut d.wb, name.trim(), scope, formula))?
+            run.note(cs)
+            run.structural = true
+            run.notes.push("Defined the name ${name.trim()}${scope_text(d, scope)}")
+        }
+        .DeleteDefinedName { name, sheet, sheet_id } => {
+            let scope = name_scope(d, sheet, sheet_id)?
+            if engine.workbook_get_defined_name(d.wb, name.trim(), scope).is_none() {
+                fail not_found("there is no name \"${name.trim()}\"${if scope.is_some() { scope_text(d, scope) } else { " for the whole workbook" }}")
+            }
+            let cs = engine.workbook_delete_defined_name(mut d.wb, name.trim(), scope)
+            run.note(cs)
+            run.structural = true
+            run.notes.push("Deleted the name ${name.trim()}${scope_text(d, scope)}")
+        }
         .SetHyperlink { sheet, sheet_id, cell, row, col, url, tooltip } => {
             let (sid, r, c) = resolve_stored_cell(d, sheet, sheet_id, cell, row, col_of(col))?
             // An empty address takes the link away
@@ -899,11 +949,13 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         }
         .AddChart {
             sheet, sheet_id, chart_kind, title, categories_ref, series, anchor_col, anchor_row, width_px, height_px, show_legend,
+            x_axis_title, y_axis_title, show_data_labels,
         } => {
             let sid = resolve_sheet(d, sheet, sheet_id)?
             let fields = ChartFields {
                 chart_kind: chart_kind.clone(), title: title.clone(), categories_ref: categories_ref.clone(), series: series.clone(),
                 anchor_col: col_of(anchor_col), anchor_row, width_px, height_px, show_legend,
+                x_axis_title: .Some(x_axis_title.clone()), y_axis_title: .Some(y_axis_title.clone()), show_data_labels: .Some(show_data_labels),
             }
             let chart = changed_chart(fields, protocol.SheetChartDto {})?
             let (_, cs) = checked(engine.workbook_add_chart(mut d.wb, sid, chart))?
@@ -911,12 +963,14 @@ priv fn apply_op(mut d: DocSession, op: protocol.PatchOp, mut run: PatchRun) fai
         }
         .UpdateChart {
             sheet, sheet_id, chart_id, chart_kind, title, categories_ref, series, anchor_col, anchor_row, width_px, height_px, show_legend,
+            x_axis_title, y_axis_title, show_data_labels,
         } => {
             let sid = resolve_sheet(d, sheet, sheet_id)?
             let old = known_chart(d, sid, chart_id)?
             let fields = ChartFields {
                 chart_kind: chart_kind.clone(), title: title.clone(), categories_ref: categories_ref.clone(), series: series.clone(),
                 anchor_col: col_of(anchor_col), anchor_row, width_px, height_px, show_legend,
+                x_axis_title: x_axis_title.clone(), y_axis_title: y_axis_title.clone(), show_data_labels,
             }
             let cs = checked(engine.workbook_update_chart(mut d.wb, sid, changed_chart(fields, old)?))?
             run.note(cs)

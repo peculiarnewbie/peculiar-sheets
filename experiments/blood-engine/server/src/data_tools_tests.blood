@@ -1,0 +1,303 @@
+/// Sorting, removing duplicates, splitting and filling ranges, names, single rules and the newer chart fields.
+namespace server
+
+/// A table to sort and to remove duplicates from, with a cell beside it that has to stay.
+const DT_TABLE: str = """
+    {"op":"set_table","rows":[["City","Qty","Who"],["Rome","3","b"],["Oslo","1","a"],["Rome","1","c"],["oslo","1","a"],["Bern","3","a"]]},
+    {"op":"set_cell","cell":"E2","value":"stays"}
+    """
+const DT_SORTED: str = "City|Qty|Who/Bern|3|a/Oslo|1|a/oslo|1|a/Rome|3|b/Rome|1|c"
+
+priv fn redo_undo_same(st: ServerStore, range: str, before: str, after: str) -> bool fails { ApiError } {
+    let back = step(st, "a", true)?
+    let undone = shown(st, range)? == before && back.can_redo
+    let _ = step(st, "a", false)?
+    undone && shown(st, range)? == after
+}
+
+test "store: sorting a range by several columns" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, "[$DT_TABLE]")?
+        let before = shown(st, "A1:C6")?
+        let op = "[{\"op\":\"sort_range\",\"range\":\"A1:C6\",\"keys\":[{\"col\":\"A\"},{\"col\":\"B\",\"ascending\":false}]}]"
+
+        let tried = dry(st, op)?
+        assert tried.dry_run && tried.summary == "Sorted A1:C6 by A, then B descending" && tried.dirty_count > 0
+        assert shown(st, "A1:C6")? == before && peek(st, 0)?.revision == 2
+        let done = patch(st, op)?
+        assert done.summary == tried.summary && done.dirty_count == tried.dirty_count && done.can_undo
+        assert shown(st, "A1:C6")? == DT_SORTED && shown(st, "E2")? == "stays"
+        assert redo_undo_same(st, "A1:C6", before, DT_SORTED)?
+        let again = patch(st, op)?
+        assert again.dirty_count == 0 && again.summary == "A1:C6 is sorted by A, then B descending already"
+
+        // Every row counts without a header; lower case comes first when case does
+        let _ = patch(st, "[{\"op\":\"sort_range\",\"range\":\"A2:A6\",\"keys\":[{\"col\":0,\"case_sensitive\":true}],\"has_header\":false}]")?
+        assert shown(st, "A2:A6")? == "Bern/oslo/Oslo/Rome/Rome"
+        let _ = patch(st, "[{\"op\":\"sort_range\",\"range\":\"A:C\",\"keys\":[{\"col\":\"B\"}],\"has_header\":true}]")?
+        assert shown(st, "B1:B6")? == "Qty/1/1/1/3/3"
+    }
+}
+
+test "store: removing duplicates" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, "[$DT_TABLE]")?
+        let before = shown(st, "A1:C6")?
+        let op = "[{\"op\":\"remove_duplicates\",\"range\":\"A1:C6\"}]"
+        assert dry(st, op)?.summary == "Removed 1 duplicate row(s)" && shown(st, "A1:C6")? == before
+        let _ = patch(st, op)?
+        let after = "City|Qty|Who/Rome|3|b/Oslo|1|a/Rome|1|c/Bern|3|a/||"
+        assert shown(st, "A1:C6")? == after && shown(st, "E2")? == "stays" && redo_undo_same(st, "A1:C6", before, after)?
+        let none = patch(st, op)?
+        assert none.summary == "Removed 0 duplicate row(s)" && none.dirty_count == 0
+        assert patch(st, "[{\"op\":\"remove_duplicates\",\"range\":\"A1:C6\",\"key_cols\":[\"A\"]}]")?.summary == "Removed 1 duplicate row(s)"
+        assert shown(st, "A1:A5")? == "City/Rome/Oslo/Bern/"
+        // The first row as data
+        let _ = patch(st, "[{\"op\":\"set_table\",\"start\":\"G1\",\"rows\":[[1],[1],[1],[1]]}]")?
+        let all = patch(st, "[{\"op\":\"remove_duplicates\",\"range\":\"G1:G4\",\"has_header\":false}]")?
+        assert all.summary == "Removed 3 duplicate row(s)" && shown(st, "G1:G4")? == "1///"
+    }
+}
+
+test "store: splitting text into columns" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, """
+            [{"op":"set_table","rows":[["a,1,2026-01-15"],["\\"x, y\\",2"],["plain"]]},{"op":"set_cell","cell":"A5","value":"p;;007"}]
+            """)?
+        let before = shown(st, "A1:C5")?
+        let op = "[{\"op\":\"text_to_columns\",\"range\":\"A1:A3\"}]"
+        assert dry(st, op)?.summary == "Split 2 row(s) into 3 column(s)" && shown(st, "A1:C5")? == before
+        let _ = patch(st, op)?
+        let after = "a|1|2026-01-15/x, y|2|/plain||/||/p;;007||"
+        assert shown(st, "A1:C5")? == after && raw_at(st, "C1")? == "46037" && redo_undo_same(st, "A1:C5", before, after)?
+        let _ = patch(st, "[{\"op\":\"text_to_columns\",\"range\":\"A5\",\"delimiter\":\";\",\"consecutive_as_one\":true,\"parse_typed\":false}]")?
+        assert shown(st, "A5:C5")? == "p|007|"
+        assert patch(st, "[{\"op\":\"text_to_columns\",\"range\":\"A3\"}]")?.summary == "Found nothing to split in A3"
+
+        // A dry run that would widen the sheet leaves its size alone
+        let size = doc_state(peek(st, 0)?).sheets[0].clone()
+        let last = engine.col_index_to_letters(size.cols - 1)
+        let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"${last}1\",\"value\":\"1;2;3\"}]")?
+        let wide = "[{\"op\":\"text_to_columns\",\"range\":\"${last}1\",\"delimiter\":\";\"}]"
+        assert dry(st, wide)?.dirty_count == 3 && doc_state(peek(st, 0)?).sheets[0].cols == size.cols
+        assert patch(st, wide)?.dirty_count == 3 && doc_state(peek(st, 0)?).sheets[0].cols == size.cols + 2
+    }
+}
+
+/// What a range shows after a fill, which is then undone.
+priv fn filled(st: ServerStore, range: str, fields: str) -> str fails { ApiError } {
+    let _ = patch(st, "[{\"op\":\"fill_series\",\"range\":\"$range\",$fields}]")?
+    let out = shown(st, range)?
+    let _ = step(st, "a", true)?
+    out
+}
+
+test "store: filling series and directions" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, """
+            [{"op":"set_table","rows":[[1,"2026-01-31",5,"=A1*2"],[3]]},{"op":"set_cell","cell":"F4","value":"end"}]
+            """)?
+        assert filled(st, "A1:A4", "\"kind\":\"auto\"")? == "1/3/5/7"
+        assert filled(st, "A1:A4", "\"kind\":\"linear\",\"step\":10")? == "1/11/21/31"
+        assert filled(st, "A1:A4", "\"kind\":\"copy\"")? == "1/3/1/3"
+        assert filled(st, "C1:C4", "\"kind\":\"growth\"")? == "5/10/20/40"
+        assert filled(st, "B1:B3", "\"kind\":\"date_month\"")? == "2026-01-31/2026-02-28/2026-03-31"
+        assert filled(st, "B1:B3", "\"kind\":\"date_weekday\"")? == "2026-01-31/2026-02-02/2026-02-03"
+        assert filled(st, "B1:B2", "\"kind\":\"date_year\"")? == "2026-01-31/2027-01-31" && filled(st, "B1:B2", "\"kind\":\"date_day\"")? == "2026-01-31/2026-02-01"
+        assert filled(st, "C1:F1", "\"kind\":\"linear\",\"step\":1,\"direction\":\"right\"")? == "5|6|7|8"
+        assert filled(st, "A1:A4", "\"kind\":\"auto\"")? == "1/3/5/7" && shown(st, "A1:A4")? == "1/3//"
+
+        let op = "[{\"op\":\"fill_series\",\"range\":\"A1:A4\"}]"
+        let tried = dry(st, op)?
+        assert tried.summary == "Filled A1:A4 down (auto)" && tried.dirty_count >= 2 && shown(st, "A1:A4")? == "1/3//"
+        assert patch(st, "[{\"op\":\"fill_series\",\"range\":\"H1:H4\"}]")?.summary == "Nothing to fill in H1:H4"
+
+        let _ = patch(st, "[{\"op\":\"fill_direction\",\"range\":\"D1:D3\"}]")?
+        assert shown(st, "D1:D3")? == "2/6/0" && formula_at(st, "D3")? == "=A3*2" && redo_undo_same(st, "D1:D3", "2//", "2/6/0")?
+        let up = patch(st, "[{\"op\":\"fill_direction\",\"range\":\"F2:F4\",\"direction\":\"up\"}]")?
+        assert up.summary == "Filled F2:F4 up" && shown(st, "F2:F4")? == "end/end/end"
+        let _ = patch(st, "[{\"op\":\"fill_direction\",\"range\":\"E4:F4\",\"direction\":\"left\"},{\"op\":\"fill_direction\",\"range\":\"E4:G4\",\"direction\":\"right\"}]")?
+        assert shown(st, "E4:G4")? == "end|end|end"
+    }
+}
+
+test "store: names with a scope, and what several edits say" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, "[{\"op\":\"add_sheet\",\"name\":\"Other\"},{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"=Rate*100\"},{\"op\":\"set_cell\",\"cell\":\"Other!A1\",\"value\":\"=Rate*100\"}]")?
+        assert patch(st, "[{\"op\":\"set_defined_name\",\"name\":\"Rate\",\"formula\":\"=0.5\"}]")?.summary == "Defined the name Rate"
+        assert shown(st, "A1")? == "50" && shown(st, "Other!A1")? == "50"
+        let local = "[{\"op\":\"set_defined_name\",\"name\":\"Rate\",\"formula\":\"0.25\",\"sheet\":\"Other\"}]"
+        assert dry(st, local)?.summary == "Defined the name Rate on the sheet \"Other\"" && doc_inspect(peek(st, 0)?).defined_names.len() == 1
+        let _ = patch(st, local)?
+        assert shown(st, "A1")? == "50" && shown(st, "Other!A1")? == "25"
+
+        let names = doc_inspect(peek(st, 0)?).defined_names
+        assert names.len() == 2 && names[0].scope_sheet_id.is_none() && names[0].scope_sheet.is_none() && names[0].formula == "=0.5"
+        assert names[1].scope_sheet == .Some("Other") && names[1].scope_sheet_id.is_some() && names[1].scope == names[1].scope_sheet_id
+        assert doc_state(peek(st, 0)?).defined_names == names
+
+        let gone = patch(st, "[{\"op\":\"delete_defined_name\",\"name\":\"rate\"}]")?
+        assert gone.new_error_count == 1 && shown(st, "A1")? == "#NAME?" && shown(st, "Other!A1")? == "25"
+        let _ = step(st, "a", true)?
+        assert shown(st, "A1")? == "50"
+        for _ in 0..2 { let _ = step(st, "a", true)? }
+        assert doc_inspect(peek(st, 0)?).defined_names.is_empty()
+        for _ in 0..2 { let _ = step(st, "a", false)? }
+        assert doc_inspect(peek(st, 0)?).defined_names == names
+
+        // One edit speaks for itself; several are counted and told, and a summary that is given stays
+        let two = patch(st, "[{\"op\":\"set_table\",\"start\":\"C1\",\"rows\":[[\"b\"],[\"a\"],[\"a\"]]},{\"op\":\"sort_range\",\"range\":\"C1:C3\",\"keys\":[{\"col\":\"C\"}]},{\"op\":\"remove_duplicates\",\"range\":\"C1:C3\",\"has_header\":false}]")?
+        assert two.summary == "set_table, sort_range, remove_duplicates (Sorted C1:C3 by C; Removed 1 duplicate row(s))" && shown(st, "C1:C3")? == "a/b/"
+        let named = decode_body<protocol.PatchReq>("{\"summary\":\"Mine\",\"ops\":[{\"op\":\"fill_direction\",\"range\":\"C1:C3\"}]}")?
+        assert patch_first(st, named)?.summary == "Mine"
+    }
+}
+
+test "store: single rules are removed by their place" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, """
+            [{"op":"set_validation","range":"A1:A3","validation_kind":"whole","validation_op":"gt","val1":0},
+             {"op":"set_validation","range":"B1:B3","validation_kind":"list","items":["x"]},
+             {"op":"set_validation","range":"C1:C3","validation_kind":"any"},
+             {"op":"add_cond_format","range":"A1:A3","rule_kind":"is_blank","bold":true},
+             {"op":"add_cond_format","range":"B1:B3","rule_kind":"is_blank","bold":true}]
+            """)?
+        let op = "[{\"op\":\"remove_validation\",\"index\":1},{\"op\":\"remove_cond_format\",\"index\":0}]"
+        let _ = dry(st, op)?
+        assert doc_state(peek(st, 0)?).sheets[0].validations.len() == 3
+        let _ = patch(st, op)?
+        let s = doc_state(peek(st, 0)?).sheets[0].clone()
+        assert [s.validations[i].c0 for i in 0..s.validations.len()] == [0, 2] && s.cond_formats.len() == 1 && s.cond_formats[0].c0 == 1
+        let _ = step(st, "a", true)?
+        let back = doc_state(peek(st, 0)?).sheets[0].clone()
+        assert [back.validations[i].c0 for i in 0..back.validations.len()] == [0, 1, 2] && back.cond_formats.len() == 2
+        let _ = step(st, "a", false)?
+        assert doc_state(peek(st, 0)?).sheets[0].validations == s.validations
+    }
+}
+
+test "store: refused sorts, duplicates, splits, fills, names and rules" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, "[$DT_TABLE,{\"op\":\"merge_cells\",\"range\":\"G1:G3\"},{\"op\":\"set_cell\",\"cell\":\"XFC1\",\"value\":\"a,b,c\"}]")?
+        for (op, status, reason) in [
+            ("{\"op\":\"sort_range\",\"range\":\"A1:C6\",\"keys\":[]}", 400u16, "at least one column"),
+            ("{\"op\":\"sort_range\",\"range\":\"A1:C6\",\"keys\":[{\"col\":\"D\"}]}", 400, "column D to sort by lies outside"),
+            ("{\"op\":\"sort_range\",\"range\":\"nope\",\"keys\":[{\"col\":\"A\"}]}", 400, "not a range"),
+            ("{\"op\":\"sort_range\",\"sheet\":\"Gone\",\"range\":\"A1:C6\",\"keys\":[{\"col\":\"A\"}]}", 404, "no sheet"),
+            ("{\"op\":\"sort_range\",\"range\":\"F1:G6\",\"keys\":[{\"col\":\"G\"}],\"has_header\":false}", 400, "unmerge them first"),
+            ("{\"op\":\"remove_duplicates\",\"range\":\"A1:C6\",\"key_cols\":[\"E\"]}", 400, "column E to compare"),
+            ("{\"op\":\"text_to_columns\",\"range\":\"A1:B6\"}", 400, "several columns"),
+            ("{\"op\":\"text_to_columns\",\"range\":\"A1:A6\",\"delimiter\":\"\"}", 400, "delimiter"),
+            ("{\"op\":\"text_to_columns\",\"range\":\"XFC1\"}", 400, "more pieces than there are columns"),
+            ("{\"op\":\"fill_direction\",\"range\":\"A1:A6\",\"direction\":\"sideways\"}", 400, "unknown direction"),
+            ("{\"op\":\"fill_series\",\"range\":\"A1:A6\",\"direction\":\"\"}", 400, "unknown direction"),
+            ("{\"op\":\"fill_series\",\"range\":\"A1:A6\",\"kind\":\"cubic\"}", 400, "unknown kind"),
+            ("{\"op\":\"fill_series\",\"range\":\"B2:B6\",\"kind\":\"growth\",\"step\":0}", 400, "cannot be 0"),
+            ("{\"op\":\"set_defined_name\",\"name\":\"A1\",\"formula\":\"=1\"}", 400, "cell reference"),
+            ("{\"op\":\"set_defined_name\",\"name\":\"\",\"formula\":\"=1\"}", 400, "empty"),
+            ("{\"op\":\"set_defined_name\",\"name\":\"Rate\",\"formula\":\"=1+\"}", 400, "not a valid formula"),
+            ("{\"op\":\"set_defined_name\",\"name\":\"Rate\",\"formula\":\"=1\",\"sheet\":\"Gone\"}", 404, "no sheet"),
+            ("{\"op\":\"delete_defined_name\",\"name\":\"Rate\"}", 404, "no name \"Rate\" for the whole workbook"),
+            ("{\"op\":\"remove_validation\",\"index\":0}", 400, "no validation 0; the sheet has 0"),
+            ("{\"op\":\"remove_validation\"}", 400, "index"),
+            ("{\"op\":\"remove_cond_format\",\"index\":0}", 400, "no conditional format 0"),
+        ] {
+            let (got, message) = refused_with(st, op)
+            assert got == status && std.text.contains(message, reason)
+        }
+        // A later op that fails takes the earlier ones back
+        let before = shown(st, "A1:C6")?
+        assert refusal(st, "[{\"op\":\"sort_range\",\"range\":\"A1:C6\",\"keys\":[{\"col\":\"A\"}]},{\"op\":\"set_defined_name\",\"name\":\"Rate\",\"formula\":\"=1\"},{\"op\":\"remove_validation\",\"index\":9}]") != ""
+        assert shown(st, "A1:C6")? == before && doc_inspect(peek(st, 0)?).defined_names.is_empty() && peek(st, 0)?.revision == 2
+    }
+}
+
+// ── Over HTTP ───────────────────────────────────────────────────────────────
+
+priv fn data_client(base: str) -> Result<(), str> needs { protocol.Transport } {
+    let client = protocol.Client.new(base, TEST_TOKEN)
+    let id = client.open_doc(protocol.OpenDocReq { mode: "blank" })?.doc.doc_id.clone()
+    let _ = edit(client, id, DT_TABLE)?
+    let _ = edit(client, id, "{\"op\":\"sort_range\",\"range\":\"A1:C6\",\"keys\":[{\"col\":\"A\"},{\"col\":\"B\",\"ascending\":false}]}")?
+    assert cells_of(client, id, "A1:C6")? == DT_SORTED
+    assert edit(client, id, "{\"op\":\"remove_duplicates\",\"range\":\"A1:C6\"}")?.summary == "Removed 1 duplicate row(s)"
+    let _ = client.undo(id, "a")?
+    assert cells_of(client, id, "A1:C6")? == DT_SORTED
+    for bad in ["{\"op\":\"sort_range\",\"range\":\"A1:C6\",\"keys\":[]}", "{\"op\":\"fill_series\",\"range\":\"A1:A9\",\"kind\":\"x\"}", "{\"op\":\"text_to_columns\",\"range\":\"A1:B2\"}", "{\"op\":\"remove_validation\"}"] {
+        assert raw_request(base, true, "/v1/docs/$id/patch", TEST_TOKEN, .Some("{\"ops\":[$bad]}")).0 == 400
+    }
+    let _ = edit(client, id, "{\"op\":\"set_defined_name\",\"name\":\"Amounts\",\"formula\":\"=Sheet1!$$B$$2:$$B$$6\"}")?
+    let names = client.inspect(id)?.defined_names
+    assert names.len() == 1 && names[0].name == "Amounts" && names[0].scope.is_none() && names[0].scope_sheet.is_none()
+    assert client.eval(id, protocol.EvalReq { formulas: ["=SUM(Amounts)"] })?.results[0].raw == "9"
+
+    // ── Charts
+    for (at, kind) in [(0u64, "stacked_column"), (1, "stacked_bar"), (2, "donut")] {
+        let op = "{\"op\":\"add_chart\",\"chart_kind\":\"$kind\",\"series\":[{\"values_ref\":\"B2:B6\"}],\"x_axis_title\":\"Town\",\"y_axis_title\":\"Count\",\"show_data_labels\":true,\"width_px\":640.5,\"height_px\":320}"
+        let _ = edit(client, id, op)?
+        let s = first_sheet(client, id)?
+        let c = s.charts[at]
+        assert c.kind == kind && c.x_axis_title == "Town" && c.y_axis_title == "Count" && c.show_data_labels && c.width_px == 640.5 && c.height_px == 320.0
+        let e = client.eval_charts(id, s.id)?.charts[at].clone()
+        assert e.kind == kind && e.x_axis_title == "Town" && e.y_axis_title == "Count" && e.show_data_labels && e.width_px == 640.5 && e.height_px == 320.0
+    }
+    let chart = first_sheet(client, id)?.charts[0].clone()
+    let _ = edit(client, id, "{\"op\":\"update_chart\",\"chart_id\":${chart.id},\"title\":\"T\"}")?
+    assert first_sheet(client, id)?.charts[0] == protocol.SheetChartDto { title: "T", ..chart.clone() }
+    let _ = edit(client, id, "{\"op\":\"update_chart\",\"chart_id\":${chart.id},\"x_axis_title\":\"\",\"show_data_labels\":false,\"height_px\":200}")?
+    let next = first_sheet(client, id)?.charts[0].clone()
+    assert next == protocol.SheetChartDto { title: "T", x_axis_title: "", show_data_labels: false, height_px: 200.0, ..chart.clone() }
+    for _ in 0..2 { let _ = client.undo(id, "a")? }
+    assert first_sheet(client, id)?.charts[0] == chart
+
+    // ── MCP
+    let (_, tools) = raw_request(base, true, "/mcp", TEST_TOKEN, .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"))
+    assert (try std.json.Value.parse(tools)).is_ok()
+    for word in ["sort_range", "remove_duplicates", "text_to_columns", "fill_direction", "fill_series", "set_defined_name", "delete_defined_name", "remove_validation",
+        "stacked_column", "donut", "x_axis_title", "show_data_labels", "case_sensitive", "date_weekday"] { assert std.text.contains(tools, word) }
+    assert std.text.contains(mcp_tool(base, "sheets_patch", "{\"ops\":[{\"op\":\"remove_duplicates\",\"range\":\"A1:C6\",\"key_cols\":[\"A\"]}]}"), "Removed 2 duplicate row(s)")
+    assert std.text.contains(mcp_tool(base, "sheets_inspect", "{}"), "\"name\":\"Amounts\"")
+    .Ok(())
+}
+
+test "http: data tools, names and the newer chart fields" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(0)?
+        defer handle.release()
+        let base = "http://127.0.0.1:${srv.port()}"
+        let state = HttpState.new(TEST_TOKEN, "t", 42)
+        let (ran, outcome) = scope {
+            let client = fork {
+                let outcome = data_client(base)
+                let _ = protocol.Client.new(base, TEST_TOKEN).shutdown()
+                outcome
+            }
+            let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
+            (ran, std.tasks.Task.join<Result<(), str>, std.tasks.NoError>(move client).ok() ?? .Err("the client crashed"))
+        }
+        release_state(move state)
+        assert outcome == .Ok(())
+        assert ran
+    }
+}

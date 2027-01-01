@@ -1,0 +1,114 @@
+/// Sorting, removing duplicates, splitting and filling ranges, and defined names: what the edits of a patch
+/// need for them. What they have done goes into `PatchRun.notes`.
+namespace server
+
+/// The cells of a data tool. Only those inside the sheet count for the size, as the tools look no further.
+priv fn data_area(d: DocSession, sheet: Option<str>, sheet_id: Option<u32>, range: str) -> Area fails { ApiError } {
+    let a = resolve_area(d, sheet, sheet_id, range)?
+    if clip_area(d.wb, a) is .Some(inside) { check_size(area_cells(inside))? }
+    a
+}
+
+priv fn area_label(a: Area) -> str {
+    if a.whole_cols { return "${engine.col_index_to_letters(a.c0)}:${engine.col_index_to_letters(a.c1)}" }
+    if a.whole_rows { return "${a.r0 + 1}:${a.r1 + 1}" }
+    protocol.range_ref_label(a.r0, a.c0, a.r1, a.c1)
+}
+
+priv fn apply_sort_range(mut d: DocSession, a: Area, keys: Vec<protocol.SortKeyDto>, has_header: Option<bool>, mut run: PatchRun) fails { ApiError } {
+    let order = [engine.SortKey { col: k.col.index, ascending: k.ascending, case_sensitive: k.case_sensitive } for k in keys]
+    let revision = d.wb.revision
+    let cs = checked(engine.workbook_sort_range(mut d.wb, a.sheet, a.r0, a.c0, a.r1, a.c1, order, has_header))?
+    run.note(cs)
+    let by = ["${engine.col_index_to_letters(k.col)}${if k.ascending { "" } else { " descending" }}" for k in order]
+    let sorted = "by ${std.text.join(by, ", then ")}"
+    run.notes.push(if d.wb.revision == revision { "${area_label(a)} is sorted $sorted already" } else { "Sorted ${area_label(a)} $sorted" })
+}
+
+priv fn apply_remove_duplicates(mut d: DocSession, a: Area, key_cols: Vec<protocol.ColRef>, has_header: bool, mut run: PatchRun) fails { ApiError } {
+    let done = checked(engine.workbook_remove_duplicates(mut d.wb, a.sheet, a.r0, a.c0, a.r1, a.c1, [c.index for c in key_cols], has_header))?
+    run.note(done.changes)
+    run.notes.push("Removed ${done.removed_count} duplicate row(s)")
+}
+
+priv fn apply_text_to_columns(mut d: DocSession, a: Area, opts: engine.TextToColumnsOptions, mut run: PatchRun) fails { ApiError } {
+    if a.c0 != a.c1 { fail bad_request("${area_label(a)} has several columns; text is split in one at a time, such as A2:A99") }
+    if opts.delimiter.is_empty() { fail bad_request("give a delimiter to split by") }
+    check_split_width(d, a, opts)?
+    let done = checked(engine.workbook_text_to_columns(mut d.wb, a.sheet, a.r0, a.r1, a.c0, opts))?
+    run.note(done.changes)
+    run.notes.push(if done.rows_split == 0 {
+        "Found nothing to split in ${area_label(a)}"
+    } else {
+        "Split ${done.rows_split} row(s) into ${done.max_cols_written} column(s)"
+    })
+}
+
+/// Refuse pieces past the last column, which the engine allows further than this server does.
+priv fn check_split_width(d: DocSession, a: Area, opts: engine.TextToColumnsOptions) fails { ApiError } {
+    let room = (MAX_COLS - a.c0).to_u64()
+    let .Some(inside) = clip_area(d.wb, a) else { return }
+    for row in inside.r0..=inside.r1 {
+        if engine.workbook_get_value(d.wb, a.sheet, row, a.c0) is .Text { val } {
+            // A shorter text cannot have so many pieces
+            if val.len() / opts.delimiter.len() + 1 <= room { continue }
+            if engine.split_text_line(val, opts).len() > room { fail bad_request("row ${row + 1} has more pieces than there are columns") }
+        }
+    }
+}
+
+priv fn direction_from_name(name: str) -> engine.FillDirection fails { ApiError } {
+    match name {
+        "down" => .Down
+        "right" => .Right
+        "up" => .Up
+        "left" => .Left
+        _ => { fail bad_request("unknown direction \"$name\": use down, right, up or left") }
+    }
+}
+
+priv fn series_kind_from_name(name: str) -> engine.FillSeriesKind fails { ApiError } {
+    match name {
+        "auto" => .Auto
+        "copy" => .Copy
+        "linear" => .Linear
+        "growth" => .Growth
+        "date_day" => .DateDay
+        "date_weekday" => .DateWeekday
+        "date_month" => .DateMonth
+        "date_year" => .DateYear
+        _ => { fail bad_request("unknown kind \"$name\": use auto, copy, linear, growth, date_day, date_weekday, date_month or date_year") }
+    }
+}
+
+priv fn apply_fill_direction(mut d: DocSession, a: Area, direction: str, mut run: PatchRun) fails { ApiError } {
+    let dir = direction_from_name(direction)?
+    let revision = d.wb.revision
+    let cs = checked(engine.workbook_fill_direction(mut d.wb, a.sheet, a.r0, a.c0, a.r1, a.c1, dir))?
+    run.note(cs)
+    run.notes.push(if d.wb.revision == revision { "Nothing to fill in ${area_label(a)}" } else { "Filled ${area_label(a)} $direction" })
+}
+
+priv fn apply_fill_series(mut d: DocSession, a: Area, direction: str, kind: str, step: Option<f64>, mut run: PatchRun) fails { ApiError } {
+    let dir = direction_from_name(direction)?
+    let series = series_kind_from_name(kind)?
+    let revision = d.wb.revision
+    let cs = checked(engine.workbook_fill_series(mut d.wb, a.sheet, a.r0, a.c0, a.r1, a.c1, dir, series, step))?
+    run.note(cs)
+    run.notes.push(if d.wb.revision == revision { "Nothing to fill in ${area_label(a)}" } else { "Filled ${area_label(a)} $direction ($kind)" })
+}
+
+// ── Defined Names ───────────────────────────────────────────────────────────
+
+/// The sheet that a name is limited to. Here no sheet means the whole workbook, not the active one.
+priv fn name_scope(d: DocSession, sheet: Option<str>, sheet_id: Option<u32>) -> Option<engine.SheetId> fails { ApiError } {
+    if sheet.is_none() && sheet_id.is_none() { return .None }
+    .Some(resolve_sheet(d, sheet, sheet_id)?)
+}
+
+priv fn scope_text(d: DocSession, scope: Option<engine.SheetId>) -> str {
+    match scope {
+        .Some(sid) => " on the sheet \"${sheet_name(d.wb, sid)}\""
+        .None => ""
+    }
+}

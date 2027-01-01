@@ -68,20 +68,24 @@ test "args: mistakes are refused" {
 }
 
 test "args: every command has help" {
-    for name in ["docs", "open", "close", "inspect", "audit", "read", "set", "fill", "replace", "paste-special", "format", "freeze", "merge", "unmerge", "hide", "unhide", "outline", "filter", "cond-format", "validate", "link", "comment", "table", "chart", "pivot", "patch", "eval", "find", "undo", "redo", "calc-settings", "recalc", "save", "export-pdf", "convert", "server", "mcp"] {
+    for name in ["docs", "open", "close", "inspect", "audit", "read", "set", "fill", "replace", "paste-special", "format", "freeze", "merge", "unmerge", "hide", "unhide", "outline", "filter", "cond-format", "validate", "link", "comment", "table", "chart", "pivot", "sort-range", "dedupe", "split-text", "fill-series", "name", "patch", "eval", "find", "undo", "redo", "calc-settings", "recalc", "save", "export-pdf", "convert", "server", "mcp"] {
         assert own_flags(name).is_some()
         assert help_text(name).starts_with("Usage: ps_cli $name")
         assert help_text("").contains(name)
     }
     for op in ["set_auto_filter", "set_col_filter", "reapply_auto_filter", "add_cond_format", "remove_cond_format", "clear_cond_formats",
         "set_validation", "clear_validations", "set_hyperlink", "set_comment", "add_table", "remove_table", "add_chart", "update_chart", "remove_chart",
-        "create_pivot", "refresh_pivot", "remove_pivot", "replace_all", "paste_special", "set_calc_settings"] { assert help_text("patch").contains(op) }
+        "create_pivot", "refresh_pivot", "remove_pivot", "replace_all", "paste_special", "set_calc_settings",
+        "remove_validation", "sort_range", "remove_duplicates", "text_to_columns", "fill_direction", "fill_series", "set_defined_name", "delete_defined_name"] { assert help_text("patch").contains(op) }
     for name in ["replace", "paste-special", "export-pdf"] {
         for flag in own_flags(name) ?? [] { if flag != "--active" && flag != "--target" { assert help_text(name).contains(flag) } }
     }
     for name in ["filter", "cond-format", "validate", "link", "comment"] {
         for flag in rule_flags(name) { assert help_text(name).contains(flag) }
         for flag in ["--sheet", "--dry-run", "--save", "--summary"] { assert help_text(name).contains(flag) }
+    }
+    for name in ["sort-range", "dedupe", "split-text", "fill-series", "name"] {
+        for flag in own_flags(name) ?? [] { if flag != "--active" && flag != "--target" { assert help_text(name).contains(flag) } }
     }
     for name in ["table", "chart", "pivot"] {
         for flag in bi_flags(name) { assert help_text(name).contains(flag) }
@@ -106,6 +110,12 @@ priv fn op_json(args: Vec<str>) -> str {
             .Err(reason) => .Err(reason.clone())
         }
         "table" | "chart" | "pivot" => match bi_op(o, o.words, .None) {
+            .Ok(.Some(op)) => .Ok(op)
+            .Ok(.None) => return "reads"
+            .Err(reason) => .Err(reason.clone())
+        }
+        "sort-range" | "dedupe" | "split-text" | "fill-series" => data_op(o, o.words[0])
+        "name" => match name_op(o, o.words) {
             .Ok(.Some(op)) => .Ok(op)
             .Ok(.None) => return "reads"
             .Err(reason) => .Err(reason.clone())
@@ -358,7 +368,8 @@ test "args: chart" {
     assert sends(["chart", "remove", "3"], ["\"op\":\"remove_chart\"", "\"chart_id\":3"])
     assert op_json(["chart", "list"]) == "reads"
     let refused: Vec<Vec<str>> = [
-        ["chart"], ["chart", "add"], ["chart", "add", "line"], ["chart", "add", "donut", "--series", "A1:A2"], ["chart", "add", "line", "--series", "A1:A2", "--kind", "bar"],
+        ["chart"], ["chart", "add"], ["chart", "add", "line"], ["chart", "add", "radar", "--series", "A1:A2"], ["chart", "add", "--kind", "radar", "--series", "A1:A2"], ["chart", "update", "3", "--kind", "radar"],
+        ["chart", "update", "3", "--data-labels", "maybe"], ["chart", "add", "line", "--series", "A1:A2", "--kind", "bar"],
         ["chart", "add", "line", "--series", "A1:A2", "--at", "A1:B2"], ["chart", "add", "line", "--series", "A1:A2", "--width", "0"], ["chart", "update", "3"],
         ["chart", "update", "x", "--title", "T"], ["chart", "update", "3", "--at", "Data!B2"], ["chart", "remove", "0"], ["chart", "remove", "3", "--title", "T"],
         ["chart", "list", "--dry-run"], ["chart", "update", "3", "--height", "100001"],
@@ -1612,5 +1623,85 @@ test "daemon: calc-settings, and what an .xlsx file keeps and loses" {
         let outcome = check_calc(rig)
         rig.finish()
         assert outcome == .Ok(())
+    }
+}
+
+priv fn check_data_tools(rig: Rig) -> Result<(), str>
+    needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let csv = std.path.join(rig.dir, "Data.csv")
+    if (try std.sys.write_text(csv, "City,Qty,Who\nRome,3,b\nOslo,1,a\nRome,1,c\noslo,1,a\n")).is_err() { return .Err("cannot write $csv") }
+    let id = json_field(json_field(rig.ok(["open", csv.clone(), "--json"])?, "doc"), "doc_id")
+    let before = "City,Qty,Who\nRome,3,b\nOslo,1,a\nRome,1,c\noslo,1,a\n"
+    let sorted = "City,Qty,Who\nOslo,1,a\noslo,1,a\nRome,3,b\nRome,1,c\n"
+
+    want(rig.ok(["sort-range", "A1:C5", "--by", "A", "--by", "B:desc", "--dry-run"])?, "Dry run, nothing changed: Sorted A1:C5 by A, then B descending\n")?
+    same(rig.ok(["read", "A1:C5", "--csv"])?, before)?
+    let _ = rig.ok(["sort-range", id.clone(), "Data!A1:C5", "--by", "A", "--by", "B:desc", "--header", "on"])?
+    same(rig.ok(["read", "A1:C5", "--csv"])?, sorted)?
+    let _ = rig.ok(["undo"])?
+    same(rig.ok(["read", "A1:C5", "--csv"])?, before)?
+    let _ = rig.ok(["redo"])?
+    want(rig.refused(["sort-range", "A1:C5", "--by", "E"])?, "outside the range")?
+    want(rig.refused(["sort-range", "A1:C5"])?, "--by B")?
+
+    want(rig.ok(["dedupe", "A1:C5"])?, "Removed 1 duplicate row(s)\n")?
+    same(rig.ok(["read", "A1:C5", "--csv"])?, "City,Qty,Who\nOslo,1,a\nRome,3,b\nRome,1,c\n,,\n")?
+    want(rig.ok(["dedupe", csv.clone(), "A1:C5", "--cols", "A", "--summary", "Once"])?, "Once\n")?
+    same(rig.ok(["read", "A1:A5", "--csv"])?, "City\nOslo\nRome\n\n\n")?
+
+    let _ = rig.ok(["set", "E1=a;1;x", "E2=b;;2", "--sheet", "Data"])?
+    want(rig.ok(["split-text", "E1:E2", "--delimiter", ";", "--consecutive"])?, "Split 2 row(s) into 3 column(s)\n")?
+    same(rig.ok(["read", "E1:G2", "--csv"])?, "a,1,x\nb,2,\n")?
+    want(rig.refused(["split-text", "E1:F2"])?, "several columns")?
+
+    let _ = rig.ok(["set", "I1=10", "J1=2026-01-31", "K1=2", "K2=4"])?
+    let _ = rig.ok(["fill-series", "I1:I3", "--kind", "linear", "--step", "5"])?
+    let _ = rig.ok(["fill-series", id.clone(), "J1:J3", "--kind", "date_month"])?
+    let _ = rig.ok(["fill-series", "K1:K3"])?
+    same(rig.ok(["eval", "=TEXTJOIN(\",\",TRUE,I1:I3,K1:K3,TEXT(J2,\"yyyy-mm-dd\"),TEXT(J3,\"yyyy-mm-dd\"))"])?, "10,15,20,2,4,6,2026-02-28,2026-03-31\n")?
+    want(rig.ok(["fill-series", "I3:L3", "--direction", "right", "--kind", "linear"])?, "Filled I3:L3 right (linear)")?
+
+    same(rig.ok(["name", "list"])?, "No defined names.\n")?
+    want(rig.ok(["name", "set", "Rate", "=0.5", "--dry-run"])?, "Dry run, nothing changed: Defined the name Rate\n")?
+    same(rig.ok(["name", "list"])?, "No defined names.\n")?
+    let _ = rig.ok(["name", "set", csv.clone(), "Rate", "=0.5"])?
+    let _ = rig.ok(["name", "set", "Local", "=I1", "--sheet", "Data"])?
+    want(rig.ok(["name", "list", id.clone()])?, "| Local | Data | =Data!I1 |\n| Rate | workbook | =0.5 |\n")?
+    want(rig.ok(["inspect"])?, "## Defined names\n\n| name | scope | formula |")?
+    want(rig.ok(["name", "list", "--json"])?, "{\"defined_names\":[{\"name\":\"Local\"")?
+    same(rig.ok(["eval", "=Rate*Local"])?, "5\n")?
+    want(rig.refused(["name", "delete", "Local"])?, "no name \"Local\" for the whole workbook")?
+    let _ = rig.ok(["name", "delete", "Local", "--sheet", "Data"])?
+    let _ = rig.ok(["name", "delete", id.clone(), "Rate"])?
+    same(rig.ok(["name", "list"])?, "No defined names.\n")?
+    want(rig.refused(["name", "set", "B2", "=1"])?, "cell reference")?
+
+    let _ = rig.ok(["validate", "set", "B2:B9", "--whole", "gt", "0"])?
+    let _ = rig.ok(["validate", "set", "C2:C9", "--list", "a,b"])?
+    let _ = rig.ok(["validate", "remove", "0"])?
+    want(rig.ok(["inspect", "--json"])?, "\"validation_count\":1")?
+    want(rig.refused(["validate", "remove", "1"])?, "no validation 1; the sheet has 1")?
+
+    let _ = rig.ok(["chart", "add", "--kind", "stacked_bar", "--series", "B2:B3", "--x-title", "City", "--y-title", "Qty", "--data-labels", "on", "--width", "600"])?
+    want(rig.ok(["chart", "list"])?, "stacked_bar at Data!B2, 600 x 280 px, data labels\nX axis: City\nY axis: Qty\n")?
+    let _ = rig.ok(["chart", "update", "1", "--kind", "donut", "--x-title", "", "--data-labels", "off", "--height", "300"])?
+    want(rig.ok(["chart", "list"])?, "donut at Data!B2, 600 x 300 px\nY axis: Qty\n")?
+
+    // With --save the file has it
+    let file = std.path.join(rig.dir, "kept.xlsx")
+    let _ = rig.ok(["save", id.clone(), file.clone()])?
+    want(rig.ok(["name", "set", "Kept", "=7", "--save"])?, "Defined the name Kept")?
+    let _ = rig.ok(["close"])?
+    let _ = rig.ok(["open", file])?
+    want(rig.ok(["name", "list"])?, "| Kept | workbook | =7 |\n")
+}
+
+@timeout(ms: 60000)
+test "daemon: sort-range, dedupe, split-text, fill-series, name, and newer chart and rule options" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let rig = new_rig("data")?
+        let outcome = check_data_tools(rig)
+        rig.finish()
+        if outcome is .Err(reason) { assert reason == "" }
     }
 }
