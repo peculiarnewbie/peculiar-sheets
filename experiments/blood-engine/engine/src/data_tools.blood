@@ -15,25 +15,31 @@ priv struct DataEdit {
     formats: Vec<CellFormatEdit>
     links: Vec<(u32, u32, Option<CellHyperlink>)>
     notes: Vec<(u32, u32, Option<CellComment>)>
+    /// For cells among `writes`
+    runs: Vec<(u32, u32, Vec<RichTextRun>)>
     /// All merges of the sheet, if they change
     merges: Option<Vec<CellMerge>>
 }
 
 priv fn data_edit_new() -> DataEdit {
-    DataEdit { writes: Vec.new(), styles: Vec.new(), formats: Vec.new(), links: Vec.new(), notes: Vec.new(), merges: .None }
+    DataEdit { writes: Vec.new(), styles: Vec.new(), formats: Vec.new(), links: Vec.new(), notes: Vec.new(), runs: Vec.new(), merges: .None }
 }
 
-/// Make the changes as one undo step. Without any, neither the revision nor the history changes.
+/// Why the changes cannot be made on a protected sheet.
+priv fn data_edit_problem(wb: Workbook, edit: DataEdit) -> Option<str> { .Some(writes_problem(wb, edit.writes)?.message.clone()) }
+
+/// Make the changes as one undo step, whether the cells are locked or not. Without any, neither the revision nor the history changes.
 priv fn apply_data_edit(mut wb: Workbook, sheet: SheetId, move edit: DataEdit) -> ChangeSet {
     let merged = empty_change_set(wb.revision)
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return merged }
-    let DataEdit { writes, styles, formats, links, notes, merges } = move edit
+    let DataEdit { writes, styles, formats, links, notes, runs, merges } = move edit
     let seen_cells = seen_cells_new()
     let seen_rows: Set<DirtyRow> = Set.new()
     let nested = wb.history.grouping
     if !nested { history_begin_group(mut wb.history) }
 
-    let written = workbook_set_cells(mut wb, move writes)
+    let written = write_cells(mut wb, move writes)
+    for (row, col, list) in move runs { record_rich_text(mut wb, sheet, row, col, move list) }
     merge_change_set(mut merged, written, mut seen_cells, mut seen_rows)
     if !styles.is_empty() {
         let change = style_change_new(wb)
@@ -41,14 +47,14 @@ priv fn apply_data_edit(mut wb: Workbook, sheet: SheetId, move edit: DataEdit) -
         let styled = finish_style_change(mut wb, sheet, move change)
         merge_change_set(mut merged, styled, mut seen_cells, mut seen_rows)
     }
-    let formatted = workbook_set_cell_formats(mut wb, sheet, move formats)
+    let formatted = put_cell_formats(mut wb, sheet, move formats)
     merge_change_set(mut merged, formatted, mut seen_cells, mut seen_rows)
     for i in 0..links.len() {
-        let linked = workbook_set_hyperlink(mut wb, sheet, links[i].0, links[i].1, links[i].2)
+        let linked = put_hyperlink(mut wb, sheet, links[i].0, links[i].1, links[i].2)
         merge_change_set(mut merged, linked, mut seen_cells, mut seen_rows)
     }
     for i in 0..notes.len() {
-        let noted = workbook_set_comment(mut wb, sheet, notes[i].0, notes[i].1, notes[i].2)
+        let noted = put_comment(mut wb, sheet, notes[i].0, notes[i].1, notes[i].2)
         merge_change_set(mut merged, noted, mut seen_cells, mut seen_rows)
     }
     if move merges is .Some(next) {
@@ -155,6 +161,9 @@ priv fn plan_row_moves(wb: Workbook, sidx: u64, area: CellMerge, moves: [CellRow
         for col in area.c0..=area.c1 {
             let input = match m.from { .Some(row) => carried_input(wb, sidx, (row, col), (m.to, col)), .None => CellInput.Empty }
             plan_write(wb, sidx, m.to, col, move input, mut edit)
+            if from_id is .Some(row_id) {
+                if s.rich_text.lookup(CellFmtKey { row_id, col }) is .Some(list) { edit.runs.push((m.to, col, list.clone())) }
+            }
             let style: u32 = match from_id { .Some(id) => sheet_get_cell_style(s, id, col), .None => 0 }
             if style != sheet_get_cell_style(s, to_id, col) { edit.styles.push(StyledCell { row: m.to, col, style }) }
             if !extras { continue }
@@ -230,6 +239,7 @@ pub fn workbook_sort_range(
     for key in keys {
         if key.col < c0 || key.col > c1 { return .Err("column ${col_index_to_letters(key.col)} to sort by lies outside the range") }
     }
+    if act_problem(wb, sheet, GuardedAct.Sort) is .Some(reason) { return .Err(move reason) }
     let none = empty_change_set(wb.revision)
     let .Some((last_row, last_col)) = used_end(wb.sheets[sidx], r0, c0, r1, c1) else { return .Ok(move none) }
     let first = if has_header ?? range_has_header(wb, sidx, r0, c0, last_row, last_col) { r0 + 1 } else { r0 }
@@ -384,6 +394,7 @@ pub fn workbook_remove_duplicates(
         moves.push(CellRowMove { to, from: if i < kept.len() { .Some(kept[i]) } else { .None } })
     }
     let edit = plan_row_moves(wb, sidx, CellMerge { r0: first, c0, r1: end - 1, c1: last_col }, moves.view_of())
+    if data_edit_problem(wb, edit) is .Some(reason) { return .Err(move reason) }
     .Ok(RemoveDuplicatesResult {
         removed_count: removed,
         kept_count: none.kept_count,
@@ -508,6 +519,7 @@ pub fn workbook_text_to_columns(
         widest = std.num.max(widest, pieces.len())
         for i in 0..pieces.len() { plan_piece(mut wb, sidx, row, col + i.to_u32(), pieces[i], opts.parse_typed, mut edit) }
     }
+    if data_edit_problem(wb, edit) is .Some(reason) { return .Err(move reason) }
     .Ok(TextToColumnsResult {
         rows_split,
         max_cols_written: widest.to_u32(),
@@ -610,6 +622,7 @@ pub fn workbook_fill_direction(
     if fill_area(wb.sheets[sidx], r0, c0, r1, c1, dir) is .Some(a) {
         for line in 0..a.lines { repeat_cells(wb, sidx, a, line, 1, mut edit) }
     }
+    if data_edit_problem(wb, edit) is .Some(reason) { return .Err(move reason) }
     .Ok(apply_data_edit(mut wb, sheet, move edit))
 }
 
@@ -638,6 +651,7 @@ pub fn workbook_fill_series(
     if fill_area(wb.sheets[sidx], r0, c0, r1, c1, dir) is .Some(a) {
         for line in 0..a.lines { fill_line(wb, sidx, a, line, kind, step, mut edit)? }
     }
+    if data_edit_problem(wb, edit) is .Some(reason) { return .Err(move reason) }
     .Ok(apply_data_edit(mut wb, sheet, move edit))
 }
 
@@ -647,6 +661,7 @@ priv fn repeat_cells(wb: Workbook, sidx: u64, a: FillArea, line: u32, count: u32
         let from = fill_cell(a, line, i % count)
         let to = fill_cell(a, line, i)
         plan_write(wb, sidx, to.0, to.1, carried_input(wb, sidx, from, to), mut edit)
+        if workbook_get_rich_text(wb, wb.sheets[sidx].id, from.0, from.1) is .Some(list) { edit.runs.push((to.0, to.1, list.clone())) }
         plan_format(wb, sidx, to.0, to.1, workbook_get_cell_format(wb, wb.sheets[sidx].id, from.0, from.1), mut edit)
     }
 }

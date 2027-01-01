@@ -1,8 +1,8 @@
 namespace engine
 
-// Charts in `.xlsx`: each sheet with charts has a drawing part, which places the chart parts on the
-// cells. Charts of other kinds, such as radar or stock charts, are not shown but kept for the file, like
-// pictures (`xlsx_passthrough.blood`); those with depth or stacked to 100% become their plain relatives.
+// Charts in `.xlsx`: each sheet with charts or pictures has a drawing part, which places them on the cells;
+// pictures are in `xlsx_extras.blood`. Charts of other kinds, such as radar or stock charts, are not shown but
+// kept for the file, like shapes (`xlsx_passthrough.blood`); those with depth or stacked to 100% become their plain relatives.
 
 const XLSX_DRAWING_TYPE: str = "application/vnd.openxmlformats-officedocument"
 const XLSX_CHART_NS: str = "http://schemas.openxmlformats.org/drawingml/2006/chart"
@@ -105,6 +105,8 @@ priv fn xlsx_drawing_xml(mut w: XlsxWriter, wb: Workbook, s: Sheet, mut rels: st
         out.push_str("<c:chart xmlns:c=\"${XLSX_CHART_NS}\" xmlns:r=\"${XLSX_REL_NS}\" r:id=\"${id_start}${i + 1}\"/>")
         out.push_str("</a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>")
     }
+    let charts = s.charts.len()
+    xlsx_push_pictures(mut out, mut rels, w, wb, s, if kept { spaces.clone() } else { "" }, id_start, charts + 1, first_shape + charts)
     out.push_str("</${root}>")
     out
 }
@@ -222,7 +224,63 @@ priv fn xlsx_chart_xml(w: XlsxWriter, wb: Workbook, sheet: SheetId, c: SheetChar
         xlsx_push_title(mut out, c.title, false)
         out.push_str("<c:autoTitleDeleted val=\"0\"/>")
     }
-    let (element, head) = match c.kind {
+    out.push_str("<c:plotArea><c:layout/>")
+    let now = workbook_eval_chart(wb, sheet, c.id)
+    let groups = xlsx_chart_groups(c)
+    for g in groups { xlsx_push_group(mut out, w, wb, sheet, c, now, g) }
+    if !xlsx_is_round(c.kind) { xlsx_push_axes(mut out, c, groups.len() > 0 && groups[groups.len() - 1].second) }
+    out.push_str("</c:plotArea>")
+    if c.show_legend { out.push_str("<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/></c:legend>") }
+    // Charts here show hidden rows as well
+    out.push_str("<c:plotVisOnly val=\"0\"/><c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>")
+    out
+}
+
+/// Series of a chart that are drawn alike and share their axes.
+@derive(Copy, Eq)
+priv struct XlsxChartGroup {
+    kind: ChartKind
+    second: bool
+}
+
+/// Kind of a series within its chart.
+priv fn xlsx_series_kind(c: SheetChart, i: u64) -> ChartKind { if c.kind == ChartKind.Combo { c.series[i].kind ?? ChartKind.Column } else { c.kind } }
+
+/// Groups with the lowest first, those on the secondary axis last. A file needs something on the first axis, so
+/// series that are all on the second one go there.
+priv fn xlsx_chart_groups(c: SheetChart) -> Vec<XlsxChartGroup> {
+    if !chart_kind_has_second_axis(c.kind) { return [XlsxChartGroup { kind: c.kind, second: false }] }
+    let out: Vec<XlsxChartGroup> = Vec.new()
+    for second in [false, true] {
+        for kind in [ChartKind.Area, ChartKind.Column, ChartKind.StackedColumn, ChartKind.Line] {
+            for i in 0..c.series.len() {
+                if xlsx_series_kind(c, i) != kind || xlsx_on_second_axis(c, i) != second { continue }
+                out.push(XlsxChartGroup { kind, second })
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn xlsx_on_second_axis(c: SheetChart, i: u64) -> bool {
+    if !c.series[i].secondary_axis { return false }
+    for k in 0..c.series.len() { if !c.series[k].secondary_axis { return true } }
+    false
+}
+
+priv fn xlsx_push_group(
+    mut out: std.bytes.Bytes,
+    w: XlsxWriter,
+    wb: Workbook,
+    sheet: SheetId,
+    c: SheetChart,
+    evaluated: Option<EvaluatedChart>,
+    g: XlsxChartGroup,
+) {
+    let (element, head) = match g.kind {
+        // Series have kinds of their own in a combined chart
+        ChartKind.Combo => return,
         ChartKind.Column => ("barChart", "<c:barDir val=\"col\"/><c:grouping val=\"clustered\"/>"),
         ChartKind.Bar => ("barChart", "<c:barDir val=\"bar\"/><c:grouping val=\"clustered\"/>"),
         ChartKind.Line => ("lineChart", "<c:grouping val=\"standard\"/>"),
@@ -233,13 +291,16 @@ priv fn xlsx_chart_xml(w: XlsxWriter, wb: Workbook, sheet: SheetId, c: SheetChar
         ChartKind.StackedBar => ("barChart", "<c:barDir val=\"bar\"/><c:grouping val=\"stacked\"/>"),
         ChartKind.Donut => ("doughnutChart", ""),
     }
-    let round = xlsx_is_round(c.kind)
-    out.push_str("<c:plotArea><c:layout/><c:${element}>${head}<c:varyColors val=\"${if round { "1" } else { "0" }}\"/>")
-    if workbook_eval_chart(wb, sheet, c.id) is .Some(now) {
-        for i in 0..c.series.len() { xlsx_push_series(mut out, w, wb, sheet, c, now, i) }
+    let round = xlsx_is_round(g.kind)
+    out.push_str("<c:${element}>${head}<c:varyColors val=\"${if round { "1" } else { "0" }}\"/>")
+    if evaluated is .Some(now) {
+        for i in 0..c.series.len() {
+            if g.kind != xlsx_series_kind(c, i) || g.second != xlsx_on_second_axis(c, i) { continue }
+            xlsx_push_series(mut out, w, wb, sheet, c, g.kind, now, i)
+        }
     }
     if c.show_data_labels { out.push_str(XLSX_VALUE_LABELS) }
-    out.push_str(match c.kind {
+    out.push_str(match g.kind {
         ChartKind.StackedColumn | ChartKind.StackedBar => "<c:gapWidth val=\"80\"/><c:overlap val=\"100\"/>",
         ChartKind.Donut => "<c:firstSliceAng val=\"0\"/><c:holeSize val=\"50\"/>",
         ChartKind.Column | ChartKind.Bar => "<c:gapWidth val=\"80\"/>",
@@ -247,14 +308,10 @@ priv fn xlsx_chart_xml(w: XlsxWriter, wb: Workbook, sheet: SheetId, c: SheetChar
         ChartKind.Pie => "<c:firstSliceAng val=\"0\"/>",
         _ => "",
     })
-    if !round { out.push_str("<c:axId val=\"111111111\"/><c:axId val=\"222222222\"/>") }
+    if !round {
+        out.push_str(if g.second { "<c:axId val=\"333333333\"/><c:axId val=\"444444444\"/>" } else { "<c:axId val=\"111111111\"/><c:axId val=\"222222222\"/>" })
+    }
     out.push_str("</c:${element}>")
-    if !round { xlsx_push_axes(mut out, c) }
-    out.push_str("</c:plotArea>")
-    if c.show_legend { out.push_str("<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/></c:legend>") }
-    // Charts here show hidden rows as well
-    out.push_str("<c:plotVisOnly val=\"0\"/><c:dispBlanksAs val=\"gap\"/></c:chart></c:chartSpace>")
-    out
 }
 
 /// Labels with the value and nothing else.
@@ -285,6 +342,7 @@ priv fn xlsx_push_series(
     wb: Workbook,
     sheet: SheetId,
     c: SheetChart,
+    kind: ChartKind,
     now: EvaluatedChart,
     i: u64,
 ) {
@@ -300,12 +358,13 @@ priv fn xlsx_push_series(
         xlsx_push_label(mut out, s.name)
         out.push_str("</c:v></c:tx>")
     }
-    match c.kind {
+    match kind {
+        ChartKind.Combo => {},
         ChartKind.Column | ChartKind.Bar | ChartKind.StackedColumn | ChartKind.StackedBar | ChartKind.Area => {
             out.push_str("<c:spPr>")
             xlsx_push_fill(mut out, rgb)
             out.push_str("</c:spPr>")
-            if c.kind != ChartKind.Area { out.push_str("<c:invertIfNegative val=\"0\"/>") }
+            if kind != ChartKind.Area { out.push_str("<c:invertIfNegative val=\"0\"/>") }
         },
         ChartKind.Line => {
             out.push_str("<c:spPr><a:ln w=\"28575\" cap=\"rnd\">")
@@ -332,7 +391,7 @@ priv fn xlsx_push_series(
         },
     }
     if c.show_data_labels { out.push_str(XLSX_VALUE_LABELS) }
-    let scatter = c.kind == ChartKind.Scatter
+    let scatter = kind == ChartKind.Scatter
     if !c.categories_ref.is_empty() {
         let source = xlsx_chart_ref(w, wb, sheet, c.categories_ref)
         out.push_str(if scatter { "<c:xVal>" } else { "<c:cat>" })
@@ -346,11 +405,12 @@ priv fn xlsx_push_series(
     out.push_str(if scatter { "<c:yVal>" } else { "<c:val>" })
     xlsx_push_num_ref(mut out, xlsx_chart_ref(w, wb, sheet, s.values_ref), now.series[i].values)
     out.push_str(if scatter { "</c:yVal>" } else { "</c:val>" })
-    if scatter || c.kind == ChartKind.Line { out.push_str("<c:smooth val=\"0\"/>") }
+    if scatter || kind == ChartKind.Line { out.push_str("<c:smooth val=\"0\"/>") }
     out.push_str("</c:ser>")
 }
 
-priv fn xlsx_push_axes(mut out: std.bytes.Bytes, c: SheetChart) {
+/// The axes, and with `second` another pair of them, of which the categories stay hidden.
+priv fn xlsx_push_axes(mut out: std.bytes.Bytes, c: SheetChart, second: bool) {
     let kind = c.kind
     let lying = kind == ChartKind.Bar || kind == ChartKind.StackedBar
     let scatter = kind == ChartKind.Scatter
@@ -371,11 +431,21 @@ priv fn xlsx_push_axes(mut out: std.bytes.Bytes, c: SheetChart) {
     out.push_str("<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/>")
     out.push_str("<c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"111111111\"/><c:crosses val=\"autoZero\"/>")
     out.push_str("<c:crossBetween val=\"${if scatter || kind == ChartKind.Area { "midCat" } else { "between" }}\"/></c:valAx>")
+    if !second { return }
+    out.push_str("<c:valAx><c:axId val=\"444444444\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling>")
+    out.push_str("<c:delete val=\"0\"/><c:axPos val=\"r\"/>")
+    if !c.y2_axis_title.is_empty() { xlsx_push_title(mut out, c.y2_axis_title, true) }
+    out.push_str("<c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/>")
+    out.push_str("<c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"333333333\"/><c:crosses val=\"max\"/><c:crossBetween val=\"between\"/></c:valAx>")
+    out.push_str("<c:catAx><c:axId val=\"333333333\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"1\"/>")
+    out.push_str("<c:axPos val=\"b\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>")
+    out.push_str("<c:crossAx val=\"444444444\"/><c:crosses val=\"autoZero\"/><c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/>")
+    out.push_str("<c:noMultiLvlLbl val=\"0\"/></c:catAx>")
 }
 
 // ── Reading ─────────────────────────────────────────────────────────────────
 
-/// Corner of a chart: a cell, and pixels into it.
+/// Corner of a chart or picture: a cell, and pixels into it.
 @derive(Copy)
 priv struct XlsxCorner {
     row: u32 = 0
@@ -386,6 +456,8 @@ priv struct XlsxCorner {
 
 priv struct XlsxPlacedChart {
     rel: str
+    /// If it is no chart
+    picture: Option<XlsxPicture> = .None
     from: XlsxCorner
     width: f64
     height: f64
@@ -429,7 +501,7 @@ priv fn xlsx_distance(s: Sheet, columns: bool, from: XlsxCorner, to: XlsxCorner)
     px
 }
 
-/// Read the drawing at `path` and the charts in it.
+/// Read the drawing at `path` and the charts and pictures in it.
 priv fn xlsx_read_drawing(mut ld: XlsxLoad, mut pkg: XlsxPackage, sidx: u64, path: str) fails { XlsxError } {
     let part = xlsx_find_part(pkg, path) ?? return
     let slash = xlsx_dir_len(path)
@@ -446,7 +518,7 @@ priv fn xlsx_read_drawing(mut ld: XlsxLoad, mut pkg: XlsxPackage, sidx: u64, pat
     let head = std.text.from_utf8_lossy(x.scanner.buffer()[root.tag.start..root.tag.end])
     let root_name = std.text.from_utf8_lossy(root.tag.qualified(x.scanner.buffer()))
     let placed: Vec<XlsxPlacedChart> = Vec.new()
-    // Anchors that no chart here stands for, as text
+    // Anchors that no chart or picture here stands for, as text
     let others: Vec<str> = Vec.new()
     while xlsx_child(mut x, root)? is .Some(anchor) {
         let found = xlsx_read_anchor(ld.wb.sheets[sidx], mut x, anchor)?
@@ -461,6 +533,10 @@ priv fn xlsx_read_drawing(mut ld: XlsxLoad, mut pkg: XlsxPackage, sidx: u64, pat
     xlsx_finish(mut x)?
 
     for i in 0..placed.len() {
+        if placed[i].picture is .Some(p) {
+            if !xlsx_take_picture(mut ld, mut pkg, sidx, dir, rels.view_of(), placed[i], p) { others.push(placed[i].text.clone()) }
+            continue
+        }
         let target = targets.lookup_str(placed[i].rel) ?? continue
         let chart_part = xlsx_find_part(pkg, xlsx_target_path(pkg, dir, target)) ?? continue
         let plain = true
@@ -480,12 +556,13 @@ priv fn xlsx_read_drawing(mut ld: XlsxLoad, mut pkg: XlsxPackage, sidx: u64, pat
     if !others.is_empty() { xlsx_keep_drawing(mut ld, mut pkg, sidx, dir, rels.view_of(), move head, move root_name, others.view_of()) }
 }
 
-/// Place of the chart in an anchor, if there is one in it.
+/// Place of the chart or picture in an anchor, if there is one in it.
 priv fn xlsx_read_anchor(s: Sheet, mut x: XlsxXml, anchor: XlsxNode) -> Option<XlsxPlacedChart> fails { XlsxError } {
     let from = XlsxCorner {}
     let to: Option<XlsxCorner> = .None
     let size: (f64, f64) = (0.0, 0.0)
     let rel = ""
+    let picture: Option<XlsxPicture> = .None
     let buf = std.bytes.Bytes.new()
     while xlsx_child(mut x, anchor)? is .Some(node) {
         if xlsx_named(x, node, "from") {
@@ -498,6 +575,8 @@ priv fn xlsx_read_anchor(s: Sheet, mut x: XlsxXml, anchor: XlsxNode) -> Option<X
             from = XlsxCorner { row, col, down, right }
         } else if xlsx_named(x, node, "ext") {
             size = (xlsx_px(xlsx_attr_f64(x, node, "cx")), xlsx_px(xlsx_attr_f64(x, node, "cy")))
+        } else if xlsx_named(x, node, "pic") {
+            picture = .Some(xlsx_read_pic(mut x, node, mut size)?)
         } else if xlsx_named(x, node, "graphicFrame") {
             while xlsx_child(mut x, node)? is .Some(child) {
                 if xlsx_named(x, child, "xfrm") {
@@ -516,7 +595,7 @@ priv fn xlsx_read_anchor(s: Sheet, mut x: XlsxXml, anchor: XlsxNode) -> Option<X
             }
         }
     }
-    if rel.is_empty() { return .None }
+    if rel.is_empty() && picture.is_none() { return .None }
     let (width, height) = size
     if width < 1.0 || height < 1.0 {
         if to is .Some(end) {
@@ -526,6 +605,7 @@ priv fn xlsx_read_anchor(s: Sheet, mut x: XlsxXml, anchor: XlsxNode) -> Option<X
     }
     .Some(XlsxPlacedChart {
         rel: move rel,
+        picture: move picture,
         from,
         width: std.f64.clamp(width, 0.0, MAX_CHART_SIZE),
         height: std.f64.clamp(height, 0.0, MAX_CHART_SIZE),
@@ -544,17 +624,24 @@ priv fn xlsx_chart_kind(x: XlsxXml, node: XlsxNode) -> Option<ChartKind> {
     if xlsx_named(x, node, "scatterChart") { .Some(ChartKind.Scatter) } else { .None }
 }
 
-/// A chart part. References are as in the file; `xlsx_place_charts` makes them ours. The kinds of a
-/// combined chart become the first one. `plain` turns false where depth or
+/// What one element of a plot area has in common.
+priv struct XlsxReadGroup {
+    kind: ChartKind
+    /// Ids of its axes
+    axes: Vec<str>
+    /// Place of each of its series in the order of the chart
+    order: Vec<u64>
+}
+
+/// A chart part. References are as in the file; `xlsx_place_charts` makes them ours. Kinds that cannot be
+/// combined here become the first one. `plain` turns false where depth or
 /// shares of 100% are given up.
 priv fn xlsx_read_chart(theme: Vec<Option<u32>>, mut pkg: XlsxPackage, part: u64, mut plain: bool) -> Option<SheetChart> fails { XlsxError } {
     let x = xlsx_open_part(mut pkg, part)?
     let root = xlsx_root(mut x, "chartSpace")?
     let chart = SheetChart { id: 0, series: Vec.new(), show_legend: false }
-    let kind: Option<ChartKind> = .None
+    let groups: Vec<XlsxReadGroup> = Vec.new()
     let axes: Vec<XlsxAxisTitle> = Vec.new()
-    // Ids of the axes that the first kind uses, X or categories first
-    let used: Vec<str> = Vec.new()
     let buf = std.bytes.Bytes.new()
     while xlsx_child(mut x, root)? is .Some(space) {
         if !xlsx_named(x, space, "chart") { continue }
@@ -578,6 +665,7 @@ priv fn xlsx_read_chart(theme: Vec<Option<u32>>, mut pkg: XlsxPackage, part: u64
                         if xlsx_named(x, plot, name) { simple = true }
                     }
                     if !simple { plain = false }
+                    let g = XlsxReadGroup { kind: found, axes: Vec.new(), order: Vec.new() }
                     let lying = false
                     let stacked = false
                     while xlsx_child(mut x, plot)? is .Some(child) {
@@ -590,25 +678,37 @@ priv fn xlsx_read_chart(theme: Vec<Option<u32>>, mut pkg: XlsxPackage, part: u64
                         } else if xlsx_named(x, child, "dLbls") {
                             if xlsx_read_shows_values(mut x, child)? { chart.show_data_labels = true }
                         } else if xlsx_named(x, child, "axId") {
-                            if kind.is_none() { used.push(xlsx_attr(x, child, "val") ?? "") }
+                            g.axes.push(xlsx_attr(x, child, "val") ?? "")
                         } else if xlsx_named(x, child, "ser") {
                             if chart.series.len() >= XLSX_MAX_CACHED_POINTS { continue }
-                            xlsx_read_series(theme, mut x, child, found, mut chart, mut buf)?
+                            g.order.push(xlsx_read_series(theme, mut x, child, found, mut chart, mut buf)?)
                         }
                     }
                     if found == ChartKind.Column {
                         if stacked { found = if lying { ChartKind.StackedBar } else { ChartKind.StackedColumn } } else if lying { found = ChartKind.Bar }
                     }
-                    if kind.is_none() { kind = .Some(found) }
+                    g.kind = found
+                    groups.push(move g)
                 }
             }
         }
     }
     xlsx_finish(mut x)?
-    chart.kind = kind?
+    if groups.is_empty() { return .None }
+    let first = xlsx_first_group(groups, axes)
+    chart.kind = groups[0].kind
+    xlsx_combine_groups(mut chart, groups, first)
+    for i in 0..chart.series.len() {
+        // What a series without a color gets anyway
+        if chart.series[i].color_rgb == .Some(CHART_PALETTE[i % CHART_PALETTE.len()]) { chart.series[i].color_rgb = .None }
+    }
+    // X or categories first
+    let used = groups[first].axes.clone()
     for i in 0..axes.len() {
-        // Others are secondary axes
-        if !used.contains(axes[i].id) { continue }
+        if !used.contains(axes[i].id) {
+            if axes[i].values && chart.kind == ChartKind.Combo { chart.y2_axis_title = axes[i].title.clone() }
+            continue
+        }
         // Both axes of a scatter chart have values, and programs differ in where they say these are
         let upward = if chart.kind == ChartKind.Scatter { axes[i].id != used[0] } else { axes[i].values }
         if upward { chart.y_axis_title = axes[i].title.clone() } else { chart.x_axis_title = axes[i].title.clone() }
@@ -616,10 +716,49 @@ priv fn xlsx_read_chart(theme: Vec<Option<u32>>, mut pkg: XlsxPackage, part: u64
     .Some(move chart)
 }
 
+/// The first group that is not measured on an axis at the far side.
+priv fn xlsx_first_group(groups: Vec<XlsxReadGroup>, axes: Vec<XlsxAxisTitle>) -> u64 {
+    for g in 0..groups.len() {
+        let far = false
+        for i in 0..axes.len() { if axes[i].far && axes[i].values && groups[g].axes.contains(axes[i].id) { far = true } }
+        if !far { return g }
+    }
+    0
+}
+
+/// Make a chart of several groups a combined one, if their kinds go together. `first` is on the primary axis.
+priv fn xlsx_combine_groups(mut chart: SheetChart, groups: Vec<XlsxReadGroup>, first: u64) {
+    let same = true
+    for g in groups {
+        if !chart_kind_combines(g.kind) { return }
+        if g.kind != groups[0].kind || g.axes != groups[0].axes { same = false }
+    }
+    if same { return }
+    chart.kind = ChartKind.Combo
+    let placed: Vec<(u64, u64, ChartSeries)> = Vec.with_capacity(chart.series.len())
+    let at: u64 = 0
+    for g in groups {
+        for order in g.order {
+            let s = chart.series[at].clone()
+            s.kind = .Some(g.kind)
+            s.secondary_axis = g.axes != groups[first].axes
+            placed.push((order, at, move s))
+            at = at + 1
+        }
+    }
+    // Files go by kind, charts here by the order in the legend
+    placed.sort_by { a, b =>
+        if a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) { Ordering.Less } else if a.1 == b.1 { Ordering.Equal } else { Ordering.Greater }
+    }
+    chart.series = [p.2.clone() for p in placed]
+}
+
 priv struct XlsxAxisTitle {
     id: str = ""
     title: str = ""
     values: bool
+    /// It crosses the other axis at its end
+    far: bool = false
 }
 
 priv fn xlsx_read_axis(mut x: XlsxXml, node: XlsxNode, values: bool, mut buf: std.bytes.Bytes) -> XlsxAxisTitle fails { XlsxError } {
@@ -627,6 +766,8 @@ priv fn xlsx_read_axis(mut x: XlsxXml, node: XlsxNode, values: bool, mut buf: st
     while xlsx_child(mut x, node)? is .Some(child) {
         if xlsx_named(x, child, "axId") {
             axis.id = xlsx_attr(x, child, "val") ?? ""
+        } else if xlsx_named(x, child, "crosses") {
+            axis.far = (xlsx_attr(x, child, "val") ?? "") == "max"
         } else if xlsx_named(x, child, "title") {
             while xlsx_child(mut x, child)? is .Some(entry) {
                 if xlsx_named(x, entry, "tx") { axis.title = xlsx_read_label(mut x, entry, mut buf)?.1 }
@@ -693,6 +834,7 @@ priv fn xlsx_read_source(mut x: XlsxXml, node: XlsxNode, mut buf: std.bytes.Byte
     source
 }
 
+/// Read a series into `chart`. Gives its place in the order of the chart.
 priv fn xlsx_read_series(
     theme: Vec<Option<u32>>,
     mut x: XlsxXml,
@@ -700,13 +842,16 @@ priv fn xlsx_read_series(
     kind: ChartKind,
     mut chart: SheetChart,
     mut buf: std.bytes.Bytes,
-) fails { XlsxError } {
+) -> u64 fails { XlsxError } {
+    let order = chart.series.len()
     let s = ChartSeries { name: "", values_ref: "" }
     let fill: Option<u32> = .None
     let line: Option<u32> = .None
     let marker: Option<u32> = .None
     while xlsx_child(mut x, node)? is .Some(child) {
-        if xlsx_named(x, child, "tx") {
+        if xlsx_named(x, child, "order") {
+            order = xlsx_attr_u64(x, child, "val") ?? order
+        } else if xlsx_named(x, child, "tx") {
             let (source, text) = xlsx_read_label(mut x, child, mut buf)?
             s.name = if source.is_empty() { move text } else { "=${source}" }
         } else if xlsx_named(x, child, "dLbls") {
@@ -736,9 +881,8 @@ priv fn xlsx_read_series(
     } else {
         s.color_rgb = if fill.is_some() { fill } else { line }
     }
-    // What a series without a color gets anyway
-    if s.color_rgb == .Some(CHART_PALETTE[chart.series.len() % CHART_PALETTE.len()]) { s.color_rgb = .None }
     chart.series.push(move s)
+    order
 }
 
 /// Color of the area and of the line in a `<c:spPr>`.

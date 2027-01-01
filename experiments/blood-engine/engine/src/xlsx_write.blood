@@ -34,6 +34,7 @@ priv struct XlsxWriter {
     pivots: Vec<XlsxPivotPlan> = []
     /// Drawings and charts are counted from after this
     first_free: u64 = 0
+    media: XlsxMedia = XlsxMedia {}
 }
 
 priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { XlsxError } {
@@ -49,7 +50,8 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
         dxf_index: Map.new(),
         dxfs: Vec.new(),
         pivots: xlsx_pivot_plans(wb),
-        first_free: xlsx_first_free(wb),
+        first_free: xlsx_last_kept_number(wb, ["xl/drawings/", "xl/charts/"]),
+        media: xlsx_media(wb),
     }
     let _ = xlsx_xf(mut w, cell_format_default())
 
@@ -98,6 +100,14 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
     w.string_starts = Vec.new()
     xlsx_put_pivots(mut archive, w, wb)?
     xlsx_put_kept(mut archive, wb)?
+    for i in 0..w.media.files.len() {
+        let (sheet, at) = w.media.files[i]
+        let path = "xl/${xlsx_media_path(w.media, wb, i)}"
+        // Most are packed already
+        archive.put(path, wb.sheets[sheet].images[at].bytes.view_of(), .Stored) catch {
+            err => fail XlsxError { reason: "cannot store ${path}: ${err}" },
+        }
+    }
     let first_free = w.first_free
     let XlsxWriter { tables, charts, .. } = w
     for i in 0..tables.len() { xlsx_put(mut archive, "xl/tables/table${i + 1}.xml", tables[i].clone())? }
@@ -191,6 +201,7 @@ priv fn xlsx_content_types(w: XlsxWriter, wb: Workbook, noted: [bool]) -> std.by
     let extensions: Set<str> = Set.new()
     for known in ["rels", "xml"] { let _ = extensions.insert(known.clone()) }
     if any { let _ = extensions.insert("vml") }
+    xlsx_push_media_types(mut out, w.media, wb, mut extensions)
     xlsx_push_kept_types(mut out, wb, mut extensions)
     xlsx_push_override(mut out, "workbook.xml", "sheet.main")
     xlsx_push_override(mut out, "styles.xml", "styles")
@@ -344,6 +355,11 @@ priv fn xlsx_string(mut w: XlsxWriter, text: str) -> u64 {
     w.string_buf.push_str(if xlsx_keeps_space(text) { "<si><t xml:space=\"preserve\">" } else { "<si><t>" })
     xlsx_push_text(mut w.string_buf, text)
     w.string_buf.push_str("</t></si>")
+    xlsx_buffered_string(mut w)
+}
+
+/// Index of the `<si>` in `string_buf`.
+priv fn xlsx_buffered_string(mut w: XlsxWriter) -> u64 {
     let hash = std.hash.wyhash(w.string_buf.view_of(), 0)
     let count = w.string_starts.len()
     if w.string_index.lookup(hash) is .Some(index) {
@@ -415,6 +431,8 @@ priv struct XlsxFont {
     /// 0 = default
     size: u8 = 0
     rgb: Option<u32> = .None
+    /// `CellFormat.font_family_id`
+    family: u16 = 0
 }
 
 /// Fonts, fills and borders in order, each once.
@@ -504,7 +522,7 @@ priv fn xlsx_styles_xml(wb: Workbook, formats: [CellFormat], dxfs: [XlsxDxf]) ->
         out.push_str("\"/>")
     }
     out.push_str("</numFmts><fonts count=\"${table.fonts.len()}\">")
-    for i in 0..table.fonts.len() { xlsx_push_font(mut out, table.fonts[i]) }
+    for i in 0..table.fonts.len() { xlsx_push_font(mut out, wb, table.fonts[i]) }
     out.push_str("</fonts><fills count=\"${table.fills.len() + 2}\">")
     out.push_str(r#"<fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>"#)
     for i in 0..table.fills.len() {
@@ -541,9 +559,14 @@ priv fn xlsx_clean_code(code: str) -> str {
     out.to_str() ?? ""
 }
 
-/// Children in the order of the schema.
-priv fn xlsx_push_font(mut out: std.bytes.Bytes, f: XlsxFont) {
+priv fn xlsx_push_font(mut out: std.bytes.Bytes, wb: Workbook, f: XlsxFont) {
     out.push_str("<font>")
+    xlsx_push_font_parts(mut out, f, xlsx_font_name(wb, f.family), "name")
+    out.push_str("</font>")
+}
+
+/// Content of a `<font>`, or of an `<rPr>`, where the name has another tag. In the order of the schema.
+priv fn xlsx_push_font_parts(mut out: std.bytes.Bytes, f: XlsxFont, name: str, name_tag: str) {
     if f.bold { out.push_str("<b/>") }
     if f.italic { out.push_str("<i/>") }
     if f.strikethrough { out.push_str("<strike/>") }
@@ -553,7 +576,9 @@ priv fn xlsx_push_font(mut out: std.bytes.Bytes, f: XlsxFont) {
         out.push_str("<color")
         xlsx_push_rgb(mut out, rgb)
     }
-    out.push_str("<name val=\"Calibri\"/><family val=\"2\"/></font>")
+    out.push_str("<${name_tag} val=\"")
+    xml.escape_attr(mut out, xlsx_clean_code(name))
+    out.push_str(if name == XLSX_FONT_NAME { "\"/><family val=\"2\"/>" } else { "\"/>" })
 }
 
 priv fn xlsx_push_side(mut out: std.bytes.Bytes, name: str, side: BorderSide) {
@@ -592,6 +617,7 @@ priv fn xlsx_push_xf(mut out: std.bytes.Bytes, mut table: XlsxStyleTable, wb: Wo
         strikethrough: f.strikethrough,
         size: if f.font_size == XLSX_FONT_SIZE { 0 } else { f.font_size },
         rgb: xlsx_format_color(f.text_rgb, f.text_color_idx, XLSX_TEXT_COLORS),
+        family: f.font_family_id,
     })
     let fill: u64 = match xlsx_format_color(f.fill_rgb, f.fill_idx, XLSX_FILLS) {
         .Some(rgb) => xlsx_fill_id(mut table, rgb),
@@ -621,15 +647,27 @@ priv fn xlsx_push_xf(mut out: std.bytes.Bytes, mut table: XlsxStyleTable, wb: Wo
         VerticalAlign.Middle => "",
         VerticalAlign.Bottom => "bottom",
     }
-    if horizontal.is_empty() && vertical.is_empty() && !f.wrap_text {
+    let aligned = !horizontal.is_empty() || !vertical.is_empty() || f.wrap_text || f.rotation != 0 || f.indent > 0
+    if aligned { out.push_str(" applyAlignment=\"1\"") }
+    if !f.locked { out.push_str(" applyProtection=\"1\"") }
+    if !aligned && f.locked {
         out.push_str("/>")
         return
     }
-    out.push_str(" applyAlignment=\"1\"><alignment")
+    out.push_str(">")
+    if aligned { xlsx_push_alignment(mut out, horizontal, vertical, f) }
+    if !f.locked { out.push_str("<protection locked=\"0\"/>") }
+    out.push_str("</xf>")
+}
+
+priv fn xlsx_push_alignment(mut out: std.bytes.Bytes, horizontal: str, vertical: str, f: CellFormat) {
+    out.push_str("<alignment")
     if !horizontal.is_empty() { out.push_str(" horizontal=\"${horizontal}\"") }
     if !vertical.is_empty() { out.push_str(" vertical=\"${vertical}\"") }
+    if f.rotation != 0 { out.push_str(" textRotation=\"${if f.rotation < 0 { 90 - f.rotation } else { f.rotation }}\"") }
     if f.wrap_text { out.push_str(" wrapText=\"1\"") }
-    out.push_str("/></xf>")
+    if f.indent > 0 { out.push_str(" indent=\"${f.indent}\"") }
+    out.push_str("/>")
 }
 
 // ── Worksheets ──────────────────────────────────────────────────────────────
@@ -744,7 +782,7 @@ priv fn xlsx_sheet_xml(
     out.push_str("<worksheet xmlns=\"${XLSX_MAIN_NS}\"")
     let properties = ""
     let view_attrs = ""
-    let related = !s.hyperlinks.is_empty() || !s.comments.is_empty() || !s.tables.is_empty() || !s.charts.is_empty()
+    let related = !s.hyperlinks.is_empty() || !s.comments.is_empty() || !s.tables.is_empty() || !s.charts.is_empty() || !s.images.is_empty()
     if wb.xlsx_passthrough is .Some(k) && xlsx_kept_index(k, s.id) is .Some(at) {
         properties = k.sheets[at].properties.clone()
         view_attrs = k.sheets[at].view_attrs.clone()
@@ -834,7 +872,7 @@ priv fn xlsx_sheet_xml(
             if headers {
                 if xlsx_header_name(s, row, col) is .Some(name) {
                     xlsx_push_cell_start(mut out, letters[c], row, xf)
-                    xlsx_push_shared(mut out, mut w, name)
+                    xlsx_push_text_cell(mut out, mut w, wb, s, row, col, name)
                     continue
                 }
             }
@@ -865,7 +903,8 @@ priv fn xlsx_sheet_xml(
     out.push_str("</sheetData>")
     // Elements from here on are in the order of the schema, where most applications insist on it
     let rel_count: u64 = 0
-    xlsx_push_kept(mut out, mut rels, mut rel_count, wb, s.id, ["sheetProtection", "protectedRanges"])
+    xlsx_push_protection(mut out, wb, s)
+    xlsx_push_kept(mut out, mut rels, mut rel_count, wb, s.id, ["protectedRanges"])
     if xlsx_sheet_filter(s) is .Some(f) { xlsx_push_filter(mut out, f) }
     // A table cannot have merged cells
     let merges = [m for m in s.merges if !xlsx_on_table(s, RuleArea { r0: m.r0, c0: m.c0, r1: m.r1, c1: m.c1 })]
@@ -959,7 +998,7 @@ priv fn xlsx_push_cell(
             out.push_str("</v></c>")
         },
         TAG_BOOL => out.push_str(if cell.bits != 0 { " t=\"b\"><v>1</v></c>" } else { " t=\"b\"><v>0</v></c>" }),
-        TAG_TEXT => xlsx_push_shared(mut out, mut w, string_pool_get(wb.strings, packed_text_id(cell))),
+        TAG_TEXT => xlsx_push_text_cell(mut out, mut w, wb, s, addr.row, addr.col, string_pool_get(wb.strings, packed_text_id(cell))),
         _ => {
             xlsx_push_value(mut out, packed_value(wb.strings, cell))
             out.push_str("</c>")
@@ -968,8 +1007,13 @@ priv fn xlsx_push_cell(
 }
 
 priv fn xlsx_push_shared(mut out: std.bytes.Bytes, mut w: XlsxWriter, text: str) {
+    let index = xlsx_string(mut w, text)
+    xlsx_push_shared_index(mut out, index)
+}
+
+priv fn xlsx_push_shared_index(mut out: std.bytes.Bytes, index: u64) {
     out.push_str(" t=\"s\"><v>")
-    out.push_u64(xlsx_string(mut w, text))
+    out.push_u64(index)
     out.push_str("</v></c>")
 }
 

@@ -1,0 +1,390 @@
+namespace engine
+
+// What number format codes have besides digits: colors, conditions that choose a section, and
+// fractions. `text_format.blood` has the rest.
+
+/// A number as its format code shows it.
+@derive(Eq)
+pub struct FormattedValue {
+    pub text: str
+    /// Color the code asks for, as 0xRRGGBB. It goes before the text color of the cell.
+    pub color_rgb: Option<u32> = .None
+}
+
+/// A number under a format code. One that cannot be shown that way, and any number under a code that
+/// is not supported, shows as it is and without a color.
+pub fn format_number_styled(val: f64, code: str) -> FormattedValue {
+    let v = CellValue.Float { val }
+    if code.is_empty() || !std.f64.is_finite(val) { return FormattedValue { text: cell_value_to_display(v) } }
+    let shown: Option<str> = try format_value_with_code(v, val, code)
+    match move shown {
+        .Some(text) => FormattedValue { text: move text, color_rgb: code_color(v, code) },
+        .None => FormattedValue { text: cell_value_to_display(v) },
+    }
+}
+
+/// The text of `format_number_styled`.
+pub fn format_number(val: f64, code: str) -> str { format_number_styled(val, code).text }
+
+/// Color a code gives a value, for numbers and texts.
+priv fn code_color(v: CellValue, code: str) -> Option<u32> {
+    if !code.contains("[") { return .None }
+    let sections = format_sections(code)
+    if sections.len() > 4 { return .None }
+    let last = text_section(sections)
+    let at: u64 = match v {
+        CellValue.Int { .. } | CellValue.Float { .. } => {
+            if last == .Some(0) {
+                0
+            } else {
+                chosen_section(cell_value_as_f64(v) ?? 0.0, sections, last ?? sections.len())?.at
+            }
+        },
+        CellValue.Text { .. } => last?,
+        _ => return .None,
+    }
+    section_parts(sections[at]).color
+}
+
+// ── Sections ────────────────────────────────────────────────────────────────
+
+/// A condition such as `[>=100]`.
+@derive(Copy)
+priv struct SectionCond {
+    op: CondOp
+    bound: f64
+}
+
+priv fn SectionCond.holds(c: SectionCond, x: f64) -> bool {
+    match c.op {
+        CondOp.Gt => x > c.bound,
+        CondOp.Ge => x >= c.bound,
+        CondOp.Lt => x < c.bound,
+        CondOp.Le => x <= c.bound,
+        CondOp.Ne => x != c.bound,
+        _ => x == c.bound,
+    }
+}
+
+/// Whether only negative numbers and zero can meet it, so that the section has its own way to show
+/// the sign.
+priv fn SectionCond.below_zero(c: SectionCond) -> bool {
+    match c.op {
+        CondOp.Lt | CondOp.Le => c.bound <= 0.0,
+        CondOp.Eq => c.bound < 0.0,
+        _ => false,
+    }
+}
+
+/// Whether all positive numbers meet it, which leaves the negative ones to the sections after it.
+priv fn SectionCond.above_zero(c: SectionCond) -> bool {
+    match c.op {
+        CondOp.Gt | CondOp.Ge => c.bound <= 0.0,
+        _ => false,
+    }
+}
+
+/// A section without the color and the condition it begins with.
+priv struct SectionParts {
+    body: str
+    color: Option<u32>
+    cond: Option<SectionCond>
+}
+
+priv fn section_parts(section: str) -> SectionParts {
+    let parts = SectionParts { body: "", color: .None, cond: .None }
+    let start: u64 = 0
+    while start < section.len() && section.byte(start) == 91 {
+        let after = skip_literal(section, start)
+        if after < start + 2 || section.byte(after - 1) != 93 { break }
+        let inner = section[start + 1..after - 1].clone()
+        if color_tag_rgb(inner) is .Some(rgb) {
+            if parts.color.is_none() { parts.color = .Some(rgb) }
+        } else if parts.cond.is_none() && section_cond(inner) is .Some(cond) {
+            parts.cond = .Some(cond)
+        } else {
+            break
+        }
+        start = after
+    }
+    parts.body = section[start..section.len()].clone()
+    parts
+}
+
+/// The condition in some brackets.
+priv fn section_cond(inner: str) -> Option<SectionCond> {
+    let (op, len) = if inner.starts_with(">=") {
+        (CondOp.Ge, 2u64)
+    } else if inner.starts_with("<=") {
+        (CondOp.Le, 2u64)
+    } else if inner.starts_with("<>") {
+        (CondOp.Ne, 2u64)
+    } else if inner.starts_with(">") {
+        (CondOp.Gt, 1u64)
+    } else if inner.starts_with("<") {
+        (CondOp.Lt, 1u64)
+    } else if inner.starts_with("=") {
+        (CondOp.Eq, 1u64)
+    } else {
+        return .None
+    }
+    let parsed: Option<f64> = try std.num.parse_f64(inner[len..inner.len()].trim())
+    let bound = parsed?
+    if std.f64.is_finite(bound) { .Some(SectionCond { op, bound }) } else { .None }
+}
+
+/// The section for a number, and whether the number keeps its sign there.
+@derive(Copy)
+priv struct ChosenSection {
+    at: u64
+    signed: bool
+}
+
+/// Section for `x` among the first `numeric` ones, those for numbers. `.None` if the conditions leave
+/// it without any.
+priv fn chosen_section(x: f64, sections: Vec<str>, numeric: u64) -> Option<ChosenSection> {
+    let first = section_parts(sections[0]).cond
+    let second: Option<SectionCond> = if numeric >= 2 { section_parts(sections[1]).cond } else { .None }
+    if first.is_none() && second.is_none() {
+        // The section for negative numbers brings its own sign
+        if x < 0.0 && numeric >= 2 { return .Some(ChosenSection { at: 1, signed: false }) }
+        return .Some(ChosenSection { at: if x == 0.0 && numeric >= 3 { 2 } else { 0 }, signed: true })
+    }
+    // Without a condition of its own the first section is for positive numbers and the second, if
+    // there is a third, for negative ones
+    let one = first ?? SectionCond { op: CondOp.Gt, bound: 0.0 }
+    if one.holds(x) { return .Some(ChosenSection { at: 0, signed: !one.below_zero() }) }
+    if numeric < 2 { return .None }
+    let two: Option<SectionCond> = if second.is_none() && numeric >= 3 { .Some(SectionCond { op: CondOp.Lt, bound: 0.0 }) } else { second }
+    let .Some(other) = two else { return .Some(ChosenSection { at: 1, signed: !one.above_zero() }) }
+    if other.holds(x) { return .Some(ChosenSection { at: 1, signed: !other.below_zero() && !one.above_zero() }) }
+    if numeric < 3 { return .None }
+    .Some(ChosenSection { at: 2, signed: !one.above_zero() && !other.above_zero() })
+}
+
+// ── Colors ──────────────────────────────────────────────────────────────────
+
+/// Colors of `[Color1]` to `[Color56]`, the palette of Excel.
+const FORMAT_COLORS: [u32; 56] = [
+    0x000000, 0xFFFFFF, 0xFF0000, 0x00FF00, 0x0000FF, 0xFFFF00, 0xFF00FF, 0x00FFFF,
+    0x800000, 0x008000, 0x000080, 0x808000, 0x800080, 0x008080, 0xC0C0C0, 0x808080,
+    0x9999FF, 0x993366, 0xFFFFCC, 0xCCFFFF, 0x660066, 0xFF8080, 0x0066CC, 0xCCCCFF,
+    0x000080, 0xFF00FF, 0xFFFF00, 0x00FFFF, 0x800080, 0x800000, 0x008080, 0x0000FF,
+    0x00CCFF, 0xCCFFFF, 0xCCFFCC, 0xFFFF99, 0x99CCFF, 0xFF99CC, 0xCC99FF, 0xFFCC99,
+    0x3366FF, 0x33CCCC, 0x99CC00, 0xFFCC00, 0xFF9900, 0xFF6600, 0x666699, 0x969696,
+    0x003366, 0x339966, 0x003300, 0x333300, 0x993300, 0x993366, 0x333399, 0x333333,
+]
+
+/// Color by the inside of brackets: a name, or `Color1` to `Color56`. The names stand for shades
+/// that can be read on the grid.
+priv fn color_tag_rgb(inner: str) -> Option<u32> {
+    let lower = std.text.ascii_lower_str(inner)
+    match lower {
+        "black" => return .Some(0x000000),
+        "blue" => return .Some(0x2563EB),
+        "cyan" => return .Some(0x06B6D4),
+        "green" => return .Some(0x16A34A),
+        "magenta" => return .Some(0xD946EF),
+        "red" => return .Some(0xDC2626),
+        "white" => return .Some(0xFFFFFF),
+        "yellow" => return .Some(0xEAB308),
+        _ => {},
+    }
+    if !lower.starts_with("color") { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(lower[5..lower.len()].trim())
+    let number = parsed?
+    if number < 1 || number > FORMAT_COLORS.len() { return .None }
+    .Some(FORMAT_COLORS[number - 1])
+}
+
+// ── Fractions ───────────────────────────────────────────────────────────────
+
+/// Most digits a denominator may have.
+const MAX_FRACTION_DIGITS: u64 = 7
+
+/// A code such as `# ?/?`, `?/?` or `0 ??/16`. The runs are placeholders as they are in the code.
+priv struct FractionPattern {
+    prefix: std.bytes.Bytes
+    /// Empty if the whole number is part of the fraction
+    whole: str
+    /// Between the whole number and the fraction
+    gap: std.bytes.Bytes
+    top: str
+    bottom: str
+    /// A denominator given as a number, else 0
+    fixed: u64
+    suffix: std.bytes.Bytes
+}
+
+/// Whether a section has a `/` that is no literal. Dates are told apart before.
+priv fn is_fraction_code(code: str) -> bool {
+    let at: u64 = 0
+    while at < code.len() {
+        let after = skip_literal(code, at)
+        if after == at && code.byte(at) == 47 { return true }
+        at = std.num.max(after, at + 1)
+    }
+    false
+}
+
+/// Placeholders `0`, `#` and `?` from `at` on.
+priv fn placeholder_run(code: str, at: u64) -> str {
+    let end = at
+    while end < code.len() && (code.byte(end) == 48 || code.byte(end) == 35 || code.byte(end) == 63) { end = end + 1 }
+    code[at..end].clone()
+}
+
+priv fn fraction_pattern(code: str) -> FractionPattern fails { CellError } {
+    let p = FractionPattern {
+        prefix: std.bytes.Bytes.new(),
+        whole: "",
+        gap: std.bytes.Bytes.new(),
+        top: "",
+        bottom: "",
+        fixed: 0,
+        suffix: std.bytes.Bytes.new(),
+    }
+    let done = false
+    let at: u64 = 0
+    while at < code.len() {
+        let after = skip_literal(code, at)
+        let literal = ""
+        if after > at {
+            literal = literal_text(code, at, after)?
+            at = after
+        } else {
+            let run = placeholder_run(code, at)
+            if !run.is_empty() {
+                // A run is the numerator if a slash follows, which then brings the denominator
+                at = at + run.len()
+                if done { fail CellError.Value }
+                if at < code.len() && code.byte(at) == 47 {
+                    at = at + 1
+                    p.top = move run
+                    p.bottom = placeholder_run(code, at)
+                    if p.bottom.is_empty() {
+                        let start = at
+                        while at < code.len() && is_digit(code.byte(at)) { at = at + 1 }
+                        if at == start || at - start > MAX_FRACTION_DIGITS { fail CellError.Value }
+                        let parsed: Option<u64> = try std.num.parse_u64(code[start..at])
+                        p.fixed = parsed ?? 0
+                        p.bottom = code[start..at].clone()
+                    } else {
+                        at = at + p.bottom.len()
+                        if p.bottom.len() > MAX_FRACTION_DIGITS || p.top.len() > MAX_FRACTION_DIGITS { fail CellError.Value }
+                    }
+                    done = true
+                } else {
+                    if !p.whole.is_empty() { fail CellError.Value }
+                    p.whole = move run
+                }
+                continue
+            }
+            let b = code.byte(at)
+            let len = std.text.decode_char(code, at).len
+            if b == 95 || b == 42 { // _c space, *c filler
+                if b == 95 { literal = " " }
+                if at + 1 < code.len() { len = 1 + std.text.decode_char(code, at + 1).len }
+            } else if std.text.is_ascii_alpha(b) || b == 64 || b == 47 || b == 46 || b == 44 || b == 37 { // @ / . , %
+                fail CellError.Value
+            } else {
+                literal = code[at..at + len].clone()
+            }
+            at = at + len
+        }
+        if done {
+            p.suffix.push_str(literal)
+        } else if p.whole.is_empty() {
+            p.prefix.push_str(literal)
+        } else {
+            p.gap.push_str(literal)
+        }
+    }
+    if !done { fail CellError.Value }
+    p
+}
+
+/// The fraction nearest to `x`, from 0 on, with a denominator up to `max`; of two equally near ones that
+/// with the smaller denominator. Its convergents are followed until they get too large, then the
+/// last step is shortened.
+priv fn nearest_fraction(x: f64, max: u64) -> (u64, u64) {
+    let limit = max.to_f64()
+    let (p0, q0, p1, q1) = (0.0f64, 1.0f64, 1.0f64, 0.0f64)
+    let rest = x
+    // Doubles have no more than some 40 steps
+    for _ in 0..64 {
+        let a = std.f64.floor(rest)
+        let (p2, q2) = (a * p1 + p0, a * q1 + q0)
+        if q2 > limit {
+            let k = std.f64.floor((limit - q0) / q1)
+            let (p, q) = (k * p1 + p0, k * q1 + q0)
+            if q >= 1.0 && std.f64.abs(p / q - x) < std.f64.abs(p1 / q1 - x) { return (p.to_u64(), q.to_u64()) }
+            break
+        }
+        p0 = p1
+        q0 = q1
+        p1 = p2
+        q1 = q2
+        let left = rest - a
+        if left < 0.000000000001 || p1 / q1 == x { break }
+        rest = 1.0 / left
+    }
+    (p1.to_u64(), q1.to_u64())
+}
+
+/// A number in a run of placeholders: `0` is filled with zeros, `?` with spaces, `#` not at all.
+/// Denominators are filled behind, so that the slashes of a column stand under each other.
+priv fn push_in_run(mut out: std.bytes.Bytes, n: u64, run: str, behind: bool) {
+    let text = std.text.show(n)
+    if behind { out.push_str(text) }
+    for i in std.num.min(text.len(), run.len())..run.len() {
+        // Counted from the side that is filled
+        let b = run.byte(if behind { i } else { run.len() - 1 - i })
+        if b == 48 && !behind { out.push_byte(48) } else if b != 35 { out.push_byte(32) }
+    }
+    if !behind { out.push_str(text) }
+}
+
+/// `x` under a code with a fraction, with its sign if it has one.
+priv fn format_fraction(x: f64, code: str) -> str fails { CellError } {
+    let p = fraction_pattern(code)?
+    let size = std.f64.abs(x)
+    // Above this, doubles have no fractions
+    if size > 4503599627370496.0 { fail CellError.Value }
+    let mixed = !p.whole.is_empty()
+    let whole: u64 = if mixed { std.f64.floor(size).to_u64() } else { 0 }
+    let part = size - whole.to_f64()
+    let (top, bottom) = if p.fixed > 0 {
+        (std.f64.round(part * p.fixed.to_f64()).to_u64(), p.fixed)
+    } else {
+        let max: u64 = 1
+        for _ in 0..p.bottom.len() { max = max * 10 }
+        nearest_fraction(part, max - 1)
+    }
+    if mixed && top >= bottom {
+        whole = whole + 1
+        top = 0
+    }
+    let out = std.bytes.Bytes.new()
+    if x < 0.0 && (whole > 0 || top > 0) { out.push_byte(45) }
+    out.push_bytes(p.prefix.view_of())
+    // A number without a fraction leaves its place empty, unless the code insists on digits
+    let blank = mixed && top == 0 && !p.top.contains("0")
+    if mixed {
+        if whole > 0 || blank || p.whole.ends_with("0") {
+            push_in_run(mut out, whole, p.whole, false)
+        } else {
+            for i in 0..p.whole.len() { if p.whole.byte(i) == 63 { out.push_byte(32) } }
+        }
+        out.push_bytes(p.gap.view_of())
+    }
+    if blank {
+        for _ in 0..p.top.len() + 1 + p.bottom.len() { out.push_byte(32) }
+    } else {
+        push_in_run(mut out, top, p.top, false)
+        out.push_byte(47)
+        if p.fixed > 0 { out.push_str(p.bottom) } else { push_in_run(mut out, bottom, p.bottom, true) }
+    }
+    out.push_bytes(p.suffix.view_of())
+    out.to_str() ?? ""
+}

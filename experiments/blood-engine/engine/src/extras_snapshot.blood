@@ -1,0 +1,111 @@
+namespace engine
+
+// The part of a snapshot that holds the protection, texts with several formats and pictures of a sheet; the
+// layout is described in snapshot.blood.
+
+// Flags of a protection
+const SNAPSHOT_PROT_ENABLED: u8 = 1
+const SNAPSHOT_PROT_SORT: u8 = 2
+const SNAPSHOT_PROT_FILTER: u8 = 4
+const SNAPSHOT_PROT_FORMAT: u8 = 8
+const SNAPSHOT_PROT_INSERT_ROWS: u8 = 16
+const SNAPSHOT_PROT_DELETE_ROWS: u8 = 32
+const SNAPSHOT_PROT_INSERT_COLS: u8 = 64
+const SNAPSHOT_PROT_DELETE_COLS: u8 = 128
+
+priv fn save_extras(mut out: std.bytes.Bytes, s: Sheet) {
+    let p = s.protection
+    let flags: u8 = 0
+    if p.enabled { flags = flags | SNAPSHOT_PROT_ENABLED }
+    if p.allow_sort { flags = flags | SNAPSHOT_PROT_SORT }
+    if p.allow_filter { flags = flags | SNAPSHOT_PROT_FILTER }
+    if p.allow_format_cells { flags = flags | SNAPSHOT_PROT_FORMAT }
+    if p.allow_insert_rows { flags = flags | SNAPSHOT_PROT_INSERT_ROWS }
+    if p.allow_delete_rows { flags = flags | SNAPSHOT_PROT_DELETE_ROWS }
+    if p.allow_insert_cols { flags = flags | SNAPSHOT_PROT_INSERT_COLS }
+    if p.allow_delete_cols { flags = flags | SNAPSHOT_PROT_DELETE_COLS }
+    out.push_byte(flags)
+    put_str(mut out, p.password_hash)
+
+    let rich = placed_keys(s, s.rich_text.keys_view())
+    out.push_u32_le(rich.len().to_u32())
+    for (_, key) in rich {
+        let runs = s.rich_text.lookup(key) ?? Vec.new()
+        out.push_u64_le(key.row_id.raw.to_u64())
+        out.push_u32_le(key.col)
+        out.push_u32_le(runs.len().to_u32())
+        for i in 0..runs.len() {
+            put_str(mut out, runs[i].text)
+            for on in [runs[i].bold, runs[i].italic, runs[i].underline, runs[i].strike] { put_opt_bool(mut out, on) }
+            put_opt_rgb(mut out, runs[i].color_rgb)
+            out.push_byte(runs[i].font_size ?? 0)
+            put_opt_str(mut out, runs[i].font_family)
+        }
+    }
+
+    out.push_u32_le(s.images.len().to_u32())
+    for i in 0..s.images.len() {
+        let img = s.images[i]
+        put_str(mut out, img.id)
+        put_str(mut out, img.name)
+        put_str(mut out, img.mime)
+        out.push_u32_le(img.anchor_row)
+        out.push_u32_le(img.anchor_col)
+        for x in [img.offset_x, img.offset_y, img.width_px, img.height_px] { put_f64(mut out, x.to_f64()) }
+        out.push_u32_le(img.bytes.len().to_u32())
+        out.push_bytes(img.bytes.view_of())
+    }
+}
+
+priv fn load_extras(mut r: std.bytes.Reader, strings: StringPool, mut s: Sheet) fails { SnapshotError } {
+    let flags = take_u8(mut r)?
+    let p = SheetProtection {
+        enabled: flags & SNAPSHOT_PROT_ENABLED != 0,
+        password_hash: take_str(mut r)?,
+        allow_sort: flags & SNAPSHOT_PROT_SORT != 0,
+        allow_filter: flags & SNAPSHOT_PROT_FILTER != 0,
+        allow_format_cells: flags & SNAPSHOT_PROT_FORMAT != 0,
+        allow_insert_rows: flags & SNAPSHOT_PROT_INSERT_ROWS != 0,
+        allow_delete_rows: flags & SNAPSHOT_PROT_DELETE_ROWS != 0,
+        allow_insert_cols: flags & SNAPSHOT_PROT_INSERT_COLS != 0,
+        allow_delete_cols: flags & SNAPSHOT_PROT_DELETE_COLS != 0,
+    }
+    if !password_hash_ok(p.password_hash) { fail bad_snapshot("bad password hash") }
+    s.protection = move p
+
+    for _ in 0..take_count(mut r, 27)? {
+        let key = take_cell_key(mut r, s)?
+        let runs: Vec<RichTextRun> = Vec.new()
+        for _ in 0..take_count(mut r, 11)? {
+            let run = RichTextRun { text: take_str(mut r)? }
+            run.bold = take_opt_bool(mut r)?
+            run.italic = take_opt_bool(mut r)?
+            run.underline = take_opt_bool(mut r)?
+            run.strike = take_opt_bool(mut r)?
+            run.color_rgb = take_opt_rgb(mut r)?
+            let size = take_u8(mut r)?
+            if size > 0 { run.font_size = .Some(size) }
+            run.font_family = take_opt_str(mut r)?
+            runs.push(move run)
+        }
+        let cell = sheet_cell(s, s.row_index_by_id.lookup(key.row_id) ?? 0, key.col)
+        let fits = cell.tag == TAG_TEXT && string_pool_get(strings, packed_text_id(cell)) == runs_text(runs)
+        if !fits || checked_runs(runs) != runs || s.rich_text.contains(key) { fail bad_snapshot("bad formatted text") }
+        s.rich_text.insert(key, move runs)
+    }
+
+    for _ in 0..take_count(mut r, 56)? {
+        let img = SheetImage { id: take_str(mut r)?, name: take_str(mut r)?, mime: take_str(mut r)?, bytes: Vec.new() }
+        img.anchor_row = take_u32(mut r)?
+        img.anchor_col = take_u32(mut r)?
+        img.offset_x = std.f64.from_bits(take_u64(mut r)?).to_f32()
+        img.offset_y = std.f64.from_bits(take_u64(mut r)?).to_f32()
+        img.width_px = std.f64.from_bits(take_u64(mut r)?).to_f32()
+        img.height_px = std.f64.from_bits(take_u64(mut r)?).to_f32()
+        let len = take_u32(mut r)?
+        let bytes = r.take(len.to_u64()) ?? fail bad_snapshot("truncated")
+        img.bytes = bytes.to_vec()
+        if image_problem(img).is_some() || img.id.is_empty() || image_index(s.images, img.id).is_some() { fail bad_snapshot("bad picture") }
+        s.images.push(move img)
+    }
+}

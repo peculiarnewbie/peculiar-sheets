@@ -1,0 +1,371 @@
+namespace engine
+
+// Sheet protection, texts with several formats and pictures in `.xlsx`. The drawing part itself, which
+// pictures share with charts, is in `xlsx_charts.blood`.
+
+// ── Protection ──────────────────────────────────────────────────────────────
+
+/// Attributes of a `<sheetProtection>` the engine has no use for, with what they are if not given.
+const XLSX_OTHER_LOCKS: [(str, bool); 8] = [
+    ("objects", false), ("scenarios", false), ("formatColumns", true), ("formatRows", true), ("insertHyperlinks", true),
+    ("pivotTables", true), ("selectLockedCells", false), ("selectUnlockedCells", false),
+]
+
+/// Read a `<sheetProtection>`. It applies once all is loaded, or it would keep that from happening.
+priv fn xlsx_read_protection(mut ld: XlsxLoad, sidx: u64, x: XlsxXml, node: XlsxNode) {
+    if !xlsx_attr_bool(x, node, "sheet", false) { return }
+    // These say what is forbidden
+    let p = SheetProtection {
+        enabled: true,
+        allow_sort: !xlsx_attr_bool(x, node, "sort", true),
+        allow_filter: !xlsx_attr_bool(x, node, "autoFilter", true),
+        allow_format_cells: !xlsx_attr_bool(x, node, "formatCells", true),
+        allow_insert_rows: !xlsx_attr_bool(x, node, "insertRows", true),
+        allow_delete_rows: !xlsx_attr_bool(x, node, "deleteRows", true),
+        allow_insert_cols: !xlsx_attr_bool(x, node, "insertColumns", true),
+        allow_delete_cols: !xlsx_attr_bool(x, node, "deleteColumns", true),
+    }
+    if xlsx_attr(x, node, "hashValue") is .Some(hash) {
+        let name = xlsx_attr(x, node, "algorithmName") ?? ""
+        let salt = xlsx_attr(x, node, "saltValue") ?? ""
+        let rounds = xlsx_attr_u64(x, node, "spinCount") ?? 0
+        let plain = name == "SHA-256" && salt.is_empty() && rounds == 0
+        p.password_hash = if plain { std.enc.hex_str((decoded_base64(hash) ?? Vec.new()).view_of()) } else { "${name}:${rounds}:${salt}:${hash}" }
+    } else if xlsx_attr(x, node, "password") is .Some(hash) {
+        p.password_hash = hash.trim().clone()
+    }
+    if !password_hash_ok(p.password_hash) {
+        xlsx_lose(mut ld.keep, XLSX_LOST_PASSWORD)
+        p.password_hash = ""
+    }
+    ld.protections.push((sidx, move p))
+
+    let attrs = ""
+    for i in 0..XLSX_OTHER_LOCKS.len() {
+        let (name, usual) = XLSX_OTHER_LOCKS[i]
+        let on = xlsx_attr_bool(x, node, name, usual)
+        if on != usual { attrs.push(" ${name}=\"${if on { "1" } else { "0" }}\"") }
+    }
+    if attrs.is_empty() || !xlsx_keep_room(mut ld.keep, attrs.len()) { return }
+    let at = xlsx_kept_sheet(mut ld.keep, ld.wb.sheets[sidx].id)
+    ld.keep.kept.sheets[at].elements.push(XlsxKeptXml { name: "sheetProtection", attrs: move attrs, body: "", rel_id: "" })
+}
+
+priv fn xlsx_push_protection(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
+    let p = s.protection
+    if !p.enabled { return }
+    out.push_str("<sheetProtection")
+    let hash = p.password_hash
+    if salted_hash(hash).is_some() {
+        let parts = hash.split(":")
+        out.push_str(" algorithmName=\"${parts[0]}\" hashValue=\"${parts[3]}\" saltValue=\"${parts[2]}\" spinCount=\"${parts[1]}\"")
+    } else if hash.len() == 64 {
+        // Without salt. Other applications keep it, but take their own way from the password to the hash
+        let sum: Vec<u8> = Vec.with_capacity(32)
+        for i in 0..32u64 { sum.push(((xlsx_hex_digit(hash.byte(i * 2)) ?? 0) * 16 + (xlsx_hex_digit(hash.byte(i * 2 + 1)) ?? 0)).to_u8()) }
+        out.push_str(" algorithmName=\"SHA-256\" hashValue=\"${std.enc.base64_str(sum.view_of(), std.enc.Base64.Standard)}\" saltValue=\"\" spinCount=\"0\"")
+    } else if !hash.is_empty() {
+        out.push_str(" password=\"${hash}\"")
+    }
+    out.push_str(" sheet=\"1\"")
+    if wb.xlsx_passthrough is .Some(k) && xlsx_kept_index(k, s.id) is .Some(at) {
+        for i in 0..k.sheets[at].elements.len() {
+            if k.sheets[at].elements[i].name != "sheetProtection" { continue }
+            out.push_str(k.sheets[at].elements[i].attrs)
+            break
+        }
+    }
+    let allowed: [(bool, str); 7] = [
+        (p.allow_format_cells, "formatCells"), (p.allow_insert_cols, "insertColumns"), (p.allow_insert_rows, "insertRows"),
+        (p.allow_delete_cols, "deleteColumns"), (p.allow_delete_rows, "deleteRows"), (p.allow_sort, "sort"), (p.allow_filter, "autoFilter"),
+    ]
+    for i in 0..allowed.len() { if allowed[i].0 { out.push_str(" ${allowed[i].1}=\"0\"") } }
+    out.push_str("/>")
+}
+
+// ── Rich Text ───────────────────────────────────────────────────────────────
+
+/// An `<r>` of a text. Its format is complete, where ours only says what differs from the cell.
+priv struct XlsxRun {
+    text: str
+    /// Without an `<rPr>` it has the format of the cell
+    styled: bool = false
+    fmt: CellFormat = CellFormat {}
+    /// "" for the usual one
+    font: str = ""
+}
+
+priv fn xlsx_any_styled(runs: Vec<XlsxRun>) -> bool {
+    for i in 0..runs.len() { if runs[i].styled { return true } }
+    false
+}
+
+/// Memory the runs take.
+priv fn xlsx_runs_size(runs: Vec<XlsxRun>) -> u64 {
+    let size: u64 = 0
+    for i in 0..runs.len() { size = size + std.mem.size_of<XlsxRun>() + runs[i].text.len() + runs[i].font.len() }
+    size
+}
+
+/// Whether the runs are the text as a whole. They are not if an escape is split between two of them.
+priv fn xlsx_runs_are(runs: Vec<XlsxRun>, text: str) -> bool {
+    let at: u64 = 0
+    for i in 0..runs.len() {
+        let end = at + runs[i].text.len()
+        if end > text.len() || !std.bytes.eq(std.bytes.of_str(text)[at..end], std.bytes.of_str(runs[i].text)) { return false }
+        at = end
+    }
+    at == text.len()
+}
+
+/// The runs as a cell with this format has them. Empty if nothing differs from it.
+priv fn xlsx_cell_runs(wb: Workbook, runs: Vec<XlsxRun>, cell: CellFormat) -> Vec<RichTextRun> {
+    let out: Vec<RichTextRun> = Vec.with_capacity(runs.len())
+    let cell_font = xlsx_font_name(wb, cell.font_family_id)
+    let cell_rgb = xlsx_format_color(cell.text_rgb, cell.text_color_idx, XLSX_TEXT_COLORS)
+    for i in 0..runs.len() {
+        let r = RichTextRun { text: runs[i].text.clone() }
+        if runs[i].styled {
+            let f = runs[i].fmt
+            if f.bold != cell.bold { r.bold = .Some(f.bold) }
+            if f.italic != cell.italic { r.italic = .Some(f.italic) }
+            if f.underline != cell.underline { r.underline = .Some(f.underline) }
+            if f.strikethrough != cell.strikethrough { r.strike = .Some(f.strikethrough) }
+            let size = xlsx_points(f.font_size)
+            if size != xlsx_points(cell.font_size) { r.font_size = .Some(size) }
+            let rgb = xlsx_format_color(f.text_rgb, f.text_color_idx, XLSX_TEXT_COLORS)
+            if rgb != cell_rgb { r.color_rgb = .Some(rgb ?? 0) }
+            let font = if runs[i].font.is_empty() { XLSX_FONT_NAME.clone() } else { runs[i].font.trim().clone() }
+            if !std.text.eq_ignore_ascii_case(font, cell_font) { r.font_family = .Some(move font) }
+        }
+        out.push(move r)
+    }
+    let kept = checked_runs(out)
+    if kept.len() == 1 && run_is_plain(kept[0]) { Vec.new() } else { kept }
+}
+
+priv fn xlsx_points(size: u8) -> u8 { if size == 0 { XLSX_FONT_SIZE } else { size } }
+
+/// The font a file uses where the engine has its default.
+const XLSX_FONT_NAME: str = "Calibri"
+
+priv fn xlsx_font_name(wb: Workbook, id: u16) -> str { workbook_get_font_family(wb, id) ?? XLSX_FONT_NAME.clone() }
+
+/// Index of a text with several formats in the shared strings.
+priv fn xlsx_rich_string(mut w: XlsxWriter, wb: Workbook, runs: Vec<RichTextRun>, cell: CellFormat) -> u64 {
+    w.string_buf.clear()
+    w.string_buf.push_str("<si>")
+    for i in 0..runs.len() {
+        let r = runs[i]
+        w.string_buf.push_str("<r>")
+        if !run_is_plain(r) {
+            let rgb: Option<u32> = if r.color_rgb.is_some() { r.color_rgb } else { xlsx_format_color(cell.text_rgb, cell.text_color_idx, XLSX_TEXT_COLORS) }
+            let font = XlsxFont {
+                bold: r.bold ?? cell.bold, italic: r.italic ?? cell.italic, underline: r.underline ?? cell.underline,
+                strikethrough: r.strike ?? cell.strikethrough, size: r.font_size ?? cell.font_size, rgb,
+            }
+            w.string_buf.push_str("<rPr>")
+            xlsx_push_font_parts(mut w.string_buf, font, r.font_family ?? xlsx_font_name(wb, cell.font_family_id), "rFont")
+            w.string_buf.push_str("</rPr>")
+        }
+        w.string_buf.push_str(if xlsx_keeps_space(r.text) { "<t xml:space=\"preserve\">" } else { "<t>" })
+        xlsx_push_text(mut w.string_buf, r.text)
+        w.string_buf.push_str("</t></r>")
+    }
+    w.string_buf.push_str("</si>")
+    xlsx_buffered_string(mut w)
+}
+
+/// The text cell at a place, with its formats if it has several.
+priv fn xlsx_push_text_cell(mut out: std.bytes.Bytes, mut w: XlsxWriter, wb: Workbook, s: Sheet, row: u32, col: u32, text: str) {
+    if !s.rich_text.is_empty() && workbook_get_rich_text(wb, s.id, row, col) is .Some(runs) {
+        if runs_text(runs) == text {
+            let index = xlsx_rich_string(mut w, wb, runs, workbook_get_cell_format(wb, s.id, row, col))
+            xlsx_push_shared_index(mut out, index)
+            return
+        }
+    }
+    xlsx_push_shared(mut out, mut w, text)
+}
+
+// ── Pictures ────────────────────────────────────────────────────────────────
+
+/// A `<xdr:pic>` of a drawing.
+priv struct XlsxPicture {
+    name: str = ""
+    /// Id of the relationship to its file
+    embed: str = ""
+    /// It is cut, turned or linked, which the engine cannot show
+    odd: bool = false
+    /// It has a frame, an effect or a description, which get lost
+    styled: bool = false
+}
+
+priv fn xlsx_read_pic(mut x: XlsxXml, node: XlsxNode, mut size: (f64, f64)) -> XlsxPicture fails { XlsxError } {
+    let p = XlsxPicture {}
+    while xlsx_child(mut x, node)? is .Some(child) {
+        if xlsx_named(x, child, "nvPicPr") {
+            while xlsx_child(mut x, child)? is .Some(entry) {
+                if !xlsx_named(x, entry, "cNvPr") { continue }
+                p.name = xlsx_attr(x, entry, "name") ?? ""
+                if !(xlsx_attr(x, entry, "descr") ?? "").is_empty() { p.styled = true }
+                if xlsx_attr_bool(x, entry, "hidden", false) { p.odd = true }
+                while xlsx_child(mut x, entry)? is .Some(link) { if xlsx_named(x, link, "hlinkClick") { p.odd = true } }
+            }
+        } else if xlsx_named(x, child, "blipFill") {
+            while xlsx_child(mut x, child)? is .Some(entry) {
+                if xlsx_named(x, entry, "blip") {
+                    p.embed = xlsx_attr(x, entry, "embed") ?? ""
+                    while xlsx_child(mut x, entry)? is .Some(effect) { if !xlsx_named(x, effect, "extLst") { p.styled = true } }
+                } else if xlsx_named(x, entry, "srcRect") {
+                    for side in ["l", "t", "r", "b"] { if (xlsx_attr(x, entry, side) ?? "0") != "0" { p.odd = true } }
+                }
+            }
+        } else if xlsx_named(x, child, "spPr") {
+            while xlsx_child(mut x, child)? is .Some(entry) {
+                if xlsx_named(x, entry, "xfrm") {
+                    if (xlsx_attr(x, entry, "rot") ?? "0") != "0" || xlsx_attr_bool(x, entry, "flipH", false) || xlsx_attr_bool(x, entry, "flipV", false) { p.odd = true }
+                    while xlsx_child(mut x, entry)? is .Some(ext) {
+                        if !xlsx_named(x, ext, "ext") || size.0 >= 1.0 { continue }
+                        size = (xlsx_px(xlsx_attr_f64(x, ext, "cx")), xlsx_px(xlsx_attr_f64(x, ext, "cy")))
+                    }
+                } else if xlsx_named(x, entry, "prstGeom") {
+                    if (xlsx_attr(x, entry, "prst") ?? "rect") != "rect" { p.styled = true }
+                } else if xlsx_named(x, entry, "ln") {
+                    while xlsx_child(mut x, entry)? is .Some(line) { if !xlsx_named(x, line, "noFill") { p.styled = true } }
+                } else if !xlsx_named(x, entry, "noFill") && !xlsx_named(x, entry, "extLst") {
+                    p.styled = true
+                }
+            }
+        }
+    }
+    p
+}
+
+/// Put a picture of a drawing on its sheet. Gives false if it has to stay as it is in the file.
+priv fn xlsx_take_picture(mut ld: XlsxLoad, mut pkg: XlsxPackage, sidx: u64, dir: str, rels: [XlsxRel], placed: XlsxPlacedChart, p: XlsxPicture) -> bool {
+    if p.odd || p.embed.is_empty() { return false }
+    let target: Option<str> = .None
+    for i in 0..rels.len() {
+        if rels[i].id == p.embed && !rels[i].external && rels[i].kind.ends_with("/image") { target = .Some(rels[i].target.clone()) }
+    }
+    let .Some(found) = target else { return false }
+    let path = xlsx_target_path(pkg, dir, found)
+    let .Some(mime) = image_mime(xlsx_extension(path)) else { return false }
+    let .Some(part) = xlsx_find_part(pkg, path) else { return false }
+    // Pictures have a budget of their own, so that they cannot use up the one for the sheets
+    let others = pkg.bytes_left
+    pkg.bytes_left = ld.picture_bytes
+    let read: Option<Vec<u8>> = try xlsx_part_bytes(mut pkg, part)
+    ld.picture_bytes = pkg.bytes_left
+    pkg.bytes_left = others
+    let .Some(bytes) = move read else { return false }
+    let img = SheetImage {
+        id: free_image_id(ld.wb.sheets[sidx].images),
+        name: p.name.clone(),
+        mime: move mime,
+        bytes: move bytes,
+        anchor_col: placed.from.col,
+        anchor_row: placed.from.row,
+        offset_x: placed.from.right.to_f32(),
+        offset_y: placed.from.down.to_f32(),
+        width_px: placed.width.to_f32(),
+        height_px: placed.height.to_f32(),
+    }
+    if image_problem(img).is_some() || !xlsx_room(mut ld, img.bytes.len()) { return false }
+    if p.styled { xlsx_lose(mut ld.keep, XLSX_LOST_PICTURE_STYLE) }
+    ld.wb.sheets[sidx].images.push(move img)
+    true
+}
+
+/// The files of all pictures, each once.
+priv struct XlsxMedia {
+    /// Files are counted from after this
+    first_free: u64 = 0
+    /// A sheet and a picture on it for each file
+    files: Vec<(u64, u64)> = []
+    /// For each picture of each sheet an index into `files`
+    of_sheet: Vec<Vec<u64>> = []
+}
+
+priv fn xlsx_media(wb: Workbook) -> XlsxMedia {
+    let out = XlsxMedia { first_free: xlsx_last_kept_number(wb, ["xl/media/"]) }
+    let by_hash: Map<u64, u64> = Map.new()
+    for i in 0..wb.sheets.len() {
+        let ids: Vec<u64> = Vec.new()
+        for k in 0..wb.sheets[i].images.len() {
+            let hash = std.hash.wyhash(wb.sheets[i].images[k].bytes.view_of(), 0)
+            if by_hash.lookup(hash) is .Some(known) {
+                let (sheet, at) = out.files[known]
+                if wb.sheets[sheet].images[at].bytes == wb.sheets[i].images[k].bytes && wb.sheets[sheet].images[at].mime == wb.sheets[i].images[k].mime {
+                    ids.push(known)
+                    continue
+                }
+            }
+            by_hash.insert(hash, out.files.len())
+            ids.push(out.files.len())
+            out.files.push((i, k))
+        }
+        out.of_sheet.push(move ids)
+    }
+    out
+}
+
+/// Path of a file within `xl/`.
+priv fn xlsx_media_path(m: XlsxMedia, wb: Workbook, file: u64) -> str {
+    let (sheet, at) = m.files[file]
+    "media/image${m.first_free + file + 1}.${image_extension(wb.sheets[sheet].images[at].mime) ?? "png"}"
+}
+
+/// Content types of the pictures, for extensions that have none yet.
+priv fn xlsx_push_media_types(mut out: std.bytes.Bytes, m: XlsxMedia, wb: Workbook, mut extensions: Set<str>) {
+    for (sheet, at) in m.files {
+        let extension = image_extension(wb.sheets[sheet].images[at].mime) ?? "png"
+        if !extensions.insert(extension.clone()) { continue }
+        out.push_str("<Default Extension=\"${extension}\" ContentType=\"${image_mime(extension) ?? "image/png"}\"/>")
+    }
+}
+
+/// Anchors of the pictures of a sheet. Relationships and shapes are counted from the given numbers on.
+priv fn xlsx_push_pictures(
+    mut out: std.bytes.Bytes,
+    mut rels: std.bytes.Bytes,
+    w: XlsxWriter,
+    wb: Workbook,
+    s: Sheet,
+    spaces: str,
+    id_start: str,
+    first_rel: u64,
+    first_shape: u64,
+) {
+    let sidx = wb.sheet_index_by_id.lookup(s.id) ?? return
+    for i in 0..s.images.len() {
+        let img = s.images[i]
+        let id = "${id_start}${first_rel + i}"
+        rels.push_str("<Relationship Id=\"${id}\" Type=\"${XLSX_REL_NS}/image\" Target=\"../${xlsx_media_path(w.media, wb, w.media.of_sheet[sidx][i])}\"/>")
+        let width = img.width_px.to_f64()
+        let height = img.height_px.to_f64()
+        let (col, right) = xlsx_picture_start(s, true, img.anchor_col, img.offset_x.to_f64())
+        let (row, down) = xlsx_picture_start(s, false, img.anchor_row, img.offset_y.to_f64())
+        let (last_col, last_right) = xlsx_walk(s, true, true, col, right + width)
+        let (last_row, last_down) = xlsx_walk(s, false, true, row, down + height)
+        out.push_str("<xdr:twoCellAnchor${spaces} editAs=\"oneCell\">")
+        out.push_str("<xdr:from><xdr:col>${col}</xdr:col><xdr:colOff>${xlsx_emu(right)}</xdr:colOff>")
+        out.push_str("<xdr:row>${row}</xdr:row><xdr:rowOff>${xlsx_emu(down)}</xdr:rowOff></xdr:from>")
+        out.push_str("<xdr:to><xdr:col>${last_col}</xdr:col><xdr:colOff>${xlsx_emu(last_right)}</xdr:colOff>")
+        out.push_str("<xdr:row>${last_row}</xdr:row><xdr:rowOff>${xlsx_emu(last_down)}</xdr:rowOff></xdr:to>")
+        out.push_str("<xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"${first_shape + i}\" name=\"")
+        xml.escape_attr(mut out, xlsx_clean_code(img.name))
+        out.push_str("\"/><xdr:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></xdr:cNvPicPr></xdr:nvPicPr>")
+        out.push_str("<xdr:blipFill><a:blip xmlns:r=\"${XLSX_REL_NS}\" r:embed=\"${id}\"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>")
+        out.push_str("<xdr:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"${xlsx_emu(width)}\" cy=\"${xlsx_emu(height)}\"/></a:xfrm>")
+        out.push_str("<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor>")
+    }
+}
+
+/// Where a picture begins: the cell it is placed at, unless it is further away than that one is large.
+priv fn xlsx_picture_start(s: Sheet, columns: bool, anchor: u32, offset: f64) -> (u32, f64) {
+    let at = std.num.min(anchor, (if columns { XLSX_MAX_COLS } else { XLSX_MAX_ROWS }).to_u32() - 1)
+    if offset == 0.0 { return (at, 0.0) }
+    xlsx_walk(s, columns, true, at, offset)
+}

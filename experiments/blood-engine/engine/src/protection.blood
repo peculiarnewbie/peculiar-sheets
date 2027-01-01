@@ -1,0 +1,313 @@
+namespace engine
+
+// Sheet protection: on a protected sheet only cells whose format is not `locked` can be edited, and other
+// changes only as far as the protection allows them.
+//
+// Functions that give a plain `ChangeSet` refuse an edit by changing nothing, whole batches included;
+// `workbook_edit_problem` and the functions ending in `_checked` say why. Undo and redo, and loading files,
+// go past the protection. It is no security: whoever has the file can read and change everything.
+
+/// Why the engine refuses a change, as a sentence for the user.
+@derive(Eq)
+pub struct EngineError {
+    pub message: str
+}
+
+/// What can still be done on a protected sheet besides editing unlocked cells. Allowed sorting and deleting
+/// take locked cells along.
+@derive(Eq)
+pub struct SheetProtection {
+    pub enabled: bool = false
+    /// "" for none. Made with `protection_password_hash`, or from a file: 1 to 4 hex digits of the classic 16
+    /// bit hash, 64 of SHA-256, or `SHA-512:100000:salt:hash` with both in Base64, also with SHA-1, 256 or 384
+    pub password_hash: str = ""
+    pub allow_sort: bool = false
+    pub allow_filter: bool = false
+    pub allow_format_cells: bool = false
+    pub allow_insert_rows: bool = false
+    pub allow_delete_rows: bool = false
+    pub allow_insert_cols: bool = false
+    pub allow_delete_cols: bool = false
+}
+
+// ── Public API ──────────────────────────────────────────────────────────────
+
+/// Protect a sheet, as one undo step; `enabled` need not be set. A sheet that is protected with a password has
+/// to be unprotected before its protection can be changed.
+pub fn workbook_protect_sheet(mut wb: Workbook, sheet: SheetId, prot: SheetProtection) -> Result<ChangeSet, EngineError> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err(engine_error("unknown sheet")) }
+    let old = wb.sheets[sidx].protection.clone()
+    let next = SheetProtection { enabled: true, ..prot.clone() }
+    if old == next { return .Ok(empty_change_set(wb.revision)) }
+    if old.enabled && !old.password_hash.is_empty() {
+        return .Err(engine_error("Sheet '${wb.sheets[sidx].name}' is already protected with a password"))
+    }
+    if !password_hash_ok(next.password_hash) { return .Err(engine_error("the password hash is not valid")) }
+    .Ok(change_protection(mut wb, sheet, move next))
+}
+
+/// Take the protection of a sheet away, as one undo step. Does nothing if it has none.
+pub fn workbook_unprotect_sheet(mut wb: Workbook, sheet: SheetId, password: Option<str>) -> Result<ChangeSet, EngineError> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err(engine_error("unknown sheet")) }
+    if !wb.sheets[sidx].protection.enabled { return .Ok(empty_change_set(wb.revision)) }
+    let name = wb.sheets[sidx].name.clone()
+    let hash = wb.sheets[sidx].protection.password_hash.clone()
+    if !hash.is_empty() {
+        let .Some(text) = password else { return .Err(engine_error("Sheet '${name}' is protected with a password")) }
+        if !password_matches(text, hash) { return .Err(engine_error("the password for sheet '${name}' is not correct")) }
+    }
+    .Ok(change_protection(mut wb, sheet, SheetProtection {}))
+}
+
+/// The protection of a sheet, not `enabled` if it has none.
+pub fn workbook_sheet_protection(wb: Workbook, sheet: SheetId) -> SheetProtection {
+    match wb.sheet_index_by_id.lookup(sheet) {
+        .Some(sidx) => wb.sheets[sidx].protection.clone(),
+        .None => SheetProtection {},
+    }
+}
+
+/// Why the content of some cells between two corners cannot be edited, or `.None` if all can.
+pub fn workbook_edit_problem(wb: Workbook, sheet: SheetId, r0: u32, c0: u32, r1: u32, c1: u32) -> Option<EngineError> {
+    let sidx = wb.sheet_index_by_id.lookup(sheet)?
+    if !wb.sheets[sidx].protection.enabled { return .None }
+    let (row, col) = first_locked(wb, sidx, merge_of(r0, c0, r1, c1))?
+    .Some(locked_error(wb, sidx, row, col))
+}
+
+/// `workbook_set_cells` that says why it refuses an edit.
+pub fn workbook_set_cells_checked(mut wb: Workbook, move writes: Vec<CellWriteOp>) -> Result<ChangeSet, EngineError> {
+    if writes_problem(wb, writes) is .Some(e) { return .Err(move e) }
+    .Ok(write_cells(mut wb, move writes))
+}
+
+/// `workbook_set_cell` that says why it refuses an edit.
+pub fn workbook_set_cell_checked(mut wb: Workbook, sheet: SheetId, row: u32, col: u32, move input: CellInput) -> Result<ChangeSet, EngineError> {
+    let writes: Vec<CellWriteOp> = Vec.with_capacity(1)
+    writes.push(CellWriteOp { sheet, row, col, input: move input })
+    workbook_set_cells_checked(mut wb, move writes)
+}
+
+// ── Passwords ───────────────────────────────────────────────────────────────
+
+/// The classic 16 bit hash of Excel as 4 hex digits, for `SheetProtection.password_hash`. "" for an empty
+/// password.
+pub fn protection_password_hash(password: str) -> str {
+    if password.is_empty() { return "" }
+    let bytes = password_bytes(password)
+    let hash: u32 = 0
+    for k in 0..bytes.len() {
+        hash = rotate_15(hash) ^ bytes[bytes.len() - 1 - k].to_u32()
+    }
+    hash = rotate_15(hash) ^ bytes.len().to_u32() ^ 0xCE4B
+    let out = ""
+    for shift in [12u32, 8, 4, 0] { out = "${out}${hex_digit((hash >> shift) & 15)}" }
+    out
+}
+
+priv fn rotate_15(x: u32) -> u32 { ((x << 1) & 0x7FFF) | ((x >> 14) & 1) }
+
+priv fn hex_digit(d: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    digits[d.to_u64()..d.to_u64() + 1].clone()
+}
+
+/// A byte for each character, as far as they have one.
+priv fn password_bytes(password: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let at: u64 = 0
+    while at < password.len() {
+        let d = std.text.decode_char(password, at)
+        let c: u32 = d.c
+        out.push(if c < 256 { c.to_u8() } else { 63 })
+        at = at + d.len
+    }
+    out
+}
+
+/// Most rounds of hashing that files can ask for.
+const MAX_PASSWORD_ROUNDS: u32 = 1000000
+
+/// Whether this is one of the forms of `SheetProtection.password_hash`.
+priv fn password_hash_ok(hash: str) -> bool {
+    if hash.is_empty() || salted_hash(hash).is_some() { return true }
+    (hash.len() <= 4 || hash.len() == 64) && is_hex_text(hash)
+}
+
+priv fn is_hex_text(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)) { return false }
+    }
+    !text.is_empty()
+}
+
+priv fn password_matches(password: str, hash: str) -> bool {
+    if hash.len() == 64 && is_hex_text(hash) {
+        let sum = std.crypto.sha256(std.bytes.of_str(password))
+        return std.text.eq_ignore_ascii_case(std.enc.hex_str(sum), hash)
+    }
+    if salted_hash(hash) is .Some(h) { return salted_sum(password, h) == h.sum }
+    let short = protection_password_hash(password)
+    let padded = hash.clone()
+    while padded.len() < 4 { padded = "0${padded}" }
+    std.text.eq_ignore_ascii_case(short, padded)
+}
+
+/// What newer versions of Excel keep of a password.
+priv struct SaltedHash {
+    algorithm: str
+    rounds: u32
+    salt: Vec<u8>
+    sum: Vec<u8>
+}
+
+priv fn salted_hash(text: str) -> Option<SaltedHash> {
+    let parts = text.split(":")
+    if parts.len() != 4 { return .None }
+    let rounds: Option<u32> = try std.num.parse_u32(parts[1])
+    let count = rounds?
+    if count > MAX_PASSWORD_ROUNDS { return .None }
+    let salt = decoded_base64(parts[2])?
+    let sum = decoded_base64(parts[3])?
+    let size: u64 = match parts[0] {
+        "SHA-1" => 20,
+        "SHA-256" => 32,
+        "SHA-384" => 48,
+        "SHA-512" => 64,
+        _ => return .None,
+    }
+    if sum.len() != size { return .None }
+    .Some(SaltedHash { algorithm: parts[0].clone(), rounds: count, salt: move salt, sum: move sum })
+}
+
+priv fn decoded_base64(text: str) -> Option<Vec<u8>> {
+    let out: Option<Vec<u8>> = try std.enc.base64_decode_vec(std.bytes.of_str(text), std.enc.Base64.Standard)
+    move out
+}
+
+priv fn salted_sum(password: str, h: SaltedHash) -> Vec<u8> {
+    let first = std.bytes.Bytes.new()
+    first.push_bytes(h.salt.view_of())
+    // The password in UTF-16
+    let at: u64 = 0
+    while at < password.len() {
+        let d = std.text.decode_char(password, at)
+        let c: u32 = d.c
+        if c >= 0x10000 {
+            first.push_u16_le((0xD800 + ((c - 0x10000) >> 10)).to_u16())
+            first.push_u16_le((0xDC00 + ((c - 0x10000) & 0x3FF)).to_u16())
+        } else {
+            first.push_u16_le(c.to_u16())
+        }
+        at = at + d.len
+    }
+    let sum = hash_by_name(h.algorithm, std.bytes.Bytes.into_vec(move first).view_of())
+    for i in 0..h.rounds {
+        let next = std.bytes.Bytes.with_capacity(68)
+        next.push_bytes(sum.view_of())
+        next.push_u32_le(i)
+        sum = hash_by_name(h.algorithm, std.bytes.Bytes.into_vec(move next).view_of())
+    }
+    sum
+}
+
+priv fn hash_by_name(name: str, data: [u8]) -> Vec<u8> {
+    match name {
+        "SHA-1" => std.crypto.sha1(data).to_vec(),
+        "SHA-256" => std.crypto.sha256(data).to_vec(),
+        "SHA-384" => std.crypto.sha384(data).to_vec(),
+        _ => std.crypto.sha512(data).to_vec(),
+    }
+}
+
+// ── Checks ──────────────────────────────────────────────────────────────────
+
+priv fn engine_error(message: str) -> EngineError { EngineError { message: message.clone() } }
+
+priv fn change_protection(mut wb: Workbook, sheet: SheetId, move next: SheetProtection) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let old = std.mem.replace(mut wb.sheets[sidx].protection, next.clone())
+    record_structure(mut wb, HistoryEntry.Protection { sheet, old_protection: move old, new_protection: move next })
+}
+
+priv fn apply_protection(mut wb: Workbook, sheet: SheetId, p: SheetProtection) {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    wb.sheets[sidx].protection = p.clone()
+}
+
+priv fn locked_error(wb: Workbook, sidx: u64, row: u32, col: u32) -> EngineError {
+    engine_error("Sheet '${wb.sheets[sidx].name}' is protected; cell ${col_index_to_letters(col)}${row + 1} is locked")
+}
+
+/// What a protection can allow as a whole.
+@derive(Copy, Eq)
+priv enum GuardedAct { Sort, Filter, FormatCells, InsertRows, DeleteRows, InsertCols, DeleteCols }
+
+/// Why something cannot be done on a sheet.
+priv fn act_problem(wb: Workbook, sheet: SheetId, act: GuardedAct) -> Option<str> {
+    let sidx = wb.sheet_index_by_id.lookup(sheet)?
+    let p = wb.sheets[sidx].protection
+    if !p.enabled { return .None }
+    let (allowed, what) = match act {
+        GuardedAct.Sort => (p.allow_sort, "sorting"),
+        GuardedAct.Filter => (p.allow_filter, "filtering"),
+        GuardedAct.FormatCells => (p.allow_format_cells, "formatting cells"),
+        GuardedAct.InsertRows => (p.allow_insert_rows, "inserting rows"),
+        GuardedAct.DeleteRows => (p.allow_delete_rows, "deleting rows"),
+        GuardedAct.InsertCols => (p.allow_insert_cols, "inserting columns"),
+        GuardedAct.DeleteCols => (p.allow_delete_cols, "deleting columns"),
+    }
+    if allowed { .None } else { .Some("Sheet '${wb.sheets[sidx].name}' is protected; ${what} is not allowed") }
+}
+
+/// Why the cells of a batch cannot be written.
+priv fn writes_problem(wb: Workbook, writes: Vec<CellWriteOp>) -> Option<EngineError> {
+    let guarded = false
+    for i in 0..wb.sheets.len() { if wb.sheets[i].protection.enabled { guarded = true } }
+    if !guarded { return .None }
+    for i in 0..writes.len() {
+        let .Some(sidx) = wb.sheet_index_by_id.lookup(writes[i].sheet) else { continue }
+        if !cell_locked(wb, sidx, writes[i].row, writes[i].col) { continue }
+        return .Some(locked_error(wb, sidx, writes[i].row, writes[i].col))
+    }
+    .None
+}
+
+/// Whether the protection keeps a cell from being edited.
+priv fn cell_locked(wb: Workbook, sidx: u64, row: u32, col: u32) -> bool {
+    wb.sheets[sidx].protection.enabled && workbook_get_cell_format(wb, wb.sheets[sidx].id, row, col).locked
+}
+
+/// First locked cell of an area, without looking at each of its cells: it can be whole columns.
+priv fn first_locked(wb: Workbook, sidx: u64, a: CellMerge) -> Option<(u32, u32)> {
+    let s = wb.sheets[sidx]
+    let c1 = std.num.min(a.c1.to_u64(), MAX_REF_COLS - 1).to_u32()
+    if a.c0 > c1 { return .None }
+    // The first column from each one on whose own format is locked
+    let count = (c1 - a.c0).to_u64() + 1
+    let next: Vec<u32> = Vec.filled(count + 1, std.u32.MAX)
+    for k in 0..count {
+        let i = count - 1 - k
+        let col = a.c0 + i.to_u32()
+        next[i] = if sheet_get_col_format(s, col).locked { col } else { next[i + 1] }
+    }
+    let rows = sheet_row_count(s)
+    for row in a.r0..std.num.min(std.u32.saturating_add(a.r1, 1), rows) {
+        let slot = s.phys_to_slot[row.to_u64()].to_u64()
+        let end = std.num.min(slot_style_width(s, slot), c1 + 1)
+        for col in a.c0..end {
+            let style = slot_style(s, slot, col)
+            let locked = if style != 0 { wb.styles[style.to_u64()].locked } else { next[(col - a.c0).to_u64()] == col }
+            if locked { return .Some((row, col)) }
+        }
+        let rest = std.num.max(end, a.c0)
+        if rest <= c1 && next[(rest - a.c0).to_u64()] != std.u32.MAX { return .Some((row, next[(rest - a.c0).to_u64()])) }
+    }
+    if a.r1 >= rows && next[0] != std.u32.MAX { .Some((std.num.max(a.r0, rows), next[0])) } else { .None }
+}
+
+/// The same as a text, for functions that refuse with one.
+priv fn area_problem(wb: Workbook, sheet: SheetId, r0: u32, c0: u32, r1: u32, c1: u32) -> Option<str> {
+    .Some(workbook_edit_problem(wb, sheet, r0, c0, r1, c1)?.message.clone())
+}

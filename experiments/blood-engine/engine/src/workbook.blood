@@ -36,6 +36,11 @@ pub struct Workbook {
     pub custom_num_fmts: Vec<str>
     /// Id by code
     priv num_fmt_ids: Map<str, u32>
+    /// Names of fonts, which `CellFormat.font_family_id` counts from 1. Entries stay for good: add them with
+    /// `workbook_intern_font_family`.
+    pub font_families: Vec<str>
+    /// Id by name in lowercase
+    priv font_ids: Map<str, u16>
     /// Counts the changes of names, tables among them
     priv names_epoch: u64 = 0
     /// Every format cells have, by style id: see `styles.blood`. The first is the default one.
@@ -91,6 +96,8 @@ pub fn workbook_new() -> Workbook {
         name_records: Vec.new(),
         custom_num_fmts: Vec.new(),
         num_fmt_ids: Map.new(),
+        font_families: Vec.new(),
+        font_ids: Map.new(),
         styles: [cell_format_default()],
         style_index: Map.new(),
         live_formulas: Set.new(),
@@ -1394,7 +1401,11 @@ pub fn workbook_bulk_load_i64(mut wb: Workbook, sheet: SheetId, move rows: Vec<V
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else {
         return
     }
+    if wb.sheets[sidx].protection.enabled { return }
     spill_forget_sheet(mut wb, sheet)
+    for key in wb.sheets[sidx].rich_text.keys_view().to_vec() {
+        if (wb.sheets[sidx].row_index_by_id.lookup(key.row_id) ?? 0).to_u64() < rows.len() { let _ = wb.sheets[sidx].rich_text.remove(key) }
+    }
     if wb.formula_count > 0 {
         for r in 0..rows.len() {
             drop_formulas_in_row(mut wb, sidx, r.to_u32())
@@ -1692,7 +1703,26 @@ pub fn workbook_set_cell_str(
     workbook_set_cell(mut wb, sheet, row, col, cell_input_from_str(text))
 }
 
+/// Write cells, as one undo step. If any of them is locked on a protected sheet, none is written:
+/// `workbook_set_cells_checked` says so.
 pub fn workbook_set_cells(mut wb: Workbook, move writes: Vec<CellWriteOp>) -> ChangeSet {
+    if writes_problem(wb, writes).is_some() { return empty_change_set(wb.revision) }
+    write_cells(mut wb, move writes)
+}
+
+/// Write cells, whether they are locked or not.
+priv fn write_cells(mut wb: Workbook, move writes: Vec<CellWriteOp>) -> ChangeSet {
+    let runs = take_overwritten_runs(mut wb, writes)
+    if runs.is_empty() { return write_cell_contents(mut wb, move writes) }
+    let nested = wb.history.grouping
+    if !nested { history_begin_group(mut wb.history) }
+    let cs = write_cell_contents(mut wb, move writes)
+    for e in move runs { history_push(mut wb.history, move e) }
+    if !nested { history_end_group(mut wb.history) }
+    cs
+}
+
+priv fn write_cell_contents(mut wb: Workbook, move writes: Vec<CellWriteOp>) -> ChangeSet {
     if writes.is_empty() {
         return empty_change_set(wb.revision)
     }
@@ -1812,6 +1842,7 @@ pub fn workbook_insert_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else {
         return empty_change_set(wb.revision)
     }
+    if act_problem(wb, sheet, GuardedAct.InsertRows).is_some() { return empty_change_set(wb.revision) }
     if count == 0 || !sheet_can_add_rows(wb.sheets[sidx], count.to_u64()) {
         return empty_change_set(wb.revision)
     }
@@ -1870,7 +1901,7 @@ pub fn workbook_delete_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count
         return empty_change_set(wb.revision)
     }
     let old_len = sheet_row_count(wb.sheets[sidx])
-    if count == 0 || at_row >= old_len {
+    if count == 0 || at_row >= old_len || act_problem(wb, sheet, GuardedAct.DeleteRows).is_some() {
         return empty_change_set(wb.revision)
     }
     let actual = if at_row + count > old_len { old_len - at_row } else { count }
@@ -1908,6 +1939,7 @@ pub fn workbook_reorder_rows(mut wb: Workbook, sheet: SheetId, move new_order: V
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else {
         return empty_change_set(wb.revision)
     }
+    if act_problem(wb, sheet, GuardedAct.Sort).is_some() { return empty_change_set(wb.revision) }
     let old_order = wb.sheets[sidx].row_ids.view_of().to_vec()
     let perm_opt = sheet_reorder_rows(mut wb.sheets[sidx], new_order.view_of())
     let .Some(old_to_new) = perm_opt else {
@@ -1992,7 +2024,7 @@ pub fn workbook_insert_cols(mut wb: Workbook, sheet: SheetId, at_col: u32, count
         return empty_change_set(wb.revision)
     }
     let old_cols = wb.sheets[sidx].col_count
-    if count == 0 || old_cols.to_u64() + count.to_u64() > MAX_REF_COLS {
+    if count == 0 || old_cols.to_u64() + count.to_u64() > MAX_REF_COLS || act_problem(wb, sheet, GuardedAct.InsertCols).is_some() {
         return empty_change_set(wb.revision)
     }
     let insert_at = std.num.min(at_col, old_cols)
@@ -2047,7 +2079,7 @@ pub fn workbook_delete_cols(mut wb: Workbook, sheet: SheetId, at_col: u32, count
         return empty_change_set(wb.revision)
     }
     let old_cols = wb.sheets[sidx].col_count
-    if count == 0 || at_col >= old_cols {
+    if count == 0 || at_col >= old_cols || act_problem(wb, sheet, GuardedAct.DeleteCols).is_some() {
         return empty_change_set(wb.revision)
     }
     let actual = std.num.min(count, old_cols - at_col)
@@ -2330,10 +2362,13 @@ priv fn apply_freeze(mut wb: Workbook, sheet: SheetId, rows: u32, cols: u32) {
 
 /// Set the format of a whole column; cells with a format of their own keep it. Reported like a
 /// column width, as a structural change rather than cell by cell.
-pub fn workbook_set_col_format(mut wb: Workbook, sheet: SheetId, col: u32, fmt: CellFormat) -> ChangeSet {
+pub fn workbook_set_col_format(mut wb: Workbook, sheet: SheetId, col: u32, wanted: CellFormat) -> ChangeSet {
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else {
         return empty_change_set(wb.revision)
     }
+    let fmt = cell_format_checked(wanted)
+    if act_problem(wb, sheet, GuardedAct.FormatCells).is_some() { return empty_change_set(wb.revision) }
+    if wb.sheets[sidx].protection.enabled { fmt.locked = sheet_get_col_format(wb.sheets[sidx], col).locked }
     if col.to_u64() >= MAX_REF_COLS || sheet_get_col_format(wb.sheets[sidx], col) == fmt {
         return empty_change_set(wb.revision)
     }
@@ -2650,6 +2685,10 @@ priv fn history_entry_moves_cells(entry: HistoryEntry) -> Option<SheetId> {
         HistoryEntry.RowsFiltered { .. } => .None,
         HistoryEntry.Hyperlink { .. } => .None,
         HistoryEntry.Comment { .. } => .None,
+        HistoryEntry.RichText { .. } => .None,
+        HistoryEntry.Protection { .. } => .None,
+        HistoryEntry.Image { .. } => .None,
+        HistoryEntry.ImagesMoved { .. } => .None,
         HistoryEntry.RenameSheet { .. } => .None,
         HistoryEntry.DefinedNames { .. } => .None,
         HistoryEntry.MoveSheet { .. } => .None,
@@ -2847,6 +2886,24 @@ priv fn revert_other_entry(
                 sheet_set_comment(mut wb.sheets[sidx], CellFmtKey { row_id, col }, old_comment)
                 dirty_keys.push(StableCellKey { sheet, row_id, col })
             }
+        },
+        HistoryEntry.RichText { sheet, row_id, col, old_runs, new_runs: _ } => {
+            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
+                sheet_set_rich_text(mut wb.sheets[sidx], CellFmtKey { row_id, col }, old_runs)
+                dirty_keys.push(StableCellKey { sheet, row_id, col })
+            }
+        },
+        HistoryEntry.Protection { sheet, old_protection, new_protection: _ } => {
+            structural_changed = true
+            apply_protection(mut wb, sheet, old_protection)
+        },
+        HistoryEntry.Image { sheet, at, old_image, new_image, same_bytes } => {
+            structural_changed = true
+            put_image(mut wb, sheet, at, old_image, new_image.is_some(), same_bytes)
+        },
+        HistoryEntry.ImagesMoved { sheet, old_anchors, new_anchors: _ } => {
+            structural_changed = true
+            put_image_anchors(mut wb, sheet, old_anchors.view_of())
         },
         HistoryEntry.ColWidth { sheet, col, old_width, new_width: _ } => {
             structural_changed = true
@@ -3055,6 +3112,24 @@ priv fn replay_other_entry(
                 dirty_keys.push(StableCellKey { sheet, row_id, col })
             }
         },
+        HistoryEntry.RichText { sheet, row_id, col, new_runs, old_runs: _ } => {
+            if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
+                sheet_set_rich_text(mut wb.sheets[sidx], CellFmtKey { row_id, col }, new_runs)
+                dirty_keys.push(StableCellKey { sheet, row_id, col })
+            }
+        },
+        HistoryEntry.Protection { sheet, new_protection, old_protection: _ } => {
+            structural_changed = true
+            apply_protection(mut wb, sheet, new_protection)
+        },
+        HistoryEntry.Image { sheet, at, old_image, new_image, same_bytes } => {
+            structural_changed = true
+            put_image(mut wb, sheet, at, new_image, old_image.is_some(), same_bytes)
+        },
+        HistoryEntry.ImagesMoved { sheet, new_anchors, old_anchors: _ } => {
+            structural_changed = true
+            put_image_anchors(mut wb, sheet, new_anchors.view_of())
+        },
         HistoryEntry.ColWidth { sheet, col, old_width: _, new_width } => {
             structural_changed = true
             if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
@@ -3180,6 +3255,7 @@ pub fn workbook_read_viewport(
         }
         let linked = !wb.sheets[sidx].hyperlinks.is_empty()
         let noted = !wb.sheets[sidx].comments.is_empty()
+        let rich = !wb.sheets[sidx].rich_text.is_empty()
         let col_formats: Vec<CellFormat> = [sheet_get_col_format(wb.sheets[sidx], c) for c in start_col..end_col]
         for r in start_row..end_row {
             let rid = wb.sheets[sidx].row_ids[r.to_u64()]
@@ -3194,6 +3270,12 @@ pub fn workbook_read_viewport(
                 let style = if c < styled_end { slot_style(wb.sheets[sidx], slot, c) } else { 0 }
                 let look = CondFormatResult { fmt: if style != 0 { wb.styles[style.to_u64()] } else { col_formats[(c - start_col).to_u64()] } }
                 if !programs.is_empty() { look = cond_apply(wb, programs, CellAddr { sheet, row: r, col: c }, val, look.fmt) }
+                let color: Option<u32> = if look.fmt.custom_num_fmt_id == 0 {
+                    .None
+                } else {
+                    code_color(val, wb.custom_num_fmts[look.fmt.custom_num_fmt_id.to_u64() - 1])
+                }
+                let runs: Option<Vec<RichTextRun>> = if rich { wb.sheets[sidx].rich_text.lookup(CellFmtKey { row_id: rid, col: c }) } else { .None }
                 cells_out.push(ViewportCell {
                     col: c,
                     value: move val,
@@ -3204,6 +3286,10 @@ pub fn workbook_read_viewport(
                     has_hyperlink: linked && wb.sheets[sidx].hyperlinks.contains(CellFmtKey { row_id: rid, col: c }),
                     has_comment: noted && wb.sheets[sidx].comments.contains(CellFmtKey { row_id: rid, col: c }),
                     has_sparkline: !wb.sparklines.is_empty() && is_f && wb.sparklines.contains(StableCellKey { sheet, row_id: rid, col: c }),
+                    display_color: color,
+                    rich_runs: move runs ?? Vec.new(),
+                    cf_icon: look.icon,
+                    cf_hide_value: look.hide_value,
                 })
             }
             rows_out.push(ViewportRow {

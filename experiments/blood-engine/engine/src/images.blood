@@ -1,0 +1,181 @@
+namespace engine
+
+// Pictures placed on a sheet. They are kept as the bytes of their file and follow inserted and deleted rows and
+// columns like charts.
+
+@derive(Eq)
+pub struct SheetImage {
+    /// Unique on its sheet
+    pub id: str
+    pub name: str = ""
+    /// PNG, JPEG, GIF, BMP, WebP, SVG, TIFF, EMF or WMF
+    pub mime: str = "image/png"
+    pub bytes: Vec<u8>
+    pub anchor_col: u32 = 0
+    pub anchor_row: u32 = 0
+    /// Pixels from the corner of that cell
+    pub offset_x: f32 = 0.0
+    pub offset_y: f32 = 0.0
+    pub width_px: f32 = 240.0
+    pub height_px: f32 = 160.0
+}
+
+const MAX_IMAGE_BYTES: u64 = 67108864
+
+/// Types a picture can have, with the extension of their files. Of several with the same type the first counts.
+const IMAGE_TYPES: [(str, str); 11] = [
+    ("image/png", "png"), ("image/jpeg", "jpeg"), ("image/jpeg", "jpg"), ("image/gif", "gif"), ("image/bmp", "bmp"), ("image/webp", "webp"),
+    ("image/svg+xml", "svg"), ("image/tiff", "tiff"), ("image/tiff", "tif"), ("image/x-emf", "emf"), ("image/x-wmf", "wmf"),
+]
+
+priv fn image_mime(extension: str) -> Option<str> {
+    for i in 0..IMAGE_TYPES.len() { if IMAGE_TYPES[i].1 == extension { return .Some(IMAGE_TYPES[i].0.clone()) } }
+    .None
+}
+
+priv fn image_extension(mime: str) -> Option<str> {
+    for i in 0..IMAGE_TYPES.len() { if IMAGE_TYPES[i].0 == mime { return .Some(IMAGE_TYPES[i].1.clone()) } }
+    .None
+}
+
+// ── Public API ──────────────────────────────────────────────────────────────
+
+/// Place a picture on a sheet, as one undo step, and return its id. Without an `id` it gets `img_1` and so on.
+pub fn workbook_add_image(mut wb: Workbook, sheet: SheetId, img: SheetImage) -> Result<(str, ChangeSet), EngineError> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err(engine_error("unknown sheet")) }
+    if image_problem(img) is .Some(reason) { return .Err(engine_error(reason)) }
+    let next = img.clone()
+    if next.id.is_empty() { next.id = free_image_id(wb.sheets[sidx].images) }
+    if image_index(wb.sheets[sidx].images, next.id).is_some() { return .Err(engine_error("the sheet already has a picture \"${next.id}\"")) }
+    let id = next.id.clone()
+    let at = wb.sheets[sidx].images.len().to_u32()
+    wb.sheets[sidx].images.push(next.clone())
+    .Ok((move id, record_structure(mut wb, HistoryEntry.Image { sheet, at, old_image: .None, new_image: .Some(move next), same_bytes: false })))
+}
+
+/// Replace the picture with the same `id`, as one undo step.
+pub fn workbook_update_image(mut wb: Workbook, sheet: SheetId, img: SheetImage) -> Result<ChangeSet, EngineError> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err(engine_error("unknown sheet")) }
+    if image_problem(img) is .Some(reason) { return .Err(engine_error(reason)) }
+    let .Some(at) = image_index(wb.sheets[sidx].images, img.id) else { return .Err(engine_error("the sheet has no picture \"${img.id}\"")) }
+    if wb.sheets[sidx].images[at] == img { return .Ok(empty_change_set(wb.revision)) }
+    let same_bytes = wb.sheets[sidx].images[at].bytes == img.bytes
+    let old = std.mem.replace(mut wb.sheets[sidx].images[at], img.clone())
+    let next = img.clone()
+    if same_bytes {
+        // Moving a picture about should not fill the history with copies of it
+        old.bytes = Vec.new()
+        next.bytes = Vec.new()
+    }
+    .Ok(record_structure(mut wb, HistoryEntry.Image { sheet, at: at.to_u32(), old_image: .Some(move old), new_image: .Some(move next), same_bytes }))
+}
+
+/// Remove a picture, as one undo step.
+pub fn workbook_remove_image(mut wb: Workbook, sheet: SheetId, id: str) -> Result<ChangeSet, EngineError> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err(engine_error("unknown sheet")) }
+    let .Some(at) = image_index(wb.sheets[sidx].images, id) else { return .Err(engine_error("the sheet has no picture \"${id}\"")) }
+    let old = wb.sheets[sidx].images[at].clone()
+    let _ = try wb.sheets[sidx].images.remove(at)
+    .Ok(record_structure(mut wb, HistoryEntry.Image { sheet, at: at.to_u32(), old_image: .Some(move old), new_image: .None, same_bytes: false }))
+}
+
+/// The pictures of a sheet, the lowest first.
+pub fn workbook_sheet_images(wb: Workbook, sheet: SheetId) -> Vec<SheetImage> {
+    match wb.sheet_index_by_id.lookup(sheet) {
+        .Some(sidx) => wb.sheets[sidx].images.clone(),
+        .None => Vec.new(),
+    }
+}
+
+// ── Checks ──────────────────────────────────────────────────────────────────
+
+priv fn image_index(images: Vec<SheetImage>, id: str) -> Option<u64> {
+    for i in 0..images.len() { if images[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn free_image_id(images: Vec<SheetImage>) -> str {
+    let n = images.len() + 1
+    loop {
+        let id = "img_${n}"
+        if image_index(images, id).is_none() { return id }
+        n = n + 1
+    }
+}
+
+priv fn image_problem(img: SheetImage) -> Option<str> {
+    if img.bytes.is_empty() { return .Some("the picture is empty") }
+    if img.bytes.len() > MAX_IMAGE_BYTES { return .Some("the picture is larger than 64 MB") }
+    if image_extension(img.mime).is_none() { return .Some("\"${img.mime}\" is no known type of picture") }
+    if !in_grid(img.anchor_row.to_i64(), img.anchor_col.to_i64()) { return .Some("the picture lies outside the grid") }
+    for size in [img.width_px, img.height_px] {
+        if !(size >= 1.0f32 && size <= 100000.0f32) { return .Some("a picture must be 1 to 100000 pixels wide and high") }
+    }
+    for offset in [img.offset_x, img.offset_y] {
+        if !(offset >= 0.0f32 && offset <= 100000.0f32) { return .Some("a picture must begin 0 to 100000 pixels from the corner of its cell") }
+    }
+    .None
+}
+
+// ── History & Following Edits ───────────────────────────────────────────────
+
+/// Turn the picture at a place into `next`. With `same_bytes` it keeps the bytes it has.
+priv fn put_image(mut wb: Workbook, sheet: SheetId, at: u32, next: Option<SheetImage>, had: bool, same_bytes: bool) {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    let i = at.to_u64()
+    if had && i >= wb.sheets[sidx].images.len() { return }
+    let .Some(img) = next else {
+        let _ = try wb.sheets[sidx].images.remove(i)
+        return
+    }
+    let put = img.clone()
+    if !had {
+        let _ = try wb.sheets[sidx].images.insert(std.num.min(i, wb.sheets[sidx].images.len()), move put)
+        return
+    }
+    if same_bytes { put.bytes = std.mem.replace(mut wb.sheets[sidx].images[i].bytes, Vec.new()) }
+    wb.sheets[sidx].images[i] = move put
+}
+
+priv fn image_bytes(img: Option<SheetImage>) -> u64 {
+    match img {
+        .Some(i) => i.bytes.len(),
+        .None => 0,
+    }
+}
+
+priv fn image_anchors(s: Sheet) -> Vec<(u32, u32)> { [(s.images[i].anchor_row, s.images[i].anchor_col) for i in 0..s.images.len()] }
+
+priv fn put_image_anchors(mut wb: Workbook, sheet: SheetId, anchors: [(u32, u32)]) {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    for i in 0..std.num.min(anchors.len(), wb.sheets[sidx].images.len()) {
+        wb.sheets[sidx].images[i].anchor_row = anchors[i].0
+        wb.sheets[sidx].images[i].anchor_col = anchors[i].1
+    }
+}
+
+/// Have the pictures of a sheet follow an edit of it. Gives the history entry for it, if any moved.
+priv fn move_images(mut wb: Workbook, sheet: SheetId, edit: RefEdit) -> Option<HistoryEntry> {
+    let sidx = wb.sheet_index_by_id.lookup(sheet)?
+    if wb.sheets[sidx].images.is_empty() { return .None }
+    let old = image_anchors(wb.sheets[sidx])
+    let new: Vec<(u32, u32)> = [edit_anchor(a.0, a.1, edit) for a in old]
+    if old == new { return .None }
+    put_image_anchors(mut wb, sheet, new.view_of())
+    .Some(HistoryEntry.ImagesMoved { sheet, old_anchors: move old, new_anchors: move new })
+}
+
+/// Row and column of the cell something is placed at, after an edit.
+priv fn edit_anchor(row: u32, col: u32, edit: RefEdit) -> (u32, u32) {
+    match edit {
+        RefEdit.InsertRows { at, count } => {
+            if row >= at { (std.num.min(row.to_u64() + count.to_u64(), MAX_REF_ROWS - 1).to_u32(), col) } else { (row, col) }
+        },
+        RefEdit.DeleteRows { at, count } => (if row < at { row } else if row < at + count { at } else { row - count }, col),
+        RefEdit.InsertCols { at, count } => {
+            if col >= at { (row, std.num.min(col.to_u64() + count.to_u64(), MAX_REF_COLS - 1).to_u32()) } else { (row, col) }
+        },
+        RefEdit.DeleteCols { at, count } => (row, if col < at { col } else if col < at + count { at } else { col - count }),
+        _ => (row, col),
+    }
+}

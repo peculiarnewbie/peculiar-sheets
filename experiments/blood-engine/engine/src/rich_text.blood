@@ -1,0 +1,123 @@
+namespace engine
+
+// Cells whose text has several formats. The runs belong to a row by its id, like links; the cell itself holds
+// their text in one piece, which is all that formulas, filters and searches see. Writing a cell takes its
+// runs away, so they always have the text of the cell.
+
+/// A piece of text. What is `.None` comes from the format of the cell.
+@derive(Eq)
+pub struct RichTextRun {
+    pub text: str
+    pub bold: Option<bool> = .None
+    pub italic: Option<bool> = .None
+    pub underline: Option<bool> = .None
+    pub strike: Option<bool> = .None
+    /// 24-bit 0xRRGGBB
+    pub color_rgb: Option<u32> = .None
+    /// Points, 6..72
+    pub font_size: Option<u8> = .None
+    pub font_family: Option<str> = .None
+}
+
+// ── Public API ──────────────────────────────────────────────────────────────
+
+/// Write a text with several formats into a cell, as one undo step. Empty runs are left out, and runs without
+/// any format make a plain text.
+pub fn workbook_set_rich_text(mut wb: Workbook, sheet: SheetId, row: u32, col: u32, runs: Vec<RichTextRun>) -> Result<ChangeSet, EngineError> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err(engine_error("unknown sheet")) }
+    if !in_grid(row.to_i64(), col.to_i64()) { return .Err(engine_error("the cell lies outside the grid")) }
+    if cell_locked(wb, sidx, row, col) { return .Err(locked_error(wb, sidx, row, col)) }
+    let kept = checked_runs(runs)
+    let text = runs_text(kept)
+    let nested = wb.history.grouping
+    if !nested { history_begin_group(mut wb.history) }
+    let writes: Vec<CellWriteOp> = [CellWriteOp { sheet, row, col, input: if text.is_empty() { CellInput.Empty } else { CellInput.Text { val: text.clone() } } }]
+    let cs = write_cells(mut wb, move writes)
+    record_rich_text(mut wb, sheet, row, col, move kept)
+    if !nested { history_end_group(mut wb.history) }
+    .Ok(move cs)
+}
+
+/// The runs of a cell, or `.None` if its text has only one format.
+pub fn workbook_get_rich_text(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<Vec<RichTextRun>> {
+    let sidx = wb.sheet_index_by_id.lookup(sheet)?
+    if wb.sheets[sidx].rich_text.is_empty() { return .None }
+    let row_id = sheet_get_row_id(wb.sheets[sidx], row)?
+    wb.sheets[sidx].rich_text.lookup(CellFmtKey { row_id, col })
+}
+
+// ── Runs ────────────────────────────────────────────────────────────────────
+
+priv fn run_is_plain(r: RichTextRun) -> bool { r == RichTextRun { text: r.text.clone() } }
+
+/// The runs as they are kept: with text, with formats that can be, and none at all if that leaves a plain text.
+priv fn checked_runs(runs: Vec<RichTextRun>) -> Vec<RichTextRun> {
+    let out: Vec<RichTextRun> = Vec.with_capacity(runs.len())
+    let plain = true
+    for i in 0..runs.len() {
+        if runs[i].text.is_empty() { continue }
+        let r = runs[i].clone()
+        if r.color_rgb is .Some(rgb) { r.color_rgb = .Some(rgb & MAX_RGB) }
+        if r.font_size is .Some(size) { r.font_size = if size == 0 { .None } else { .Some(std.num.max(std.num.min(size, 72), 6)) } }
+        if r.font_family is .Some(name) { if name.trim().is_empty() { r.font_family = .None } }
+        if !run_is_plain(r) { plain = false }
+        out.push(move r)
+    }
+    // A plain text is written all the same
+    if plain && !out.is_empty() { return [RichTextRun { text: runs_text(out) }] }
+    out
+}
+
+priv fn runs_text(runs: Vec<RichTextRun>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..runs.len() { out.push_str(runs[i].text) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn runs_bytes(runs: Option<Vec<RichTextRun>>) -> u64 {
+    let sum: u64 = 0
+    if runs is .Some(list) { for i in 0..list.len() { sum = sum + list[i].text.len() + std.mem.size_of<RichTextRun>() } }
+    sum
+}
+
+// ── Storage ─────────────────────────────────────────────────────────────────
+
+priv fn sheet_set_rich_text(mut s: Sheet, key: CellFmtKey, runs: Option<Vec<RichTextRun>>) {
+    match runs {
+        .Some(list) => s.rich_text.insert(key, list.clone()),
+        .None => { let _ = s.rich_text.remove(key) },
+    }
+}
+
+/// Give a cell that was just written its runs, without reporting it again.
+priv fn record_rich_text(mut wb: Workbook, sheet: SheetId, row: u32, col: u32, move runs: Vec<RichTextRun>) {
+    if runs.is_empty() || (runs.len() == 1 && run_is_plain(runs[0])) { return }
+    // Text that heads a table can have got a number
+    let written = match workbook_get_value(wb, sheet, row, col) {
+        CellValue.Text { val } => val == runs_text(runs),
+        _ => false,
+    }
+    if !written || workbook_is_formula(wb, sheet, row, col) { return }
+    let .Some((sidx, row_id)) = link_cell(wb, sheet, row, col) else { return }
+    let key = CellFmtKey { row_id, col }
+    let old: Option<Vec<RichTextRun>> = wb.sheets[sidx].rich_text.lookup(key)
+    let new: Option<Vec<RichTextRun>> = .Some(move runs)
+    if old == new { return }
+    sheet_set_rich_text(mut wb.sheets[sidx], key, new)
+    history_push(mut wb.history, HistoryEntry.RichText { sheet, row_id, col, old_runs: move old, new_runs: move new })
+}
+
+/// Take the runs of cells that are about to be written. Gives the history entries for it.
+priv fn take_overwritten_runs(mut wb: Workbook, writes: Vec<CellWriteOp>) -> Vec<HistoryEntry> {
+    let out: Vec<HistoryEntry> = Vec.new()
+    let any = false
+    for i in 0..wb.sheets.len() { if !wb.sheets[i].rich_text.is_empty() { any = true } }
+    if !any { return out }
+    for i in 0..writes.len() {
+        let .Some((sidx, row_id)) = link_cell(wb, writes[i].sheet, writes[i].row, writes[i].col) else { continue }
+        let old = move wb.sheets[sidx].rich_text.remove(CellFmtKey { row_id, col: writes[i].col })
+        if old.is_none() { continue }
+        out.push(HistoryEntry.RichText { sheet: writes[i].sheet, row_id, col: writes[i].col, old_runs: move old, new_runs: .None })
+    }
+    out
+}

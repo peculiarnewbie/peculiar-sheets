@@ -33,6 +33,9 @@ pub enum CondRuleKind {
     /// `mid_rgb` stands halfway between the smallest and largest number
     ColorScale3 { min_rgb: u32, mid_rgb: u32, max_rgb: u32 }
     DataBar { rgb: u32 }
+    /// Icon by the place of a number between the smallest and largest. `thresholds` has the percentages from which
+    /// the second and further icons stand, in order; empty means those of `icon_set_thresholds`.
+    IconSet { kind: IconSetKind, reverse: bool = false, show_value: bool = true, thresholds: Vec<f64> = [] }
 }
 
 @derive(Eq)
@@ -59,6 +62,10 @@ pub struct CondFormatResult {
     /// Data bar fill fraction (0.0..=1.0) and bar RGB color, if a DataBar rule matched.
     pub data_bar_frac: f32 = 0.0
     pub data_bar_rgb: Option<u32> = .None
+    /// Set and icon of an icon set rule, 0 being the first icon of the set: the lowest, unless it is reversed
+    pub icon: Option<(IconSetKind, u8)> = .None
+    /// The icon stands in place of the value
+    pub hide_value: bool = false
 }
 
 const MAX_RGB: u32 = 0xFFFFFF
@@ -95,6 +102,7 @@ pub fn workbook_get_cond_formats(wb: Workbook, sheet: SheetId) -> Vec<CondFormat
 /// Add a rule. Priority 0 puts it after all others. `.Err` says what is wrong with it.
 pub fn workbook_add_cond_format(mut wb: Workbook, sheet: SheetId, rule: CondFormatRule) -> Result<ChangeSet, str> {
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err("unknown sheet") }
+    if act_problem(wb, sheet, GuardedAct.FormatCells) is .Some(reason) { return .Err(move reason) }
     let a = rule_area(rule.r0, rule.c0, rule.r1, rule.c1)?
     let next = rule.clone()
     next.r0 = a.r0
@@ -108,6 +116,9 @@ pub fn workbook_add_cond_format(mut wb: Workbook, sheet: SheetId, rule: CondForm
         },
         CondRuleKind.Formula { formula } => CondRuleKind.Formula { formula: checked_formula(wb, formula)? },
         _ => rule.kind.clone(),
+    }
+    if next.kind is CondRuleKind.IconSet { kind, thresholds, .. } {
+        if icon_thresholds_problem(kind, thresholds) is .Some(reason) { return .Err(move reason) }
     }
     if !cond_colors_ok(next) { return .Err("a color must be a 24-bit RGB value") }
     if next.priority == 0 {
@@ -123,7 +134,7 @@ pub fn workbook_add_cond_format(mut wb: Workbook, sheet: SheetId, rule: CondForm
 /// Remove a rule by its place in `workbook_get_cond_formats`. Does nothing if there is none.
 pub fn workbook_remove_cond_format(mut wb: Workbook, sheet: SheetId, index: u64) -> ChangeSet {
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
-    if index >= wb.sheets[sidx].cond_formats.len() { return empty_change_set(wb.revision) }
+    if index >= wb.sheets[sidx].cond_formats.len() || act_problem(wb, sheet, GuardedAct.FormatCells).is_some() { return empty_change_set(wb.revision) }
     let old = sheet_rules(wb.sheets[sidx])
     let _ = try wb.sheets[sidx].cond_formats.remove(index)
     record_rules(mut wb, sheet, move old)
@@ -136,6 +147,7 @@ pub fn workbook_remove_cond_format_at(mut wb: Workbook, sheet: SheetId, index: u
 
 pub fn workbook_clear_cond_formats(mut wb: Workbook, sheet: SheetId) -> ChangeSet {
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    if act_problem(wb, sheet, GuardedAct.FormatCells).is_some() { return empty_change_set(wb.revision) }
     let old = sheet_rules(wb.sheets[sidx])
     wb.sheets[sidx].cond_formats.clear()
     record_rules(mut wb, sheet, move old)
@@ -266,7 +278,7 @@ priv fn cond_prepare_cache(mut wb: Workbook, sheet: SheetId, window: RuleArea) {
         let a = cond_area(wb.sheets[sidx].cond_formats[i])
         if !rule_areas_overlap(a, window) { continue }
         match wb.sheets[sidx].cond_formats[i].kind.clone() {
-            CondRuleKind.ColorScale2 { .. } | CondRuleKind.ColorScale3 { .. } | CondRuleKind.DataBar { .. } => {
+            CondRuleKind.ColorScale2 { .. } | CondRuleKind.ColorScale3 { .. } | CondRuleKind.DataBar { .. } | CondRuleKind.IconSet { .. } => {
                 let t = area_target(sheet, a)
                 if range_used_cells(wb, t) < wb.range_agg_cache.min_cells || cond_range_known(wb, t).is_some() { continue }
                 cond_range_store(mut wb, t)
@@ -333,6 +345,14 @@ priv fn cond_apply(wb: Workbook, programs: Vec<CondProgram>, cell: CellAddr, v: 
                 let frac = if high > from { std.f64.clamp((x - from) / (high - from), 0.0, 1.0) } else { 0.0 }
                 out.data_bar_frac = frac.to_f32()
                 out.data_bar_rgb = .Some(rgb)
+                continue
+            },
+            CondRuleKind.IconSet { kind, reverse, show_value, thresholds } => {
+                if out.icon.is_some() { continue }
+                let .Some(x) = number_in(v) else { continue }
+                let .Some((low, high)) = programs[i].extremes else { continue }
+                out.icon = .Some((kind, icon_bucket(kind, thresholds, reverse, x, low, high)))
+                out.hide_value = !show_value
                 continue
             },
             _ => {},

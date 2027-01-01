@@ -19,13 +19,59 @@ pub struct StyledCell {
 }
 
 /// Id of a format, entering it if it is new.
-pub fn workbook_intern_style(mut wb: Workbook, fmt: CellFormat) -> u32 {
+pub fn workbook_intern_style(mut wb: Workbook, wanted: CellFormat) -> u32 {
+    let fmt = cell_format_checked(wanted)
     if cell_format_is_default(fmt) { return 0 }
     if wb.style_index.lookup(fmt) is .Some(id) { return id }
     let id = wb.styles.len().to_u32()
     wb.styles.push(fmt)
     wb.style_index.insert(fmt, id)
     id
+}
+
+// ── Fonts ───────────────────────────────────────────────────────────────────
+
+/// Id of a font for `CellFormat.font_family_id`, entering its name if it is new, ignoring case. 0 for an empty
+/// name, or when there are too many.
+pub fn workbook_intern_font_family(mut wb: Workbook, name: str) -> u16 {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return 0 }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if wb.font_ids.lookup(lower) is .Some(id) { return id }
+    if wb.font_families.len() >= std.u16.MAX.to_u64() { return 0 }
+    wb.font_families.push(trimmed.clone())
+    let id = wb.font_families.len().to_u16()
+    wb.font_ids.insert(move lower, id)
+    id
+}
+
+/// Name of a font; `.None` for 0 and ids that do not exist.
+pub fn workbook_get_font_family(wb: Workbook, id: u16) -> Option<str> {
+    if id == 0 || id.to_u64() > wb.font_families.len() { return .None }
+    .Some(wb.font_families[id.to_u64() - 1].clone())
+}
+
+/// Name of the font a cell has; `.None` for the default font.
+pub fn workbook_get_cell_font_family(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<str> {
+    workbook_get_font_family(wb, workbook_get_cell_format(wb, sheet, row, col).font_family_id)
+}
+
+/// Give the cells between two corners a font, as one undo step, and leave the rest of their formats as it is.
+/// `.None` is the default font.
+pub fn workbook_set_range_font_family(mut wb: Workbook, sheet: SheetId, r0: u32, c0: u32, r1: u32, c1: u32, name: Option<str>) -> ChangeSet {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    let id = workbook_intern_font_family(mut wb, name ?? "")
+    let a = merge_of(r0, c0, r1, c1)
+    let edits: Vec<CellFormatEdit> = Vec.new()
+    for row in a.r0..std.num.min(std.u32.saturating_add(a.r1, 1), sheet_row_count(wb.sheets[sidx])) {
+        for col in a.c0..std.num.min(a.c1.to_u64() + 1, MAX_REF_COLS).to_u32() {
+            let fmt = workbook_get_cell_format(wb, sheet, row, col)
+            if fmt.font_family_id == id { continue }
+            fmt.font_family_id = id
+            edits.push(CellFormatEdit { row, col, fmt })
+        }
+    }
+    workbook_set_cell_formats(mut wb, sheet, move edits)
 }
 
 // ── Rows of Ids ─────────────────────────────────────────────────────────────
@@ -180,8 +226,17 @@ priv fn take_deleted_col_styles(s: Sheet, mut removed: DeletedColsData) {
 /// Give cells a format of their own, as one undo step. The default format takes it away again, so
 /// the cell then follows its column. Edits outside the sheet's rows or the addressable columns are
 /// skipped: unlike writing a value, formatting never grows the sheet. If nothing changes, neither
-/// the revision nor the history does.
+/// the revision nor the history does. On a protected sheet it takes the permission to format, and cells
+/// stay locked or unlocked as they are.
 pub fn workbook_set_cell_formats(mut wb: Workbook, sheet: SheetId, move edits: Vec<CellFormatEdit>) -> ChangeSet {
+    if act_problem(wb, sheet, GuardedAct.FormatCells).is_some() { return empty_change_set(wb.revision) }
+    if workbook_sheet_protection(wb, sheet).enabled {
+        for i in 0..edits.len() { edits[i].fmt.locked = workbook_get_cell_format(wb, sheet, edits[i].row, edits[i].col).locked }
+    }
+    put_cell_formats(mut wb, sheet, move edits)
+}
+
+priv fn put_cell_formats(mut wb: Workbook, sheet: SheetId, move edits: Vec<CellFormatEdit>) -> ChangeSet {
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
     let change = style_change_new(wb)
     // Neighbors mostly get the same format
@@ -211,13 +266,17 @@ pub fn workbook_set_range_format(
     fmt: CellFormat,
 ) -> ChangeSet {
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return empty_change_set(wb.revision) }
+    if act_problem(wb, sheet, GuardedAct.FormatCells).is_some() { return empty_change_set(wb.revision) }
+    let guarded = wb.sheets[sidx].protection.enabled
     let change = style_change_new(wb)
-    let style = workbook_intern_style(mut wb, fmt)
+    let unlocked = if guarded { workbook_intern_style(mut wb, CellFormat { locked: false, ..fmt }) } else { 0 }
+    let style = workbook_intern_style(mut wb, if guarded { CellFormat { locked: true, ..fmt } } else { fmt })
     let row_end = std.num.min(std.num.max(r0, r1).to_u64() + 1, wb.sheets[sidx].row_ids.len())
     let col_end = std.num.min(std.num.max(c0, c1).to_u64() + 1, MAX_REF_COLS)
     for row in std.num.min(r0, r1).to_u64()..row_end {
         for col in std.num.min(c0, c1).to_u64()..col_end {
-            change_cell_style(mut wb.sheets[sidx], row.to_u32(), col.to_u32(), style, mut change)
+            let keeps_open = guarded && !workbook_get_cell_format(wb, sheet, row.to_u32(), col.to_u32()).locked
+            change_cell_style(mut wb.sheets[sidx], row.to_u32(), col.to_u32(), if keeps_open { unlocked } else { style }, mut change)
         }
     }
     finish_style_change(mut wb, sheet, move change)

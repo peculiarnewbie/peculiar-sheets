@@ -26,7 +26,7 @@ pub struct ReplaceResult {
 /// Replace every occurrence of a text, as one undo step. Cells are searched as they would be edited:
 /// numbers without their format, dates as `2026-01-15`. The new content is read like typed input,
 /// so `Q1 5` without `Q1 ` becomes the number 5. A formula that could not be read any more after the
-/// replacement stays as it is.
+/// replacement stays as it is, and so do locked cells of protected sheets.
 pub fn workbook_replace_all(mut wb: Workbook, opts: ReplaceOptions) -> ReplaceResult {
     let writes: Vec<CellWriteOp> = Vec.new()
     let suggested: Vec<(SheetId, u32, u32, ParsedInput)> = Vec.new()
@@ -41,6 +41,7 @@ pub fn workbook_replace_all(mut wb: Workbook, opts: ReplaceOptions) -> ReplaceRe
             let widths = workbook_row_widths(wb, s)
             for row in 0..sheet_row_count(wb.sheets[s]) {
                 for col in 0..widths[row.to_u64()] {
+                    if cell_locked(wb, s, row, col) { continue }
                     let raw = sheet_get_raw(wb, s, row, col)
                     let .Some(next) = move replaced_cell(wb, opts, CellAddr { sheet, row, col }, raw) else { continue }
                     writes.push(CellWriteOp { sheet, row, col, input: cell_input_clone(next.input) })
@@ -69,7 +70,7 @@ pub fn workbook_replace_all(mut wb: Workbook, opts: ReplaceOptions) -> ReplaceRe
         let last = formats.len() - 1
         formats[last].1.push(CellFormatEdit { row, col, fmt })
     }
-    ReplaceResult { replaced_count: count, changes: write_cells_and_formats(mut wb, move writes, move formats) }
+    ReplaceResult { replaced_count: count, changes: write_cells_and_formats(mut wb, move writes, move formats, []) }
 }
 
 /// Write values and then formats as one undo step.
@@ -77,13 +78,16 @@ priv fn write_cells_and_formats(
     mut wb: Workbook,
     move writes: Vec<CellWriteOp>,
     move formats: Vec<(SheetId, Vec<CellFormatEdit>)>,
+    move runs: Vec<(CellAddr, Vec<RichTextRun>)>,
 ) -> ChangeSet {
+    if writes_problem(wb, writes).is_some() { return empty_change_set(wb.revision) }
     let merged = empty_change_set(wb.revision)
     let seen_cells = seen_cells_new()
     let seen_rows: Set<DirtyRow> = Set.new()
     let nested = wb.history.grouping
     if !nested { history_begin_group(mut wb.history) }
-    let written = workbook_set_cells(mut wb, move writes)
+    let written = write_cells(mut wb, move writes)
+    for (at, list) in move runs { record_rich_text(mut wb, at.sheet, at.row, at.col, move list) }
     merge_change_set(mut merged, written, mut seen_cells, mut seen_rows)
     for (sheet, edits) in move formats {
         let styled = workbook_set_cell_formats(mut wb, sheet, move edits)
@@ -230,6 +234,10 @@ pub struct ClipboardCell {
     /// `custom_num_fmt_id` only has a meaning in the source; `custom_num_fmt` is its code
     pub fmt: CellFormat
     pub custom_num_fmt: Option<str> = .None
+    /// Name of the font that `font_family_id` stands for in the source
+    pub font_family: Option<str> = .None
+    /// Of a text with several formats, else empty
+    pub rich_runs: Vec<RichTextRun> = []
 }
 
 /// Content, results and formats of an area, row by row. Its corners may come in any order. Cells
@@ -301,6 +309,8 @@ priv fn copy_row(wb: Workbook, sidx: u64, row: u32, cols: Vec<CopiedColumn>) -> 
             value: move value,
             fmt,
             custom_num_fmt: if fmt.custom_num_fmt_id == 0 { .None } else { workbook_get_num_fmt_code(wb, fmt.custom_num_fmt_id) },
+            font_family: if fmt.font_family_id == 0 { .None } else { workbook_get_font_family(wb, fmt.font_family_id) },
+            rich_runs: if s.rich_text.is_empty() { Vec.new() } else { workbook_get_rich_text(wb, s.id, row, col) ?? Vec.new() },
         })
     }
     cells
@@ -311,7 +321,8 @@ priv fn copy_row(wb: Workbook, sidx: u64, row: u32, cols: Vec<CopiedColumn>) -> 
 /// times, so always for a single cell, the block repeats to fill it; else it is pasted once at the
 /// top left. References follow each formula to its new place unless they are locked. With
 /// `transpose` rows become columns, and relative references turn with them. Blank cells clear what
-/// they are pasted on. What lies beyond the addressable grid is left out.
+/// they are pasted on. What lies beyond the addressable grid is left out. Nothing is pasted if that
+/// takes writing a locked cell of a protected sheet.
 pub fn workbook_paste_special(
     mut wb: Workbook,
     sheet: SheetId,
@@ -351,6 +362,7 @@ pub fn workbook_paste_special(
     let num_fmts: Map<str, u32> = Map.new()
     let writes: Vec<CellWriteOp> = Vec.new()
     let edits: Vec<CellFormatEdit> = Vec.new()
+    let runs: Vec<(CellAddr, Vec<RichTextRun>)> = Vec.new()
     for i in 0..rows {
         for k in 0..cols {
             let r = if transpose { k % block_cols } else { i % block_rows }
@@ -370,6 +382,7 @@ pub fn workbook_paste_special(
                     writes.push(CellWriteOp { sheet, row, col, input: move input })
                 }
             }
+            if mode == PasteMode.All && !cells[r][c].rich_runs.is_empty() { runs.push((CellAddr { sheet, row, col }, cells[r][c].rich_runs.clone())) }
             if mode == PasteMode.All || mode == PasteMode.Formats {
                 let fmt = cells[r][c].fmt
                 fmt.custom_num_fmt_id = 0
@@ -378,6 +391,7 @@ pub fn workbook_paste_special(
                     num_fmts.insert(code.clone(), id)
                     fmt.custom_num_fmt_id = id
                 }
+                fmt.font_family_id = if cells[r][c].font_family is .Some(name) { workbook_intern_font_family(mut wb, name) } else { 0 }
                 // A cell that looks the same through its column needs no format of its own
                 if workbook_get_cell_format(wb, sheet, row, col) != fmt { edits.push(CellFormatEdit { row, col, fmt }) }
             }
@@ -385,7 +399,7 @@ pub fn workbook_paste_special(
     }
     let formats: Vec<(SheetId, Vec<CellFormatEdit>)> = Vec.new()
     if !edits.is_empty() { formats.push((sheet, move edits)) }
-    write_cells_and_formats(mut wb, move writes, move formats)
+    write_cells_and_formats(mut wb, move writes, move formats, move runs)
 }
 
 /// A result as a constant. Errors become a formula that is just the error.

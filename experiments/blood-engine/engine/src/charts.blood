@@ -10,6 +10,8 @@ pub enum ChartKind {
     StackedColumn, StackedBar
     /// A pie with a hole
     Donut
+    /// Columns, lines and areas in one chart: see `ChartSeries.kind`
+    Combo
 }
 
 @derive(Eq)
@@ -19,6 +21,11 @@ pub struct ChartSeries {
     /// Cell or range reference, e.g. `"Data!E2:E10"` or `"E2:E10"`
     pub values_ref: str
     pub color_rgb: Option<u32> = .None
+    /// How a `Combo` chart draws this series, which other charts ignore: `Column`, `StackedColumn`, `Line` or
+    /// `Area`, and columns without it
+    pub kind: Option<ChartKind> = .None
+    /// Measure it on the axis at the right. Only charts with columns, lines and areas have one
+    pub secondary_axis: bool = false
 }
 
 @derive(Eq)
@@ -40,6 +47,8 @@ pub struct SheetChart {
     pub y_axis_title: str = ""
     /// Write each value at its place in the chart
     pub show_data_labels: bool = false
+    /// Of the values on the secondary axis
+    pub y2_axis_title: str = ""
 }
 
 @derive(Eq)
@@ -48,6 +57,9 @@ pub struct EvaluatedSeries {
     pub color_rgb: u32
     /// `.None` for cells without a number
     pub values: Vec<Option<f64>>
+    /// That of the chart, or in a `Combo` chart its own
+    pub kind: ChartKind = ChartKind.Column
+    pub secondary_axis: bool = false
 }
 
 @derive(Eq)
@@ -66,6 +78,11 @@ pub struct EvaluatedChart {
     pub x_axis_title: str = ""
     pub y_axis_title: str = ""
     pub show_data_labels: bool = false
+    pub y2_axis_title: str = ""
+    /// Whether any series is on the secondary axis, and then the smallest and largest of their values
+    pub has_secondary_axis: bool = false
+    pub y2_min: f64 = 0.0
+    pub y2_max: f64 = 0.0
 }
 
 /// Colors of series that have none, in turn.
@@ -130,13 +147,26 @@ pub fn workbook_eval_chart(wb: Workbook, sheet: SheetId, chart_id: u32) -> Optio
         })
     }
     let series: Vec<EvaluatedSeries> = Vec.with_capacity(chart.series.len())
+    let second = false
+    let y2: Option<(f64, f64)> = .None
     for i in 0..chart.series.len() {
         let s = chart.series[i]
         let values: Vec<Option<f64>> = [number_in(workbook_get_value(wb, c.sheet, c.row, c.col)) for c in chart_cells(wb, sheet, s.values_ref)]
+        let right = s.secondary_axis && chart_kind_has_second_axis(chart.kind)
+        if right {
+            second = true
+            for v in values {
+                let .Some(x) = v else { continue }
+                let (low, high) = y2 ?? (x, x)
+                y2 = .Some((std.num.min(low, x), std.num.max(high, x)))
+            }
+        }
         series.push(EvaluatedSeries {
             name: series_name(wb, sheet, s.name, i),
             color_rgb: s.color_rgb ?? CHART_PALETTE[i % CHART_PALETTE.len()],
             values: move values,
+            kind: if chart.kind == ChartKind.Combo { s.kind ?? ChartKind.Column } else { chart.kind },
+            secondary_axis: right,
         })
     }
     .Some(EvaluatedChart {
@@ -153,7 +183,21 @@ pub fn workbook_eval_chart(wb: Workbook, sheet: SheetId, chart_id: u32) -> Optio
         x_axis_title: chart.x_axis_title.clone(),
         y_axis_title: chart.y_axis_title.clone(),
         show_data_labels: chart.show_data_labels,
+        y2_axis_title: chart.y2_axis_title.clone(),
+        has_secondary_axis: second,
+        y2_min: (y2 ?? (0.0, 0.0)).0,
+        y2_max: (y2 ?? (0.0, 0.0)).1,
     })
+}
+
+/// Whether series can be measured on an axis at the right.
+pub fn chart_kind_has_second_axis(kind: ChartKind) -> bool {
+    kind == ChartKind.Combo || chart_kind_combines(kind)
+}
+
+/// Whether a `Combo` chart can draw a series like this.
+pub fn chart_kind_combines(kind: ChartKind) -> bool {
+    kind == ChartKind.Column || kind == ChartKind.StackedColumn || kind == ChartKind.Line || kind == ChartKind.Area
 }
 
 // ── Checks ──────────────────────────────────────────────────────────────────
@@ -167,6 +211,9 @@ priv fn chart_index(charts: Vec<SheetChart>, id: u32) -> Option<u64> {
 priv fn chart_problem(c: SheetChart) -> Option<str> {
     if c.series.is_empty() { return .Some("a chart needs at least one series") }
     if !in_grid(c.anchor_row.to_i64(), c.anchor_col.to_i64()) { return .Some("the chart lies outside the grid") }
+    for i in 0..c.series.len() {
+        if c.series[i].kind is .Some(kind) { if !chart_kind_combines(kind) { return .Some("only columns, lines and areas can be combined in a chart") } }
+    }
     for size in [c.width_px, c.height_px] {
         if !(size >= 1.0 && size <= MAX_CHART_SIZE) { return .Some("a chart must be 1 to 100000 pixels wide and high") }
     }
@@ -285,21 +332,9 @@ priv fn series_name(wb: Workbook, sheet: SheetId, name: str, index: u64) -> str 
 priv fn edit_chart(wb: Workbook, c: SheetChart, own: Option<RefEdit>, e: FormulaEdit) -> SheetChart {
     let next = c.clone()
     if own is .Some(edit) {
-        match edit {
-            RefEdit.InsertRows { at, count } => {
-                if c.anchor_row >= at { next.anchor_row = std.num.min(c.anchor_row.to_u64() + count.to_u64(), MAX_REF_ROWS - 1).to_u32() }
-            },
-            RefEdit.DeleteRows { at, count } => {
-                if c.anchor_row >= at { next.anchor_row = if c.anchor_row < at + count { at } else { c.anchor_row - count } }
-            },
-            RefEdit.InsertCols { at, count } => {
-                if c.anchor_col >= at { next.anchor_col = std.num.min(c.anchor_col.to_u64() + count.to_u64(), MAX_REF_COLS - 1).to_u32() }
-            },
-            RefEdit.DeleteCols { at, count } => {
-                if c.anchor_col >= at { next.anchor_col = if c.anchor_col < at + count { at } else { c.anchor_col - count } }
-            },
-            _ => {},
-        }
+        let (row, col) = edit_anchor(c.anchor_row, c.anchor_col, edit)
+        next.anchor_row = row
+        next.anchor_col = col
     }
     next.categories_ref = edit_chart_ref(wb, e, c.categories_ref)
     for i in 0..next.series.len() {

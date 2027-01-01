@@ -84,6 +84,12 @@ priv struct XlsxLoad {
     charts: Vec<(u64, SheetChart)> = []
     /// Likewise the pivot tables
     pivots: Vec<XlsxPivot> = []
+    /// Protections of sheets
+    protections: Vec<(u64, SheetProtection)> = []
+    /// Shared strings with several formats
+    rich: Map<u64, Vec<XlsxRun>>
+    /// Most bytes that pictures may still inflate to
+    picture_bytes: u64 = XLSX_MAX_TOTAL_BYTES
     keep: XlsxKeep = XlsxKeep { kept: XlsxPassthrough {} }
     date1904: bool
     /// Cells of the row read last, kept for its room
@@ -138,6 +144,7 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
         style_ids: Vec.new(),
         dxfs: Vec.new(),
         theme: Vec.new(),
+        rich: Map.new(),
         date1904: false,
         extra_left: XLSX_EXTRA_BYTES,
         keep: XlsxKeep { kept: XlsxPassthrough {}, strict },
@@ -150,19 +157,18 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
     ld.wb.calc_settings = calc
     if sheets.is_empty() { fail bad_xlsx("no worksheets") }
     xlsx_keep_book(mut ld.keep, mut pkg, root_rels.view_of(), dir, rels.view_of(), external_refs.view_of())
+    if xlsx_find_related(pkg, rels.view_of(), dir, "/theme", "theme/theme1.xml") is .Some(part) {
+        // A file is of use without its theme
+        let slots: Option<Vec<Option<u32>>> = try xlsx_read_theme(mut pkg, part)
+        ld.theme = slots ?? Vec.new()
+    }
     if xlsx_find_related(pkg, rels.view_of(), dir, "/sharedStrings", "sharedStrings.xml") is .Some(part) {
-        ld.shared_texts = xlsx_read_strings(mut pkg, part, mut ld.wb.strings, mut ld.keep)?
+        ld.shared_texts = xlsx_read_strings(mut pkg, part, mut ld)?
     }
     if xlsx_find_related(pkg, rels.view_of(), dir, "/styles", "styles.xml") is .Some(part) {
-        let theme: Vec<Option<u32>> = Vec.new()
-        if xlsx_find_related(pkg, rels.view_of(), dir, "/theme", "theme/theme1.xml") is .Some(theme_part) {
-            // A file is of use without its theme
-            let slots: Option<Vec<Option<u32>>> = try xlsx_read_theme(mut pkg, theme_part)
-            theme = slots ?? Vec.new()
-        }
+        let theme = ld.theme.clone()
         ld.formats = xlsx_read_styles(mut pkg, part, theme.view_of(), mut ld.wb, mut ld.dxfs, mut ld.keep)?
         for i in 0..ld.formats.len() { ld.style_ids.push(workbook_intern_style(mut ld.wb, ld.formats[i])) }
-        ld.theme = move theme
     }
 
     // Shared formulas are rewritten while reading, which takes the names of all sheets
@@ -197,7 +203,7 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
     }
     xlsx_charge_names(mut ld)?
 
-    let XlsxLoad { wb, frozen_sheets, formulas, shared, charts, pivots, keep, .. } = move ld
+    let XlsxLoad { wb, frozen_sheets, formulas, shared, charts, pivots, protections, keep, .. } = move ld
     install_saved_formulas(mut wb, move formulas, move shared)
     xlsx_shorten_table_refs(mut wb)
     let subtotals = apply_loaded_filters(mut wb)
@@ -205,6 +211,7 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
     let kept = xlsx_kept_result(move keep, move pkg)
     kept.dropped = kept.dropped | xlsx_place_charts(mut wb, move charts) | xlsx_place_pivots(mut wb, move pivots)
     wb.xlsx_passthrough = .Some(move kept)
+    for (sidx, p) in move protections { wb.sheets[sidx].protection = p.clone() }
     history_clear(mut wb.history)
     LoadedXlsx { wb: move wb, frozen_sheets: move frozen_sheets }
 }
@@ -439,48 +446,67 @@ priv fn xlsx_charge_names(mut ld: XlsxLoad) fails { XlsxError } {
 /// guides in `<rPh>`.
 priv fn xlsx_rich_text(mut x: XlsxXml, node: XlsxNode, mut buf: std.bytes.Bytes) -> str fails { XlsxError } {
     buf.clear()
-    xlsx_rich_bytes(mut x, node, mut buf)?
+    let runs: Vec<XlsxRun> = Vec.new()
+    xlsx_rich_bytes(mut x, node, mut buf, [], mut runs)?
     xlsx_unescape(buf.view_of())
 }
 
-/// Append that text as it is in the file.
-priv fn xlsx_rich_bytes(mut x: XlsxXml, node: XlsxNode, mut buf: std.bytes.Bytes) fails { XlsxError } {
+/// Append that text as it is in the file, and its runs to `runs`.
+priv fn xlsx_rich_bytes(mut x: XlsxXml, node: XlsxNode, mut buf: std.bytes.Bytes, theme: [Option<u32>], mut runs: Vec<XlsxRun>) fails { XlsxError } {
     while xlsx_child(mut x, node)? is .Some(child) {
         if xlsx_named(x, child, "t") {
             xlsx_text(mut x, child, mut buf)?
         } else if xlsx_named(x, child, "r") {
+            let start = buf.len()
+            let next = XlsxRun { text: "" }
             while xlsx_child(mut x, child)? is .Some(run) {
                 if xlsx_named(x, run, "t") {
                     xlsx_text(mut x, run, mut buf)?
                 } else if xlsx_named(x, run, "rPr") {
-                    x.lost = x.lost | XLSX_LOST_RICH_TEXT
+                    let (fmt, font) = xlsx_read_font(theme, mut x, run)?
+                    next.styled = true
+                    next.fmt = fmt
+                    next.font = move font
                 }
             }
+            next.text = xlsx_unescape(buf.view_range(start, buf.len()))
+            runs.push(move next)
         }
     }
 }
 
 /// Read the shared strings into a pool that is empty. Gives their number.
-priv fn xlsx_read_strings(mut pkg: XlsxPackage, part: u64, mut strings: StringPool, mut keep: XlsxKeep) -> u64 fails { XlsxError } {
+priv fn xlsx_read_strings(mut pkg: XlsxPackage, part: u64, mut ld: XlsxLoad) -> u64 fails { XlsxError } {
     let x = xlsx_stream_part(mut pkg, part)?
     let root = xlsx_root(mut x, "sst")?
     let buf = std.bytes.Bytes.new()
+    let theme = ld.theme.clone()
+    let runs: Vec<XlsxRun> = Vec.new()
     while xlsx_child(mut x, root)? is .Some(node) {
         if !xlsx_named(x, node, "si") { continue }
         buf.clear()
         if !node.empty { let _ = xlsx_only_text(mut x, "t", mut buf)? }
-        xlsx_rich_bytes(mut x, node, mut buf)?
+        runs.clear()
+        xlsx_rich_bytes(mut x, node, mut buf, theme.view_of(), mut runs)?
+        if xlsx_any_styled(runs) {
+            if xlsx_runs_are(runs, xlsx_unescape(buf.view_of())) {
+                xlsx_charge(mut ld, xlsx_runs_size(runs))?
+                ld.rich.insert(string_pool_len(ld.wb.strings), std.mem.replace(mut runs, Vec.new()))
+            } else {
+                x.lost = x.lost | XLSX_LOST_RICH_TEXT
+            }
+        }
         let raw = buf.view_of()
         // Whatever they say, each has its entry
         if std.bytes.find_byte(raw, 0, raw.len(), 95) == raw.len() {
-            let _ = string_pool_append(mut strings, std.text.from_utf8_lossy(raw))
+            let _ = string_pool_append(mut ld.wb.strings, std.text.from_utf8_lossy(raw))
         } else {
-            let _ = string_pool_append(mut strings, xlsx_unescape(raw))
+            let _ = string_pool_append(mut ld.wb.strings, xlsx_unescape(raw))
         }
     }
     xlsx_finish(mut x)?
-    xlsx_lose(mut keep, x.lost)
-    string_pool_len(strings)
+    xlsx_lose(mut ld.keep, x.lost)
+    string_pool_len(ld.wb.strings)
 }
 
 // ── Colors ──────────────────────────────────────────────────────────────────
@@ -605,10 +631,14 @@ priv fn xlsx_num_fmt(mut fmts: XlsxNumFmts, mut wb: Workbook, id: u64) -> (Numbe
     (nearest, custom)
 }
 
-/// Codes of the built-in times and exponents, for which there is no preset.
+/// Codes of the built-in formats for which there is no preset: times, exponents, fractions and red numbers.
 priv fn xlsx_builtin_code(id: u64) -> str {
     match id {
         11 => "0.00E+00",
+        12 => "# ?/?",
+        13 => "# ??/??",
+        38 => "#,##0;[Red](#,##0)",
+        40 => "#,##0.00;[Red](#,##0.00)",
         18 => "h:mm AM/PM",
         19 => "h:mm:ss AM/PM",
         20 => "h:mm",
@@ -670,10 +700,10 @@ priv fn xlsx_read_styles(
     let num_fmts = XlsxNumFmts { codes: Map.new(), known: Map.new() }
     // Each a format with nothing but the font, the fill or the borders set
     let fonts: Vec<CellFormat> = Vec.new()
+    let font_names: Vec<str> = Vec.new()
     let fills: Vec<CellFormat> = Vec.new()
     let borders: Vec<CellBorders> = Vec.new()
-    // What is lost with each font and fill
-    let font_lost: Vec<u32> = Vec.new()
+    // What is lost with each fill
     let fill_lost: Vec<u32> = Vec.new()
     let formats: Vec<CellFormat> = Vec.new()
     while xlsx_child(mut x, root)? is .Some(list) {
@@ -684,9 +714,9 @@ priv fn xlsx_read_styles(
             }
         } else if xlsx_named(x, list, "fonts") {
             while xlsx_child(mut x, list)? is .Some(node) {
-                x.lost = 0
-                fonts.push(xlsx_read_font(theme, mut x, node)?)
-                font_lost.push(x.lost)
+                let (font, name) = xlsx_read_font(theme, mut x, node)?
+                fonts.push(font)
+                font_names.push(move name)
             }
         } else if xlsx_named(x, list, "fills") {
             while xlsx_child(mut x, list)? is .Some(node) {
@@ -703,10 +733,10 @@ priv fn xlsx_read_styles(
                 let font = xlsx_attr_u64(x, node, "fontId") ?? 0
                 let fill = xlsx_attr_u64(x, node, "fillId") ?? 0
                 let border = xlsx_attr_u64(x, node, "borderId") ?? 0
-                if font < fonts.len() { xlsx_lose(mut keep, font_lost[font]) }
                 if fill < fills.len() { xlsx_lose(mut keep, fill_lost[fill]) }
                 // The schema fixes the order of the lists, so fonts, fills and borders are known by now
                 let fmt = if font < fonts.len() { fonts[font] } else { cell_format_default() }
+                if font < font_names.len() { fmt.font_family_id = workbook_intern_font_family(mut wb, font_names[font]) }
                 if fill < fills.len() {
                     fmt.fill_idx = fills[fill].fill_idx
                     fmt.fill_rgb = fills[fill].fill_rgb
@@ -717,13 +747,16 @@ priv fn xlsx_read_styles(
                 fmt.custom_num_fmt_id = custom
                 while xlsx_child(mut x, node)? is .Some(child) {
                     if xlsx_named(x, child, "protection") {
-                        let usual = xlsx_attr_bool(x, child, "locked", true) && !xlsx_attr_bool(x, child, "hidden", false)
-                        if !usual { xlsx_lose(mut keep, XLSX_LOST_UNLOCKED) }
+                        fmt.locked = xlsx_attr_bool(x, child, "locked", true)
+                        if xlsx_attr_bool(x, child, "hidden", false) { xlsx_lose(mut keep, XLSX_LOST_HIDDEN) }
                     }
                     if !xlsx_named(x, child, "alignment") { continue }
-                    if (xlsx_attr_u64(x, child, "textRotation") ?? 0) + (xlsx_attr_u64(x, child, "indent") ?? 0) > 0 {
-                        xlsx_lose(mut keep, XLSX_LOST_ALIGNMENT)
-                    }
+                    let turned = xlsx_attr_u64(x, child, "textRotation") ?? 0
+                    let indent = xlsx_attr_u64(x, child, "indent") ?? 0
+                    if (turned > 180 && turned != 255) || indent > MAX_INDENT.to_u64() { xlsx_lose(mut keep, XLSX_LOST_ALIGNMENT) }
+                    fmt.indent = std.num.min(indent, MAX_INDENT.to_u64()).to_u8()
+                    // Above 90 they count downwards
+                    fmt.rotation = if turned <= 90 { turned.to_i16() } else if turned <= 180 { 90 - turned.to_i16() } else if turned == 255 { ROTATION_STACKED } else { 0 }
                     fmt.align = match xlsx_attr(x, child, "horizontal") ?? "" {
                         "left" => CellAlign.Left,
                         "center" => CellAlign.Center,
@@ -745,8 +778,10 @@ priv fn xlsx_read_styles(
     formats
 }
 
-priv fn xlsx_read_font(theme: [Option<u32>], mut x: XlsxXml, node: XlsxNode) -> CellFormat fails { XlsxError } {
+/// A `<font>` or the `<rPr>` of a run, and the name of its font unless it is the usual one.
+priv fn xlsx_read_font(theme: [Option<u32>], mut x: XlsxXml, node: XlsxNode) -> (CellFormat, str) fails { XlsxError } {
     let font = cell_format_default()
+    let name = ""
     while xlsx_child(mut x, node)? is .Some(child) {
         if xlsx_named(x, child, "b") {
             font.bold = xlsx_attr_bool(x, child, "val", true)
@@ -761,8 +796,11 @@ priv fn xlsx_read_font(theme: [Option<u32>], mut x: XlsxXml, node: XlsxNode) -> 
                 let size = std.f64.clamp(std.f64.round(points), 6.0, 72.0).to_u8()
                 font.font_size = if size == XLSX_FONT_SIZE { 0 } else { size }
             }
-        } else if xlsx_named(x, child, "name") {
-            if (xlsx_attr(x, child, "val") ?? "Calibri") != "Calibri" { x.lost = x.lost | XLSX_LOST_FONTS }
+        } else if xlsx_named(x, child, "name") || xlsx_named(x, child, "rFont") {
+            name = xlsx_attr(x, child, "val") ?? ""
+            if name == XLSX_FONT_NAME { name = "" }
+        } else if xlsx_named(x, child, "vertAlign") {
+            if (xlsx_attr(x, child, "val") ?? "baseline") != "baseline" { x.lost = x.lost | XLSX_LOST_RICH_TEXT }
         } else if xlsx_named(x, child, "color") {
             // The text color of the theme is what cells have by default, whatever it looks like
             if xlsx_attr_u64(x, child, "theme") == .Some(1) && xlsx_attr(x, child, "tint").is_none() { continue }
@@ -772,7 +810,7 @@ priv fn xlsx_read_font(theme: [Option<u32>], mut x: XlsxXml, node: XlsxNode) -> 
             if font.text_color_idx == 0 { font.text_rgb = .Some(rgb) }
         }
     }
-    font
+    (font, move name)
 }
 
 priv fn xlsx_read_fill(theme: [Option<u32>], mut x: XlsxXml, node: XlsxNode) -> CellFormat fails { XlsxError } {
@@ -1085,9 +1123,7 @@ priv fn xlsx_read_sheet(mut ld: XlsxLoad, sidx: u64, move x: XlsxXml) fails { Xl
             xlsx_read_filter(mut ld, sidx, mut x, node)?
         } else if xlsx_named(x, node, "conditionalFormatting") {
             let theme = ld.theme.clone()
-            x.watch_icons = true
             xlsx_read_cond_formats(mut ld, sidx, mut x, node, theme.view_of())?
-            x.watch_icons = false
         } else if xlsx_named(x, node, "dataValidations") {
             while xlsx_child(mut x, node)? is .Some(entry) {
                 if xlsx_named(x, entry, "dataValidation") { xlsx_read_validation(mut ld, sidx, mut x, entry)? }
@@ -1096,6 +1132,8 @@ priv fn xlsx_read_sheet(mut ld: XlsxLoad, sidx: u64, move x: XlsxXml) fails { Xl
             while xlsx_child(mut x, node)? is .Some(entry) {
                 if xlsx_named(x, entry, "hyperlink") { xlsx_read_link(x, entry, mut ld.links) }
             }
+        } else if xlsx_named(x, node, "sheetProtection") {
+            xlsx_read_protection(mut ld, sidx, x, node)
         } else {
             xlsx_keep_element(mut ld, sidx, mut x, node)?
         }
@@ -1211,6 +1249,8 @@ priv fn xlsx_read_row(
     cells.clear()
     let formulas: Vec<(u32, str, u32)> = Vec.new()
     let styles: Vec<(u32, u32)> = Vec.new()
+    let rich: Vec<(u32, Vec<RichTextRun>)> = Vec.new()
+    let inline: Vec<XlsxRun> = Vec.new()
     let plain_zero = ld.formats.is_empty() || cell_format_is_default(ld.formats[0])
     let next_col: u64 = 0
     let width: u64 = 0
@@ -1264,7 +1304,17 @@ priv fn xlsx_read_row(
                     let _ = xlsx_only_text(mut x, "v", mut buf)?
                 }
             } else if xlsx_named(x, child, "is") {
-                if kind == XlsxKind.Inline { cell = xlsx_text_cell(mut ld, xlsx_rich_text(mut x, child, mut buf)?) }
+                if kind != XlsxKind.Inline { continue }
+                buf.clear()
+                inline.clear()
+                let theme = ld.theme.clone()
+                xlsx_rich_bytes(mut x, child, mut buf, theme.view_of(), mut inline)?
+                let text = xlsx_unescape(buf.view_of())
+                if xlsx_any_styled(inline) && !xlsx_runs_are(inline, text) {
+                    x.lost = x.lost | XLSX_LOST_RICH_TEXT
+                    inline.clear()
+                }
+                cell = xlsx_text_cell(mut ld, text)
             } else if xlsx_named(x, child, "v") {
                 buf.clear()
                 xlsx_text(mut x, child, mut buf)?
@@ -1294,6 +1344,20 @@ priv fn xlsx_read_row(
             if ld.col_rows[col] == row.to_u32() + 1 && !ld.filled_rows.contains(row.to_u32()) { fail xlsx_bad_part(x, "cell given twice") }
             ld.col_rows[col] = row.to_u32() + 1
             any_filled = true
+            if cell.tag == TAG_TEXT && formula.is_none() && (!ld.rich.is_empty() || !inline.is_empty()) {
+                let runs: Vec<RichTextRun> = Vec.new()
+                if kind == XlsxKind.Inline {
+                    if xlsx_any_styled(inline) { runs = xlsx_cell_runs(ld.wb, inline, fmt) }
+                } else if kind == XlsxKind.Shared {
+                    let id = packed_text_id(cell).raw.to_u64()
+                    if id > 0 && ld.rich.contains(id - 1) { runs = xlsx_cell_runs(ld.wb, ld.rich.lookup(id - 1) ?? Vec.new(), fmt) }
+                }
+                if !runs.is_empty() {
+                    xlsx_charge(mut ld, runs_bytes(.Some(runs.clone())))?
+                    rich.push((col.to_u32(), move runs))
+                }
+            }
+            inline.clear()
             if !cell.is_empty() { cells.push((col.to_u32(), cell)) }
         }
         // Stored only where it differs from the column's
@@ -1325,6 +1389,7 @@ priv fn xlsx_read_row(
         xlsx_charge(mut ld, style_padding(ld.wb.sheets[sidx], slot, col))?
         let _ = set_slot_style(mut ld.wb.sheets[sidx], slot, col, style)
     }
+    for (col, runs) in move rich { ld.wb.sheets[sidx].rich_text.insert(CellFmtKey { row_id, col }, move runs) }
     for f in move formulas {
         let (col, source, shared) = move f
         ld.formulas.push(SavedFormula { key: StableCellKey { sheet, row_id, col }, source: move source, shared })
