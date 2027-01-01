@@ -7,9 +7,36 @@ namespace engine
 priv struct XlsxXml {
     part: str
     scanner: xml.Scanner
-    /// Name spans of the open elements. They stay valid because the part is fed in one piece.
-    open: Vec<(u64, u64)>
+    /// Names of the open elements, one after the other, and where each begins. The scanner forgets what
+    /// it has read, so a node's own name and attributes are only there until the next one is read.
+    names: std.bytes.Bytes
+    open: Vec<u64>
+    /// The rest of a part that is inflated as it is read. In place, as a decoder is large to move.
+    feed: XlsxFeed
+    /// A token `xlsx_only_text` has read but could not use
+    pending: Option<xml.Token> = .None
 }
+
+/// A packed part, inflated piece by piece. It poses as a gzip file, for which there is such a decoder:
+/// that is the same data between a header and the checksum and size that the archive has for it.
+priv struct XlsxFeed {
+    packed: Vec<u8>
+    at: u64
+    decoder: std.compress.gzip.Decoder
+    out: Vec<u8>
+    done: bool
+}
+
+/// For a part that is already inflated
+priv fn xlsx_no_feed() -> XlsxFeed {
+    XlsxFeed { packed: Vec.new(), at: 0, decoder: std.compress.gzip.Decoder.new(), out: Vec.new(), done: true }
+}
+
+/// Bytes handed to the decoder and to the scanner at a time
+const XLSX_FEED_IN: u64 = 16384
+const XLSX_FEED_OUT: u64 = 65536
+
+const XLSX_GZIP_HEAD: [u8; 10] = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255]
 
 /// An element, or with `depth` 0 the document around the root element.
 @derive(Copy)
@@ -23,30 +50,149 @@ priv fn xlsx_xml(part: str, data: [u8]) -> XlsxXml {
     let scanner = xml.Scanner.new()
     scanner.push(data)
     scanner.finish()
-    XlsxXml { part: part.clone(), scanner: move scanner, open: Vec.new() }
+    XlsxXml { part: part.clone(), scanner: move scanner, names: std.bytes.Bytes.new(), open: Vec.new(), feed: xlsx_no_feed() }
+}
+
+/// A deflated part, with the checksum and size it must have when inflated.
+priv fn xlsx_xml_packed(part: str, raw: [u8], crc: u32, size: u64) -> XlsxXml {
+    let packed: Vec<u8> = Vec.with_capacity(raw.len() + 18)
+    packed.push_bytes(XLSX_GZIP_HEAD)
+    packed.push_bytes(raw)
+    for n in [crc, size.to_u32()] {
+        for shift in [0u32, 8, 16, 24] { packed.push((n >> shift).to_u8()) }
+    }
+    let feed = XlsxFeed {
+        packed: move packed,
+        at: 0,
+        decoder: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: size }),
+        out: Vec.with_capacity(XLSX_FEED_OUT),
+        done: false,
+    }
+    XlsxXml {
+        part: part.clone(),
+        scanner: xml.Scanner.new(),
+        names: std.bytes.Bytes.new(),
+        open: Vec.new(),
+        feed: move feed,
+    }
+}
+
+/// Inflate the next piece into `out`, which stays empty at the end of the part.
+priv fn xlsx_inflate(mut f: XlsxFeed) fails { std.compress.gzip.Error } {
+    f.out.clear()
+    while f.out.is_empty() && !f.decoder.is_finished() {
+        if f.at == f.packed.len() {
+            let made = f.decoder.finish_bounded(XLSX_FEED_OUT, mut f.out)?
+            if made == 0 { break }
+            continue
+        }
+        // What the decoder holds goes first, or well packed data would pile up in it
+        if f.decoder.staged_input() > XLSX_FEED_IN {
+            let _ = f.decoder.push_bounded([], XLSX_FEED_OUT, mut f.out)?
+            if !f.out.is_empty() { break }
+        }
+        let end = std.num.min(f.at + XLSX_FEED_IN, f.packed.len())
+        let _ = f.decoder.push_bounded(f.packed[f.at..end], XLSX_FEED_OUT, mut f.out)?
+        f.at = end
+    }
+}
+
+@inline(never)
+priv fn xlsx_refill(mut x: XlsxXml) fails { XlsxError } {
+    if !x.feed.done {
+        let fed: Result<(), std.compress.gzip.Error> = try xlsx_inflate(mut x.feed)
+        if fed is .Err(err) { fail xlsx_bad_part(x, "${err}") }
+        if !x.feed.out.is_empty() {
+            x.scanner.push(x.feed.out.view_of())
+            return
+        }
+        if !x.feed.decoder.is_finished() { fail xlsx_bad_part(x, "incomplete") }
+        x.feed.done = true
+    }
+    x.scanner.finish()
 }
 
 priv fn xlsx_bad_part(x: XlsxXml, reason: str) -> XlsxError {
     bad_xlsx("${x.part}: ${reason}")
 }
 
+/// The next token as the scanner has it, without a look at the tree.
+@inline(always)
+priv fn xlsx_next(mut x: XlsxXml) -> Option<xml.Token> fails { XlsxError } {
+    loop {
+        let step = x.scanner.next() catch { err => fail xlsx_bad_part(x, "${err}") }
+        match step {
+            .Token { token } => return .Some(token),
+            .NeedMore => xlsx_refill(mut x)?,
+            .Eof => return .None,
+        }
+    }
+}
+
 priv fn xlsx_token(mut x: XlsxXml) -> Option<xml.Token> fails { XlsxError } {
-    let step = x.scanner.next() catch { err => fail xlsx_bad_part(x, "${err}") }
-    let .Token { token } = step else {
-        if !x.open.is_empty() { fail xlsx_bad_part(x, "unclosed element") }
-        return .None
+    let token = match x.pending {
+        .Some(read) => {
+            x.pending = .None
+            read
+        },
+        .None => xlsx_next(mut x)? ?? {
+            if !x.open.is_empty() { fail xlsx_bad_part(x, "unclosed element") }
+            return .None
+        },
     }
     if token.kind is .StartTag {
-        x.open.push((token.name_start, token.name_end))
+        xlsx_open(mut x, token)
     } else if token.kind is .EndTag {
         if x.open.is_empty() { fail xlsx_bad_part(x, "unexpected end tag") }
         let last = x.open.len() - 1
-        let (from, to) = x.open[last]
-        let buf = x.scanner.buffer()
-        if !std.bytes.eq(buf[from..to], token.qualified(buf)) { fail xlsx_bad_part(x, "mismatched end tag") }
+        let from = x.open[last]
+        let name = token.qualified(x.scanner.buffer())
+        if !std.bytes.eq(x.names.view_range(from, x.names.len()), name) { fail xlsx_bad_part(x, "mismatched end tag") }
         x.open.truncate(last)
+        x.names.truncate(from)
     }
     .Some(token)
+}
+
+priv fn xlsx_open(mut x: XlsxXml, tag: xml.Token) {
+    x.open.push(x.names.len())
+    x.names.push_bytes(tag.qualified(x.scanner.buffer()))
+}
+
+/// Shortcut for what nearly all cells and shared strings are, `<v>12</v>` or `<t>text</t>` right after
+/// the start of their element. Appends that text to `out` and gives true. Anything else is left to
+/// `xlsx_child`, which goes on from where this began. Only for right after `xlsx_child` has given that
+/// element, or a child of it that has been read to its end.
+@inline(always)
+priv fn xlsx_only_text(mut x: XlsxXml, name: str, mut out: std.bytes.Bytes) -> bool fails { XlsxError } {
+    let .Some(first) = xlsx_next(mut x)? else { return false }
+    if !(first.kind is .StartTag) || !std.bytes.eq(first.qualified(x.scanner.buffer()), name) {
+        x.pending = .Some(first)
+        return false
+    }
+    let text = xlsx_next(mut x)? ?? fail xlsx_bad_part(x, "unclosed element")
+    let raw = text.content(x.scanner.buffer())
+    if !(text.kind is .Text) || std.bytes.find_byte(raw, 0, raw.len(), 13) != raw.len() {
+        x.pending = .Some(text)
+        xlsx_rest_of_text(mut x, name, mut out)?
+        return true
+    }
+    xml.decode_into(raw, mut out)
+    let end = xlsx_next(mut x)? ?? fail xlsx_bad_part(x, "unclosed element")
+    if !(end.kind is .EndTag) || !std.bytes.eq(end.qualified(x.scanner.buffer()), name) {
+        x.pending = .Some(end)
+        xlsx_rest_of_text(mut x, name, mut out)?
+    }
+    true
+}
+
+/// The same for an element with more than plain text in it, whose start is not among the open ones yet.
+@inline(never)
+priv fn xlsx_rest_of_text(mut x: XlsxXml, name: str, mut out: std.bytes.Bytes) fails { XlsxError } {
+    x.open.push(x.names.len())
+    x.names.push_bytes(name)
+    let depth = x.open.len()
+    xlsx_text_inside(mut x, depth, mut out)?
 }
 
 /// Root element of the part, which must have this local name.
@@ -93,11 +239,15 @@ priv fn xlsx_child(mut x: XlsxXml, parent: XlsxNode) -> Option<XlsxNode> fails {
 
 /// Append the text directly inside an element, and close it.
 priv fn xlsx_text(mut x: XlsxXml, node: XlsxNode, mut out: std.bytes.Bytes) fails { XlsxError } {
-    if node.empty { return }
+    if !node.empty { xlsx_text_inside(mut x, node.depth, mut out)? }
+}
+
+/// Text right inside the open element at `level`, up to its end.
+priv fn xlsx_text_inside(mut x: XlsxXml, level: u64, mut out: std.bytes.Bytes) fails { XlsxError } {
     while xlsx_token(mut x)? is .Some(tag) {
         let depth = x.open.len()
-        if depth < node.depth { return }
-        if depth > node.depth { continue }
+        if depth < level { return }
+        if depth > level { continue }
         let raw = tag.content(x.scanner.buffer())
         if tag.kind is .Text {
             if std.bytes.find_byte(raw, 0, raw.len(), 13) == raw.len() {

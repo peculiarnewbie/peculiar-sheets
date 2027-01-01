@@ -27,17 +27,9 @@ priv fn rc_set(mut wb: Workbook, row: u32, move input: CellInput) {
     let _ = workbook_set_cell(mut wb, SheetId { raw: 0 }, row, 0, move input)
 }
 
-/// The cached aggregate of `Data!A1:A400`.
-priv fn rc_entry(wb: Workbook) -> Option<CachedRangeAgg> {
-    let t = RangeTarget { sheet: SheetId { raw: 0 }, start_row: 0, end_row: 399, start_col: 0, end_col: 0 }
-    range_cache_find(wb.range_agg_cache, t, AggNeed.Counts)
-}
-
-test "range_cache_follows_integer_edits_without_a_rescan" {
+test "range_cache_follows_integer_edits" {
     let wb = rc_book()
     assert rc_results(wb) == "80200 200.5 1 400 400 400"
-    // Mark the entry: the marker survives updates in place, a rescan would clear it
-    let _ = wb.range_agg_cache.sheets.modify(SheetId { raw: 0 }) { mut e => e.aggs[0].abs_sum = 1000000.0 }
     rc_set(mut wb, 10, CellInput.Int { val: 1011 })
     assert rc_results(wb) == "81200 203 1 1011 400 400"
     rc_set(mut wb, 20, CellInput.Int { val: -9 })
@@ -48,11 +40,7 @@ test "range_cache_follows_integer_edits_without_a_rescan" {
     assert rc_results(wb) == "81139 203.35588972431077 -9 1011 399 399"
     rc_set(mut wb, 30, CellInput.Bool { val: true })
     assert rc_results(wb) == "81139 203.35588972431077 -9 1011 399 400"
-    let .Some(agg) = rc_entry(wb) else {
-        assert false
-        return
-    }
-    assert agg.abs_sum > 1000000.0 && agg.exact
+    assert wb.range_agg_cache.memo.ranges.is_empty()
 
     for _ in 0..5 { assert workbook_undo(mut wb).is_some() }
     assert rc_results(wb) == "80200 200.5 1 400 400 400"
@@ -113,7 +101,6 @@ test "range_cache_survives_structural_changes" {
     assert fz_check_range_cache(wb) == ""
     let _ = workbook_delete_sheet(mut wb, data)
     assert rc_results(wb) == "#REF! #REF! #REF! #REF! #REF! #REF!"
-    assert wb.range_agg_cache.sheets.len() == 0
 }
 
 test "range_cache_keeps_whole_column_totals_while_rows_are_appended" {
@@ -127,17 +114,78 @@ test "range_cache_keeps_whole_column_totals_while_rows_are_appended" {
     assert cell_value_to_display(workbook_get_value(wb, sum, 0, 1)) == "80200"
 }
 
-test "range_cache_ignores_small_ranges_and_forgets_unused_ones" {
+test "range_memo_forgets_exactly_the_ranges_around_a_cell" {
+    let s = SheetId { raw: 0 }
+    let memo = range_memo_new()
+    let a = RangeTarget { sheet: s, start_row: 0, end_row: 399, start_col: 0, end_col: 0 }
+    let b = RangeTarget { sheet: s, start_row: 100, end_row: 499, start_col: 0, end_col: 2 }
+    let other = RangeTarget { sheet: SheetId { raw: 1 }, start_row: 0, end_row: 399, start_col: 0, end_col: 0 }
+    for t in [a, b, other] { range_memo_put(mut memo, t, range_agg_empty()) }
+    range_memo_forget_cell(mut memo, CellAddr { sheet: s, row: 450, col: 3 })
+    range_memo_forget_cell(mut memo, CellAddr { sheet: s, row: 500, col: 0 })
+    assert memo.ranges.len() == 3
+    range_memo_forget_cell(mut memo, CellAddr { sheet: s, row: 50, col: 0 })
+    assert !memo.ranges.contains(a) && memo.ranges.contains(b) && memo.ranges.contains(other)
+    range_memo_forget_cell(mut memo, CellAddr { sheet: s, row: 499, col: 2 })
+    assert memo.ranges.len() == 1
+
+    // Running totals do not pile up
+    for r in 0u32..3000 { range_memo_put(mut memo, RangeTarget { sheet: s, start_row: 0, end_row: r, start_col: 0, end_col: 0 }, range_agg_empty()) }
+    assert memo.ranges.len() <= MAX_MEMO_RANGES
+}
+
+test "a_range_changing_during_a_recalculation_is_totalled_anew" {
+    // The first total is known by the time its range gets a new value
     let wb = rc_book()
+    let data = SheetId { raw: 0 }
     let sum = SheetId { raw: 1 }
-    let _ = workbook_set_cell_str(mut wb, sum, 0, 1, "=SUM(Data!A1:A255)")
-    let count = match wb.range_agg_cache.sheets.get_view(SheetId { raw: 0 }) { .Some(e) => e.targets.len(), .None => 0 }
-    assert count == 1
-    for r in 256..400 {
-        let _ = workbook_set_cell_str(mut wb, sum, 0, 1, "=SUM(Data!A1:A${r})")
-        let n = match wb.range_agg_cache.sheets.get_view(SheetId { raw: 0 }) { .Some(e) => e.targets.len(), .None => 0 }
-        // 7 live range references
-        assert n <= 2 * 7 + 16
+    let _ = workbook_set_cell_str(mut wb, data, 399, 0, "=INDIRECT(\"Summary!B\"&2)")
+    let _ = workbook_set_cell_str(mut wb, sum, 1, 1, "=B1*2")
+    for v in [5i64, 7, 9] {
+        let _ = workbook_set_cell(mut wb, sum, 0, 1, CellInput.Int { val: v })
+        assert cell_value_to_display(workbook_get_value(wb, sum, 0, 0)) == "${79800 + v * 2}"
+        assert fz_check_range_cache(wb) == ""
     }
+}
+
+test "a_thousand_totals_of_one_range_scan_it_once" {
+    let wb = workbook_new()
+    let data = workbook_create_sheet(mut wb, "Data", 0, 0)
+    let rows: Vec<Vec<i64>> = [[r.to_i64()] for r in 0..50000]
+    workbook_bulk_load_i64(mut wb, data, move rows)
+    let writes: Vec<CellWriteOp> = Vec.new()
+    for i in 0u32..1000 { writes.push(CellWriteOp { sheet: data, row: i, col: 2, input: CellInput.Formula { source: "=SUM(A1:A50000)+$i" } }) }
+    let _ = workbook_set_cells(mut wb, move writes)
+    let start = std.perf.now_ns()
+    let _ = workbook_set_cell(mut wb, data, 7, 0, CellInput.Int { val: 1007 })
+    let took = std.perf.now_ns() - start
+    assert cell_value_to_display(workbook_get_value(wb, data, 999, 2)) == "1249976999"
+    // A thousand scans take longer than this many nanoseconds
+    assert took < 40000000
+    assert wb.range_agg_cache.memo.ranges.is_empty()
+}
+
+test "many_scales_and_bars_scroll_without_a_scan" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Data", 0, 0)
+    let rows: Vec<Vec<i64>> = [[(r * (c + 1)).to_i64() for c in 0..20] for r in 0..50000]
+    workbook_bulk_load_i64(mut wb, s, move rows)
+    for c in 0u32..20 {
+        let rule = CondFormatRule { r0: 0, c0: c, r1: 49999, c1: c, priority: 0, kind: CondRuleKind.DataBar { rgb: 0x638EC6 } }
+        assert workbook_add_cond_format(mut wb, s, rule).is_ok()
+    }
+    assert workbook_read_viewport(mut wb, s, 0, 50, 0, 20) is .Some(first) && first.rows.len() == 50
+    let best = std.u64.MAX
+    for i in 0u32..20 {
+        let start = std.perf.now_ns()
+        assert workbook_read_viewport(mut wb, s, i * 100, 50, 0, 20).is_some()
+        best = std.num.min(best, std.perf.now_ns() - start)
+    }
+    assert wb.range_agg_cache.cond.ranges.len() == 20
+    assert best < 5000000
+
+    // An edit counts at once
+    let _ = workbook_set_cell(mut wb, s, 1, 0, CellInput.Int { val: 99998 })
+    assert workbook_read_viewport(mut wb, s, 0, 10, 0, 1) is .Some(after) && after.rows[9].cells[0].data_bar_frac == 9.0f32 / 99998.0f32
     assert fz_check_range_cache(wb) == ""
 }

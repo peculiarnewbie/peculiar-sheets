@@ -478,6 +478,17 @@ priv struct SnapshotError {
 priv struct SavedFormula {
     key: StableCellKey
     source: str
+    /// Number of a shared formula to take instead of `source`, from 1, or 0
+    shared: u32 = 0
+}
+
+/// A formula written once for many cells, as it reads in one of them.
+priv struct SharedSource {
+    source: str
+    row: u32
+    col: u32
+    /// Whether other cells have it, too
+    used: bool = false
 }
 
 /// Rebuild a workbook from `workbook_save_snapshot`, with the same sheet and row ids, and
@@ -582,7 +593,7 @@ priv fn load_workbook(data: [u8]) -> Workbook fails { SnapshotError } {
         }
         if !load_name(mut wb, names[i]) { fail bad_snapshot("bad defined name") }
     }
-    install_saved_formulas(mut wb, move formulas)
+    install_saved_formulas(mut wb, move formulas, [])
     wb
 }
 
@@ -599,17 +610,61 @@ priv fn load_name(mut wb: Workbook, d: DefinedName) -> bool {
 }
 
 /// Install and evaluate the formulas of a loaded workbook, once every sheet they may name exists.
-priv fn install_saved_formulas(mut wb: Workbook, move formulas: Vec<SavedFormula>) {
+priv fn install_saved_formulas(mut wb: Workbook, move formulas: Vec<SavedFormula>, move shared: Vec<SharedSource>) {
     let keys: Vec<StableCellKey> = Vec.with_capacity(formulas.len())
+    wb.formulas.reserve(formulas.len())
+    dep_graph_reserve(mut wb.deps, formulas.len())
+    let known: Vec<Option<SharedTemplate>> = Vec.with_capacity(shared.len())
+    for i in 0..shared.len() { known.push(shared_template(mut wb, shared[i])) }
     for f in move formulas {
         let key = f.key
-        let (ast, parsed) = parse_formula_checked(f.source, wb.sheet_id_by_lower_name)
-        let raw_source: Option<str> = if parsed { .None } else { .Some(move f.source) }
-        let stamp = new_stamp(mut wb)
-        install_formula(mut wb, key, move ast, move raw_source, CellValue.Empty, stamp)
         keys.push(key)
+        let stamp = new_stamp(mut wb)
+        let source = move f.source
+        if f.shared > 0 {
+            let at = f.shared.to_u64() - 1
+            let (row, col) = formula_cell(wb, key)
+            let down = row.to_i64() - shared[at].row.to_i64()
+            let right = col.to_i64() - shared[at].col.to_i64()
+            let found: Option<u32> = match known[at] {
+                .Some(s) => if refs_keep_shape(s.ast, down, right) { .Some(s.template) } else { .None },
+                .None => .None,
+            }
+            if found is .Some(template) {
+                wb.templates.items[template.to_u64()].uses = wb.templates.items[template.to_u64()].uses + 1
+                install_template(mut wb, key, TakenFormula { template, cached: CellValue.Empty, raw_source: .None, stamp, drawn: .None })
+                continue
+            }
+            source = workbook_shift_formula_text(wb, shared[at].source, down, right)
+        }
+        let (ast, parsed) = parse_formula_checked(source, wb.sheet_id_by_lower_name)
+        let raw_source: Option<str> = if parsed { .None } else { .Some(move source) }
+        install_formula(mut wb, key, move ast, move raw_source, CellValue.Empty, stamp)
+    }
+    for i in 0..known.len() {
+        if known[i] is .Some(s) { template_release(mut wb.templates, s.template) }
     }
     recalc_formulas(mut wb, keys.view_of())
+}
+
+/// A shared formula that needs no text of its own in other cells.
+priv struct SharedTemplate {
+    ast: ExprArena
+    template: u32
+}
+
+/// `.None` if what the text of the formula means has to be looked at cell by cell.
+priv fn shared_template(mut wb: Workbook, s: SharedSource) -> Option<SharedTemplate> {
+    if !s.used { return .None }
+    let (ast, parsed) = parse_formula_checked(s.source, wb.sheet_id_by_lower_name)
+    if !parsed { return .None }
+    for i in 0..ast.nodes.len() {
+        if ast.nodes[i] is ExprNode.Err { .. } | ExprNode.NameRef { .. } | ExprNode.TableRef { .. } { return .None }
+    }
+    let traits = formula_traits(ast)
+    if traits.live || traits.names || traits.unresolved { return .None }
+    let template = template_intern(mut wb.templates, expr_arena_clone(ast), s.row, s.col)
+    .Some(SharedTemplate { ast: move ast, template })
 }
 
 /// Whether a row height or column width can be right. A damaged one is passed over, since positions

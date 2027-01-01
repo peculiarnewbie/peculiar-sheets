@@ -59,11 +59,22 @@ const XLSX_BUILTIN_NAME: str = "_xlnm."
 /// Array formulas in one row whose further cells are recognized.
 const XLSX_MAX_OPEN_ARRAYS: u64 = 1000
 
+/// The shared strings, one after the other, and where each ends. A part is never larger than
+/// `XLSX_MAX_PART_BYTES`.
+priv struct XlsxTexts {
+    bytes: std.bytes.Bytes
+    ends: Vec<u32>
+}
+
+priv fn xlsx_texts_new() -> XlsxTexts { XlsxTexts { bytes: std.bytes.Bytes.new(), ends: Vec.new() } }
+
 priv struct XlsxLoad {
     wb: Workbook
     frozen_sheets: Vec<SheetId>
     formulas: Vec<SavedFormula>
-    strings: Vec<str>
+    /// Shared formulas, which `SavedFormula.shared` counts from 1
+    shared: Vec<SharedSource> = []
+    strings: XlsxTexts
     /// `cellXfs` in order
     formats: Vec<CellFormat>
     /// `dxfs` in order, the formats of conditional formats
@@ -74,6 +85,8 @@ priv struct XlsxLoad {
     /// Charts and their sheets, to be placed when all cells are there
     charts: Vec<(u64, SheetChart)> = []
     date1904: bool
+    /// Cells in the row read last, which the next one likely has as well
+    row_len: u64 = 0
     extra_left: u64
 }
 
@@ -111,7 +124,8 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
         wb: workbook_new(),
         frozen_sheets: Vec.new(),
         formulas: Vec.new(),
-        strings: Vec.new(),
+        shared: Vec.new(),
+        strings: xlsx_texts_new(),
         formats: Vec.new(),
         dxfs: Vec.new(),
         theme: Vec.new(),
@@ -147,8 +161,8 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
     ensure_visible_sheet(mut ld.wb)
     for i in 0..sheets.len() {
         let part = xlsx_find_part(pkg, sheets[i].path) ?? fail bad_xlsx("no ${sheets[i].path}")
-        let content = xlsx_part_bytes(mut pkg, part)?
-        xlsx_read_sheet(mut ld, i, sheets[i].path, content.view_of())?
+        let content = xlsx_stream_part(mut pkg, part)?
+        xlsx_read_sheet(mut ld, i, move content)?
         xlsx_read_related(mut ld, mut pkg, i, sheets[i].path)
     }
 
@@ -162,8 +176,8 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
     }
     xlsx_charge_names(mut ld)?
 
-    let XlsxLoad { wb, frozen_sheets, formulas, charts, .. } = move ld
-    install_saved_formulas(mut wb, move formulas)
+    let XlsxLoad { wb, frozen_sheets, formulas, shared, charts, .. } = move ld
+    install_saved_formulas(mut wb, move formulas, move shared)
     xlsx_shorten_table_refs(mut wb)
     let subtotals = apply_loaded_filters(mut wb)
     if !subtotals.is_empty() { recalc_formulas(mut wb, subtotals.view_of()) }
@@ -199,6 +213,17 @@ priv fn xlsx_part_bytes(mut pkg: XlsxPackage, part: u64) -> Vec<u8> fails { Xlsx
 priv fn xlsx_open_part(mut pkg: XlsxPackage, part: u64) -> XlsxXml fails { XlsxError } {
     let data = xlsx_part_bytes(mut pkg, part)?
     xlsx_xml(pkg.archive.entries()[part].path, data.view_of())
+}
+
+/// Like `xlsx_open_part`, without ever holding all of a large part. Of a node only the name and the
+/// attributes of the one read last can be asked for.
+priv fn xlsx_stream_part(mut pkg: XlsxPackage, part: u64) -> XlsxXml fails { XlsxError } {
+    if !(pkg.archive.entries()[part].method is .Deflated) { return xlsx_open_part(mut pkg, part)? }
+    let size = pkg.archive.entries()[part].uncompressed_size
+    if size > pkg.bytes_left || size > XLSX_MAX_PART_BYTES { fail bad_xlsx("too much content") }
+    pkg.bytes_left = pkg.bytes_left - size
+    let entry = pkg.archive.entries()
+    xlsx_xml_packed(entry[part].path, entry[part].raw_compressed.view_of(), entry[part].crc32, size)
 }
 
 priv fn xlsx_read_rels(mut pkg: XlsxPackage, part: u64) -> Vec<XlsxRel> fails { XlsxError } {
@@ -353,7 +378,8 @@ priv fn xlsx_charge_names(mut ld: XlsxLoad) fails { XlsxError } {
     for i in 0..ld.formulas.len() {
         let nodes: u64 = 0
         let at: u64 = 0
-        let source = std.text.ascii_lower_str(ld.formulas[i].source)
+        let shared = ld.formulas[i].shared.to_u64()
+        let source = std.text.ascii_lower_str(if shared > 0 { ld.shared[shared - 1].source } else { ld.formulas[i].source })
         while at < source.len() {
             let start = at
             while at < source.len() && is_ident_cont(source.byte(at)) { at = at + 1 }
@@ -372,6 +398,12 @@ priv fn xlsx_charge_names(mut ld: XlsxLoad) fails { XlsxError } {
 /// guides in `<rPh>`.
 priv fn xlsx_rich_text(mut x: XlsxXml, node: XlsxNode, mut buf: std.bytes.Bytes) -> str fails { XlsxError } {
     buf.clear()
+    xlsx_rich_bytes(mut x, node, mut buf)?
+    xlsx_unescape(buf.view_of())
+}
+
+/// Append that text as it is in the file.
+priv fn xlsx_rich_bytes(mut x: XlsxXml, node: XlsxNode, mut buf: std.bytes.Bytes) fails { XlsxError } {
     while xlsx_child(mut x, node)? is .Some(child) {
         if xlsx_named(x, child, "t") {
             xlsx_text(mut x, child, mut buf)?
@@ -381,19 +413,28 @@ priv fn xlsx_rich_text(mut x: XlsxXml, node: XlsxNode, mut buf: std.bytes.Bytes)
             }
         }
     }
-    xlsx_unescape(buf.view_of())
 }
 
-priv fn xlsx_read_strings(mut pkg: XlsxPackage, part: u64) -> Vec<str> fails { XlsxError } {
-    let x = xlsx_open_part(mut pkg, part)?
+priv fn xlsx_read_strings(mut pkg: XlsxPackage, part: u64) -> XlsxTexts fails { XlsxError } {
+    let x = xlsx_stream_part(mut pkg, part)?
     let root = xlsx_root(mut x, "sst")?
-    let strings: Vec<str> = Vec.new()
+    let out = xlsx_texts_new()
     let buf = std.bytes.Bytes.new()
     while xlsx_child(mut x, root)? is .Some(node) {
-        if xlsx_named(x, node, "si") { strings.push(xlsx_rich_text(mut x, node, mut buf)?) }
+        if !xlsx_named(x, node, "si") { continue }
+        buf.clear()
+        if !node.empty { let _ = xlsx_only_text(mut x, "t", mut buf)? }
+        xlsx_rich_bytes(mut x, node, mut buf)?
+        let raw = buf.view_of()
+        if std.bytes.find_byte(raw, 0, raw.len(), 95) == raw.len() {
+            out.bytes.push_bytes(raw)
+        } else {
+            out.bytes.push_str(xlsx_unescape(raw))
+        }
+        out.ends.push(out.bytes.len().to_u32())
     }
     xlsx_finish(mut x)?
-    strings
+    out
 }
 
 // ── Colors ──────────────────────────────────────────────────────────────────
@@ -860,9 +901,10 @@ priv fn xlsx_has_currency(text: str) -> bool {
 
 /// First cell of a shared formula; the others only name its index.
 priv struct XlsxSharedFormula {
-    source: str
-    row: u64
-    col: u64
+    /// Whether the parser can take it
+    fits: bool
+    /// Number in `XlsxLoad.shared`, from 1
+    at: u32
 }
 
 /// Formulas of a sheet that concern other cells as well.
@@ -889,6 +931,33 @@ priv fn xlsx_in_array(arrays: Vec<(u64, u64, u64, u64)>, row: u64, col: u64) -> 
     false
 }
 
+/// Like `xlsx_cell_ref` for the plain form that files have, such as `AB12`.
+priv fn xlsx_bytes_ref(b: [u8]) -> Option<(u64, u64)> {
+    let n = b.len()
+    if n > 10 { return .None }
+    let at: u64 = 0
+    let col: u64 = 0
+    while at < n && b[at] >= 65 && b[at] <= 90 {
+        col = col * 26 + (b[at] - 64).to_u64()
+        at = at + 1
+    }
+    if at == 0 || at > 3 || at == n || b[at] == 48 { return .None }
+    let row = xlsx_digits(b[at..n])?
+    if row > XLSX_MAX_ROWS || col > XLSX_MAX_COLS { return .None }
+    .Some((row - 1, col - 1))
+}
+
+/// A number of up to 18 digits and nothing else.
+priv fn xlsx_digits(raw: [u8]) -> Option<u64> {
+    if raw.len() == 0 || raw.len() > 18 { return .None }
+    let out: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] < 48 || raw[i] > 57 { return .None }
+        out = out * 10 + (raw[i] - 48).to_u64()
+    }
+    .Some(out)
+}
+
 /// Zero-based (row, column) of an A1 reference inside the format's grid.
 priv fn xlsx_cell_ref(text: str) -> Option<(u64, u64)> {
     let r = parse_a1_ref(text)?
@@ -898,9 +967,8 @@ priv fn xlsx_cell_ref(text: str) -> Option<(u64, u64)> {
     .Some((row, col))
 }
 
-priv fn xlsx_read_sheet(mut ld: XlsxLoad, sidx: u64, path: str, data: [u8]) fails { XlsxError } {
+priv fn xlsx_read_sheet(mut ld: XlsxLoad, sidx: u64, move x: XlsxXml) fails { XlsxError } {
     ld.links.clear()
-    let x = xlsx_xml(path, data)
     let root = xlsx_root(mut x, "worksheet")?
     let shared = XlsxFormulas { shared: Map.new(), arrays: Vec.new() }
     let buf = std.bytes.Bytes.new()
@@ -1059,21 +1127,24 @@ priv fn xlsx_read_row(
         }
     }
 
-    let cells: Vec<RawCell> = Vec.new()
-    let formulas: Vec<(u32, str)> = Vec.new()
+    let cells: Vec<RawCell> = Vec.with_capacity(ld.row_len)
+    let formulas: Vec<(u32, str, u32)> = Vec.new()
     let formats: Vec<(u32, CellFormat)> = Vec.new()
+    let plain_zero = ld.formats.is_empty() || cell_format_is_default(ld.formats[0])
     let next_col: u64 = 0
     let width: u64 = 0
     while xlsx_child(mut x, node)? is .Some(c) {
         if !xlsx_named(x, c, "c") { continue }
         let col = next_col
         let style: u64 = 0
-        let kind = "n"
+        let kind = XlsxKind.Number
         let buffer = x.scanner.buffer()
         let attrs = c.tag.attrs(buffer)
         while attrs.next(buffer) is .Some(attr) {
             if attr.named(buffer, "r") {
-                let at = xlsx_cell_ref(attr.value(buffer)) ?? fail xlsx_bad_part(x, "bad cell reference")
+                let at = xlsx_bytes_ref(attr.raw_value(buffer))
+                    ?? xlsx_cell_ref(attr.value(buffer))
+                    ?? fail xlsx_bad_part(x, "bad cell reference")
                 if !row_known {
                     row = at.0
                     row_known = true
@@ -1081,9 +1152,10 @@ priv fn xlsx_read_row(
                 if at.0 != row { fail xlsx_bad_part(x, "cell outside its row") }
                 col = at.1
             } else if attr.named(buffer, "s") {
-                style = xlsx_u64(attr.value(buffer)) ?? 0
+                style = xlsx_digits(attr.raw_value(buffer)) ?? xlsx_u64(attr.value(buffer)) ?? 0
             } else if attr.named(buffer, "t") {
-                kind = attr.value(buffer)
+                let raw = attr.raw_value(buffer)
+                kind = if raw.len() == 1 && raw[0] == 115 { XlsxKind.Shared } else { xlsx_kind(attr.value(buffer)) }
             }
         }
         row_known = true
@@ -1093,14 +1165,24 @@ priv fn xlsx_read_row(
 
         let fmt = xlsx_format(ld, style)
         let formula: Option<str> = .None
+        let shared_at: u32 = 0
         let cell = RawCell.Empty
         let has_formula = false
+        if !c.empty {
+            buf.clear()
+            if xlsx_only_text(mut x, "v", mut buf)? { cell = xlsx_cell_value(mut ld, x, kind, buf.view_of(), fmt, mut formula)? }
+        }
         while xlsx_child(mut x, c)? is .Some(child) {
             if xlsx_named(x, child, "f") {
-                formula = xlsx_read_formula(mut ld, mut x, child, row, col, mut shared, mut buf)?
+                formula = xlsx_read_formula(mut ld, mut x, child, row, col, mut shared, mut buf, mut shared_at)?
                 has_formula = formula.is_some()
+                // Its value comes next, and is computed anew
+                if has_formula {
+                    buf.clear()
+                    let _ = xlsx_only_text(mut x, "v", mut buf)?
+                }
             } else if xlsx_named(x, child, "is") {
-                if kind == "inlineStr" { cell = RawCell.Text { val: xlsx_rich_text(mut x, child, mut buf)? } }
+                if kind == XlsxKind.Inline { cell = RawCell.Text { val: xlsx_rich_text(mut x, child, mut buf)? } }
             } else if xlsx_named(x, child, "v") {
                 buf.clear()
                 xlsx_text(mut x, child, mut buf)?
@@ -1116,7 +1198,7 @@ priv fn xlsx_read_row(
         }
         if formula is .Some(source) {
             if xlsx_formula_fits(source) {
-                formulas.push((col.to_u32(), source.clone()))
+                formulas.push((col.to_u32(), source.clone(), shared_at))
                 cell = RawCell.Formula
             } else {
                 cell = RawCell.Text { val: source.clone() }
@@ -1129,7 +1211,8 @@ priv fn xlsx_read_row(
             cells[col] = move cell
         }
         // Stored only where it differs from the column's
-        if fmt != sheet_get_col_format(ld.wb.sheets[sidx], col.to_u32()) { formats.push((col.to_u32(), fmt)) }
+        let plain = style == 0 && plain_zero && ld.wb.sheets[sidx].col_formats.is_empty()
+        if !plain && fmt != sheet_get_col_format(ld.wb.sheets[sidx], col.to_u32()) { formats.push((col.to_u32(), fmt)) }
     }
     if row >= XLSX_MAX_ROWS { fail xlsx_bad_part(x, "row outside the grid") }
     if width == 0 && height.is_none() && !hidden && level == 0 { return row }
@@ -1138,6 +1221,7 @@ priv fn xlsx_read_row(
     let sheet = ld.wb.sheets[sidx].id
     let row_id = ld.wb.sheets[sidx].row_ids[row]
     let slot = ld.wb.sheets[sidx].phys_to_slot[row].to_u64()
+    ld.row_len = cells.len()
     if !cells.is_empty() {
         if !(ld.wb.sheets[sidx].row_slots[slot] is RowCells.Empty) { fail xlsx_bad_part(x, "row given twice") }
         ld.wb.sheets[sidx].row_slots[slot] = row_cells_from_mixed(move cells)
@@ -1151,14 +1235,15 @@ priv fn xlsx_read_row(
         let _ = sheet_set_cell_format(mut ld.wb.sheets[sidx], row_id, col, fmt)
     }
     for f in move formulas {
-        let (col, source) = move f
-        ld.formulas.push(SavedFormula { key: StableCellKey { sheet, row_id, col }, source: move source })
+        let (col, source, shared) = move f
+        ld.formulas.push(SavedFormula { key: StableCellKey { sheet, row_id, col }, source: move source, shared })
     }
     row
 }
 
 /// Formula text of an `<f>` with its `=`. `.None` where only the cell's value is of use: data
-/// tables, and shared formulas whose first cell is missing.
+/// tables, and shared formulas whose first cell is missing. Of a shared formula only the first cell has
+/// the text; for the others it is empty, and `shared_at` says which one it is.
 priv fn xlsx_read_formula(
     mut ld: XlsxLoad,
     mut x: XlsxXml,
@@ -1167,6 +1252,7 @@ priv fn xlsx_read_formula(
     col: u64,
     mut shared: XlsxFormulas,
     mut buf: std.bytes.Bytes,
+    mut shared_at: u32,
 ) -> Option<str> fails { XlsxError } {
     let index: Option<u64> = .None
     let kind = xlsx_attr(x, node, "t") ?? ""
@@ -1179,7 +1265,8 @@ priv fn xlsx_read_formula(
     if !text.trim().is_empty() {
         let source = xlsx_prefix_functions(if text.starts_with("=") { text } else { "=${text}" }, false)
         if index is .Some(si) {
-            shared.shared.insert(si, XlsxSharedFormula { source: source.clone(), row, col })
+            ld.shared.push(SharedSource { source: source.clone(), row: row.to_u32(), col: col.to_u32() })
+            shared.shared.insert(si, XlsxSharedFormula { fits: xlsx_formula_fits(source), at: ld.shared.len().to_u32() })
         }
         if area is .Some(cells) {
             let below: Vec<(u64, u64, u64, u64)> = Vec.new()
@@ -1195,12 +1282,14 @@ priv fn xlsx_read_formula(
     let si = index?
     match shared.shared.get_view(si) {
         .Some(first) => {
-            xlsx_charge(mut ld, first.source.len())?
+            let at = first.at.to_u64() - 1
+            // In the worst case each cell gets a formula of its own
+            xlsx_charge(mut ld, ld.shared[at].source.len())?
             // Too deep to parse; the caller keeps the text
-            if !xlsx_formula_fits(first.source) { return .Some(first.source.clone()) }
-            let down = row.to_i64() - first.row.to_i64()
-            let right = col.to_i64() - first.col.to_i64()
-            .Some(workbook_shift_formula_text(ld.wb, first.source, down, right))
+            if !first.fits { return .Some(ld.shared[at].source.clone()) }
+            ld.shared[at].used = true
+            shared_at = first.at
+            .Some("")
         },
         .None => .None,
     }
@@ -1237,43 +1326,71 @@ priv fn xlsx_formula_fits(source: str) -> bool {
     ops <= XLSX_MAX_FORMULA_OPS
 }
 
+/// Type of a cell, from its `t`.
+@derive(Copy, Eq)
+priv enum XlsxKind {
+    Number
+    Shared
+    /// Text of a formula
+    Text
+    Inline
+    Bool
+    Error
+    Date
+}
+
+priv fn xlsx_kind(t: str) -> XlsxKind {
+    match t {
+        "s" => XlsxKind.Shared,
+        "str" => XlsxKind.Text,
+        "inlineStr" => XlsxKind.Inline,
+        "b" => XlsxKind.Bool,
+        "e" => XlsxKind.Error,
+        "d" => XlsxKind.Date,
+        _ => XlsxKind.Number,
+    }
+}
+
 /// Content of a cell from its `<v>`. Error values have no literal in the engine and become formulas
 /// such as `=#N/A`.
 priv fn xlsx_cell_value(
     mut ld: XlsxLoad,
     x: XlsxXml,
-    kind: str,
+    kind: XlsxKind,
     raw: [u8],
     fmt: CellFormat,
     mut formula: Option<str>,
 ) -> RawCell fails { XlsxError } {
     match kind {
-        "s" => {
-            let index = xlsx_u64(std.text.from_utf8_lossy(raw).trim()) ?? std.u64.MAX
-            if index >= ld.strings.len() { fail xlsx_bad_part(x, "unknown shared string") }
-            xlsx_charge(mut ld, ld.strings[index].len())?
-            RawCell.Text { val: ld.strings[index].clone() }
+        XlsxKind.Shared => {
+            let index = xlsx_digits(raw) ?? xlsx_u64(std.text.from_utf8_lossy(raw).trim()) ?? std.u64.MAX
+            if index >= ld.strings.ends.len() { fail xlsx_bad_part(x, "unknown shared string") }
+            let from = if index == 0 { 0 } else { ld.strings.ends[index - 1].to_u64() }
+            let to = ld.strings.ends[index].to_u64()
+            xlsx_charge(mut ld, to - from)?
+            RawCell.Text { val: std.text.from_utf8_lossy(ld.strings.bytes.view_range(from, to)) }
         },
-        "str" | "inlineStr" => RawCell.Text { val: xlsx_unescape(raw) },
-        "b" => RawCell.Bool { val: xlsx_is_true(std.text.from_utf8_lossy(raw)) },
-        "e" => {
+        XlsxKind.Text | XlsxKind.Inline => RawCell.Text { val: xlsx_unescape(raw) },
+        XlsxKind.Bool => RawCell.Bool { val: xlsx_is_true(std.text.from_utf8_lossy(raw)) },
+        XlsxKind.Error => {
             let err = parse_cell_error(std.text.from_utf8_lossy(raw).trim()) ?? CellError.Value
             formula = .Some("=${cell_error_code(err)}")
             RawCell.Empty
         },
-        "d" => {
+        XlsxKind.Date => {
             let text = std.text.from_utf8_lossy(raw)
             match xlsx_iso_serial(text.trim()) {
                 .Some(serial) => xlsx_number(serial),
                 .None => RawCell.Text { val: move text },
             }
         },
-        _ => {
+        XlsxKind.Number => {
+            let is_date = fmt.num_fmt == NumberFormat.DateIso || fmt.num_fmt == NumberFormat.DateShort
+            let days = if ld.date1904 && is_date { XLSX_1904_DAYS } else { 0 }
+            if xlsx_digits(raw) is .Some(val) { return RawCell.Int { val: val.to_i64() + days } }
             let text = std.text.from_utf8_lossy(raw)
             let trimmed = text.trim()
             if trimmed.is_empty() { return RawCell.Empty }
-            let is_date = fmt.num_fmt == NumberFormat.DateIso || fmt.num_fmt == NumberFormat.DateShort
-            let days = if ld.date1904 && is_date { XLSX_1904_DAYS } else { 0 }
             let whole: Option<i64> = try std.num.parse_i64(trimmed)
             if whole is .Some(val) {
                 return RawCell.Int { val: std.i64.saturating_add(val, days) }

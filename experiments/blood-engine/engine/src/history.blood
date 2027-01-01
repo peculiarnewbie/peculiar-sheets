@@ -2,6 +2,9 @@ namespace engine
 
 pub const MAX_HISTORY_ENTRIES: u64 = 200
 
+/// What undo and redo may take together, by the estimate of `entry_bytes`.
+pub const MAX_HISTORY_BYTES: u64 = 67108864
+
 /// A formula before and after an operation, as templates of `FormulaPatches.pool`.
 @derive(Copy)
 pub struct FormulaPatch {
@@ -36,6 +39,8 @@ pub struct LostFormulas {
     priv deleted: Vec<DeletedFormulaSnapshot>
     /// Formulas with a reference into the deleted cells, as they were
     priv broken: Vec<(StableCellKey, u32)>
+    /// About what the deleted cells take that are kept beside this
+    priv cell_bytes: u64 = 0
 }
 
 priv fn lost_formulas_new() -> LostFormulas {
@@ -65,23 +70,119 @@ priv struct UndoFormula {
     source: u32
 }
 
+/// Written cells that lie row by row in a rectangle, whose last row may be incomplete. The ids of its
+/// rows are consecutive. Tables are pasted and filled this way, and it takes no list of their cells.
+@derive(Copy)
+priv struct UndoRun {
+    sheet: SheetId
+    col: u32
+    row_id: RowId
+    cols: u32
+    count: u32
+    /// `values` has the other content of each cell, in order. Otherwise all of it is empty.
+    kept: bool
+}
+
 /// Written cells with their other content: the old one, and once undone, the new one. Undo and redo
-/// exchange it with what the sheet has.
+/// exchange it with what the sheet has. The cells are in `cells`, or without formulas in `run`.
 pub struct CellUndoBatch {
     priv cells: Vec<UndoCell>
+    priv run: UndoRun
     priv values: Vec<RawCell>
     priv formulas: Vec<UndoFormula>
     priv sources: Vec<str>
     priv pool: FormulaTemplates
+    /// Bytes of texts in `values` and `sources`
+    priv text_bytes: u64
 }
 
 priv fn cell_undo_batch_new() -> CellUndoBatch {
-    CellUndoBatch { cells: Vec.new(), values: Vec.new(), formulas: Vec.new(), sources: Vec.new(), pool: formula_templates_new() }
+    CellUndoBatch {
+        cells: Vec.new(),
+        run: UndoRun { sheet: SheetId { raw: 0 }, col: 0, row_id: RowId { raw: 0 }, cols: 0, count: 0, kept: false },
+        values: Vec.new(),
+        formulas: Vec.new(),
+        sources: Vec.new(),
+        pool: formula_templates_new(),
+        text_bytes: 0,
+    }
+}
+
+priv fn undo_batch_len(b: CellUndoBatch) -> u64 {
+    if b.run.count > 0 { b.run.count.to_u64() } else { b.cells.len() }
+}
+
+priv fn undo_batch_cell(b: CellUndoBatch, i: u64) -> UndoCell {
+    if b.run.count > 0 { undo_run_cell(b.run, i.to_u32()) } else { b.cells[i] }
+}
+
+priv fn undo_run_cell(r: UndoRun, i: u32) -> UndoCell {
+    UndoCell {
+        row_id: RowId { raw: r.row_id.raw + (i / r.cols).to_u64() },
+        sheet: r.sheet,
+        col: r.col + i % r.cols,
+        content: if r.kept { i } else { UNDO_EMPTY },
+    }
+}
+
+/// Add a cell if it is the next one of the run.
+priv fn undo_run_extend(mut r: UndoRun, row_id: RowId, sheet: SheetId, col: u32) -> bool {
+    if sheet != r.sheet { return false }
+    if r.count == r.cols && row_id == r.row_id && col == r.col + r.count {
+        // Still in the first row
+        r.cols = r.cols + 1
+    } else if row_id.raw != r.row_id.raw + (r.count / r.cols).to_u64() || col != r.col + r.count % r.cols {
+        return false
+    }
+    r.count = r.count + 1
+    true
+}
+
+/// List the cells of a run one by one.
+priv fn undo_run_expand(mut b: CellUndoBatch) {
+    if b.run.count == 0 { return }
+    b.cells.reserve(b.run.count.to_u64() + 1)
+    for i in 0..b.run.count {
+        let it = undo_run_cell(b.run, i)
+        if it.content != UNDO_EMPTY && b.values[i.to_u64()] is RawCell.Empty { it.content = UNDO_EMPTY }
+        b.cells.push(it)
+    }
+    b.run.count = 0
+}
+
+/// Add a cell and its other content, which is no formula.
+priv fn undo_keep_cell(mut b: CellUndoBatch, row_id: RowId, sheet: SheetId, col: u32, move raw: RawCell) {
+    if b.cells.is_empty() {
+        let blank = raw is RawCell.Empty
+        let fits = true
+        if b.run.count == 0 {
+            b.run = UndoRun { sheet, col, row_id, cols: 1, count: 1, kept: !blank }
+        } else {
+            fits = (b.run.kept || blank) && undo_run_extend(mut b.run, row_id, sheet, col)
+        }
+        if fits {
+            if b.run.kept {
+                if raw is RawCell.Text { val } { b.text_bytes = b.text_bytes + val.len() }
+                b.values.push(move raw)
+            }
+            return
+        }
+        undo_run_expand(mut b)
+    }
+    let content = undo_keep_value(mut b, move raw)
+    b.cells.push(UndoCell { row_id, sheet, col, content })
+}
+
+/// Add a cell with a formula, which is already in `formulas`.
+priv fn undo_keep_formula_cell(mut b: CellUndoBatch, row_id: RowId, sheet: SheetId, col: u32, content: u32) {
+    undo_run_expand(mut b)
+    b.cells.push(UndoCell { row_id, sheet, col, content })
 }
 
 /// Keep a literal. Returns its `UndoCell.content`.
 priv fn undo_keep_value(mut b: CellUndoBatch, move raw: RawCell) -> u32 {
     if raw is RawCell.Empty { return UNDO_EMPTY }
+    if raw is RawCell.Text { val } { b.text_bytes = b.text_bytes + val.len() }
     b.values.push(move raw)
     b.values.len().to_u32() - 1
 }
@@ -90,6 +191,7 @@ priv fn undo_keep_value(mut b: CellUndoBatch, move raw: RawCell) -> u32 {
 priv fn undo_keep_formula(mut b: CellUndoBatch, template_id: u32, stamp: u64, move raw_source: Option<str>) -> u32 {
     let source: u32 = 0
     if move raw_source is .Some(text) {
+        b.text_bytes = b.text_bytes + text.len()
         b.sources.push(move text)
         source = b.sources.len().to_u32()
     }
@@ -260,10 +362,14 @@ pub enum HistoryEntry {
     }
 }
 
+/// Steps to undo and redo. The oldest ones go when there are more than `max_entries` or when they take
+/// more than `max_bytes`, but never the next one to undo or redo. With `max_entries` at the largest
+/// number there is no limit at all, for operations that must be able to go back.
 pub struct HistoryLog {
     pub undo_stack: Vec<HistoryEntry>
     pub redo_stack: Vec<HistoryEntry>
     pub max_entries: u64
+    pub max_bytes: u64
     priv grouping: bool
     priv group: Vec<HistoryEntry>
 }
@@ -273,6 +379,7 @@ pub fn history_log_new() -> HistoryLog {
         undo_stack: Vec.new(),
         redo_stack: Vec.new(),
         max_entries: MAX_HISTORY_ENTRIES,
+        max_bytes: MAX_HISTORY_BYTES,
         grouping: false,
         group: Vec.new(),
     }
@@ -306,21 +413,101 @@ pub fn history_push(mut h: HistoryLog, move entry: HistoryEntry) {
     }
     h.redo_stack.clear()
     h.undo_stack.push(move entry)
-    if h.undo_stack.len() > h.max_entries {
-        // Drop oldest entry by shifting
-        let trimmed: Vec<HistoryEntry> = Vec.with_capacity(h.max_entries)
-        let old = std.mem.replace(mut h.undo_stack, Vec.new())
-        let start = old.len() - h.max_entries
-        // Move elements [start..len) into trimmed
-        let idx: u64 = 0
-        for item in move old {
-            if idx >= start {
-                trimmed.push(move item)
-            }
-            idx = idx + 1
-        }
-        h.undo_stack = move trimmed
+    history_trim(mut h)
+}
+
+/// Drop the oldest steps beyond the limits.
+priv fn history_trim(mut h: HistoryLog) {
+    if h.max_entries == std.u64.MAX { return }
+    let bytes: u64 = 0
+    for i in 0..h.undo_stack.len() { bytes = bytes + entry_bytes(h.undo_stack[i]) }
+    for i in 0..h.redo_stack.len() { bytes = bytes + entry_bytes(h.redo_stack[i]) }
+    let drop_undo: u64 = 0
+    let n = h.undo_stack.len()
+    while drop_undo < n && (n - drop_undo > h.max_entries || (bytes > h.max_bytes && n - drop_undo > 1)) {
+        bytes = bytes - entry_bytes(h.undo_stack[drop_undo])
+        drop_undo = drop_undo + 1
     }
+    let drop_redo: u64 = 0
+    while bytes > h.max_bytes && drop_redo + 1 < h.redo_stack.len() {
+        bytes = bytes - entry_bytes(h.redo_stack[drop_redo])
+        drop_redo = drop_redo + 1
+    }
+    drop_oldest(mut h.undo_stack, drop_undo)
+    drop_oldest(mut h.redo_stack, drop_redo)
+}
+
+priv fn drop_oldest(mut stack: Vec<HistoryEntry>, count: u64) {
+    if count == 0 { return }
+    let kept: Vec<HistoryEntry> = Vec.with_capacity(stack.len() - count)
+    let i: u64 = 0
+    for entry in move std.mem.replace(mut stack, Vec.new()) {
+        if i >= count { kept.push(move entry) }
+        i = i + 1
+    }
+    stack = move kept
+}
+
+// ── Size ────────────────────────────────────────────────────────────────────
+
+/// About what a formula template takes: most have a handful of nodes.
+priv const TEMPLATE_BYTES: u64 = 512
+
+/// About what an entry takes. Quick, as it runs for all of them with each step.
+priv fn entry_bytes(entry: HistoryEntry) -> u64 {
+    let own: u64 = match entry {
+        HistoryEntry.CellBatch { items, appended_rows } => {
+            let sum = undo_batch_bytes(items)
+            for i in 0..appended_rows.len() { sum = sum + appended_rows[i].row_ids.len() * 8 }
+            sum
+        },
+        HistoryEntry.DeleteRows { deleted_rows, lost, .. } => {
+            deleted_rows.len() * std.mem.size_of<DeletedRowData>() + lost_formulas_bytes(lost)
+        },
+        HistoryEntry.DeleteCols { deleted_cols, lost, .. } => {
+            deleted_cols.cells.len() * std.mem.size_of<DeletedColCell>()
+                + deleted_cols.cell_formats.len() * std.mem.size_of<DeletedCellFormat>()
+                + lost_formulas_bytes(lost)
+        },
+        HistoryEntry.InsertRows { inserted_ids, .. } => inserted_ids.len() * 8,
+        HistoryEntry.ReorderRows { old_order, new_order, .. } => (old_order.len() + new_order.len()) * 8,
+        HistoryEntry.FormatBatch { items, .. } => items.len() * std.mem.size_of<CellFormatUndoItem>(),
+        HistoryEntry.RowsHidden { changes, .. } => changes.len() * 16,
+        HistoryEntry.RowsFiltered { changes, .. } => changes.len() * 16,
+        HistoryEntry.RowOutline { changes, .. } => changes.len() * 16,
+        HistoryEntry.Merges { old_merges, new_merges, .. } => (old_merges.len() + new_merges.len()) * 16,
+        HistoryEntry.Rules { old_rules, new_rules, .. } => rules_bytes(old_rules) + rules_bytes(new_rules),
+        HistoryEntry.Objects { formula_patches, .. } => 4096 + formula_patches_bytes(formula_patches),
+        HistoryEntry.RenameSheet { formula_patches, .. } => formula_patches_bytes(formula_patches),
+        HistoryEntry.Compound { entries } => {
+            let sum: u64 = 0
+            for i in 0..entries.len() { sum = sum + entry_bytes(entries[i]) }
+            sum
+        },
+        _ => 0,
+    }
+    own + std.mem.size_of<HistoryEntry>()
+}
+
+priv fn undo_batch_bytes(b: CellUndoBatch) -> u64 {
+    b.cells.len() * std.mem.size_of<UndoCell>()
+        + b.values.len() * std.mem.size_of<RawCell>()
+        + b.formulas.len() * std.mem.size_of<UndoFormula>()
+        + b.sources.len() * std.mem.size_of<str>()
+        + b.pool.items.len() * TEMPLATE_BYTES
+        + b.text_bytes
+}
+
+priv fn lost_formulas_bytes(l: LostFormulas) -> u64 {
+    l.deleted.len() * std.mem.size_of<DeletedFormulaSnapshot>() + l.broken.len() * 32 + l.pool.items.len() * TEMPLATE_BYTES + l.cell_bytes
+}
+
+priv fn formula_patches_bytes(p: FormulaPatches) -> u64 {
+    p.items.len() * std.mem.size_of<FormulaPatch>() + p.pool.items.len() * TEMPLATE_BYTES
+}
+
+priv fn rules_bytes(r: SheetRules) -> u64 {
+    r.cond_formats.len() * std.mem.size_of<CondFormatRule>() + r.validations.len() * std.mem.size_of<DataValidation>()
 }
 
 /// Forget everything: used after a change that cannot be undone.

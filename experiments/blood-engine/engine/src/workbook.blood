@@ -26,7 +26,7 @@ pub struct Workbook {
     pub deps: DepGraph
     /// Formulas referencing a sheet name that does not exist (yet).
     pub unresolved_sheet_formulas: Set<StableCellKey>
-    /// Aggregates of large ranges, kept in step with every cell value.
+    /// Aggregates of large ranges for the recalculation under way, and indexes of key columns.
     pub range_agg_cache: RangeAggCache
     /// Defined names, ordered by name. Read only: change them with `workbook_set_defined_name` and
     /// `workbook_delete_defined_name`.
@@ -223,6 +223,7 @@ priv fn take_formula(mut wb: Workbook, key: StableCellKey) -> Option<TakenFormul
         drawn = move wb.sparklines.remove(key)
     }
     spill_drop_formula(mut wb, key)
+    if !wb.range_agg_cache.keys.items.is_empty() { wb.range_agg_cache.keys.unread = true }
     let raw_source: Option<str> = .None
     if !wb.formula_extras.is_empty() {
         if wb.formula_extras.remove(key) is .Some(extra) { raw_source = clone_opt_str(extra.raw_source) }
@@ -288,21 +289,30 @@ pub fn workbook_get_value(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> C
     let .Some(idx) = wb.sheet_index_by_id.lookup(sheet) else {
         return CellValue.Empty
     }
-    let raw = sheet_get_raw(wb.sheets[idx], row, col)
-    match raw {
-        RawCell.Formula => {
-            let .Some(rid) = sheet_get_row_id(wb.sheets[idx], row) else {
-                return CellValue.Empty
-            }
-            let key = StableCellKey { sheet, row_id: rid, col }
-            match wb.formulas.get_view(key) {
-                .Some(rec) => cell_value_clone(rec.cached),
-                .None => CellValue.Empty,
+    if row.to_u64() >= wb.sheets[idx].phys_to_slot.len() { return spilled_value(wb, sheet, row, col) }
+    let slot = wb.sheets[idx].phys_to_slot[row.to_u64()].to_u64()
+    match wb.sheets[idx].row_slots[slot] {
+        RowCells.Empty => {},
+        RowCells.PackedI64 { values } => {
+            if col.to_u64() < values.len() { return CellValue.Int { val: values[col.to_u64()] } }
+        },
+        RowCells.Mixed { values } => {
+            if col.to_u64() < values.len() {
+                match values[col.to_u64()] {
+                    RawCell.Empty => {},
+                    RawCell.Formula => {
+                        let key = StableCellKey { sheet, row_id: wb.sheets[idx].row_ids[row.to_u64()], col }
+                        return match wb.formulas.get_view(key) {
+                            .Some(rec) => cell_value_clone(rec.cached),
+                            .None => CellValue.Empty,
+                        }
+                    },
+                    other => return raw_cell_to_value(other),
+                }
             }
         },
-        RawCell.Empty => spilled_value(wb, sheet, row, col),
-        other => raw_cell_to_value(other),
     }
+    spilled_value(wb, sheet, row, col)
 }
 
 pub fn workbook_get_formula_text(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<str> {
@@ -327,7 +337,7 @@ pub fn workbook_is_formula(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> 
     let .Some(idx) = wb.sheet_index_by_id.lookup(sheet) else {
         return false
     }
-    sheet_get_raw(wb.sheets[idx], row, col) is RawCell.Formula
+    sheet_is_formula(wb.sheets[idx], row, col)
 }
 
 // ── Formula Evaluator ───────────────────────────────────────────────────────
@@ -605,15 +615,13 @@ priv fn agg_push_range(mut st: AggState, agg: CachedRangeAgg) {
     st.non_empty_count = st.non_empty_count + agg.non_empty_count
 }
 
-/// Aggregate the arguments up to the first error. Of the result only what `need` asks for is
-/// meaningful.
+/// Aggregate the arguments up to the first error.
 priv fn agg_eval_args(
     wb: Workbook,
     owner_sheet: SheetId,
     arena: ExprArena,
     arg_start: u32,
     arg_count: u32,
-    need: AggNeed,
 ) -> AggState {
     let st = agg_state_new()
     let start = arg_start.to_u64()
@@ -633,7 +641,7 @@ priv fn agg_eval_args(
                     st.first_err = .Some(CellError.Ref)
                     break
                 }
-                agg_push_range(mut st, range_agg_get(wb, range_target(r, sid), need))
+                agg_push_range(mut st, range_agg_get(wb, range_target(r, sid)))
             },
             ExprNode.SpillRef { r } => {
                 let .Some(sid) = resolve_ref_sheet(r.sheet_name, r.target_sheet, owner_sheet, wb) else {
@@ -676,14 +684,14 @@ priv fn eval_call(
 ) -> CellValue {
     match name {
         "SUM" => {
-            let st = agg_eval_args(wb, owner_sheet, arena, arg_start, arg_count, AggNeed.Sum)
+            let st = agg_eval_args(wb, owner_sheet, arena, arg_start, arg_count)
             match st.first_err {
                 .Some(err) => CellValue.Err { err },
                 .None => normalize_num_result(st.sum),
             }
         },
         "AVERAGE" => {
-            let st = agg_eval_args(wb, owner_sheet, arena, arg_start, arg_count, AggNeed.Sum)
+            let st = agg_eval_args(wb, owner_sheet, arena, arg_start, arg_count)
             match st.first_err {
                 .Some(err) => CellValue.Err { err },
                 .None => {
@@ -696,28 +704,28 @@ priv fn eval_call(
             }
         },
         "MIN" => {
-            let st = agg_eval_args(wb, owner_sheet, arena, arg_start, arg_count, AggNeed.Min)
+            let st = agg_eval_args(wb, owner_sheet, arena, arg_start, arg_count)
             match st.first_err {
                 .Some(err) => CellValue.Err { err },
                 .None => if st.num_count == 0 { CellValue.Int { val: 0 } } else { normalize_num_result(st.min_val) },
             }
         },
         "MAX" => {
-            let st = agg_eval_args(wb, owner_sheet, arena, arg_start, arg_count, AggNeed.Max)
+            let st = agg_eval_args(wb, owner_sheet, arena, arg_start, arg_count)
             match st.first_err {
                 .Some(err) => CellValue.Err { err },
                 .None => if st.num_count == 0 { CellValue.Int { val: 0 } } else { normalize_num_result(st.max_val) },
             }
         },
         "COUNT" => {
-            let st = agg_eval_args(wb, owner_sheet, arena, arg_start, arg_count, AggNeed.Counts)
+            let st = agg_eval_args(wb, owner_sheet, arena, arg_start, arg_count)
             match st.first_err {
                 .Some(err) => CellValue.Err { err },
                 .None => CellValue.Int { val: st.num_count.to_i64() },
             }
         },
         "COUNTA" => {
-            let st = agg_eval_args(wb, owner_sheet, arena, arg_start, arg_count, AggNeed.Counts)
+            let st = agg_eval_args(wb, owner_sheet, arena, arg_start, arg_count)
             match st.first_err {
                 .Some(err) => CellValue.Err { err },
                 .None => CellValue.Int { val: st.non_empty_count.to_i64() },
@@ -912,20 +920,57 @@ priv fn eval_node(wb: Workbook, owner_sheet: SheetId, arena: ExprArena, node_idx
 
 // ── Incremental Topological Recalculation & Dirty Tracking ──────────────────
 
+/// Which cells a change set has. Writes mostly come in order, and those need no set: the first
+/// `ordered` dirty cells ascend by sheet, row and column.
+priv struct SeenCells {
+    ordered: u64
+    others: Set<DirtyCell>
+}
+
+priv fn seen_cells_new() -> SeenCells { SeenCells { ordered: 0, others: Set.new() } }
+
+priv fn seen_cells_of(cs: ChangeSet) -> SeenCells {
+    let seen = seen_cells_new()
+    for dc in cs.dirty_cells { let _ = seen.others.insert(dc) }
+    seen
+}
+
+priv fn dirty_cell_before(a: DirtyCell, b: DirtyCell) -> bool {
+    if a.sheet != b.sheet { return a.sheet.raw < b.sheet.raw }
+    if a.row != b.row { return a.row < b.row }
+    a.col < b.col
+}
+
+priv fn record_dirty_once(dc: DirtyCell, mut seen: SeenCells, mut cs: ChangeSet) {
+    let n = cs.dirty_cells.len()
+    if seen.ordered == n && (n == 0 || dirty_cell_before(cs.dirty_cells[n - 1], dc)) {
+        cs.dirty_cells.push(dc)
+        seen.ordered = n + 1
+        return
+    }
+    let low: u64 = 0
+    let high = seen.ordered
+    while low < high {
+        let mid = low + (high - low) / 2
+        if dirty_cell_before(cs.dirty_cells[mid], dc) { low = mid + 1 } else { high = mid }
+    }
+    if low < seen.ordered && cs.dirty_cells[low] == dc { return }
+    if seen.others.insert(dc) { cs.dirty_cells.push(dc) }
+}
+
 priv fn record_dirty(
     sheet: SheetId,
     row: u32,
     row_id: RowId,
     col: u32,
-    mut seen_cells: Set<DirtyCell>,
+    mut seen_cells: SeenCells,
     mut seen_rows: Set<DirtyRow>,
     mut cs: ChangeSet,
 ) {
-    let dc = DirtyCell { sheet, row, row_id, col }
-    if seen_cells.insert(move dc) {
-        cs.dirty_cells.push(dc)
-    }
+    record_dirty_once(DirtyCell { sheet, row, row_id, col }, mut seen_cells, mut cs)
     let dr = DirtyRow { sheet, row, row_id }
+    let rows = cs.dirty_rows.len()
+    if rows > 0 && cs.dirty_rows[rows - 1] == dr { return }
     if seen_rows.insert(move dr) {
         cs.dirty_rows.push(dr)
     }
@@ -935,10 +980,11 @@ priv fn recalc_incremental(
     mut wb: Workbook,
     dirty_addrs: [CellAddr],
     move queue: Vec<StableCellKey>,
-    mut seen_cells: Set<DirtyCell>,
+    mut seen_cells: SeenCells,
     mut seen_rows: Set<DirtyRow>,
     mut cs: ChangeSet,
 ) {
+    wb.range_agg_cache.cond = cond_ranges_new()
     let broad = filter_edits(mut wb, dirty_addrs, mut queue)
     for key in std.mem.replace(mut wb.live_pending, Vec.new()) { queue.push(key) }
     if wb.volatile_formulas.len() > 0 {
@@ -965,6 +1011,7 @@ priv fn recalc_incremental(
         if pass.next.is_empty() { spill_grow_sheets(mut wb, mut pass, mut seen_cells, mut seen_rows, mut cs) }
     }
     spill_grow_sheets(mut wb, mut pass, mut seen_cells, mut seen_rows, mut cs)
+    range_cache_settle(mut wb)
 }
 
 priv fn sort_by_stamp(wb: Workbook, mut keys: Vec<StableCellKey>) {
@@ -985,7 +1032,7 @@ priv fn recalc_round(
     dirty_formulas: [StableCellKey],
     last: bool,
     mut pass: SpillPass,
-    mut seen_cells: Set<DirtyCell>,
+    mut seen_cells: SeenCells,
     mut seen_rows: Set<DirtyRow>,
     mut cs: ChangeSet,
 ) {
@@ -1054,11 +1101,10 @@ priv fn recalc_round(
             if !is_live { put_program(mut wb, key, move program) }
         }
         if is_array && is_cyclic && !again { spill_mark_cyclic(mut wb, key, mut pass, mut seen_cells, mut seen_rows, mut cs) }
-        let old_val = CellValue.Empty
         let changed = false
         let _ = wb.formulas.modify(key) { mut rec =>
             if !cell_value_exact_eq(rec.cached, next_val) {
-                old_val = std.mem.replace(mut rec.cached, cell_value_clone(next_val))
+                rec.cached = cell_value_clone(next_val)
                 changed = true
             }
         }
@@ -1066,7 +1112,7 @@ priv fn recalc_round(
         let redrawn = is_sparkline && set_sparkline(mut wb, key, move drawn)
         if !changed && !redrawn { continue }
         if workbook_get_physical_row(wb, key.sheet, key.row_id) is .Some(row) {
-            note_value_change(mut wb, CellAddr { sheet: key.sheet, row, col: key.col }, old_val, next_val)
+            note_value_change(mut wb, CellAddr { sheet: key.sheet, row, col: key.col })
             record_dirty(key.sheet, row, key.row_id, key.col, mut seen_cells, mut seen_rows, mut cs)
         }
     }
@@ -1202,13 +1248,13 @@ priv fn apply_single_cell_write(
     mut appended: Vec<AppendedRowsInfo>,
     mut dirty_addrs: Vec<CellAddr>,
     mut dirty_formulas: Vec<StableCellKey>,
-    mut seen_cells: Set<DirtyCell>,
+    mut seen_cells: SeenCells,
     mut seen_rows: Set<DirtyRow>,
     mut cs: ChangeSet,
     mut undo: CellUndoBatch,
 ) {
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
-    let before = range_cache_value_before(wb, sheet, row, col)
+    let before = value_before_write(wb, sheet, row, col)
     // Ensure row exists
     let old_cols = wb.sheets[sidx].col_count
     let grew = false
@@ -1220,8 +1266,8 @@ priv fn apply_single_cell_write(
     let .Some(rid) = sheet_get_row_id(wb.sheets[sidx], row) else { return }
     let key = StableCellKey { sheet, row_id: rid, col }
 
-    let content = take_cell_content(mut wb, sidx, row, key, mut undo)
-    undo.cells.push(UndoCell { row_id: rid, sheet, col, content })
+    let had_formula = sheet_is_formula(wb.sheets[sidx], row, col)
+    let old_formula: Option<u32> = if had_formula { keep_cell_formula(mut wb, key, mut undo) } else { .None }
 
     let new_raw: RawCell = match move input {
         CellInput.Empty => RawCell.Empty,
@@ -1239,26 +1285,82 @@ priv fn apply_single_cell_write(
         },
     }
 
-    let _ = sheet_set_raw(mut wb.sheets[sidx], row, col, move new_raw)
+    let old = sheet_set_raw(mut wb.sheets[sidx], row, col, move new_raw)
+    if old_formula is .Some(content) {
+        undo_keep_formula_cell(mut undo, rid, sheet, col, content)
+    } else {
+        undo_keep_cell(mut undo, rid, sheet, col, if had_formula { RawCell.Empty } else { move old })
+    }
     if grew || wb.sheets[sidx].col_count != old_cols {
         push_open_range_dependents(wb, sheet, mut dirty_formulas)
     }
 
-    range_cache_note_write(mut wb, sheet, row, col, before)
+    note_cell_write(mut wb, CellAddr { sheet, row, col }, before)
 
     dirty_addrs.push(CellAddr { sheet, row, col })
     record_dirty(sheet, row, rid, col, mut seen_cells, mut seen_rows, mut cs)
 }
 
-/// Keep the content of a cell about to be written, and take its formula out. Returns its
-/// `UndoCell.content`.
-priv fn take_cell_content(mut wb: Workbook, sidx: u64, row: u32, key: StableCellKey, mut undo: CellUndoBatch) -> u32 {
-    let raw = sheet_get_raw(wb.sheets[sidx], row, key.col)
-    if !(raw is RawCell.Formula) { return undo_keep_value(mut undo, move raw) }
-    let .Some(f) = move take_formula(mut wb, key) else { return UNDO_EMPTY }
+/// Write literals where no formula can be concerned (`recalc_is_idle`).
+priv fn write_plain_cells(
+    mut wb: Workbook,
+    move writes: Vec<CellWriteOp>,
+    mut appended: Vec<AppendedRowsInfo>,
+    mut cs: ChangeSet,
+    mut undo: CellUndoBatch,
+) {
+    let seen_cells = seen_cells_new()
+    let seen_rows: Set<DirtyRow> = Set.new()
+    for w in move writes {
+        let CellWriteOp { sheet, row, col, input } = move w
+        let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { continue }
+        while sheet_row_count(wb.sheets[sidx]) <= row {
+            note_appended_row(mut appended, sheet, sheet_append_empty_row(mut wb.sheets[sidx]))
+            cs.structural_changed = true
+        }
+        if col + 1 > wb.sheets[sidx].col_count { wb.sheets[sidx].col_count = col + 1 }
+        let raw: RawCell = match move input {
+            CellInput.Empty => RawCell.Empty,
+            CellInput.Int { val } => RawCell.Int { val },
+            CellInput.Float { val } => RawCell.Float { val },
+            CellInput.Bool { val } => RawCell.Bool { val },
+            CellInput.Text { val } => RawCell.Text { val: move val },
+            CellInput.Formula { .. } => continue,
+        }
+        let rid = wb.sheets[sidx].row_ids[row.to_u64()]
+        let slot = wb.sheets[sidx].phys_to_slot[row.to_u64()].to_u64()
+        // The rows of a table are as wide as its first
+        let width = if col == undo.run.col { undo.run.cols.to_u64() } else { 0 }
+        let old = row_cells_put(mut wb.sheets[sidx].row_slots[slot], col, move raw, width)
+        undo_keep_cell(mut undo, rid, sheet, col, move old)
+        record_dirty(sheet, row, rid, col, mut seen_cells, mut seen_rows, mut cs)
+    }
+}
+
+/// Whether nothing would come of a recalculation after literals are written: there is no formula, and
+/// none has left anything behind.
+priv fn recalc_is_idle(wb: Workbook) -> bool {
+    wb.formulas.is_empty() && wb.live_pending.is_empty() && wb.spills.released.is_empty() && wb.range_agg_cache.keys.items.is_empty()
+}
+
+priv fn has_tables(wb: Workbook) -> bool {
+    for i in 0..wb.sheets.len() { if !wb.sheets[i].tables.is_empty() { return true } }
+    false
+}
+
+/// What is left to do instead of a recalculation with `recalc_is_idle`.
+priv fn skip_recalc(mut wb: Workbook) {
+    wb.cell_edits = cell_edits_new()
+    wb.spills.grown.clear()
+    wb.range_agg_cache.cond = cond_ranges_new()
+}
+
+/// Take the formula out of a cell about to be written and keep it. Returns its `UndoCell.content`.
+priv fn keep_cell_formula(mut wb: Workbook, key: StableCellKey, mut undo: CellUndoBatch) -> Option<u32> {
+    let .Some(f) = move take_formula(mut wb, key) else { return .None }
     let t = template_import(mut undo.pool, wb.templates, f.template)
     template_release(mut wb.templates, f.template)
-    undo_keep_formula(mut undo, t, f.stamp, move f.raw_source)
+    .Some(undo_keep_formula(mut undo, t, f.stamp, move f.raw_source))
 }
 
 /// Exchange the content of all written cells with the one kept, last cell first for an undo, so that a
@@ -1270,13 +1372,18 @@ priv fn swap_cells(
     mut dirty_keys: Vec<StableCellKey>,
     mut dirty_formulas: Vec<StableCellKey>,
 ) -> CellUndoBatch {
-    let CellUndoBatch { cells, values, formulas, sources, pool } = move batch
+    let n = undo_batch_len(batch)
+    let CellUndoBatch { cells, run, values, formulas, sources, pool, .. } = move batch
+    let is_run = run.count > 0
+    // No cell is in a run twice, so the order makes no difference
+    let forward = !undo || is_run
     let out = cell_undo_batch_new()
-    let n = cells.len()
+    if is_run && !run.kept { out.values.reserve(n) }
+    dirty_keys.reserve(n)
     track_edits(mut wb, n)
     for k in 0..n {
-        let i = if undo { n - 1 - k } else { k }
-        let it = cells[i]
+        let i = if forward { k } else { n - 1 - k }
+        let it = if is_run { undo_run_cell(run, i.to_u32()) } else { cells[i] }
         let key = StableCellKey { sheet: it.sheet, row_id: it.row_id, col: it.col }
         let is_formula = it.content != UNDO_EMPTY && it.content >= UNDO_FORMULA
         let saved = if is_formula { formulas[(it.content - UNDO_FORMULA).to_u64()] } else { UndoFormula { stamp: 0, template_id: 0, source: 0 } }
@@ -1295,27 +1402,36 @@ priv fn swap_cells(
             },
             .None => .None,
         }
-        let .Some((sidx, row)) = place else {
-            // The cell is gone; maybe it comes back
-            cells[i].content = if is_formula {
-                let t = template_import(mut out.pool, pool, saved.template_id)
-                undo_keep_formula(mut out, t, saved.stamp, move source)
-            } else {
-                undo_keep_value(mut out, move value)
+        // What the cell has now, or if it is gone, still what it had: maybe it comes back
+        let formula: Option<u32> = .None
+        let old = RawCell.Empty
+        if place is .Some((sidx, row)) {
+            let before = value_before_write(wb, it.sheet, row, it.col)
+            let had_formula = sheet_is_formula(wb.sheets[sidx], row, it.col)
+            if had_formula { formula = keep_cell_formula(mut wb, key, mut out) }
+            if is_formula {
+                install_saved(mut wb, key, pool, saved.template_id, move source, saved.stamp)
+                dirty_formulas.push(key)
             }
-            continue
+            old = sheet_set_raw(mut wb.sheets[sidx], row, it.col, move value)
+            if had_formula { old = RawCell.Empty }
+            note_cell_write(mut wb, CellAddr { sheet: it.sheet, row, col: it.col }, before)
+            dirty_keys.push(key)
+        } else if is_formula {
+            let t = template_import(mut out.pool, pool, saved.template_id)
+            formula = .Some(undo_keep_formula(mut out, t, saved.stamp, move source))
+        } else {
+            old = move value
         }
-        let before = range_cache_value_before(wb, it.sheet, row, it.col)
-        cells[i].content = take_cell_content(mut wb, sidx, row, key, mut out)
-        if is_formula {
-            install_saved(mut wb, key, pool, saved.template_id, move source, saved.stamp)
-            dirty_formulas.push(key)
+        if !forward {
+            cells[i].content = formula ?? undo_keep_value(mut out, move old)
+        } else if formula is .Some(content) {
+            undo_keep_formula_cell(mut out, it.row_id, it.sheet, it.col, content)
+        } else {
+            undo_keep_cell(mut out, it.row_id, it.sheet, it.col, move old)
         }
-        let _ = sheet_set_raw(mut wb.sheets[sidx], row, it.col, move value)
-        range_cache_note_write(mut wb, it.sheet, row, it.col, before)
-        dirty_keys.push(key)
     }
-    out.cells = move cells
+    if !forward { out.cells = move cells }
     out
 }
 
@@ -1359,22 +1475,30 @@ pub fn workbook_set_cells(mut wb: Workbook, move writes: Vec<CellWriteOp>) -> Ch
     }
     wb.revision = wb.revision + 1
     let cs = empty_change_set(wb.revision)
-    let seen_cells: Set<DirtyCell> = Set.new()
+    let undo = cell_undo_batch_new()
+    let appended: Vec<AppendedRowsInfo> = Vec.new()
+    let formulas: u64 = 0
+    for i in 0..writes.len() { if writes[i].input is CellInput.Formula { .. } { formulas = formulas + 1 } }
+    cs.dirty_cells.reserve(writes.len())
+
+    if formulas == 0 && recalc_is_idle(wb) && !has_tables(wb) {
+        write_plain_cells(mut wb, move writes, mut appended, mut cs, mut undo)
+        skip_recalc(mut wb)
+        if undo_batch_len(undo) > 0 {
+            history_push(mut wb.history, HistoryEntry.CellBatch { items: move undo, appended_rows: move appended })
+        }
+        return cs
+    }
+
+    let seen_cells = seen_cells_new()
     let seen_rows: Set<DirtyRow> = Set.new()
     let dirty_addrs: Vec<CellAddr> = Vec.with_capacity(writes.len())
     let dirty_formulas: Vec<StableCellKey> = Vec.new()
-    let undo = cell_undo_batch_new()
-    undo.cells.reserve(writes.len())
-    let appended: Vec<AppendedRowsInfo> = Vec.new()
     if writes.len() > 1000 {
         // Growing step by step would hold everything twice for a moment
-        let formulas: u64 = 0
-        for i in 0..writes.len() { if writes[i].input is CellInput.Formula { .. } { formulas = formulas + 1 } }
         wb.formulas.reserve(formulas)
         dep_graph_reserve(mut wb.deps, formulas)
         dirty_formulas.reserve(formulas)
-        seen_cells.reserve(writes.len())
-        cs.dirty_cells.reserve(writes.len())
     }
 
     track_edits(mut wb, writes.len())
@@ -1409,7 +1533,7 @@ pub fn workbook_set_cells(mut wb: Workbook, move writes: Vec<CellWriteOp>) -> Ch
     for g in std.mem.replace(mut wb.spills.grown, Vec.new()) {
         for id in g.row_ids { note_appended_row(mut appended, g.sheet, id) }
     }
-    if !undo.cells.is_empty() {
+    if undo_batch_len(undo) > 0 {
         let nested = wb.history.grouping || renames.is_empty()
         if !nested { history_begin_group(mut wb.history) }
         history_push(mut wb.history, HistoryEntry.CellBatch { items: move undo, appended_rows: move appended })
@@ -1487,7 +1611,7 @@ pub fn workbook_insert_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count
     wb.revision = wb.revision + 1
     let cs = empty_change_set(wb.revision)
     cs.structural_changed = true
-    let seen_cells: Set<DirtyCell> = Set.new()
+    let seen_cells = seen_cells_new()
     let seen_rows: Set<DirtyRow> = Set.new()
 
     for i in 0..inserted_ids.len() {
@@ -1515,7 +1639,11 @@ priv fn delete_rows_keeping(mut wb: Workbook, sidx: u64, at_row: u32, count: u32
     for row in at_row..(at_row + count) {
         for key in formula_keys_in_row(wb, sidx, row) { keep_deleted_formula(mut wb, key, mut lost) }
     }
-    sheet_delete_rows(mut wb.sheets[sidx], at_row, count)
+    let deleted = sheet_delete_rows(mut wb.sheets[sidx], at_row, count)
+    for i in 0..deleted.len() {
+        lost.cell_bytes = lost.cell_bytes + row_cells_bytes(deleted[i].cells) + deleted[i].formats.len() * std.mem.size_of<(u32, CellFormat)>()
+    }
+    deleted
 }
 
 pub fn workbook_delete_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count: u32) -> ChangeSet {
@@ -1541,7 +1669,7 @@ pub fn workbook_delete_rows(mut wb: Workbook, sheet: SheetId, at_row: u32, count
     wb.revision = wb.revision + 1
     let cs = empty_change_set(wb.revision)
     cs.structural_changed = true
-    let seen_cells: Set<DirtyCell> = Set.new()
+    let seen_cells = seen_cells_new()
     let seen_rows: Set<DirtyRow> = Set.new()
 
     let name_patches = edit_names(mut wb, sheet, edit, mut dirty_formulas)
@@ -1574,7 +1702,7 @@ pub fn workbook_reorder_rows(mut wb: Workbook, sheet: SheetId, move new_order: V
     wb.revision = wb.revision + 1
     let cs = empty_change_set(wb.revision)
     cs.structural_changed = true
-    let seen_cells: Set<DirtyCell> = Set.new()
+    let seen_cells = seen_cells_new()
     let seen_rows: Set<DirtyRow> = Set.new()
 
     let name_patches = reorder_name_rows(mut wb, sheet, old_to_new.view_of(), mut dirty_formulas)
@@ -1637,7 +1765,7 @@ priv fn shift_key_cols(mut keys: Vec<StableCellKey>, sheet: SheetId, at_col: u32
 }
 
 priv fn recalc_into(mut wb: Workbook, keys: [StableCellKey], mut cs: ChangeSet) {
-    let seen_cells: Set<DirtyCell> = Set.new()
+    let seen_cells = seen_cells_new()
     let seen_rows: Set<DirtyRow> = Set.new()
     let no_addrs: Vec<CellAddr> = Vec.new()
     recalc_incremental(mut wb, no_addrs.view_of(), keys.to_vec(), mut seen_cells, mut seen_rows, mut cs)
@@ -1684,7 +1812,11 @@ priv fn delete_cols_keeping(mut wb: Workbook, sidx: u64, at_col: u32, count: u32
     for key in formula_keys_from_col(wb, wb.sheets[sidx].id, at_col) {
         if key.col - at_col < count { keep_deleted_formula(mut wb, key, mut lost) }
     }
-    sheet_delete_cols(mut wb.sheets[sidx], at_col, count)
+    let deleted = sheet_delete_cols(mut wb.sheets[sidx], at_col, count)
+    for i in 0..deleted.cells.len() {
+        if deleted.cells[i].cell is RawCell.Text { val } { lost.cell_bytes = lost.cell_bytes + val.len() }
+    }
+    deleted
 }
 
 pub fn workbook_delete_cols(mut wb: Workbook, sheet: SheetId, at_col: u32, count: u32) -> ChangeSet {
@@ -1981,9 +2113,9 @@ pub fn workbook_set_cell_formats(mut wb: Workbook, sheet: SheetId, move edits: V
         return empty_change_set(wb.revision)
     }
     let cs = empty_change_set(wb.revision + 1)
-    let seen_cells: Set<DirtyCell> = Set.new()
+    let seen_cells = seen_cells_new()
     let seen_rows: Set<DirtyRow> = Set.new()
-    let items: Vec<CellFormatUndoItem> = Vec.with_capacity(edits.len())
+    let items: Vec<CellFormatUndoItem> = Vec.new()
     for i in 0..edits.len() {
         let e = edits[i]
         if e.col.to_u64() >= MAX_REF_COLS { continue }
@@ -2149,6 +2281,7 @@ pub fn workbook_undo(mut wb: Workbook) -> Option<ChangeSet> {
     let cs = finish_history_step(mut wb, dirty_keys.view_of(), dirty_formulas.view_of(), structural_changed)
 
     wb.history.redo_stack.push(move entry)
+    history_trim(mut wb.history)
     .Some(move cs)
 }
 
@@ -2165,6 +2298,7 @@ pub fn workbook_redo(mut wb: Workbook) -> Option<ChangeSet> {
     let cs = finish_history_step(mut wb, dirty_keys.view_of(), dirty_formulas.view_of(), structural_changed)
 
     wb.history.undo_stack.push(move entry)
+    history_trim(mut wb.history)
     .Some(move cs)
 }
 
@@ -2180,15 +2314,21 @@ priv fn finish_history_step(
     wb.revision = wb.revision + 1
     let cs = empty_change_set(wb.revision)
     cs.structural_changed = structural_changed
-    let seen_cells: Set<DirtyCell> = Set.new()
+    let seen_cells = seen_cells_new()
     let seen_rows: Set<DirtyRow> = Set.new()
-    let dirty_addrs: Vec<CellAddr> = Vec.with_capacity(dirty_keys.len())
+    let idle = dirty_formulas.is_empty() && recalc_is_idle(wb)
+    let dirty_addrs: Vec<CellAddr> = Vec.with_capacity(if idle { 0 } else { dirty_keys.len() })
+    cs.dirty_cells.reserve(dirty_keys.len())
     for i in 0..dirty_keys.len() {
         let key = dirty_keys[i]
         if workbook_get_physical_row(wb, key.sheet, key.row_id) is .Some(row) {
-            dirty_addrs.push(CellAddr { sheet: key.sheet, row, col: key.col })
+            if !idle { dirty_addrs.push(CellAddr { sheet: key.sheet, row, col: key.col }) }
             record_dirty(key.sheet, row, key.row_id, key.col, mut seen_cells, mut seen_rows, mut cs)
         }
+    }
+    if idle {
+        skip_recalc(mut wb)
+        return cs
     }
     recalc_incremental(
         mut wb,
@@ -2204,7 +2344,7 @@ priv fn finish_history_step(
 /// Remove the rows a cell batch appended, once its cells are back to their old content.
 priv fn remove_appended_rows(
     mut wb: Workbook,
-    items: [UndoCell],
+    items: CellUndoBatch,
     appended: [AppendedRowsInfo],
     mut dirty_formulas: Vec<StableCellKey>,
 ) {
@@ -2216,11 +2356,13 @@ priv fn remove_appended_rows(
         // Appended rows are contiguous, so the first one locates them all
         let .Some(first) = sheet_get_physical_row(wb.sheets[sidx], appended[i].row_ids[0]) else { continue }
         // Dependents can only be found while the written cells still have an address
-        for k in 0..items.len() {
-            if items[k].sheet != sheet { continue }
-            let .Some(row) = sheet_get_physical_row(wb.sheets[sidx], items[k].row_id) else { continue }
+        let written = if wb.formulas.is_empty() { 0 } else { undo_batch_len(items) }
+        for k in 0..written {
+            let it = undo_batch_cell(items, k)
+            if it.sheet != sheet { continue }
+            let .Some(row) = sheet_get_physical_row(wb.sheets[sidx], it.row_id) else { continue }
             if row >= first {
-                dep_graph_direct_dependents(wb.deps, CellAddr { sheet, row, col: items[k].col }, mut dirty_formulas)
+                dep_graph_direct_dependents(wb.deps, CellAddr { sheet, row, col: it.col }, mut dirty_formulas)
             }
         }
         for area in spills_on_sheet(wb.spills, sheet) { dep_graph_area_dependents(wb.deps, area, mut dirty_formulas) }
@@ -2310,7 +2452,7 @@ priv fn revert_history_entry(
             let items = swap_cells(mut wb, move items, true, mut dirty_keys, mut dirty_formulas)
             if !appended_rows.is_empty() {
                 structural_changed = true
-                remove_appended_rows(mut wb, items.cells.view_of(), appended_rows.view_of(), mut dirty_formulas)
+                remove_appended_rows(mut wb, items, appended_rows.view_of(), mut dirty_formulas)
             }
             HistoryEntry.CellBatch { items: move items, appended_rows: move appended_rows }
         },
@@ -2694,7 +2836,7 @@ priv fn replay_other_entry(
 /// Apply commands in order. The whole batch is one undo step.
 pub fn workbook_apply_batch(mut wb: Workbook, move cmds: Vec<Command>) -> ChangeSet {
     let merged = empty_change_set(wb.revision)
-    let seen_cells: Set<DirtyCell> = Set.new()
+    let seen_cells = seen_cells_new()
     let seen_rows: Set<DirtyRow> = Set.new()
 
     // Group consecutive SetCell commands into a single CellBatch undo + recalc pass!
@@ -2743,17 +2885,14 @@ pub fn workbook_apply_batch(mut wb: Workbook, move cmds: Vec<Command>) -> Change
 priv fn merge_change_set(
     mut dst: ChangeSet,
     src: ChangeSet,
-    mut seen_cells: Set<DirtyCell>,
+    mut seen_cells: SeenCells,
     mut seen_rows: Set<DirtyRow>,
 ) {
     if src.structural_changed {
         dst.structural_changed = true
     }
     for i in 0..src.dirty_cells.len() {
-        let dc = src.dirty_cells[i]
-        if seen_cells.insert(move dc) {
-            dst.dirty_cells.push(dc)
-        }
+        record_dirty_once(src.dirty_cells[i], mut seen_cells, mut dst)
     }
     for i in 0..src.dirty_rows.len() {
         let dr = src.dirty_rows[i]

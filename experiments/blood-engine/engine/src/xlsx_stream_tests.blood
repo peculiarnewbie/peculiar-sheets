@@ -1,0 +1,392 @@
+namespace engine
+
+// Reading files piece by piece, and formulas that a file gives once for many cells.
+
+// ── Pieces ──────────────────────────────────────────────────────────────────
+
+/// A text that is different for each `n` and has something to decode in it.
+priv fn xs_text(n: u64) -> str {
+    match n % 7 {
+        0 => "plain ${n}",
+        1 => "é€😀 ${n}",
+        2 => "<a> & \"b\" ${n}",
+        3 => " _x0041_${n} ",
+        4 => "line\r\nbreak ${n}",
+        5 => "${n}${xt_repeat("long ", n % 300)}",
+        _ => "${n}_",
+    }
+}
+
+test "xlsx_texts_are_whole_where_pieces_of_a_part_meet" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "S", 3000, 2)
+    for row in 0u32..3000 {
+        let _ = sheet_set_raw(mut wb.sheets[0], row, 0, RawCell.Text { val: xs_text(row.to_u64()) })
+        let _ = sheet_set_raw(mut wb.sheets[0], row, 1, RawCell.Text { val: xs_text(row.to_u64() % 50) })
+    }
+    let data = xt_save(wb, [])
+    assert xt_part(data.view_of(), "xl/sharedStrings.xml").len() > 3 * XLSX_FEED_OUT
+    let back = xt_load(data.view_of()).wb
+    assert back.sheets.len() == 1
+    for row in 0u32..3000 {
+        assert xt_text(back, XT_A, row, 0, xs_text(row.to_u64()))
+        assert xt_text(back, XT_A, row, 1, xs_text(row.to_u64() % 50))
+    }
+}
+
+test "xlsx_a_well_packed_part_is_read_in_pieces" {
+    // 4 MB of blanks, packed about a thousandfold
+    let rows = "<row r=\"1\"><c r=\"A1\"><v>1</v></c>${xt_repeat(" ", 4194304)}<c r=\"B1\"><v>2</v></c></row>"
+    let data = xt_rows(rows)
+    assert data.len() < 65536
+    let wb = xt_load(data.view_of()).wb
+    assert xt_shown(wb, XT_A, 0, 0) == "1"
+    assert xt_shown(wb, XT_A, 0, 1) == "2"
+}
+
+/// Replace each occurrence of four bytes.
+priv fn xs_patch(mut data: Vec<u8>, old: u32, new: u32) -> u64 {
+    let hits: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= data.len() {
+        let found = true
+        for k in 0u32..4 {
+            if data[i + k.to_u64()] != (old >> (k * 8)).to_u8() { found = false }
+        }
+        if found {
+            for k in 0u32..4 { data[i + k.to_u64()] = (new >> (k * 8)).to_u8() }
+            hits = hits + 1
+            i = i + 4
+        } else {
+            i = i + 1
+        }
+    }
+    hits
+}
+
+priv fn xs_entry(data: [u8], path: str) -> (u32, u64) {
+    let archive = zip.Archive.from_bytes(data) ?? zip.Archive.new()
+    let all = archive.entries()
+    for i in 0..all.len() {
+        if all[i].path == path { return (all[i].crc32, all[i].uncompressed_size) }
+    }
+    (0, 0)
+}
+
+test "xlsx_a_part_must_have_its_checksum_and_size" {
+    let rows = xt_repeat("<row><c><v>123456</v></c></row>", 9000)
+    let good = xt_rows(rows)
+    assert xt_error(good.view_of()) == "loaded"
+    let (crc, size) = xs_entry(good.view_of(), "xl/worksheets/sheet1.xml")
+    assert size > 200000
+    for bad in [crc ^ 1, crc ^ 0x80000000] {
+        let data = xt_rows(rows)
+        assert xs_patch(mut data, crc, bad) == 2
+        assert xt_error(data.view_of()) != "loaded"
+    }
+    for bad in [size - 1, size + 1, 10] {
+        let data = xt_rows(rows)
+        assert xs_patch(mut data, size.to_u32(), bad.to_u32()) == 2
+        assert xt_error(data.view_of()) != "loaded"
+    }
+}
+
+test "xlsx_reads_parts_that_are_not_packed" {
+    let sheet = r#"<worksheet><sheetData><row><c t="s"><v>1</v></c><c><v>5</v></c></row></sheetData></worksheet>"#
+    let archive = zip.Archive.new()
+    let parts: Vec<(str, str)> = [
+        ("xl/workbook.xml", XT_BOOK), ("xl/_rels/workbook.xml.rels", XT_RELS),
+        ("xl/sharedStrings.xml", "<sst><si><t>a</t></si><si><t>b&amp;c</t></si></sst>"), ("xl/worksheets/sheet1.xml", sheet),
+    ]
+    for i in 0..parts.len() {
+        let _ = try archive.put(parts[i].0, std.bytes.of_str(parts[i].1), .Stored)
+    }
+    let data = zip.Archive.to_bytes(archive)
+    let wb = xt_load(data.view_of()).wb
+    assert wb.sheets.len() == 1
+    assert xt_text(wb, XT_A, 0, 1, "5") == false
+    assert xt_shown(wb, XT_A, 0, 1) == "5"
+    let (crc, _) = xs_entry(data.view_of(), "xl/worksheets/sheet1.xml")
+    assert xs_patch(mut data, crc, crc ^ 1) == 2
+    assert xt_error(data.view_of()) != "loaded"
+}
+
+// ── Cells that are not as usual ─────────────────────────────────────────────
+
+test "xlsx_reads_values_with_more_than_text_in_them" {
+    let cells: Vec<(str, str)> = [
+        ("<c><v>12</v></c>", "12"),
+        ("<c>\n <v>12</v>\n </c>", "12"),
+        ("<c><v><!-- x -->12</v></c>", "12"),
+        ("<c><v>1<!-- x -->2</v></c>", "12"),
+        ("<c><v><![CDATA[12]]></v></c>", "12"),
+        ("<c><v>1<![CDATA[2]]></v></c>", "12"),
+        ("<c><v>1<?x y?>2</v></c>", "12"),
+        ("<c><v>&#49;2</v></c>", "12"),
+        ("<c><v a=\"b\">12</v></c>", "12"),
+        ("<c><v>1<w>7</w>2</v></c>", "12"),
+        ("<c><v ></v ></c>", ""),
+        ("<c><v/></c>", ""),
+        ("<c></c>", ""),
+        ("<c/>", ""),
+        ("<c><x/><v>12</v></c>", "12"),
+        ("<c><v>12</v><x><v>13</v></x></c>", "12"),
+        ("<c><v>-12</v></c>", "-12"),
+        ("<c><v>0012</v></c>", "12"),
+        ("<c><v>123456789012345678901</v></c>", "1.2345678901234568e20"),
+        ("<c><f>6*2</f><v>1<!-- x -->3</v></c>", "12"),
+        ("<c><f>6*2</f></c>", "12"),
+        ("<c><v>13</v><f>6*2</f></c>", "12"),
+        ("<c t=\"str\"><v>a\r\nb</v></c>", "a\nb"),
+        ("<c t=\"str\"><v>a&#13;b</v></c>", "a\rb"),
+    ]
+    for i in 0..cells.len() {
+        let wb = xt_load(xt_rows("<row>${cells[i].0}<c><v>99</v></c></row>").view_of()).wb
+        assert wb.sheets.len() == 1
+        let want = cells[i].1
+        assert xt_shown(wb, XT_A, 0, 0) == want
+        assert xt_shown(wb, XT_A, 0, 1) == "99"
+    }
+    for bad in ["<c><v>1</w></c>", "<c><v>1", "<c><v>", "<c><v>1</c>", "<c><v>1<w></v></w></c>"] {
+        assert xt_error(xt_rows("<row>${bad}</row>").view_of()) != "loaded"
+    }
+}
+
+test "xlsx_reads_shared_strings_of_any_shape" {
+    let strings = "<sst><si><t>a</t></si><si><t/></si><si/><si><r><t>b</t></r><r><t>c</t></r></si><si><t>d<!-- x -->e</t></si><x/><si><t>f\r\ng</t><rPh><t>no</t></rPh></si><si> <t>_x0041_</t></si><si><t>h</t><r><t>i</t></r></si></sst>"
+    let want: Vec<str> = ["a", "", "", "bc", "de", "f\ng", "A", "hi"]
+    let rows = ["<row><c t=\"s\"><v>${i}</v></c><c><v>1</v></c></row>" for i in 0..want.len()]
+    let all = ""
+    for i in 0..rows.len() { all = "${all}${rows[i]}" }
+    let data = xt_zip([
+        ("xl/workbook.xml", XT_BOOK), ("xl/_rels/workbook.xml.rels", XT_RELS), ("xl/sharedStrings.xml", strings),
+        ("xl/worksheets/sheet1.xml", "<worksheet><sheetData>${all}</sheetData></worksheet>"),
+    ])
+    let wb = xt_load(data.view_of()).wb
+    assert wb.sheets.len() == 1
+    for i in 0..want.len() { assert xt_shown(wb, XT_A, i.to_u32(), 0) == want[i] }
+}
+
+test "xlsx_strings_are_stored_once" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "S", 400, 2)
+    for row in 0u32..400 {
+        let _ = sheet_set_raw(mut wb.sheets[0], row, 0, RawCell.Text { val: xs_text(row.to_u64() % 40) })
+        let _ = sheet_set_raw(mut wb.sheets[0], row, 1, RawCell.Text { val: if row % 2 == 0 { "a" } else { " a" } })
+    }
+    let data = xt_save(wb, [])
+    let strings = xt_part(data.view_of(), "xl/sharedStrings.xml")
+    assert xs_count(strings, "<si>") == 42
+    assert xt_same_cells(wb, xt_load(data.view_of()).wb, XT_A, 400, 2)
+}
+
+// ── Shared formulas ─────────────────────────────────────────────────────────
+
+priv fn xs_count(text: str, piece: str) -> u64 {
+    let hits: u64 = 0
+    let at: u64 = 0
+    while at + piece.len() <= text.len() {
+        if std.bytes.eq(std.bytes.of_str(text)[at..at + piece.len()], piece) {
+            hits = hits + 1
+            at = at + piece.len()
+        } else {
+            at = at + 1
+        }
+    }
+    hits
+}
+
+test "xlsx_shared_formulas_use_one_template" {
+    let rows = "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f t=\"shared\" ref=\"B1:B500\" si=\"0\">A1*$$A$$1+SUM(A$$1:A1)</f></c></row>"
+    for row in 2..501 {
+        rows = "${rows}<row r=\"${row}\"><c r=\"A${row}\"><v>${row}</v></c><c r=\"B${row}\"><f t=\"shared\" si=\"0\"/></c></row>"
+    }
+    let wb = xt_load(xt_rows(rows).view_of()).wb
+    assert wb.formulas.len() == 500
+    assert xt_formula(wb, XT_A, 499, 1) == "=A500*$$A$$1+SUM(A$$1:A500)"
+    assert xt_shown(wb, XT_A, 499, 1) == "125750"
+    let first = xlsx_template_at(wb, wb.sheets[0], 0, 1) ?? 999
+    assert xlsx_template_at(wb, wb.sheets[0], 499, 1) == .Some(first)
+    assert wb.templates.items[first.to_u64()].uses == 500
+    // Changes still reach each of them
+    let _ = workbook_set_cell(mut wb, XT_A, 0, 0, CellInput.Int { val: 2 })
+    assert xt_shown(wb, XT_A, 499, 1) == "126251"
+}
+
+test "xlsx_formulas_in_table_headers_are_not_shared" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "S", 9, 4)
+    xs_fill(mut wb, 0, 0, 9, "=ROW(B1)&\"\"")
+    assert workbook_add_table(mut wb, XT_A, bi_table("Sales", 3, 0, 6, 2)).is_ok()
+    let data = xt_save(wb, [])
+    let sheet = xt_part(data.view_of(), "xl/worksheets/sheet1.xml")
+    assert std.text.contains(sheet, "ref=\"A1:A3\"")
+    assert std.text.contains(sheet, "ref=\"A5:A9\"")
+    let back = xt_load(data.view_of()).wb
+    for row in [0u32, 1, 2, 4, 5, 6, 7, 8] { assert xt_formula(back, XT_A, row, 0) == xt_formula(wb, XT_A, row, 0) }
+}
+
+test "xlsx_shared_formulas_that_need_a_text_of_their_own" {
+    let book = r#"<workbook xmlns="m" xmlns:r="r"><sheets><sheet name="One" sheetId="1" r:id="rId1"/></sheets><definedNames><definedName name="Rate">One!$A$1</definedName></definedNames></workbook>"#
+    let shared = [
+        // Out of the grid, above and to the left
+        "<c r=\"C2\"><f t=\"shared\" si=\"0\">A1+1</f></c>",
+        "<c r=\"D2\"><f t=\"shared\" si=\"1\">Rate*A2</f></c>",
+        "<c r=\"E2\"><f t=\"shared\" si=\"2\">SUM(A$$3:A2)</f></c>",
+        "<c r=\"F2\"><f t=\"shared\" si=\"3\">Nowhere!A1+#REF!</f></c>",
+        "<c r=\"G2\"><f t=\"shared\" si=\"4\">A2+</f></c>",
+        "<c r=\"H2\"><f t=\"shared\" si=\"5\">One!A2&amp;\"x\"</f></c>",
+    ]
+    let second = ""
+    for i in 0..shared.len() { second = "${second}${shared[i]}" }
+    let sheet = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>5</v></c><c r=\"C1\"><f t=\"shared\" si=\"0\"/><v>7</v></c></row><row r=\"2\"><c r=\"A2\"><v>6</v></c>${second}</row><row r=\"3\"><c r=\"A3\"><v>7</v></c><c r=\"B3\"><f t=\"shared\" si=\"0\"/></c><c r=\"C3\"><f t=\"shared\" si=\"0\"/></c><c r=\"D3\"><f t=\"shared\" si=\"1\"/></c><c r=\"E3\"><f t=\"shared\" si=\"2\"/></c><c r=\"F3\"><f t=\"shared\" si=\"3\"/></c><c r=\"G3\"><f t=\"shared\" si=\"4\"/></c><c r=\"H3\"><f t=\"shared\" si=\"5\"/></c></row><row r=\"4\"><c r=\"A4\"><v>8</v></c><c r=\"E4\"><f t=\"shared\" si=\"2\"/></c></row></sheetData></worksheet>"
+    let data = xt_zip([("xl/workbook.xml", book), ("xl/_rels/workbook.xml.rels", XT_RELS), ("xl/worksheets/sheet1.xml", sheet)])
+    let wb = xt_load(data.view_of()).wb
+    assert wb.sheets.len() == 1
+    // Before its first cell there is nothing to share
+    assert xt_shown(wb, XT_A, 0, 2) == "7"
+    assert xt_formula(wb, XT_A, 2, 1) == "=#REF!+1"
+    assert xt_formula(wb, XT_A, 2, 2) == "=A2+1"
+    assert xt_shown(wb, XT_A, 2, 2) == "7"
+    assert xt_formula(wb, XT_A, 2, 3) == "=Rate*A3"
+    assert xt_shown(wb, XT_A, 2, 3) == "35"
+    assert xt_shown(wb, XT_A, 1, 4) == "13"
+    assert xt_shown(wb, XT_A, 2, 4) == "7"
+    assert xt_shown(wb, XT_A, 3, 4) == "15"
+    assert xt_shown(wb, XT_A, 2, 5) == "#REF!"
+    assert xt_formula(wb, XT_A, 2, 7) == "=One!A3&\"x\""
+    assert xt_shown(wb, XT_A, 2, 7) == "7x"
+}
+
+priv fn xs_fill(mut wb: Workbook, col: u32, from: u32, to: u32, source: str) {
+    let writes: Vec<CellWriteOp> = Vec.new()
+    for row in from..to {
+        let moved = workbook_shift_formula_text(wb, source, (row - from).to_i64(), 0)
+        writes.push(CellWriteOp { sheet: XT_A, row, col, input: CellInput.Formula { source: move moved } })
+    }
+    let _ = workbook_set_cells(mut wb, move writes)
+}
+
+test "xlsx_writes_a_column_of_one_formula_once" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "S", 20, 12)
+    let _ = workbook_create_sheet(mut wb, "T", 20, 2)
+    for row in 0u32..20 { let _ = workbook_set_cell(mut wb, XT_A, row, 0, CellInput.Int { val: row.to_i64() }) }
+    xs_fill(mut wb, 1, 1, 20, "=A2*2&\"<\"")
+    // A gap and another formula in between
+    xs_fill(mut wb, 2, 0, 20, "=A1+1")
+    let _ = workbook_set_cell(mut wb, XT_A, 5, 2, CellInput.Int { val: 1 })
+    let _ = workbook_set_cell(mut wb, XT_A, 10, 2, CellInput.Formula { source: "=A11+2" })
+    // None of these can be moved by any reader
+    xs_fill(mut wb, 3, 0, 20, "=T!A1+1")
+    xs_fill(mut wb, 4, 0, 20, "=S!A1+1")
+    xs_fill(mut wb, 5, 0, 20, "=SUM(A1:A3*2)")
+    xs_fill(mut wb, 6, 0, 20, "=SUM(A$$1:A1)")
+    xs_fill(mut wb, 7, 0, 20, "=A1+#REF!")
+    xs_fill(mut wb, 8, 0, 20, "=B1+")
+    let data = xt_save(wb, [])
+    let sheet = xt_part(data.view_of(), "xl/worksheets/sheet1.xml")
+    assert std.text.contains(sheet, "<f t=\"shared\" ref=\"B2:B20\" si=\"2\">A2*2&amp;\"&lt;\"</f>")
+    assert std.text.contains(sheet, "ref=\"C1:C5\"")
+    assert std.text.contains(sheet, "ref=\"C7:C10\"")
+    assert std.text.contains(sheet, "<f>A11+2</f>")
+    assert std.text.contains(sheet, "ref=\"C12:C20\"")
+    assert std.text.contains(sheet, "ref=\"G1:G20\"")
+    for letter in ["D", "E", "F", "H", "I"] { assert !std.text.contains(sheet, "<f t=\"shared\" ref=\"${letter}") }
+    assert xs_count(sheet, "<f t=\"shared\" ref=") == 5
+    assert xs_count(sheet, "<f t=\"shared\" si=") == 18 + 4 + 3 + 8 + 19
+    let back = xt_load(data.view_of()).wb
+    assert xt_same_cells(wb, back, XT_A, 20, 9)
+    // The same file again
+    assert xt_part(xt_save(back, []).view_of(), "xl/worksheets/sheet1.xml") == sheet
+}
+
+test "xlsx_saves_long_columns_of_formulas_that_cannot_be_shared" {
+    // Takes minutes if each cell looks for the end of the column
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "S", 60000, 2)
+    let _ = workbook_create_sheet(mut wb, "T", 1, 1)
+    xs_fill(mut wb, 0, 0, 60000, "=T!$$A$$1+1")
+    xs_fill(mut wb, 1, 0, 60000, "=SUM(T!A1:A2*2)")
+    let sheet = xt_part(xt_save(wb, []).view_of(), "xl/worksheets/sheet1.xml")
+    assert !std.text.contains(sheet, "t=\"shared\"")
+    assert std.text.contains(sheet, "<c r=\"A60000\"><f>T!$$A$$1+1</f><v>1</v></c>")
+}
+
+const XS_FORMULAS: [str; 12] = [
+    "=A5+B5", "=A$$1*2", "=SUM(A$$1:A5)", "=SUM($$A5:B$$7)", "=SUM(A5:$$C$$6)", "=A1&\"x\"", "=IF(A5>B4,C3,-A5)",
+    "=SUM(A:A)", "=SUM(5:5)", "=SUM(C:$$C)", "=MAX(A5:C6)/$$A$$2", "=COUNT(Two!A5)+A9",
+]
+
+/// A file with shared formulas is the same as one that gives each cell its own text.
+test "fuzz_xlsx_shared_formulas_equal_written_out_ones" (seed: u64, mut random: std.Tape) {
+    let empty = workbook_new()
+    let _ = workbook_create_sheet(mut empty, "One", 1, 1)
+    let (short, long) = ("", "")
+    let firsts: Vec<u32> = [fz_u32(mut random, 8) for _ in 0u32..4]
+    let sources: Vec<str> = [XS_FORMULAS[random.pick(12)].clone() for _ in 0u32..4]
+    let holes: Vec<u64> = [random.pick(5) for _ in 0u32..4]
+    for row in 0u32..12 {
+        let (a, b) = ("", "")
+        for col in 0u32..4 {
+            let n = random.int_span(0, 9)
+            a = "${a}<c><v>${n}</v></c>"
+            b = "${b}<c><v>${n}</v></c>"
+        }
+        // Side by side cells can have the same one as well
+        for g in 0..firsts.len() {
+            for side in 0u32..2 {
+                if row < firsts[g] || (holes[g] == 1 && random.pick(4) == 0 && (row > firsts[g] || side > 0)) {
+                    a = "${a}<c/>"
+                    b = "${b}<c/>"
+                    continue
+                }
+                let first = row == firsts[g] && side == 0
+                let down = (row - firsts[g]).to_i64()
+                let moved = workbook_shift_formula_text(empty, sources[g], down, side.to_i64())
+                let text = xlsx_escaped(moved[1..moved.len()])
+                a = "${a}<c><f t=\"shared\" si=\"${g}\">${if first { text } else { "" }}</f></c>"
+                b = "${b}<c><f>${text}</f></c>"
+            }
+        }
+        short = "${short}<row>${a}</row>"
+        long = "${long}<row>${b}</row>"
+    }
+    let x = xt_load(xt_rows(short).view_of()).wb
+    let y = xt_load(xt_rows(long).view_of()).wb
+    assert x.sheets.len() == 1 && y.sheets.len() == 1
+    assert x.formulas.len() == y.formulas.len()
+    assert xt_same_cells(x, y, XT_A, 12, 12)
+    for _ in 0..3 {
+        let (row, col, val) = (fz_u32(mut random, 12), fz_u32(mut random, 4), random.int_span(10, 99))
+        let _ = workbook_set_cell(mut x, XT_A, row, col, CellInput.Int { val })
+        let _ = workbook_set_cell(mut y, XT_A, row, col, CellInput.Int { val })
+    }
+    assert xt_same_cells(x, y, XT_A, 12, 12)
+}
+
+priv fn xlsx_escaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    xml.escape_text(mut out, text)
+    out.to_str() ?? ""
+}
+
+/// What is saved with shared formulas loads as it was.
+test "fuzz_xlsx_runs_of_formulas_survive_files" (seed: u64, mut random: std.Tape) {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "One", 14, 8)
+    for row in 0u32..14 {
+        for col in 0u32..3 { let _ = workbook_set_cell(mut wb, XT_A, row, col, CellInput.Int { val: random.int_span(0, 9) }) }
+    }
+    for _ in 0..random.pick(8) + 2 {
+        let from = fz_u32(mut random, 12)
+        let to = std.num.min(from + 1 + fz_u32(mut random, 12), 14)
+        xs_fill(mut wb, 3 + fz_u32(mut random, 4), from, to, XS_FORMULAS[random.pick(12)])
+    }
+    if random.pick(3) == 0 { let _ = workbook_insert_rows(mut wb, XT_A, fz_u32(mut random, 12), 1) }
+    if random.pick(3) == 0 { let _ = workbook_delete_rows(mut wb, XT_A, fz_u32(mut random, 12), 1) }
+    let data = xt_save(wb, [])
+    let back = xt_load(data.view_of()).wb
+    assert back.sheets.len() == 1
+    assert xt_same_cells(wb, back, XT_A, workbook_sheet_row_count(wb, XT_A), 8)
+}

@@ -59,103 +59,68 @@ pub fn row_cells_len(r: RowCells) -> u32 {
     }
 }
 
+/// Whether the cell has a formula. Cheaper than a look at its content, which copies texts.
+priv fn row_cells_is_formula(r: RowCells, col: u32) -> bool {
+    match r {
+        RowCells.Mixed { values } => col.to_u64() < values.len() && values[col.to_u64()] is RawCell.Formula,
+        _ => false,
+    }
+}
+
+/// Write a cell and give back what was there.
 pub fn row_cells_set(mut r: RowCells, col: u32, move cell: RawCell) -> RawCell {
+    row_cells_put(mut r, col, move cell, 0)
+}
+
+/// Like `row_cells_set`, with a guess how many cells the row will have if it is empty now.
+priv fn row_cells_put(mut r: RowCells, col: u32, move cell: RawCell, width: u64) -> RawCell {
     let idx = col.to_u64()
-    let prev = row_cells_get(r, col)
-
-    // Fast path: writing Empty into Empty is a no-op
-    if cell is RawCell.Empty && r is RowCells.Empty {
-        return prev
-    }
-
-    let old = std.mem.replace(mut r, RowCells.Empty)
-
-    // Fast path: writing Int into Empty (at col 0) or PackedI64 (in bounds or contiguous append)
-    if cell is RawCell.Int { val } {
-        match move old {
-            RowCells.Empty => {
-                if idx == 0 {
-                    let v: Vec<i64> = Vec.with_capacity(8)
-                    v.push(val)
-                    r = RowCells.PackedI64 { values: move v }
-                    return prev
-                }
-                let mixed: Vec<RawCell> = Vec.with_capacity(idx + 1)
-                for _i in 0..idx {
-                    mixed.push(RawCell.Empty)
-                }
-                mixed.push(RawCell.Int { val })
-                r = RowCells.Mixed { values: move mixed }
-                return prev
-            },
-            RowCells.PackedI64 { values } => {
-                if idx < values.len() {
-                    values[idx] = val
-                    r = RowCells.PackedI64 { values: move values }
-                    return prev
-                }
-                if idx == values.len() {
-                    values.push(val)
-                    r = RowCells.PackedI64 { values: move values }
-                    return prev
-                }
-                let mixed: Vec<RawCell> = Vec.with_capacity(idx + 1)
-                for i in 0..values.len() {
-                    mixed.push(RawCell.Int { val: values[i] })
-                }
-                while mixed.len() < idx {
-                    mixed.push(RawCell.Empty)
-                }
-                mixed.push(RawCell.Int { val })
-                r = RowCells.Mixed { values: move mixed }
-                return prev
-            },
-            RowCells.Mixed { values } => {
-                while values.len() <= idx {
-                    values.push(RawCell.Empty)
-                }
-                values[idx] = RawCell.Int { val }
-                r = RowCells.Mixed { values: move values }
-                return prev
-            },
-        }
-    }
-
-    // General path: promote to Mixed
-    let values: Vec<RawCell> = match move old {
-        RowCells.Empty => Vec.with_capacity(idx + 1),
-        RowCells.PackedI64 { values: ints } => {
-            let cap = if ints.len() > idx + 1 { ints.len() } else { idx + 1 }
-            let m: Vec<RawCell> = Vec.with_capacity(cap)
-            for i in 0..ints.len() {
-                m.push(RawCell.Int { val: ints[i] })
+    let values: Vec<RawCell> = match move std.mem.replace(mut r, RowCells.Empty) {
+        RowCells.Empty => {
+            if cell is RawCell.Empty { return RawCell.Empty }
+            if idx == 0 && cell is RawCell.Int { val } {
+                let ints: Vec<i64> = Vec.with_capacity(if width == 0 { 8 } else { width })
+                ints.push(val)
+                r = RowCells.PackedI64 { values: move ints }
+                return RawCell.Empty
             }
-            move m
+            Vec.with_capacity(std.num.max(idx + 1, width))
+        },
+        RowCells.PackedI64 { values: ints } => {
+            if idx <= ints.len() && cell is RawCell.Int { val } {
+                let prev = if idx < ints.len() { RawCell.Int { val: ints[idx] } } else { RawCell.Empty }
+                if idx < ints.len() { ints[idx] = val } else { ints.push(val) }
+                r = RowCells.PackedI64 { values: move ints }
+                return prev
+            }
+            let mixed: Vec<RawCell> = Vec.with_capacity(std.num.max(ints.len(), idx + 1))
+            for i in 0..ints.len() { mixed.push(RawCell.Int { val: ints[i] }) }
+            move mixed
         },
         RowCells.Mixed { values: existing } => move existing,
     }
 
-    while values.len() <= idx {
-        values.push(RawCell.Empty)
-    }
-    values[idx] = move cell
-
-    // Trim trailing Empty cells to keep storage compact
-    while !values.is_empty() {
-        let last_idx = values.len() - 1
-        if values[last_idx] is RawCell.Empty {
-            let _ = try values.pop()
-        } else {
-            break
-        }
-    }
-
-    if values.is_empty() {
-        r = RowCells.Empty
-    } else {
-        r = RowCells.Mixed { values: move values }
-    }
+    while values.len() <= idx { values.push(RawCell.Empty) }
+    let prev = std.mem.replace(mut values[idx], move cell)
+    // Trailing empty cells are left out
+    let len = values.len()
+    while len > 0 && values[len - 1] is RawCell.Empty { len = len - 1 }
+    values.truncate(len)
+    if len > 0 { r = RowCells.Mixed { values: move values } }
     prev
+}
+
+/// About what the cells of a row take.
+priv fn row_cells_bytes(r: RowCells) -> u64 {
+    match r {
+        RowCells.Empty => 0,
+        RowCells.PackedI64 { values } => values.len() * 8,
+        RowCells.Mixed { values } => {
+            let sum = values.len() * std.mem.size_of<RawCell>()
+            for i in 0..values.len() { if values[i] is RawCell.Text { val } { sum = sum + val.len() } }
+            sum
+        },
+    }
 }
 
 /// Snapshot of a single deleted row (used for compact structural undo).
@@ -437,6 +402,11 @@ pub fn sheet_get_raw(s: Sheet, phys_row: u32, col: u32) -> RawCell {
     }
     let slot = s.phys_to_slot[r].to_u64()
     row_cells_get(s.row_slots[slot], col)
+}
+
+priv fn sheet_is_formula(s: Sheet, phys_row: u32, col: u32) -> bool {
+    let r = phys_row.to_u64()
+    r < s.phys_to_slot.len() && row_cells_is_formula(s.row_slots[s.phys_to_slot[r].to_u64()], col)
 }
 
 pub fn sheet_set_raw(mut s: Sheet, phys_row: u32, col: u32, move cell: RawCell) -> RawCell {

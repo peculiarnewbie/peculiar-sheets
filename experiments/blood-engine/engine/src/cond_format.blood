@@ -225,31 +225,46 @@ priv fn area_target(sheet: SheetId, a: RuleArea) -> RangeTarget {
     RangeTarget { sheet, start_row: a.r0, end_row: a.r1, start_col: a.c0, end_col: a.c1 }
 }
 
-/// Cached extremes of an area. Those of an area with errors in it may be out of date.
-priv fn cached_extremes(wb: Workbook, t: RangeTarget) -> Option<CachedRangeAgg> {
-    let agg = range_cache_find(wb.range_agg_cache, t, AggNeed.Min)?
-    if agg.min_ok && agg.max_ok { .Some(agg) } else { .None }
-}
-
 /// Smallest and largest number of an area, if there is any number.
 priv fn area_extremes(wb: Workbook, sheet: SheetId, a: RuleArea) -> Option<(f64, f64)> {
-    let t = area_target(sheet, a)
-    let agg = cached_extremes(wb, t) ?? range_agg_scan(wb, t)
+    let agg = range_agg_get(wb, area_target(sheet, a))
     if agg.num_count == 0 { .None } else { .Some((agg.min_val, agg.max_val)) }
 }
 
-/// Have the extremes of large areas, and the ranges formulas aggregate, ready in the cache. It is
-/// kept in step with edits, so scrolling and editing do not scan them again.
+/// Aggregates of the large ranges that rules read, as of `revision`. Scrolling finds them here, and
+/// each of them is a range of some rule, so there are never more than the rules ask for.
+priv struct CondRanges {
+    revision: u64
+    ranges: Map<RangeTarget, CachedRangeAgg>
+}
+
+priv fn cond_ranges_new() -> CondRanges { CondRanges { revision: 0, ranges: Map.new() } }
+
+priv fn cond_range_known(wb: Workbook, t: RangeTarget) -> Option<CachedRangeAgg> {
+    if wb.range_agg_cache.cond.revision != wb.revision { return .None }
+    wb.range_agg_cache.cond.ranges.lookup(t)
+}
+
+priv fn cond_range_store(mut wb: Workbook, t: RangeTarget) {
+    let agg = range_agg_scan(wb, t)
+    wb.range_agg_cache.cond.ranges.insert(t, agg)
+}
+
+/// Have the extremes of large areas, and the ranges formulas aggregate, ready for the rules in a window.
 priv fn cond_prepare_cache(mut wb: Workbook, sheet: SheetId, window: RuleArea) {
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    if wb.sheets[sidx].cond_formats.is_empty() { return }
+    if wb.range_agg_cache.cond.revision != wb.revision {
+        wb.range_agg_cache.cond = CondRanges { revision: wb.revision, ranges: Map.new() }
+    }
     for i in 0..wb.sheets[sidx].cond_formats.len() {
         let a = cond_area(wb.sheets[sidx].cond_formats[i])
         if !rule_areas_overlap(a, window) { continue }
         match wb.sheets[sidx].cond_formats[i].kind.clone() {
             CondRuleKind.ColorScale2 { .. } | CondRuleKind.ColorScale3 { .. } | CondRuleKind.DataBar { .. } => {
                 let t = area_target(sheet, a)
-                if range_used_cells(wb, t) < wb.range_agg_cache.min_cells || cached_extremes(wb, t).is_some() { continue }
-                range_cache_store(mut wb, t, range_agg_scan(wb, t))
+                if range_used_cells(wb, t) < wb.range_agg_cache.min_cells || cond_range_known(wb, t).is_some() { continue }
+                cond_range_store(mut wb, t)
             },
             CondRuleKind.Formula { formula } => cond_prepare_formula(mut wb, sheet, a, formula),
             CondRuleKind.CellIs { val1, val2, .. } => {
@@ -265,7 +280,23 @@ priv fn cond_prepare_formula(mut wb: Workbook, sheet: SheetId, a: RuleArea, sour
     if !source.starts_with("=") { return }
     let .Some(ast) = rule_ast(wb, source) else { return }
     let program = rule_program(wb, CellAddr { sheet, row: a.r0, col: a.c0 }, ast, 0, 0)
-    range_cache_prepare(mut wb, sheet, program)
+    for t in unknown_ranges(wb, sheet, program) { cond_range_store(mut wb, t) }
+    key_index_prepare(mut wb, sheet, program)
+}
+
+/// Whether any rule has a formula.
+priv fn cond_formulas_exist(wb: Workbook) -> bool {
+    for s in 0..wb.sheets.len() {
+        for i in 0..wb.sheets[s].cond_formats.len() {
+            let found = match wb.sheets[s].cond_formats[i].kind {
+                CondRuleKind.Formula { .. } => true,
+                CondRuleKind.CellIs { val1, val2, .. } => val1.starts_with("=") || (val2 is .Some(text) && text.starts_with("=")),
+                _ => false,
+            }
+            if found { return true }
+        }
+    }
+    false
 }
 
 /// Lay the rules over the format of a cell.

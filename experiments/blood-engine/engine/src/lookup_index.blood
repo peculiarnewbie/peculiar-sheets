@@ -4,7 +4,7 @@ namespace engine
 // `SUMIFS(D1:D50000, B1:B50000, "Chairs")` go straight to the rows with that key.
 //
 // An index covers all rows of one column, or of up to four columns together, and serves every range in
-// them. It is kept in step with each change of a value, like the cached aggregates beside it, and
+// them. It is kept in step with each change of a value as long as formulas read its columns, and
 // dropped whenever cells move (`range_cache_invalidate_sheet`). Evaluation only reads indexes: they are
 // made right before (`key_index_prepare`), once a second formula would scan the same columns. Whatever
 // an index cannot answer exactly (wildcards, comparisons, blanks) is scanned as before.
@@ -15,8 +15,13 @@ priv const KEY_INDEX_MIN_ROWS: u64 = 32
 /// An index is made when the rows scanned without it would be this many times those of the sheet.
 priv const KEY_INDEX_PATIENCE: u64 = 2
 
-/// Indexes kept at a time. The one not used for longest makes room.
-priv const MAX_KEY_INDEXES: u64 = 24
+/// Bytes that the indexes may take between recalculations, and during one, where making room too early
+/// would have the same few made again and again. The one not used for longest goes first.
+priv const KEY_INDEX_KEEP_BYTES: u64 = 16777216
+priv const KEY_INDEX_PEAK_BYTES: u64 = 67108864
+
+/// Even a small index costs each write and each lookup a glance, so it counts as this many bytes.
+priv const KEY_INDEX_LEAST_BYTES: u64 = 131072
 
 /// In place of a bucket: the row has no key.
 priv const NO_KEY: u32 = 0xFFFFFFFF
@@ -59,6 +64,8 @@ priv struct KeyIndex {
     prev: Vec<u32>
     odd_rows: u64
     used: u64
+    /// Changes entered since then
+    idle: u64
 }
 
 priv struct KeyIndexes {
@@ -68,10 +75,12 @@ priv struct KeyIndexes {
     clock: u64
     min_rows: u64
     patience: u64
+    /// A formula went away, and indexes may have lost their last reader
+    unread: bool
 }
 
 priv fn key_indexes_new() -> KeyIndexes {
-    KeyIndexes { items: Vec.new(), scanned: Map.new(), clock: 0, min_rows: KEY_INDEX_MIN_ROWS, patience: KEY_INDEX_PATIENCE }
+    KeyIndexes { items: Vec.new(), scanned: Map.new(), clock: 0, min_rows: KEY_INDEX_MIN_ROWS, patience: KEY_INDEX_PATIENCE, unread: false }
 }
 
 // ── Keys ────────────────────────────────────────────────────────────────────
@@ -194,6 +203,7 @@ priv fn key_index_build(wb: Workbook, columns: KeyColumns) -> KeyIndex {
         prev: Vec.with_capacity(rows.to_u64()),
         odd_rows: 0,
         used: 0,
+        idle: 0,
     }
     for row in 0..rows { key_index_put(mut out, row, row_key(wb, columns, row)) }
     out
@@ -271,8 +281,11 @@ priv fn key_index_note_change(mut wb: Workbook, at: CellAddr) {
         if concerned {
             let key = row_key(wb, c, at.row)
             key_index_put(mut wb.range_agg_cache.keys.items[i], at.row, key)
-            // Keys that went away leave empty buckets
-            if wb.range_agg_cache.keys.items[i].buckets.len() > 2 * wb.range_agg_cache.keys.items[i].bucket_of.len() + 1024 {
+            let idle = wb.range_agg_cache.keys.items[i].idle + 1
+            wb.range_agg_cache.keys.items[i].idle = idle
+            // Keys that went away leave empty buckets. Without lookups, making it anew is cheaper by now.
+            let most = 2 * wb.range_agg_cache.keys.items[i].bucket_of.len() + 1024
+            if idle > most || wb.range_agg_cache.keys.items[i].buckets.len() > most {
                 key_index_drop(mut wb.range_agg_cache.keys, i)
                 continue
             }
@@ -285,6 +298,42 @@ priv fn key_index_drop(mut x: KeyIndexes, i: u64) {
     let last = x.items.len() - 1
     if i != last { x.items.swap(i, last) }
     x.items.truncate(last)
+}
+
+/// About what an index takes: three numbers per row, and per key its bucket and its place in the map.
+priv fn key_index_bytes(x: KeyIndex) -> u64 {
+    std.num.max(x.bucket_of.len() * 12 + x.buckets.len() * 48, KEY_INDEX_LEAST_BYTES)
+}
+
+/// Drop those not used for longest until the rest fits, but never the last one.
+priv fn key_indexes_fit(mut x: KeyIndexes, limit: u64) {
+    let total: u64 = 0
+    for i in 0..x.items.len() { total = total + key_index_bytes(x.items[i]) }
+    while total > limit && x.items.len() > 1 {
+        let oldest: u64 = 0
+        for i in 1..x.items.len() { if x.items[i].used < x.items[oldest].used { oldest = i } }
+        total = total - key_index_bytes(x.items[oldest])
+        key_index_drop(mut x, oldest)
+    }
+}
+
+/// At the end of a recalculation: indexes nobody asks any more would only slow down writing.
+priv fn key_indexes_settle(mut wb: Workbook) {
+    if wb.range_agg_cache.keys.items.is_empty() { return }
+    if wb.range_agg_cache.keys.unread {
+        wb.range_agg_cache.keys.unread = false
+        // Rules are not in the dependency graph
+        if !cond_formulas_exist(wb) {
+            let i: u64 = 0
+            while i < wb.range_agg_cache.keys.items.len() {
+                let c = wb.range_agg_cache.keys.items[i].columns
+                let read = true
+                for k in 0..c.count { read = read && dep_graph_reads_column(wb.deps, c.sheet, key_column(c, k)) }
+                if read { i = i + 1 } else { key_index_drop(mut wb.range_agg_cache.keys, i) }
+            }
+        }
+    }
+    key_indexes_fit(mut wb.range_agg_cache.keys, KEY_INDEX_KEEP_BYTES)
 }
 
 priv fn key_index_forget_sheet(mut x: KeyIndexes, sheet: SheetId) {
@@ -309,6 +358,7 @@ priv fn key_index_want(mut wb: Workbook, c: KeyColumns, rows: u64) {
     wb.range_agg_cache.keys.clock = now
     if key_index_find(wb, c) is .Some(i) {
         wb.range_agg_cache.keys.items[i].used = now
+        wb.range_agg_cache.keys.items[i].idle = 0
         return
     }
     let spent = (wb.range_agg_cache.keys.scanned.lookup(c) ?? 0) + rows
@@ -320,14 +370,8 @@ priv fn key_index_want(mut wb: Workbook, c: KeyColumns, rows: u64) {
     let _ = wb.range_agg_cache.keys.scanned.remove(c)
     let made = key_index_build(wb, c)
     made.used = now
-    if wb.range_agg_cache.keys.items.len() >= MAX_KEY_INDEXES {
-        let oldest: u64 = 0
-        for i in 1..wb.range_agg_cache.keys.items.len() {
-            if wb.range_agg_cache.keys.items[i].used < wb.range_agg_cache.keys.items[oldest].used { oldest = i }
-        }
-        key_index_drop(mut wb.range_agg_cache.keys, oldest)
-    }
     wb.range_agg_cache.keys.items.push(move made)
+    key_indexes_fit(mut wb.range_agg_cache.keys, KEY_INDEX_PEAK_BYTES)
 }
 
 // ── Asking ──────────────────────────────────────────────────────────────────

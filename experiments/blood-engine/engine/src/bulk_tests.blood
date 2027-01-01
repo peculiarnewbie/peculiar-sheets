@@ -1,0 +1,255 @@
+namespace engine
+
+// Writing many cells at once: compact undo, the size of the history, and pasting formats.
+
+priv fn bk_rect(sheet: SheetId, r0: u32, c0: u32, rows: u32, cols: u32, base: i64) -> Vec<CellWriteOp> {
+    let out: Vec<CellWriteOp> = Vec.new()
+    for r in 0..rows {
+        for c in 0..cols {
+            out.push(CellWriteOp { sheet, row: r0 + r, col: c0 + c, input: CellInput.Int { val: base + (r * cols + c).to_i64() } })
+        }
+    }
+    out
+}
+
+/// The batch of the next step to undo, or to redo.
+priv fn bk_shape(stack: Vec<HistoryEntry>) -> str {
+    if stack.is_empty() { return "none" }
+    let HistoryEntry.CellBatch { items: b, .. } = stack[stack.len() - 1] else { return "other" }
+    if b.run.count > 0 { return "run of ${b.run.count} in ${b.run.cols}, ${b.values.len()} values, ${b.cells.len()} cells" }
+    "${b.cells.len()} cells, ${b.values.len()} values, ${b.formulas.len()} formulas"
+}
+
+test "a_block_written_to_empty_cells_takes_no_list_for_undo" {
+    let wb = fz_two_sheets(3)
+    let s = SheetId { raw: 0 }
+    let start = fz_snapshot(wb)
+    let cs = workbook_set_cells(mut wb, bk_rect(s, 1, 1, 200, 7, 5))
+    assert cs.dirty_cells.len() == 1400 && cs.dirty_rows.len() == 200 && cs.structural_changed
+    let full = fz_snapshot(wb)
+    assert bk_shape(wb.history.undo_stack) == "run of 1400 in 7, 0 values, 0 cells"
+    for _ in 0..2 {
+        assert workbook_undo(mut wb) is .Some(back) && back.dirty_cells.len() == 14
+        assert fz_diff(start, fz_snapshot(wb)) == "" && workbook_sheet_row_count(wb, s) == 3
+        assert bk_shape(wb.history.redo_stack) == "run of 1400 in 7, 1400 values, 0 cells"
+        assert workbook_redo(mut wb) is .Some(again) && again.dirty_cells.len() == 1400
+        assert fz_diff(full, fz_snapshot(wb)) == ""
+        assert bk_shape(wb.history.undo_stack) == "run of 1400 in 7, 0 values, 0 cells"
+    }
+}
+
+test "only_blocks_become_runs" {
+    let s = SheetId { raw: 0 }
+    // Written over, with a gap, twice, with an incomplete row, with a formula, column by column
+    let over = bk_rect(s, 0, 0, 2, 2, 1)
+    let gap = bk_rect(s, 5, 0, 2, 2, 1)
+    gap[3].col = 2
+    let twice = bk_rect(s, 5, 0, 2, 2, 1)
+    twice.push(CellWriteOp { sheet: s, row: 5, col: 0, input: CellInput.Int { val: 77 } })
+    let partial = bk_rect(s, 5, 0, 3, 3, 1)
+    partial.truncate(7)
+    let formula = bk_rect(s, 5, 0, 2, 2, 1)
+    formula[2].input = CellInput.Formula { source: "=A6+1" }
+    let down = bk_rect(s, 5, 0, 2, 2, 1)
+    down.swap(1, 2)
+    let cases: Vec<(Vec<CellWriteOp>, str, str)> = [
+        (move over, "run of 4 in 2, 4 values, 0 cells", "run of 4 in 2, 4 values, 0 cells"),
+        (move gap, "4 cells, 0 values, 0 formulas", "4 cells, 4 values, 0 formulas"),
+        (move twice, "5 cells, 1 values, 0 formulas", "5 cells, 5 values, 0 formulas"),
+        (move partial, "run of 7 in 3, 0 values, 0 cells", "run of 7 in 3, 7 values, 0 cells"),
+        (move formula, "run of 4 in 2, 0 values, 0 cells", "4 cells, 3 values, 1 formulas"),
+        (move down, "4 cells, 0 values, 0 formulas", "4 cells, 4 values, 0 formulas"),
+    ]
+    for (writes, done, undone) in move cases {
+        let wb = fz_two_sheets(9)
+        let _ = workbook_set_cells(mut wb, [
+            CellWriteOp { sheet: s, row: 0, col: 0, input: CellInput.Text { val: "first" } },
+            CellWriteOp { sheet: s, row: 1, col: 1, input: CellInput.Float { val: 2.5 } },
+        ])
+        let start = fz_snapshot(wb)
+        let _ = workbook_set_cells(mut wb, move writes)
+        let full = fz_snapshot(wb)
+        assert bk_shape(wb.history.undo_stack) == done
+        assert workbook_undo(mut wb).is_some()
+        assert fz_diff(start, fz_snapshot(wb)) == "" && bk_shape(wb.history.redo_stack) == undone
+        assert workbook_redo(mut wb).is_some()
+        assert fz_diff(full, fz_snapshot(wb)) == ""
+        assert workbook_undo(mut wb).is_some()
+        assert fz_diff(start, fz_snapshot(wb)) == ""
+    }
+}
+
+test "the_history_keeps_within_its_bytes" {
+    let wb = fz_two_sheets(3)
+    let s = SheetId { raw: 0 }
+    assert wb.history.max_bytes == 67108864
+    // The size counts what the values hold
+    let text = std.text.repeat("x", 10000)
+    for i in 0u32..4 { let _ = workbook_set_cell(mut wb, s, i, 0, CellInput.Text { val: text.clone() }) }
+    for i in 0u32..4 { let _ = workbook_set_cell(mut wb, s, i, 0, CellInput.Int { val: 1 }) }
+    assert wb.history.undo_stack.len() == 8
+    wb.history.max_bytes = 25000
+    let _ = workbook_set_cell(mut wb, s, 0, 1, CellInput.Int { val: 1 })
+    // The last two texts are left, and what came after
+    assert wb.history.undo_stack.len() == 3
+    let _ = workbook_undo(mut wb)
+    let _ = workbook_undo(mut wb)
+    assert workbook_get_value(wb, s, 3, 0) is CellValue.Text { .. } && wb.history.redo_stack.len() == 2
+
+    // A step that is too large by itself can be undone and redone all the same
+    wb.history.max_bytes = 1
+    let _ = workbook_set_cells(mut wb, bk_rect(s, 0, 0, 50, 4, 1))
+    assert wb.history.undo_stack.len() == 1 && wb.history.redo_stack.is_empty()
+    assert workbook_undo(mut wb).is_some() && wb.history.redo_stack.len() == 1
+    assert workbook_get_value(wb, s, 3, 0) is CellValue.Text { .. }
+    assert workbook_redo(mut wb).is_some() && wb.history.undo_stack.len() == 1
+    assert cell_value_to_display(workbook_get_value(wb, s, 49, 3)) == "200"
+
+    // Without a limit on steps there is none on bytes: a transaction must be able to go back
+    wb.history.max_entries = std.u64.MAX
+    for i in 0u32..5 { let _ = workbook_set_cell(mut wb, s, i, 2, CellInput.Text { val: text.clone() }) }
+    assert wb.history.undo_stack.len() == 6
+}
+
+test "deleted_rows_count_in_the_history" {
+    let wb = fz_two_sheets(3)
+    let s = SheetId { raw: 0 }
+    let text = std.text.repeat("x", 10000)
+    let _ = workbook_set_cell(mut wb, s, 1, 0, CellInput.Text { val: text.clone() })
+    let _ = workbook_set_cell(mut wb, s, 1, 1, CellInput.Text { val: text.clone() })
+    let _ = workbook_delete_cols(mut wb, s, 1, 1)
+    assert entry_bytes(wb.history.undo_stack[2]) > 10000
+    let _ = workbook_delete_rows(mut wb, s, 1, 1)
+    assert entry_bytes(wb.history.undo_stack[3]) > 10000
+    wb.history.max_bytes = 12000
+    let _ = workbook_set_cell(mut wb, s, 0, 0, CellInput.Int { val: 1 })
+    assert wb.history.undo_stack.len() == 2
+}
+
+test "pasting_stores_only_formats_that_make_a_difference" {
+    let wb = fz_two_sheets(40)
+    let s = SheetId { raw: 0 }
+    let _ = workbook_set_cells(mut wb, bk_rect(s, 0, 0, 20, 2, 1))
+    let bold = CellFormat { bold: true }
+    let _ = workbook_set_cell_formats(mut wb, s, [CellFormatEdit { row: 3, col: 1, fmt: bold }])
+    let cells = workbook_copy_cells(wb, s, 0, 0, 19, 1)
+    let _ = workbook_paste_special(mut wb, s, 20, 0, 20, 0, 0, 0, cells, PasteMode.All, false)
+    assert wb.sheets[0].cell_formats.len() == 2 && workbook_get_cell_format(wb, s, 23, 1) == bold
+    let HistoryEntry.Compound { entries } = wb.history.undo_stack[wb.history.undo_stack.len() - 1] else {
+        assert false
+        return
+    }
+    assert entries.len() == 2 && entries[1] is HistoryEntry.FormatBatch { items, .. } && items.len() == 1
+    // A second time there is nothing to change but the values
+    let _ = workbook_paste_special(mut wb, s, 20, 0, 20, 0, 0, 0, cells, PasteMode.All, false)
+    assert bk_shape(wb.history.undo_stack) == "run of 40 in 2, 40 values, 0 cells"
+    let _ = workbook_undo(mut wb)
+    let _ = workbook_undo(mut wb)
+    assert wb.sheets[0].cell_formats.len() == 1 && workbook_get_value(wb, s, 23, 1) is CellValue.Empty
+}
+
+test "pasting_overrides_the_format_of_a_column" {
+    let wb = fz_two_sheets(10)
+    let s = SheetId { raw: 0 }
+    let bold = CellFormat { bold: true }
+    let italic = CellFormat { italic: true }
+    let _ = workbook_set_col_format(mut wb, s, 2, bold)
+    let _ = workbook_set_cells(mut wb, bk_rect(s, 0, 0, 3, 1, 1))
+    let _ = workbook_set_cell_formats(mut wb, s, [
+        CellFormatEdit { row: 0, col: 0, fmt: italic },
+        CellFormatEdit { row: 1, col: 0, fmt: bold },
+        CellFormatEdit { row: 1, col: 2, fmt: italic },
+    ])
+    let cells = workbook_copy_cells(wb, s, 0, 0, 2, 0)
+    let _ = workbook_paste_special(mut wb, s, 0, 2, 0, 2, 0, 0, cells, PasteMode.All, false)
+    // Another format than the column's is stored, and so is the column's over one of its own
+    assert workbook_get_cell_format(wb, s, 0, 2) == italic
+    assert workbook_get_cell_format(wb, s, 1, 2) == bold
+    // No format lets the column's through, as ever
+    assert workbook_get_cell_format(wb, s, 2, 2) == bold
+    let _ = workbook_undo(mut wb)
+    assert workbook_get_cell_format(wb, s, 0, 2) == bold && workbook_get_cell_format(wb, s, 1, 2) == italic
+
+    // The same as the column's needs none of its own
+    let _ = workbook_set_cell_formats(mut wb, s, [CellFormatEdit { row: 1, col: 2, fmt: cell_format_default() }])
+    let _ = workbook_paste_special(mut wb, s, 5, 2, 5, 2, 0, 0, [cells[1].clone()], PasteMode.All, false)
+    assert workbook_get_cell_format(wb, s, 5, 2) == bold
+    assert !wb.sheets[0].cell_formats.contains(CellFmtKey { row_id: wb.sheets[0].row_ids[5], col: 2 })
+}
+
+test "dirty_cells_are_reported_once" {
+    let cs = empty_change_set(1)
+    let seen = seen_cells_new()
+    let s = SheetId { raw: 0 }
+    for (row, col) in [(1u32, 1u32), (1, 2), (2, 0), (1, 2), (0, 5), (2, 0), (0, 5), (3, 3), (2, 1), (3, 3)] {
+        record_dirty_once(DirtyCell { sheet: s, row, row_id: RowId { raw: row.to_u64() + 1 }, col }, mut seen, mut cs)
+    }
+    let shown: Vec<str> = ["${d.row}:${d.col}" for d in cs.dirty_cells]
+    assert std.text.join(shown, " ") == "1:1 1:2 2:0 0:5 3:3 2:1"
+}
+
+priv fn bk_dirty(cs: ChangeSet) -> str {
+    let cells: Vec<str> = ["${d.sheet.raw}:${d.row_id.raw}:${d.col}" for d in cs.dirty_cells]
+    cells.sort_by { a, b => if a < b { Ordering.Less } else if a == b { Ordering.Equal } else { Ordering.Greater } }
+    "${cs.revision} ${cs.structural_changed} ${cs.dirty_rows.len()} ${std.text.join(cells, " ")}"
+}
+
+/// A workbook without formulas takes a shorter way, which must lead to the same place.
+test "fuzz_plain_writes_equal_others" (seed: u64, mut random: std.Tape) {
+    let plain = fz_two_sheets(3)
+    let other = fz_two_sheets(3)
+    // Keeps the second one from the shorter way, and depends on nothing
+    let aside = workbook_create_sheet(mut other, "Aside", 1, 1)
+    let _ = workbook_create_sheet(mut plain, "Aside", 1, 1)
+    let _ = workbook_set_cell(mut other, aside, 0, 0, CellInput.Formula { source: "=1+1" })
+    let _ = workbook_set_cell(mut plain, aside, 0, 0, CellInput.Int { val: 2 })
+    let states: Vec<Vec<str>> = [fz_snapshot(plain)]
+    for _ in 0..random.pick(8) + 1 {
+        let writes: Vec<CellWriteOp> = Vec.new()
+        for _ in 0..random.pick(3) + 1 {
+            let sheet = SheetId { raw: fz_u32(mut random, 2) }
+            let (r0, c0) = (fz_u32(mut random, 5), fz_u32(mut random, 4))
+            let (rows, cols) = (fz_u32(mut random, 4) + 1, fz_u32(mut random, 4) + 1)
+            let blank = random.pick(4)
+            for r in 0..rows {
+                for c in 0..cols {
+                    let input = match random.pick(4 + blank) {
+                        0 => CellInput.Int { val: random.int_span(0, 9) },
+                        1 => CellInput.Text { val: "t${random.pick(5)}" },
+                        2 => CellInput.Float { val: random.pick(9).to_f64() / 4.0 },
+                        3 => CellInput.Bool { val: random.pick(2) == 1 },
+                        _ => CellInput.Empty,
+                    }
+                    writes.push(CellWriteOp { sheet, row: r0 + r, col: c0 + c, input: move input })
+                }
+            }
+        }
+        let again: Vec<CellWriteOp> = [CellWriteOp { sheet: w.sheet, row: w.row, col: w.col, input: cell_input_clone(w.input) } for w in writes]
+        assert bk_dirty(workbook_set_cells(mut plain, move writes)) == bk_dirty(workbook_set_cells(mut other, move again))
+        states.push(fz_snapshot(plain))
+        for s in 0u32..2 {
+            let sheet = SheetId { raw: s }
+            assert workbook_sheet_row_count(plain, sheet) == workbook_sheet_row_count(other, sheet)
+            for r in 0..workbook_sheet_row_count(plain, sheet) {
+                for c in 0u32..8 {
+                    assert cell_value_exact_eq(workbook_get_value(plain, sheet, r, c), workbook_get_value(other, sheet, r, c))
+                }
+            }
+        }
+        // Now and then some steps back and forth
+        let steps = random.pick(4)
+        let back: u64 = 0
+        while back < steps && back + 1 < states.len() {
+            let a = workbook_undo(mut plain)
+            let b = workbook_undo(mut other)
+            assert a is .Some(x) && b is .Some(y) && bk_dirty(x) == bk_dirty(y)
+            back = back + 1
+            assert fz_diff(states[states.len() - 1 - back], fz_snapshot(plain)) == ""
+        }
+        while back > 0 {
+            assert workbook_redo(mut plain).is_some() && workbook_redo(mut other).is_some()
+            back = back - 1
+            assert fz_diff(states[states.len() - 1 - back], fz_snapshot(plain)) == ""
+        }
+    }
+}

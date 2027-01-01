@@ -17,10 +17,13 @@ priv struct XlsxWriter {
     /// Index into `cellXfs` by format; `formats` has them in order
     xf_by_format: Map<CellFormat, u32>
     formats: Vec<CellFormat>
-    string_index: Map<str, u64>
-    /// The `<si>` elements so far
+    /// Shared string by the hash of its `<si>` element
+    string_index: Map<u64, u32>
+    /// The part of the shared strings so far, and where each `<si>` begins
     strings: std.bytes.Bytes
-    string_uses: u64
+    string_starts: Vec<u64>
+    /// The element being looked up
+    string_buf: std.bytes.Bytes
     /// Formats of conditional formats, by index into `dxfs`
     dxf_index: Map<XlsxDxf, u64>
     dxfs: Vec<XlsxDxf>
@@ -36,8 +39,9 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
         xf_by_format: Map.new(),
         formats: Vec.new(),
         string_index: Map.new(),
-        strings: std.bytes.Bytes.new(),
-        string_uses: 0,
+        strings: xlsx_strings_start(),
+        string_starts: Vec.new(),
+        string_buf: std.bytes.Bytes.new(),
         dxf_index: Map.new(),
         dxfs: Vec.new(),
     }
@@ -82,11 +86,15 @@ priv fn xlsx_write(wb: Workbook, frozen_sheets: [SheetId]) -> Vec<u8> fails { Xl
             xlsx_put(mut archive, "xl/drawings/vmlDrawing${i + 1}.vml", xlsx_notes_drawing(notes, mut shape_block))?
         }
     }
+    // Only the texts themselves are needed from here on
+    w.string_index = Map.new()
+    w.string_starts = Vec.new()
     let XlsxWriter { tables, charts, .. } = w
     for i in 0..tables.len() { xlsx_put(mut archive, "xl/tables/table${i + 1}.xml", tables[i].clone())? }
     for i in 0..charts.len() { xlsx_put(mut archive, "xl/charts/chart${i + 1}.xml", charts[i].clone())? }
     xlsx_put(mut archive, "xl/styles.xml", xlsx_styles_xml(wb, w.formats.view_of(), w.dxfs.view_of()))?
-    xlsx_put(mut archive, "xl/sharedStrings.xml", xlsx_strings_xml(w))?
+    w.strings.push_str("</sst>")
+    xlsx_put(mut archive, "xl/sharedStrings.xml", w.strings)?
     zip.Archive.to_bytes(archive)
 }
 
@@ -270,30 +278,38 @@ priv fn xlsx_push_name(mut out: std.bytes.Bytes, wb: Workbook, r: NameRecord, sh
         out.push_str("\" localSheetId=\"${wb.sheet_index_by_id.lookup(sid) ?? 0}")
     }
     out.push_str("\">")
-    let source = if r.raw_source.is_some() { name_record_text(r, sheet_names) } else { xlsx_formula_text(r.ast, sheet_names) }
+    let source = if r.raw_source.is_some() { name_record_text(r, sheet_names) } else { xlsx_formula_text(expr_arena_clone(r.ast), sheet_names) }
     xml.escape_text(mut out, xlsx_prefix_functions(source[1..source.len()].clone(), true))
     out.push_str("</definedName>")
 }
 
-priv fn xlsx_strings_xml(w: XlsxWriter) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(w.strings.len() + 256)
+/// The counts that `<sst>` may have are left out, as they are not known yet.
+priv fn xlsx_strings_start() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
     out.push_str(XLSX_XML_HEAD)
-    out.push_str("<sst xmlns=\"${XLSX_MAIN_NS}\" count=\"${w.string_uses}\" uniqueCount=\"${w.string_index.len()}\">")
-    out.push_bytes(w.strings.view_of())
-    out.push_str("</sst>")
+    out.push_str("<sst xmlns=\"${XLSX_MAIN_NS}\">")
     out
 }
 
 /// Index of a text in the shared strings.
 priv fn xlsx_string(mut w: XlsxWriter, text: str) -> u64 {
-    w.string_uses = w.string_uses + 1
-    if w.string_index.lookup_str(text) is .Some(index) { return index }
-    let index = w.string_index.len()
-    w.string_index.insert(text.clone(), index)
-    w.strings.push_str(if xlsx_keeps_space(text) { "<si><t xml:space=\"preserve\">" } else { "<si><t>" })
-    xlsx_push_text(mut w.strings, text)
-    w.strings.push_str("</t></si>")
-    index
+    w.string_buf.clear()
+    w.string_buf.push_str(if xlsx_keeps_space(text) { "<si><t xml:space=\"preserve\">" } else { "<si><t>" })
+    xlsx_push_text(mut w.string_buf, text)
+    w.string_buf.push_str("</t></si>")
+    let hash = std.hash.wyhash(w.string_buf.view_of(), 0)
+    let count = w.string_starts.len()
+    if w.string_index.lookup(hash) is .Some(index) {
+        let at = index.to_u64()
+        let end = if at + 1 < count { w.string_starts[at + 1] } else { w.strings.len() }
+        if std.bytes.eq(w.strings.view_range(w.string_starts[at], end), w.string_buf.view_of()) { return at }
+        // Another text with the same hash: this one is stored each time, which is allowed
+    } else {
+        w.string_index.insert(hash, count.to_u32())
+    }
+    w.string_starts.push(w.strings.len())
+    w.strings.push_bytes(w.string_buf.view_of())
+    count
 }
 
 /// Whether a text has whitespace that XML applications may drop.
@@ -733,6 +749,7 @@ priv fn xlsx_sheet_xml(
         col_xfs.push(xlsx_xf(mut w, sheet_get_col_format(s, col)))
     }
     out.push_str("<sheetData>")
+    let shared = XlsxSharedRuns { runs: Vec.filled(width, XlsxSharedRun { end: 0, id: .None }), count: 0 }
     let next_style: u64 = 0
     // Beyond the last row of the format there are at most heights, hidden rows and outline levels
     for row in 0..std.num.min(sheet_row_count(s), XLSX_MAX_ROWS.to_u32()) {
@@ -779,7 +796,7 @@ priv fn xlsx_sheet_xml(
                 xlsx_push_value(mut out, value)
                 out.push_str("</c>")
             } else if col < own_end {
-                xlsx_push_cell(mut out, mut w, wb, s, CellAddr { sheet: s.id, row, col }, letters[c], xf, own)
+                xlsx_push_cell(mut out, mut w, wb, s, CellAddr { sheet: s.id, row, col }, letters[c], xf, own, mut shared)
             } else if own {
                 xlsx_push_cell_start(mut out, letters[c], row, xf)
                 out.push_str("/>")
@@ -858,6 +875,7 @@ priv fn xlsx_push_cell(
     letters: str,
     xf: u32,
     own_format: bool,
+    mut shared: XlsxSharedRuns,
 ) {
     let slot = s.phys_to_slot[addr.row.to_u64()].to_u64()
     match s.row_slots[slot] {
@@ -896,11 +914,7 @@ priv fn xlsx_push_cell(
             },
             RawCell.Formula => {
                 xlsx_push_cell_start(mut out, letters, addr.row, xf)
-                xlsx_push_formula(mut out, mut w, wb, StableCellKey {
-                    sheet: addr.sheet,
-                    row_id: s.row_ids[addr.row.to_u64()],
-                    col: addr.col,
-                })
+                xlsx_push_formula(mut out, mut w, wb, s, addr, letters, mut shared)
             },
         },
     }
@@ -912,44 +926,129 @@ priv fn xlsx_push_shared(mut out: std.bytes.Bytes, mut w: XlsxWriter, text: str)
     out.push_str("</v></c>")
 }
 
-/// Formula of a cell for a file, without its `=`.
-priv fn xlsx_cell_formula(w: XlsxWriter, wb: Workbook, key: StableCellKey) -> str {
+/// Formula of a cell for a file, without its `=`, and whether it computes with arrays.
+priv fn xlsx_cell_formula(w: XlsxWriter, wb: Workbook, key: StableCellKey) -> (str, bool) {
+    let array = false
     let source = match formula_raw_source(wb, key) {
-        .Some(text) => text.clone(),
+        .Some(text) => move text,
         .None => {
-            let .Some(ast) = move formula_ast(wb, key) else { return "" }
+            let .Some(ast) = move formula_ast(wb, key) else { return ("", false) }
+            array = ast_uses_arrays(ast)
             xlsx_file_table_refs(wb, key, mut ast)
-            xlsx_formula_text(ast, w.names)
+            xlsx_formula_text(move ast, w.names)
         },
     }
-    xlsx_prefix_functions(if source.starts_with("=") { source[1..source.len()].clone() } else { move source }, true)
+    // What its names stand for counts as well
+    if !wb.formula_extras.is_empty() && wb.formula_extras.contains(key) {
+        array = formula_program(wb, key) is .Some(program) && ast_uses_arrays(program)
+    }
+    (xlsx_prefix_functions(if source.starts_with("=") { source[1..source.len()].clone() } else { move source }, true), array)
 }
 
-priv fn xlsx_push_formula(mut out: std.bytes.Bytes, mut w: XlsxWriter, wb: Workbook, key: StableCellKey) {
+/// Cells of a column from some row up to `end` that have the same formula.
+@derive(Copy)
+priv struct XlsxSharedRun {
+    end: u32
+    /// Number under which the file gives it once for all of them; `.None` if each has its own text
+    id: Option<u32>
+}
+
+priv struct XlsxSharedRuns {
+    /// The last run of each column
+    runs: Vec<XlsxSharedRun>
+    count: u32
+}
+
+/// Row after the last of the cells from `addr` down that have a copy of its formula.
+priv fn xlsx_run_end(wb: Workbook, s: Sheet, addr: CellAddr, t: u32) -> u32 {
+    let end = addr.row + 1
+    while end < sheet_row_count(s) && end.to_u64() < XLSX_MAX_ROWS && xlsx_template_at(wb, s, end, addr.col) == .Some(t) {
+        end = end + 1
+    }
+    end
+}
+
+/// Whether a file can give the formula once for all cells of such a run. Only formulas on their own
+/// sheet take part, whose text other applications can move.
+priv fn xlsx_can_share(wb: Workbook, addr: CellAddr, end: u32, t: u32) -> bool {
+    if end == addr.row + 1 { return false }
+    let first = template_formula(wb.templates, t, addr.row, addr.col)
+    for i in 0..first.nodes.len() {
+        match first.nodes[i] {
+            ExprNode.CellRef { r } => { if r.target_sheet.is_some() || r.sheet_name.is_some() { return false } },
+            ExprNode.RangeRef { r } => { if r.target_sheet.is_some() || r.sheet_name.is_some() { return false } },
+            ExprNode.SpillRef { .. } | ExprNode.NameRef { .. } | ExprNode.TableRef { .. } | ExprNode.Err { .. } => return false,
+            _ => {},
+        }
+    }
+    if !refs_keep_shape(first, 0, 0) || !refs_keep_shape(first, (end - addr.row - 1).to_i64(), 0) { return false }
+    // A range with one end locked has the most cells in the first or the last row
+    !ast_uses_arrays(first) && !ast_uses_arrays(template_formula(wb.templates, t, end - 1, addr.col))
+}
+
+/// Template of a formula that stands for itself: no names, no text that failed to parse.
+priv fn xlsx_template_at(wb: Workbook, s: Sheet, row: u32, col: u32) -> Option<u32> {
+    if !sheet_is_formula(s, row, col) || xlsx_header_end(s, row) > 0 { return .None }
+    let key = StableCellKey { sheet: s.id, row_id: s.row_ids[row.to_u64()], col }
+    if !wb.formula_extras.is_empty() && wb.formula_extras.contains(key) { return .None }
+    match wb.formulas.get_view(key) {
+        .Some(rec) => .Some(rec.template_id),
+        .None => .None,
+    }
+}
+
+priv fn xlsx_push_formula(
+    mut out: std.bytes.Bytes,
+    mut w: XlsxWriter,
+    wb: Workbook,
+    s: Sheet,
+    addr: CellAddr,
+    letters: str,
+    mut shared: XlsxSharedRuns,
+) {
+    let key = StableCellKey { sheet: addr.sheet, row_id: s.row_ids[addr.row.to_u64()], col: addr.col }
     let .Some(rec) = wb.formulas.get_view(key) else {
         out.push_str("/>")
         return
     }
-    let formula = xlsx_cell_formula(w, wb, key)
+    let run = shared.runs[addr.col.to_u64()]
+    if addr.row < run.end && run.id is .Some(id) {
+        xlsx_push_value_type(mut out, rec.cached)
+        out.push_str("<f t=\"shared\" si=\"")
+        out.push_u64(id.to_u64())
+        out.push_str("\"/>")
+        xlsx_push_value_body(mut out, rec.cached)
+        out.push_str("</c>")
+        return
+    }
+    let (formula, array) = xlsx_cell_formula(w, wb, key)
     if formula.trim().is_empty() {
         // An empty `<f>` would be no formula at all
         xlsx_push_shared(mut out, mut w, formula_raw_source(wb, key) ?? "=")
         return
     }
     xlsx_push_value_type(mut out, rec.cached)
-    let array = match formula_program(wb, key) {
-        .Some(program) => ast_uses_arrays(program),
-        .None => false,
+    // The first cell of a run decides for the others, or long columns would be searched from each cell
+    let first_of: Option<u32> = .None
+    if addr.row >= run.end && xlsx_template_at(wb, s, addr.row, addr.col) is .Some(t) {
+        let end = xlsx_run_end(wb, s, addr, t)
+        if !array && xlsx_can_share(wb, addr, end, t) {
+            first_of = .Some(shared.count)
+            shared.count = shared.count + 1
+        }
+        shared.runs[addr.col.to_u64()] = XlsxSharedRun { end, id: first_of }
     }
     if array {
-        let row = workbook_get_physical_row(wb, key.sheet, key.row_id) ?? 0
-        let area = workbook_get_spill_area(wb, key.sheet, row, key.col)
-            ?? SpillArea { sheet: key.sheet, row, col: key.col, rows: 1, cols: 1 }
+        let area = workbook_get_spill_area(wb, key.sheet, addr.row, key.col)
+            ?? SpillArea { sheet: key.sheet, row: addr.row, col: key.col, rows: 1, cols: 1 }
         out.push_str("<f t=\"array\" ref=\"${col_index_to_letters(area.col)}${area.row + 1}")
         if area.rows > 1 || area.cols > 1 {
             out.push_str(":${col_index_to_letters(area.col + (area.cols - 1))}${area.row + area.rows}")
         }
         out.push_str("\">")
+    } else if first_of is .Some(id) {
+        let end = shared.runs[addr.col.to_u64()].end
+        out.push_str("<f t=\"shared\" ref=\"${letters}${addr.row + 1}:${letters}${end}\" si=\"${id}\">")
     } else {
         out.push_str("<f>")
     }

@@ -1,65 +1,54 @@
 namespace engine
 
-// Aggregates of large ranges, so that editing one cell under `SUM(A1:A50000)` costs O(1).
+// Aggregates of ranges, as SUM, AVERAGE, MIN, MAX, COUNT and COUNTA see them.
 //
-// Invariant: whatever a cached aggregate marks as valid equals a fresh scan of the current cell
-// values, bit for bit. Every value change goes through `range_cache_note_change`; operations that
-// move cells drop the whole sheet with `range_cache_invalidate_sheet`.
+// A thousand formulas that total the same column scan it once: a recalculation keeps what it has
+// scanned in `RangeAggCache.memo` and forgets it at its end. Until then a cell that gets another value
+// takes the aggregates of all ranges around it along. Nothing outlives the recalculation, so edits
+// have nothing to keep up to date.
 
-/// Ranges with fewer cells inside the sheet than this are cheaper to scan than to track.
+/// Ranges with fewer cells inside the sheet than this are cheaper to scan than to remember.
 pub const RANGE_CACHE_MIN_CELLS: u64 = 256
 
-/// Whole numbers whose magnitudes add up to less than 2^53 have the same f64 sum in any order.
-const EXACT_SUM_LIMIT: f64 = 9007199254740992.0
+/// Ranges remembered at a time. Running totals have as many ranges as rows, and never use one twice.
+priv const MAX_MEMO_RANGES: u64 = 1024
 
-/// Aggregate of one range as SUM, AVERAGE, MIN, MAX, COUNT and COUNTA see it. When `first_err` is
-/// set it is the result of all of them.
+/// Aggregate of one range. When `first_err` is set it is the result of all functions.
 @derive(Copy)
 pub struct CachedRangeAgg {
     pub sum: f64
-    /// Sum of magnitudes, to tell whether `sum` is still exact.
-    pub abs_sum: f64
     pub min_val: f64
     pub max_val: f64
     pub num_count: u64
     pub non_empty_count: u64
     /// First error in row-major order.
     pub first_err: Option<CellError>
-    /// `sum` is exact and may be adjusted in place. Otherwise it depends on the order of
-    /// additions, and any change of a number needs a new scan.
-    pub exact: bool
-    /// No infinity or NaN among the numbers.
-    pub finite: bool
-    pub sum_ok: bool
-    pub min_ok: bool
-    pub max_ok: bool
 }
 
-/// The part of an aggregate a function reads.
-@derive(Copy, Eq)
-pub enum AggNeed {
-    Sum
-    Min
-    Max
-    Counts
-}
-
-/// Cached aggregates of the ranges on one sheet; `targets` and `aggs` run in parallel.
-pub struct SheetRangeCache {
-    pub index: Map<RangeTarget, u64>
-    pub targets: Vec<RangeTarget>
-    pub aggs: Vec<CachedRangeAgg>
+/// Ranges scanned during this recalculation, and a rectangle around all of them.
+priv struct RangeMemo {
+    ranges: Map<RangeTarget, CachedRangeAgg>
+    first_row: u32
+    last_row: u32
+    first_col: u32
+    last_col: u32
 }
 
 pub struct RangeAggCache {
     pub min_cells: u64
-    pub sheets: Map<SheetId, SheetRangeCache>
+    priv memo: RangeMemo
+    /// See `cond_format.blood`
+    priv cond: CondRanges
     /// See `lookup_index.blood`
     priv keys: KeyIndexes
 }
 
 pub fn range_agg_cache_new() -> RangeAggCache {
-    RangeAggCache { min_cells: RANGE_CACHE_MIN_CELLS, sheets: Map.new(), keys: key_indexes_new() }
+    RangeAggCache { min_cells: RANGE_CACHE_MIN_CELLS, memo: range_memo_new(), cond: cond_ranges_new(), keys: key_indexes_new() }
+}
+
+priv fn range_memo_new() -> RangeMemo {
+    RangeMemo { ranges: Map.new(), first_row: std.u32.MAX, last_row: 0, first_col: std.u32.MAX, last_col: 0 }
 }
 
 // ── Scan ────────────────────────────────────────────────────────────────────
@@ -67,33 +56,20 @@ pub fn range_agg_cache_new() -> RangeAggCache {
 priv fn range_agg_empty() -> CachedRangeAgg {
     CachedRangeAgg {
         sum: 0.0,
-        abs_sum: 0.0,
         min_val: 0.0,
         max_val: 0.0,
         num_count: 0,
         non_empty_count: 0,
         first_err: .None,
-        exact: true,
-        finite: true,
-        sum_ok: true,
-        min_ok: true,
-        max_ok: true,
     }
 }
 
 priv fn scan_num(mut agg: CachedRangeAgg, x: f64) {
     agg.sum = agg.sum + x
-    agg.abs_sum = agg.abs_sum + std.f64.abs(x)
     if agg.num_count == 0 || x < agg.min_val { agg.min_val = x }
     if agg.num_count == 0 || x > agg.max_val { agg.max_val = x }
     agg.num_count = agg.num_count + 1
     agg.non_empty_count = agg.non_empty_count + 1
-}
-
-priv fn scan_float(mut agg: CachedRangeAgg, x: f64) {
-    if std.f64.trunc(x) != x { agg.exact = false }
-    if !std.f64.is_finite(x) { agg.finite = false }
-    scan_num(mut agg, x)
 }
 
 priv fn scan_error(mut agg: CachedRangeAgg, err: CellError) {
@@ -112,7 +88,6 @@ pub fn range_agg_scan(wb: Workbook, t: RangeTarget) -> CachedRangeAgg {
                 scan_value(mut agg, workbook_get_value(wb, t.sheet, row.to_u32(), col.to_u32()))
             }
         }
-        if agg.abs_sum >= EXACT_SUM_LIMIT { agg.exact = false }
         return agg
     }
     for row in t.start_row.to_u64()..row_end {
@@ -129,7 +104,7 @@ pub fn range_agg_scan(wb: Workbook, t: RangeTarget) -> CachedRangeAgg {
                     match values[col] {
                         RawCell.Empty => {},
                         RawCell.Int { val } => scan_num(mut agg, val.to_f64()),
-                        RawCell.Float { val } => scan_float(mut agg, val),
+                        RawCell.Float { val } => scan_num(mut agg, val),
                         RawCell.Bool { .. } => { agg.non_empty_count = agg.non_empty_count + 1 },
                         RawCell.Text { val } => {
                             if !val.is_empty() { agg.non_empty_count = agg.non_empty_count + 1 }
@@ -146,7 +121,6 @@ pub fn range_agg_scan(wb: Workbook, t: RangeTarget) -> CachedRangeAgg {
             },
         }
     }
-    if agg.abs_sum >= EXACT_SUM_LIMIT { agg.exact = false }
     agg
 }
 
@@ -154,7 +128,7 @@ priv fn scan_value(mut agg: CachedRangeAgg, v: CellValue) {
     match v {
         CellValue.Err { err } => scan_error(mut agg, err),
         CellValue.Int { val } => scan_num(mut agg, val.to_f64()),
-        CellValue.Float { val } => scan_float(mut agg, val),
+        CellValue.Float { val } => scan_num(mut agg, val),
         _ => {
             if counts_as_filled(v) { agg.non_empty_count = agg.non_empty_count + 1 }
         },
@@ -163,26 +137,14 @@ priv fn scan_value(mut agg: CachedRangeAgg, v: CellValue) {
 
 // ── Lookup ──────────────────────────────────────────────────────────────────
 
-priv fn agg_has(agg: CachedRangeAgg, need: AggNeed) -> bool {
-    if agg.first_err.is_some() { return true }
-    match need {
-        AggNeed.Sum => agg.sum_ok,
-        AggNeed.Min => agg.min_ok,
-        AggNeed.Max => agg.max_ok,
-        AggNeed.Counts => true,
-    }
+/// Aggregate of a range, scanned unless it is known.
+pub fn range_agg_get(wb: Workbook, t: RangeTarget) -> CachedRangeAgg {
+    range_agg_known(wb, t) ?? range_agg_scan(wb, t)
 }
 
-priv fn range_cache_find(cache: RangeAggCache, t: RangeTarget, need: AggNeed) -> Option<CachedRangeAgg> {
-    let .Some(entries) = cache.sheets.get_view(t.sheet) else { return .None }
-    let .Some(i) = entries.index.lookup(t) else { return .None }
-    let agg = entries.aggs[i]
-    if agg_has(agg, need) { .Some(agg) } else { .None }
-}
-
-/// Aggregate of a range: cached when possible, else scanned.
-pub fn range_agg_get(wb: Workbook, t: RangeTarget, need: AggNeed) -> CachedRangeAgg {
-    range_cache_find(wb.range_agg_cache, t, need) ?? range_agg_scan(wb, t)
+priv fn range_agg_known(wb: Workbook, t: RangeTarget) -> Option<CachedRangeAgg> {
+    if wb.range_agg_cache.memo.ranges.lookup(t) is .Some(agg) { return .Some(agg) }
+    cond_range_known(wb, t)
 }
 
 /// Cells of a range that lie inside the sheet.
@@ -194,121 +156,99 @@ priv fn range_used_cells(wb: Workbook, t: RangeTarget) -> u64 {
     if rows <= first_row || cols <= first_col { 0 } else { (rows - first_row) * (cols - first_col) }
 }
 
-priv fn aggregate_need(name: str) -> Option<AggNeed> {
+priv fn is_range_aggregate(name: str) -> bool {
     match name {
-        "SUM" | "AVERAGE" => .Some(AggNeed.Sum),
-        "MIN" => .Some(AggNeed.Min),
-        "MAX" => .Some(AggNeed.Max),
-        "COUNT" | "COUNTA" => .Some(AggNeed.Counts),
-        _ => .None,
+        "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT" | "COUNTA" => true,
+        _ => false,
     }
 }
 
-/// Cache the large ranges `arena` aggregates. Call it right before evaluating the formula, when
-/// the cells it reads are up to date: evaluation itself cannot write to the workbook.
-pub fn range_cache_prepare(mut wb: Workbook, owner_sheet: SheetId, arena: ExprArena) {
+/// Large ranges that `arena` aggregates and that are not known yet.
+priv fn unknown_ranges(wb: Workbook, owner_sheet: SheetId, arena: ExprArena) -> Vec<RangeTarget> {
+    let out: Vec<RangeTarget> = Vec.new()
     for i in 0..arena.nodes.len() {
         let ExprNode.Call { name, arg_start, arg_count } = arena.nodes[i] else { continue }
-        let .Some(need) = aggregate_need(name) else { continue }
+        if !is_range_aggregate(name) { continue }
         for k in 0..arg_count.to_u64() {
             let node = arena.call_args[arg_start.to_u64() + k].to_u64()
             let ExprNode.RangeRef { r } = arena.nodes[node] else { continue }
             let .Some(sheet) = resolve_ref_sheet(r.sheet_name, r.target_sheet, owner_sheet, wb) else { continue }
             let t = range_target(r, sheet)
-            if range_used_cells(wb, t) < wb.range_agg_cache.min_cells { continue }
-            if range_cache_find(wb.range_agg_cache, t, need).is_some() { continue }
-            range_cache_store(mut wb, t, range_agg_scan(wb, t))
+            if range_used_cells(wb, t) < wb.range_agg_cache.min_cells || range_agg_known(wb, t).is_some() { continue }
+            out.push(t)
         }
+    }
+    out
+}
+
+/// Scan the large ranges `arena` aggregates, and have the indexes ready that it can use. Call it right
+/// before evaluating a formula in a recalculation, when the cells it reads are up to date: evaluation
+/// itself cannot write to the workbook.
+pub fn range_cache_prepare(mut wb: Workbook, owner_sheet: SheetId, arena: ExprArena) {
+    for t in unknown_ranges(wb, owner_sheet, arena) {
+        let agg = range_agg_scan(wb, t)
+        range_memo_put(mut wb.range_agg_cache.memo, t, agg)
     }
     key_index_prepare(mut wb, owner_sheet, arena)
 }
 
-priv fn range_cache_store(mut wb: Workbook, t: RangeTarget, agg: CachedRangeAgg) {
-    let live = dep_graph_range_count(wb.deps, t.sheet)
-    let updated = wb.range_agg_cache.sheets.modify(t.sheet) { mut entries =>
-        if entries.index.lookup(t) is .Some(i) {
-            entries.aggs[i] = agg
-        } else {
-            // Ranges no formula uses any more linger here; start over once they outnumber the rest
-            if entries.targets.len() >= 2 * live + 16 {
-                entries.index.clear()
-                entries.targets.clear()
-                entries.aggs.clear()
-            }
-            entries.index.insert(t, entries.targets.len())
-            entries.targets.push(t)
-            entries.aggs.push(agg)
+priv fn range_memo_put(mut memo: RangeMemo, t: RangeTarget, agg: CachedRangeAgg) {
+    if memo.ranges.len() >= MAX_MEMO_RANGES { memo = range_memo_new() }
+    memo.first_row = std.num.min(memo.first_row, t.start_row)
+    memo.last_row = std.num.max(memo.last_row, t.end_row)
+    memo.first_col = std.num.min(memo.first_col, t.start_col)
+    memo.last_col = std.num.max(memo.last_col, t.end_col)
+    memo.ranges.insert(t, agg)
+}
+
+/// Forget the ranges around a cell that gets another value.
+priv fn range_memo_forget_cell(mut memo: RangeMemo, at: CellAddr) {
+    if memo.ranges.is_empty() || at.row < memo.first_row || at.row > memo.last_row { return }
+    if at.col < memo.first_col || at.col > memo.last_col { return }
+    let hit: Vec<RangeTarget> = Vec.new()
+    let ranges = memo.ranges.keys_view()
+    for i in 0..ranges.len() {
+        let t = ranges[i]
+        if t.sheet == at.sheet && at.row >= t.start_row && at.row <= t.end_row && at.col >= t.start_col && at.col <= t.end_col {
+            hit.push(t)
         }
     }
-    if !updated {
-        let index: Map<RangeTarget, u64> = Map.new()
-        index.insert(t, 0)
-        wb.range_agg_cache.sheets.insert(t.sheet, SheetRangeCache {
-            index: move index,
-            targets: [t],
-            aggs: [agg],
-        })
-    }
+    for t in hit { let _ = memo.ranges.remove(t) }
 }
 
 // ── Updates ─────────────────────────────────────────────────────────────────
 
+/// Forget what is known about a sheet whose cells move.
 pub fn range_cache_invalidate_sheet(mut cache: RangeAggCache, sheet: SheetId) {
-    let _ = cache.sheets.remove(sheet)
+    if !cache.memo.ranges.is_empty() { cache.memo = range_memo_new() }
+    cache.cond = cond_ranges_new()
     key_index_forget_sheet(mut cache.keys, sheet)
 }
 
+/// At the end of a recalculation.
+priv fn range_cache_settle(mut wb: Workbook) {
+    if !wb.range_agg_cache.memo.ranges.is_empty() { wb.range_agg_cache.memo = range_memo_new() }
+    key_indexes_settle(mut wb)
+}
+
 /// Value of a cell about to be written, or `.None` when nothing depends on knowing it.
-/// Pass it to `range_cache_note_write` once the cell has its new content.
-pub fn range_cache_value_before(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<CellValue> {
-    if wb.cell_edits.tracking || !wb.range_agg_cache.keys.items.is_empty() || wb.range_agg_cache.sheets.contains(sheet) {
-        .Some(workbook_get_value(wb, sheet, row, col))
-    } else {
-        .None
-    }
+/// Pass it to `note_cell_write` once the cell has its new content.
+priv fn value_before_write(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<CellValue> {
+    if wb.cell_edits.tracking { .Some(workbook_get_value(wb, sheet, row, col)) } else { .None }
 }
 
-pub fn range_cache_note_write(mut wb: Workbook, sheet: SheetId, row: u32, col: u32, before: Option<CellValue>) {
-    let .Some(old) = before else { return }
-    let new = workbook_get_value(wb, sheet, row, col)
-    let at = CellAddr { sheet, row, col }
-    note_value_change(mut wb, at, old, new)
-    if wb.cell_edits.tracking { wb.cell_edits.items.push(CellEdit { at, old: cell_value_clone(old), new: move new }) }
-}
-
-/// Bring cached aggregates and key indexes up to date with a cell that has a new value.
-priv fn note_value_change(mut wb: Workbook, at: CellAddr, old: CellValue, new: CellValue) {
-    range_cache_note_change(mut wb.range_agg_cache, at, old, new)
+/// A cell got new content before the recalculation, which starts with nothing remembered.
+priv fn note_cell_write(mut wb: Workbook, at: CellAddr, before: Option<CellValue>) {
     if !wb.range_agg_cache.keys.items.is_empty() { key_index_note_change(mut wb, at) }
+    let .Some(old) = before else { return }
+    let new = workbook_get_value(wb, at.sheet, at.row, at.col)
+    wb.cell_edits.items.push(CellEdit { at, old: cell_value_clone(old), new: move new })
 }
 
-/// Bring every cached range containing `addr` up to date with a changed value.
-pub fn range_cache_note_change(mut cache: RangeAggCache, addr: CellAddr, old: CellValue, new: CellValue) {
-    if cell_value_exact_eq(old, new) { return }
-    let _ = cache.sheets.modify(addr.sheet) { mut entries =>
-        let i: u64 = 0
-        while i < entries.targets.len() {
-            let t = entries.targets[i]
-            let inside = addr.row >= t.start_row && addr.row <= t.end_row && addr.col >= t.start_col && addr.col <= t.end_col
-            if inside && !agg_replace_value(mut entries.aggs[i], old, new) {
-                drop_entry(mut entries, i)
-            } else {
-                i = i + 1
-            }
-        }
-    }
-}
-
-priv fn drop_entry(mut entries: SheetRangeCache, i: u64) {
-    let _ = entries.index.remove(entries.targets[i])
-    let last = entries.targets.len() - 1
-    if i != last {
-        entries.targets[i] = entries.targets[last]
-        entries.aggs[i] = entries.aggs[last]
-        entries.index.insert(entries.targets[i], i)
-    }
-    entries.targets.truncate(last)
-    entries.aggs.truncate(last)
+/// A formula got another result during the recalculation.
+priv fn note_value_change(mut wb: Workbook, at: CellAddr) {
+    range_memo_forget_cell(mut wb.range_agg_cache.memo, at)
+    if !wb.range_agg_cache.keys.items.is_empty() { key_index_note_change(mut wb, at) }
 }
 
 priv fn number_in(v: CellValue) -> Option<f64> {
@@ -327,43 +267,4 @@ priv fn counts_as_filled(v: CellValue) -> bool {
         CellValue.Text { val } => !val.is_empty(),
         _ => true,
     }
-}
-
-/// Replace one value of the range. Returns false when the aggregate has to be scanned again.
-priv fn agg_replace_value(mut agg: CachedRangeAgg, old: CellValue, new: CellValue) -> bool {
-    // Which error comes first depends on positions, and comparisons with NaN on the scan order
-    if old is CellValue.Err { .. } || new is CellValue.Err { .. } || !agg.finite { return false }
-    if counts_as_filled(old) { agg.non_empty_count = agg.non_empty_count - 1 }
-    if counts_as_filled(new) { agg.non_empty_count = agg.non_empty_count + 1 }
-
-    let removed = number_in(old)
-    let added = number_in(new)
-    if added is .Some(x) {
-        if !std.f64.is_finite(x) { return false }
-        if std.f64.trunc(x) != x { agg.exact = false }
-        if agg.num_count == 0 || x < agg.min_val { agg.min_val = x }
-        if agg.num_count == 0 || x > agg.max_val { agg.max_val = x }
-        agg.num_count = agg.num_count + 1
-    }
-    if removed is .Some(x) {
-        agg.num_count = agg.num_count - 1
-        // The replaced value was the extreme one: the next one is unknown unless `new` ties it
-        if x == agg.min_val && added != .Some(x) { agg.min_ok = false }
-        if x == agg.max_val && added != .Some(x) { agg.max_ok = false }
-    }
-    if agg.num_count == 0 {
-        agg.min_ok = true
-        agg.max_ok = true
-    }
-    if removed.is_none() && added.is_none() { return true }
-
-    if agg.exact {
-        let minus = removed ?? 0.0
-        let plus = added ?? 0.0
-        agg.sum = agg.sum - minus + plus
-        agg.abs_sum = agg.abs_sum - std.f64.abs(minus) + std.f64.abs(plus)
-        if agg.abs_sum >= EXACT_SUM_LIMIT { agg.exact = false }
-    }
-    if !agg.exact { agg.sum_ok = false }
-    true
 }
