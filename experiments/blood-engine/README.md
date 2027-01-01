@@ -55,6 +55,10 @@ cd ..\..
 bun run --conditions=browser experiments/blood-engine/compare-bun.ts
 ```
 
+### Building the Apps on Linux
+
+`scripts/build-linux.sh` builds `ps_server`, `ps_cli` and `ps_desktop` with Blood v0.0.28. The desktop app needs a Vulkan driver, [wgpu-native v29](https://github.com/gfx-rs/wgpu-native/releases) unpacked in `~/.local/wgpu-native` (or `$WGPU_NATIVE`), and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. When it runs, it uses `zenity` for file dialogs, `xdg-open` for links, and the DejaVu Sans and Noto Sans fonts for icons and italics.
+
 ## Head-to-Head Comparison in Bun 1.4.4 (50,000 Rows)
 
 Exact same dataset (50,000 rows × 4 `i64`/`i32` ints + 200 sparse row-height overrides + 1,000 row formulas `=A{r}+B{r}*2` + 5 cross-sheet range formulas `SUM`/`AVERAGE`/`MIN`/`MAX` over `A1:A50000` and `SUM` over `E1:E1000`) measured on the same machine in Bun `1.4.4`:
