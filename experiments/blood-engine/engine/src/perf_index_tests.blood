@@ -1,0 +1,774 @@
+namespace engine
+
+// Tests of what makes large workbooks fast: key indexes for lookups and criteria, the choice of formulas
+// an edit concerns, shared formula templates, and row operations that only touch what they move.
+
+const PX: SheetId = SheetId { raw: 0 }
+const PY: SheetId = SheetId { raw: 1 }
+
+/// Two sheets, `Data` and `Calc`. Indexes are made at once, whatever the size.
+priv fn px_new(rows: u32, cols: u32) -> Workbook {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "Data", rows, cols)
+    let _ = workbook_create_sheet(mut wb, "Calc", rows, cols)
+    px_eager(mut wb)
+    wb
+}
+
+priv fn px_eager(mut wb: Workbook) {
+    wb.range_agg_cache.min_cells = 1
+    wb.range_agg_cache.keys.min_rows = 1
+    wb.range_agg_cache.keys.patience = 0
+}
+
+priv fn px_cell(s: str) -> (u32, u32) {
+    let col: u32 = 0
+    let row: u32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i).to_u32()
+        if b >= 65 { col = col * 26 + b - 64 } else { row = row * 10 + b - 48 }
+    }
+    (row - 1, col - 1)
+}
+
+/// What typing a text means, as far as the tests need it: `'1` is a text.
+priv fn px_input(text: str) -> CellInput {
+    if text == "" { return CellInput.Empty }
+    if text.starts_with("=") { return CellInput.Formula { source: text.clone() } }
+    if text.starts_with("'") { return CellInput.Text { val: text[1..text.len()].clone() } }
+    if text == "TRUE" { return CellInput.Bool { val: true } }
+    match criteria_parse_number(text) {
+        .Some(n) => if std.f64.trunc(n) == n { CellInput.Int { val: n.to_i64() } } else { CellInput.Float { val: n } },
+        .None => CellInput.Text { val: text.clone() },
+    }
+}
+
+priv fn px_set(mut wb: Workbook, sheet: SheetId, row: u32, col: u32, text: str) -> ChangeSet {
+    workbook_set_cell(mut wb, sheet, row, col, px_input(text))
+}
+
+priv fn px_put(mut wb: Workbook, sheet: SheetId, at: str, text: str) -> ChangeSet {
+    let (row, col) = px_cell(at)
+    px_set(mut wb, sheet, row, col, text)
+}
+
+/// Fill a column from its first row on.
+priv fn px_fill(mut wb: Workbook, sheet: SheetId, col: u32, texts: [str]) {
+    for i in 0..texts.len() { let _ = px_set(mut wb, sheet, i.to_u32(), col, texts[i]) }
+}
+
+priv fn px_get(wb: Workbook, sheet: SheetId, at: str) -> str {
+    let (row, col) = px_cell(at)
+    cell_value_to_display(workbook_get_value(wb, sheet, row, col))
+}
+
+priv fn px_text(wb: Workbook, sheet: SheetId, at: str) -> str {
+    let (row, col) = px_cell(at)
+    workbook_get_formula_text(wb, sheet, row, col) ?? "none"
+}
+
+priv fn px_join(xs: [str]) -> str {
+    let out = ""
+    for i in 0..xs.len() { out = if i == 0 { xs[i].clone() } else { "${out} | ${xs[i]}" } }
+    out
+}
+
+/// Number of formulas whose value an edit changed.
+priv fn px_changed(cs: ChangeSet) -> u64 { cs.dirty_cells.len() - 1 }
+
+/// Every index must be what building it anew gives.
+priv fn px_check_keys(wb: Workbook) -> str {
+    for i in 0..wb.range_agg_cache.keys.items.len() {
+        let x = wb.range_agg_cache.keys.items[i]
+        let fresh = key_index_build(wb, x.columns)
+        let name = "index ${x.columns.sheet.raw}:${x.columns.cols.0}+${x.columns.count}"
+        if x.odd_rows != fresh.odd_rows { return "${name}: ${x.odd_rows} odd rows, not ${fresh.odd_rows}" }
+        for row in 0..std.num.max(x.bucket_of.len(), fresh.bucket_of.len()) {
+            let a = px_bucket_rows(x, row)
+            let b = px_bucket_rows(fresh, row)
+            if a != b { return "${name} row ${row}: with rows [${a}], not [${b}]" }
+        }
+        for h in fresh.by_key.keys_view() {
+            if key_index_row(x, h, 0, NO_ROW, false) != key_index_row(fresh, h, 0, NO_ROW, false) { return "${name}: wrong first row" }
+            if key_index_row(x, h, 0, NO_ROW, true) != key_index_row(fresh, h, 0, NO_ROW, true) { return "${name}: wrong last row" }
+        }
+    }
+    ""
+}
+
+/// Rows with the key of a row, from top to bottom and back.
+priv fn px_bucket_rows(x: KeyIndex, row: u64) -> str {
+    if row >= x.bucket_of.len() || x.bucket_of[row] == NO_KEY { return "none" }
+    if x.bucket_of[row] == ODD_KEY { return "odd" }
+    let b = x.buckets[x.bucket_of[row].to_u64()]
+    let out = "${b.count}:"
+    let at = b.first
+    while at != NO_ROW {
+        out = "${out} ${at}"
+        at = x.next[at.to_u64()]
+    }
+    at = b.last
+    while at != NO_ROW {
+        out = "${out} ${at}"
+        at = x.prev[at.to_u64()]
+    }
+    out
+}
+
+/// The same workbook entered anew, evaluated without indexes and without anything left from before.
+priv fn px_rebuilt(wb: Workbook) -> Workbook {
+    let out = workbook_new()
+    out.range_agg_cache.keys.min_rows = std.u64.MAX
+    let writes: Vec<CellWriteOp> = Vec.new()
+    for i in 0..wb.sheets.len() {
+        let id = wb.sheets[i].id
+        let sheet = workbook_create_sheet(mut out, wb.sheets[i].name.clone(), sheet_row_count(wb.sheets[i]), wb.sheets[i].col_count)
+        for row in 0..sheet_row_count(wb.sheets[i]) {
+            for col in 0..wb.sheets[i].col_count {
+                let input = if workbook_get_formula_text(wb, id, row, col) is .Some(source) {
+                    CellInput.Formula { source: source.clone() }
+                } else {
+                    match sheet_get_raw(wb.sheets[i], row, col) {
+                        RawCell.Empty | RawCell.Formula => continue,
+                        RawCell.Int { val } => CellInput.Int { val },
+                        RawCell.Float { val } => CellInput.Float { val },
+                        RawCell.Bool { val } => CellInput.Bool { val },
+                        RawCell.Text { val } => CellInput.Text { val: val.clone() },
+                    }
+                }
+                writes.push(CellWriteOp { sheet, row, col, input: move input })
+            }
+        }
+    }
+    for i in 0..wb.defined_names.len() {
+        let n = wb.defined_names[i]
+        if n.scope.is_none() { let _ = workbook_set_defined_name(mut out, n.name.clone(), .None, n.formula.clone()) }
+    }
+    let _ = workbook_set_cells(mut out, move writes)
+    out
+}
+
+priv fn px_cells(wb: Workbook, values: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..wb.sheets.len() {
+        let id = wb.sheets[i].id
+        for row in 0..sheet_row_count(wb.sheets[i]) {
+            for col in 0..wb.sheets[i].col_count {
+                let text = workbook_get_formula_text(wb, id, row, col) ?? "-"
+                let value = fz_value(workbook_get_value(wb, id, row, col))
+                if text == "-" && value == "empty" { continue }
+                out.push("${wb.sheets[i].name}!${fz_a1(col, row, 0)} ${text}${if values { " -> ${value}" } else { "" }}")
+            }
+        }
+    }
+    out
+}
+
+/// Whether everything is up to date: indexes, aggregates, templates, and all results.
+priv fn px_check(wb: Workbook) -> str {
+    let caches = fz_check_range_cache(wb)
+    if caches != "" { return caches }
+    let pool = px_check_templates(wb)
+    if pool != "" { return pool }
+    fz_diff(px_cells(px_rebuilt(wb), true), px_cells(wb, true))
+}
+
+/// Uses must add up, and equal formulas must share a template.
+priv fn px_check_templates(wb: Workbook) -> str {
+    let uses: Vec<u32> = Vec.filled(wb.templates.items.len(), 0)
+    for key in wb.formulas.keys_view() {
+        let .Some(rec) = wb.formulas.get_view(key) else { continue }
+        uses[rec.template_id.to_u64()] = uses[rec.template_id.to_u64()] + 1
+        let (row, col) = formula_cell(wb, key)
+        let .Some(ast) = move formula_ast(wb, key) else { return "no formula" }
+        let found = template_find(wb.templates, ast, formula_hash(ast, row, col), row, col)
+        if found != .Some(rec.template_id) { return "formula in ${fz_a1(col, row, 0)} does not share its template" }
+    }
+    for i in 0..uses.len() {
+        if uses[i] != wb.templates.items[i].uses { return "template ${i} has ${uses[i]} uses, not ${wb.templates.items[i].uses}" }
+    }
+    for key in wb.formula_extras.keys_view() {
+        if !wb.formulas.contains(key) { return "something is left of a formula" }
+    }
+    ""
+}
+
+/// Undo everything, redo everything, and compare with the states in between.
+priv fn px_undo_redo(mut wb: Workbook, states: Vec<Vec<str>>) -> str {
+    let n = states.len()
+    for k in 1..n {
+        if workbook_undo(mut wb).is_none() { return "nothing to undo" }
+        let d = fz_diff(states[n - 1 - k], px_cells(wb, true))
+        if d != "" { return "undo ${k}: ${d}" }
+        let c = px_check(wb)
+        if c != "" { return "after undo ${k}: ${c}" }
+    }
+    for k in 1..n {
+        if workbook_redo(mut wb).is_none() { return "nothing to redo" }
+        let d = fz_diff(states[k], px_cells(wb, true))
+        if d != "" { return "redo ${k}: ${d}" }
+        let c = px_check(wb)
+        if c != "" { return "after redo ${k}: ${c}" }
+    }
+    ""
+}
+
+// ── Lookups ─────────────────────────────────────────────────────────────────
+
+test "lookup_index_finds_what_a_scan_finds" {
+    let wb = px_new(12, 8)
+    px_fill(mut wb, PX, 0, ["key", "b", "1", "TRUE", "B", "x*y", "2.5", "b", "straße", "'1", "0"])
+    px_fill(mut wb, PX, 1, ["val", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100"])
+    let formulas = [
+        "=VLOOKUP(\"B\",Data!$$A$$1:$$B$$11,2,FALSE)",
+        "=MATCH(\"b\",Data!A3:A11,0)",
+        "=XLOOKUP(\"b\",Data!A1:A11,Data!B1:B11,\"no\",0,-1)",
+        "=XLOOKUP(\"b\",Data!A1:A11,Data!B1:B11)",
+        "=MATCH(1.0,Data!A:A,0)",
+        "=VLOOKUP(\"1\",Data!A1:B11,2,0)",
+        "=MATCH(TRUE,Data!A1:A11,0)",
+        "=MATCH(\"x~*y\",Data!A1:A11,0)",
+        "=MATCH(\"x*\",Data!A1:A11,0)",
+        "=XMATCH(\"x*y\",Data!A1:A11)",
+        "=MATCH(\"STRAßE\",Data!A1:A11,0)",
+        "=MATCH(Data!H1,Data!A1:A11,0)",
+        "=XLOOKUP(Data!H1,Data!A1:A11,Data!B1:B11,\"none\")",
+        "=MATCH(\"gone\",Data!A1:A11,0)",
+        "=IFERROR(VLOOKUP(\"2.5\",Data!A1:B11,2,FALSE),\"text\")",
+        "=INDEX(Data!B1:B11,MATCH(2.5,Data!A1:A11,0))",
+        "=MATCH(\"?\",Data!A1:A11,0)",
+        "=XMATCH(\"?\",Data!A1:A11,2,-1)",
+    ]
+    for i in 0..formulas.len() { let _ = px_set(mut wb, PY, i.to_u32(), 0, formulas[i]) }
+    let shown = [cell_value_to_display(workbook_get_value(wb, PY, i.to_u32(), 0)) for i in 0..formulas.len()]
+    assert px_join(shown.view_of()) == "10 | 3 | 70 | 10 | 3 | 90 | 4 | 6 | 6 | 6 | 9 | 11 | none | #N/A | text | 60 | 2 | 10"
+    assert wb.range_agg_cache.keys.items.len() == 1
+    assert px_check(wb) == ""
+}
+
+test "lookup_index_follows_edits" {
+    let wb = px_new(40, 5)
+    for i in 0..40 {
+        let _ = px_set(mut wb, PX, i.to_u32(), 0, "k${i}")
+        let _ = workbook_set_cell(mut wb, PX, i.to_u32(), 1, CellInput.Int { val: i.to_i64() })
+        let _ = workbook_set_cell(mut wb, PX, i.to_u32(), 2, CellInput.Text { val: "t${i}" })
+    }
+    for i in 0..30 {
+        let _ = px_set(mut wb, PY, i.to_u32(), 0, "K${i + 15}")
+        let _ = px_set(mut wb, PY, i.to_u32(), 1, "=VLOOKUP(A${i + 1},Data!$$A$$1:$$C$$40,2,FALSE)")
+        let _ = px_set(mut wb, PY, i.to_u32(), 2, "=INDEX(Data!$$C$$1:$$C$$40,MATCH(A${i + 1},Data!$$A$$1:$$A$$40,0))")
+    }
+    assert px_get(wb, PY, "B3") == "17" && px_get(wb, PY, "C3") == "t17"
+    // k40 to k44 are not there
+    assert px_get(wb, PY, "B26") == "#N/A"
+    assert px_check(wb) == ""
+
+    // The result of one row, and one that nobody reads
+    assert px_changed(px_put(mut wb, PX, "B18", "170")) == 1
+    assert px_get(wb, PY, "B3") == "170"
+    assert px_changed(px_put(mut wb, PX, "B2", "9")) == 0
+    // The key moves away and comes back further up, where it wins
+    assert px_changed(px_put(mut wb, PX, "A18", "k42")) == 4
+    assert px_get(wb, PY, "B3") == "#N/A" && px_get(wb, PY, "B28") == "170"
+    let _ = px_put(mut wb, PX, "A5", "K17")
+    assert px_get(wb, PY, "B3") == "4"
+    let _ = px_put(mut wb, PX, "A18", "k17")
+    assert px_get(wb, PY, "B3") == "4" && px_get(wb, PY, "B28") == "#N/A"
+    let _ = px_put(mut wb, PX, "A5", "")
+    assert px_get(wb, PY, "B3") == "170"
+    assert px_check(wb) == ""
+    for _ in 0..6 { assert workbook_undo(mut wb).is_some() && px_check(wb) == "" }
+    assert px_get(wb, PY, "B3") == "17"
+    for _ in 0..6 { assert workbook_redo(mut wb).is_some() && px_check(wb) == "" }
+    // Keys that are formulas
+    let _ = px_put(mut wb, PX, "A18", "=\"k\"&E1")
+    assert px_get(wb, PY, "B3") == "#N/A"
+    let _ = px_put(mut wb, PX, "E1", "17")
+    assert px_get(wb, PY, "B3") == "170"
+    assert px_check(wb) == ""
+}
+
+test "lookup_index_survives_structure" {
+    let wb = px_new(12, 5)
+    for i in 0..12 {
+        let _ = px_set(mut wb, PX, i.to_u32(), 0, "k${i % 9}")
+        let _ = workbook_set_cell(mut wb, PX, i.to_u32(), 1, CellInput.Int { val: i.to_i64() })
+        let _ = px_set(mut wb, PY, i.to_u32(), 0, "k${i}")
+        let _ = px_set(mut wb, PY, i.to_u32(), 1, "=VLOOKUP(A${i + 1},Data!$$A$$2:$$B$$12,2,FALSE)")
+        let _ = px_set(mut wb, PY, i.to_u32(), 2, "=XLOOKUP(A${i + 1},Data!A:A,Data!B:B,\"-\",0,-1)")
+    }
+    assert px_get(wb, PY, "B1") == "9" && px_get(wb, PY, "C1") == "9" && px_get(wb, PY, "B9") == "8"
+    wb.history = history_log_new()
+    let states: Vec<Vec<str>> = [px_cells(wb, true)]
+    let ids = wb.sheets[0].row_ids.clone()
+    for step in 0..8 {
+        match step {
+            0 => { let _ = workbook_insert_rows(mut wb, PX, 4, 2) },
+            1 => { let _ = px_put(mut wb, PX, "A5", "k11") },
+            2 => { let _ = workbook_delete_rows(mut wb, PX, 1, 3) },
+            3 => {
+                let now = wb.sheets[0].row_ids.clone()
+                let back: Vec<RowId> = [now[now.len() - 1 - i] for i in 0..now.len()]
+                let _ = workbook_reorder_rows(mut wb, PX, back)
+            },
+            4 => { let _ = workbook_insert_cols(mut wb, PX, 1, 1) },
+            5 => { let _ = workbook_insert_rows(mut wb, PY, 0, 1) },
+            6 => { let _ = workbook_delete_cols(mut wb, PX, 0, 1) },
+            _ => { let _ = workbook_delete_rows(mut wb, PX, 0, 20) },
+        }
+        states.push(px_cells(wb, true))
+        assert px_check(wb) == ""
+    }
+    assert px_undo_redo(mut wb, states) == ""
+    for _ in 0..8 { let _ = workbook_undo(mut wb) }
+    assert wb.sheets[0].row_ids == ids
+    assert workbook_rename_sheet(mut wb, PX, "Stock")
+    assert px_text(wb, PY, "B1") == "=VLOOKUP(A1, Stock!$$A$$2:$$B$$12, 2, FALSE)"
+    let _ = px_put(mut wb, PX, "B10", "99")
+    assert px_get(wb, PY, "B1") == "99" && px_check(wb) == ""
+    let _ = workbook_bulk_load_i64(mut wb, PX, [[1, 2], [3, 4]])
+    assert px_get(wb, PY, "B1") == "99"
+    let _ = px_put(mut wb, PY, "A1", "3")
+    assert px_get(wb, PY, "B1") == "4" && px_check(wb) == ""
+    let _ = workbook_delete_sheet(mut wb, PX)
+    assert px_get(wb, PY, "B1") == "#REF!" && wb.range_agg_cache.keys.items.is_empty()
+}
+
+test "indexes_wait_until_they_pay_off" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Data", 100, 6)
+    for i in 0..100 { let _ = workbook_set_cell(mut wb, s, i.to_u32(), 0, CellInput.Int { val: i.to_i64() }) }
+    let _ = px_put(mut wb, s, "C1", "=MATCH(70,A1:A100,0)")
+    assert wb.range_agg_cache.keys.items.is_empty()
+    let _ = px_put(mut wb, s, "C2", "=MATCH(71,A1:A100,0)")
+    assert wb.range_agg_cache.keys.items.len() == 1
+    // Short ranges, approximate matches and wildcards take none
+    let _ = px_put(mut wb, s, "D1", "=COUNTIF(B1:B9,1)+COUNTIF(B1:B9,2)+COUNTIF(B1:B9,3)")
+    for i in 0u32..5 { let _ = px_set(mut wb, s, i, 4, "=MATCH(70,B1:B100,1)&COUNTIF(B1:B100,\">${i}\")") }
+    assert wb.range_agg_cache.keys.items.len() == 1
+    assert px_get(wb, s, "C1") == "71" && px_get(wb, s, "C2") == "72"
+}
+
+// ── Criteria ────────────────────────────────────────────────────────────────
+
+priv fn px_sales(mut wb: Workbook) {
+    px_fill(mut wb, PX, 0, ["North", "south", "NORTH", "east", "North", "South", "'5", "5", "TRUE", "", "north", "5.0"])
+    px_fill(mut wb, PX, 1, ["A", "B", "A", "A", "B", "B", "A", "A", "B", "A", "C", "B"])
+    px_fill(mut wb, PX, 2, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "text", "12"])
+}
+
+test "criteria_index_matches_a_scan" {
+    let wb = px_new(20, 6)
+    px_sales(mut wb)
+    let formulas = [
+        "=SUMIFS(Data!C1:C12,Data!A1:A12,\"north\")",
+        "=SUMIFS(Data!C1:C12,Data!A1:A12,\"north\",Data!B1:B12,\"a\")",
+        "=SUMIFS(Data!C1:C12,Data!B1:B12,\"b\",Data!A1:A12,\"=south\",Data!C1:C12,\">2\")",
+        "=COUNTIFS(Data!A1:A12,5)",
+        "=COUNTIFS(Data!A1:A12,\"5\",Data!B1:B12,\"A\")",
+        "=COUNTIF(Data!A1:A12,TRUE)",
+        "=COUNTIF(Data!A1:A12,\"n*\")",
+        "=COUNTIF(Data!A1:A20,\"\")",
+        "=SUMIF(Data!A1:A12,\"South\",Data!C1)",
+        "=AVERAGEIF(Data!A1:A12,\"north\",Data!C1:C12)",
+        "=AVERAGEIFS(Data!C1:C12,Data!B1:B12,\"A\")",
+        "=AVERAGEIFS(Data!C1:C12,Data!B1:B12,\"Z\")",
+        "=MAXIFS(Data!C1:C12,Data!B1:B12,\"b\")",
+        "=MINIFS(Data!C1:C12,Data!B1:B12,\"b\")",
+        "=SUMIF(Data!C1:C12,5)",
+        "=COUNTIFS(Data!A:A,\"north\",Data!B:B,\"a\")",
+        "=SUMIFS(Data!C2:C12,Data!A2:A12,\"north\")",
+        "=COUNTIFS(Data!A1:A12,\"north\",Data!B1:B12,\"<>A\")",
+        "=COUNTIFS(Data!A1:A11,\"north\",Data!B2:B12,\"B\")",
+        "=SUMIFS(Data!C1:C12,Data!A1:A11,\"north\")",
+    ]
+    for i in 0..formulas.len() { let _ = px_set(mut wb, PY, i.to_u32(), 0, formulas[i]) }
+    let shown = [cell_value_to_display(workbook_get_value(wb, PY, i.to_u32(), 0)) for i in 0..formulas.len()]
+    assert px_join(shown.view_of()) == "9 | 4 | 6 | 3 | 2 | 1 | 4 | 9 | 8 | 3 | 5.5 | #DIV/0! | 12 | 2 | 5 | 2 | 8 | 2 | 3 | #VALUE!"
+    assert !wb.range_agg_cache.keys.items.is_empty()
+    assert px_check(wb) == ""
+}
+
+test "criteria_results_follow_edits" {
+    let wb = px_new(60, 8)
+    for i in 0..60 {
+        let _ = px_set(mut wb, PX, i.to_u32(), 0, "c${i % 10}")
+        let _ = px_set(mut wb, PX, i.to_u32(), 1, "r${i % 3}")
+        let _ = workbook_set_cell(mut wb, PX, i.to_u32(), 2, CellInput.Int { val: i.to_i64() })
+    }
+    for i in 0..10 {
+        let r = i + 1
+        let _ = px_set(mut wb, PY, i.to_u32(), 0, "c${i}")
+        let _ = px_set(mut wb, PY, i.to_u32(), 1, "=SUMIFS(Data!$$C$$1:$$C$$60,Data!$$A$$1:$$A$$60,$$A${r})")
+        let _ = px_set(mut wb, PY, i.to_u32(), 2, "=COUNTIFS(Data!$$A$$1:$$A$$60,$$A${r},Data!$$B$$1:$$B$$60,\"r1\")")
+        let _ = px_set(mut wb, PY, i.to_u32(), 3, "=AVERAGEIFS(Data!$$C$$1:$$C$$60,Data!$$A$$1:$$A$$60,$$A${r},Data!$$B$$1:$$B$$60,\"r1\")")
+        let _ = px_set(mut wb, PY, i.to_u32(), 4, "=SUMIF(Data!$$A$$1:$$A$$60,$$A${r},Data!$$C$$1:$$C$$60)")
+        let _ = px_set(mut wb, PY, i.to_u32(), 5, "=MAXIFS(Data!$$C$$1:$$C$$60,Data!$$A$$1:$$A$$60,$$A${r})")
+    }
+    wb.history = history_log_new()
+    let states: Vec<Vec<str>> = [px_cells(wb, true)]
+    // Row 32 is c1 and r1: both sums, and the average. The largest c1 is further down.
+    assert px_changed(px_put(mut wb, PX, "C32", "1000.5")) == 4
+    states.push(px_cells(wb, true))
+    assert px_get(wb, PY, "B2") == "1125.5"
+    // From c1 to c2
+    assert px_changed(px_put(mut wb, PX, "A32", "C2")) == 10
+    states.push(px_cells(wb, true))
+    assert px_get(wb, PY, "B2") == "125" && px_check(wb) == ""
+    // Out of r1: only what asks for it
+    assert px_changed(px_put(mut wb, PX, "B32", "r0")) == 2
+    states.push(px_cells(wb, true))
+    // An error shows only where its row counts
+    assert px_changed(px_put(mut wb, PX, "C32", "=1/0")) == 3
+    states.push(px_cells(wb, true))
+    assert px_get(wb, PY, "B3") == "#DIV/0!" && px_get(wb, PY, "B2") == "125" && px_get(wb, PY, "C3") == "2"
+    let _ = px_put(mut wb, PX, "A32", "c7")
+    states.push(px_cells(wb, true))
+    assert px_get(wb, PY, "B8") == "#DIV/0!" && px_get(wb, PY, "B3") == "162"
+    let _ = px_put(mut wb, PX, "C32", "1")
+    states.push(px_cells(wb, true))
+    // Several cells of a row at once: it leaves (c7, r0) for (c3, r1)
+    let _ = workbook_set_cells(mut wb, [
+        CellWriteOp { sheet: PX, row: 31, col: 0, input: CellInput.Text { val: "c3" } },
+        CellWriteOp { sheet: PX, row: 31, col: 1, input: CellInput.Text { val: "r1" } },
+    ])
+    states.push(px_cells(wb, true))
+    assert px_check(wb) == ""
+    let _ = workbook_insert_rows(mut wb, PX, 31, 2)
+    states.push(px_cells(wb, true))
+    assert px_check(wb) == ""
+    let _ = workbook_delete_rows(mut wb, PX, 30, 8)
+    states.push(px_cells(wb, true))
+    assert px_check(wb) == ""
+    assert px_undo_redo(mut wb, states) == ""
+}
+
+/// Adding up must take the same order as a scan, or the last bits differ.
+test "criteria_sums_keep_their_order" {
+    let wb = px_new(8, 4)
+    px_fill(mut wb, PX, 0, ["a", "b", "a", "a", "b", "a"])
+    px_fill(mut wb, PX, 1, ["10000000000000000", "7", "1", "-10000000000000000", "0.1", "0.3"])
+    let _ = px_put(mut wb, PY, "A1", "=SUMIFS(Data!B1:B6,Data!A1:A6,\"a\")")
+    let _ = px_put(mut wb, PY, "A2", "=SUMIF(Data!A1:A6,\"b\",Data!B1:B6)")
+    assert px_get(wb, PY, "A1") == "0.3" && px_check(wb) == ""
+    // The same numbers in another order have another sum
+    let _ = px_put(mut wb, PX, "B3", "-10000000000000000")
+    let _ = px_put(mut wb, PX, "B4", "1")
+    assert px_get(wb, PY, "A1") == "1.3" && px_check(wb) == ""
+    let _ = px_put(mut wb, PX, "A2", "a")
+    assert px_check(wb) == ""
+    let _ = px_put(mut wb, PX, "A2", "b")
+    assert px_get(wb, PY, "A1") == "1.3" && px_check(wb) == ""
+}
+
+// ── Templates & Row Operations ──────────────────────────────────────────────
+
+test "copies_share_one_template" {
+    let wb = px_new(50, 8)
+    let writes: Vec<CellWriteOp> = Vec.new()
+    for i in 0u32..50 {
+        writes.push(CellWriteOp { sheet: PX, row: i, col: 0, input: CellInput.Int { val: i.to_i64() } })
+        writes.push(CellWriteOp { sheet: PX, row: i, col: 1, input: CellInput.Formula { source: "=A${i + 1}*2+$$A$$1" } })
+        writes.push(CellWriteOp { sheet: PX, row: i, col: 2, input: CellInput.Formula { source: if i == 0 { "=B1" } else { "=C${i}+B${i + 1}" } } })
+    }
+    let _ = workbook_set_cells(mut wb, move writes)
+    assert wb.templates.items.len() == 3 && px_check(wb) == ""
+    assert px_text(wb, PX, "C31") == "=C30+B31" && px_text(wb, PX, "B50") == "=A50*2+$$A$$1"
+    // A new row moves everything below without a new template, but for the chain across it
+    let _ = workbook_insert_rows(mut wb, PX, 20, 1)
+    assert px_text(wb, PX, "C22") == "=C20+B22" && px_text(wb, PX, "C23") == "=C22+B23" && px_text(wb, PX, "B51") == "=A51*2+$$A$$1"
+    assert wb.templates.items.len() == 4 && px_check(wb) == ""
+    let _ = workbook_undo(mut wb)
+    assert px_text(wb, PX, "C21") == "=C20+B21" && px_check(wb) == ""
+    // Inserting above everything moves the locked reference
+    let _ = workbook_insert_rows(mut wb, PX, 0, 3)
+    assert px_text(wb, PX, "B53") == "=A53*2+$$A$$4" && px_text(wb, PX, "C4") == "=B4" && px_check(wb) == ""
+}
+
+test "row_operations_rewrite_references_exactly" {
+    let wb = px_new(30, 8)
+    let _ = workbook_set_defined_name(mut wb, "Rate", .None, "=Data!$$A$$12")
+    for i in 0u32..30 { let _ = workbook_set_cell(mut wb, PX, i, 0, CellInput.Int { val: i.to_i64() + 1 }) }
+    let formulas = [
+        ("B3", "=A3+1"), ("B9", "=B3+A9"), ("B10", "=B9+A10"), ("B11", "=B10+A11"), ("B25", "=B11+$$A$$10"),
+        ("C1", "=SUM(A1:A30)"), ("C2", "=SUM($$A$$9:$$A$$11)"), ("C3", "=SUM(A10:A12)"), ("C4", "=SUM(A:A)"), ("C5", "=SUM(10:10)"),
+        ("C6", "=A$$10+$$A11"), ("C7", "=Rate*2"), ("C8", "=ROW(A20)+ROWS(A5:A15)"), ("C9", "=ROW()+COLUMN()"),
+        ("C10", "=SUM(INDIRECT(\"A10\"))"), ("C11", "=SUMIF(A5:A15,\">3\",A6)"), ("C12", "=SUM(1,"), ("C13", "=Data!A10+Calc!A10"),
+        ("C14", "=OFFSET(A10,1,0)"), ("C15", "=SUM(A12:A$$9)"), ("C16", "=Nowhere!A10"), ("C17", "=A200+1"), ("C18", "=MAX(Data!A9:A10)"),
+    ]
+    for i in 0..formulas.len() {
+        let _ = px_put(mut wb, PX, formulas[i].0, formulas[i].1)
+        // The same seen from another sheet
+        if i > 4 { let _ = px_put(mut wb, PY, formulas[i].0, formulas[i].1) }
+    }
+    let _ = px_put(mut wb, PY, "D9", "=Data!B9*2")
+    let _ = px_put(mut wb, PY, "D10", "=SUM(Data!$$A$$9:Data!A11)+Data!B11")
+    assert px_check(wb) == ""
+    wb.history = history_log_new()
+    let states: Vec<Vec<str>> = [px_cells(wb, true)]
+    for step in 0..9 {
+        match step {
+            0 => { let _ = workbook_insert_rows(mut wb, PX, 9, 2) },
+            1 => { let _ = workbook_insert_rows(mut wb, PY, 4, 1) },
+            2 => { let _ = workbook_delete_rows(mut wb, PX, 10, 2) },
+            3 => { let _ = workbook_delete_rows(mut wb, PX, 8, 3) },
+            4 => {
+                let ids = wb.sheets[0].row_ids.clone()
+                let mixed: Vec<RowId> = [ids[(i * 7) % ids.len()] for i in 0..ids.len()]
+                let _ = workbook_reorder_rows(mut wb, PX, mixed)
+            },
+            5 => { let _ = workbook_insert_cols(mut wb, PX, 1, 1) },
+            6 => { let _ = workbook_delete_cols(mut wb, PX, 0, 1) },
+            7 => { let _ = workbook_insert_rows(mut wb, PX, 0, 1) },
+            _ => { let _ = workbook_delete_rows(mut wb, PX, 0, 5) },
+        }
+        states.push(px_cells(wb, true))
+        assert px_check(wb) == ""
+        if step == 0 {
+            assert px_text(wb, PX, "B12") == "=B9+A12" && px_text(wb, PX, "B27") == "=B13+$$A$$12"
+            assert px_text(wb, PX, "C2") == "=SUM($$A$$9:$$A$$13)" && px_text(wb, PX, "C3") == "=SUM(A12:A14)"
+            assert px_text(wb, PX, "C14") == "=SUM(1," && px_text(wb, PX, "C17") == "=SUM(A14:A$$9)"
+            assert px_text(wb, PX, "C4") == "=SUM(A:A)" && px_text(wb, PX, "C5") == "=SUM(12:12)"
+            assert px_text(wb, PX, "C15") == "=Data!A12+Calc!A10" && px_text(wb, PY, "C13") == "=Data!A12+Calc!A10"
+            assert px_text(wb, PY, "D9") == "=Data!B9*2" && px_text(wb, PX, "C19") == "=A202+1"
+        }
+        if step == 3 { assert px_text(wb, PX, "C2") == "=#REF!" || px_text(wb, PX, "C2") == "=SUM(#REF!)" }
+    }
+    assert px_undo_redo(mut wb, states) == ""
+    // Files and snapshots have the formulas as they are shown
+    let saved = workbook_save_snapshot(wb)
+    let .Ok(loaded) = move workbook_load_snapshot(saved.view_of()) else { assert false }
+    assert fz_diff(px_cells(wb, true), px_cells(loaded, true)) == ""
+}
+
+test "templates_survive_files" {
+    let wb = px_new(40, 6)
+    for i in 0u32..40 {
+        let _ = workbook_set_cell(mut wb, PX, i, 0, CellInput.Int { val: i.to_i64() })
+        let _ = px_set(mut wb, PX, i, 1, "=A${i + 1}*$$A$$2")
+        let _ = px_set(mut wb, PX, i, 2, if i == 0 { "=B1" } else { "=C${i}+B${i + 1}" })
+    }
+    let _ = workbook_insert_rows(mut wb, PX, 12, 1)
+    let .Ok(file) = move workbook_save_xlsx(wb) else { assert false }
+    let .Ok(loaded) = move workbook_load_xlsx(file.view_of()) else { assert false }
+    assert fz_diff(px_cells(wb, true), px_cells(loaded.wb, true)) == ""
+    assert px_check_templates(loaded.wb) == "" && loaded.wb.templates.items.len() == 4
+}
+
+test "a_row_operation_evaluates_only_what_it_changes" {
+    let wb = px_new(200, 4)
+    for i in 0u32..200 {
+        let _ = workbook_set_cell(mut wb, PX, i, 0, CellInput.Int { val: i.to_i64() })
+        let _ = px_set(mut wb, PX, i, 1, "=A${i + 1}+1")
+    }
+    let lost = lost_formulas_new()
+    let dirty: Vec<StableCellKey> = Vec.new()
+    let _ = sheet_insert_rows(mut wb.sheets[0], 50, 1, .None)
+    formulas_follow_rows(mut wb, PX, 50, 1, true, mut lost, mut dirty)
+    assert dirty.is_empty() && wb.templates.items.len() == 1
+    assert px_check(wb) == ""
+    let _ = px_put(mut wb, PX, "A120", "7")
+    assert px_get(wb, PX, "B120") == "8" && px_check(wb) == ""
+}
+
+// ── Anything Goes ───────────────────────────────────────────────────────────
+
+priv fn px_key(mut t: std.Tape) -> str {
+    match t.pick(9) {
+        0 => "a",
+        1 => "B",
+        2 => "b",
+        3 => "1",
+        4 => "'1",
+        5 => "2",
+        6 => "TRUE",
+        7 => "",
+        _ => "1.5",
+    }
+}
+
+priv fn px_range(mut t: std.Tape, col: u32, rows: u32, dollar: u64) -> str {
+    let name = match col { 0 => "A", 1 => "B", _ => "C" }
+    match t.pick(5) {
+        0 => "Data!${name}:${name}",
+        1 => "Data!${fz_a1(col, 1, dollar)}:${fz_a1(col, rows, dollar)}",
+        _ => "Data!${fz_a1(col, 0, dollar)}:${fz_a1(col, 7, dollar)}",
+    }
+}
+
+/// A criterion or wanted value: a cell, or a text.
+priv fn px_wanted(mut t: std.Tape, row: u32) -> str {
+    match t.pick(6) {
+        0 => "\"b\"",
+        1 => "\"?\"",
+        2 => "1",
+        3 => "\">1\"",
+        _ => fz_a1(0, row, t.pick(4)),
+    }
+}
+
+priv fn px_formula(mut t: std.Tape, row: u32) -> str {
+    let d = t.pick(4)
+    let want = px_wanted(mut t, row)
+    let shape = t.pick(3)
+    let k = match shape { 0 => "A:A", 1 => "A2:A9", _ => "$$A$$1:$$A$$8" }
+    let m = match shape { 0 => "B:B", 1 => "B2:B9", _ => "$$B$$1:$$B$$8" }
+    let v = match shape { 0 => "C:C", 1 => "C2:C9", _ => "$$C$$1:$$C$$8" }
+    match t.pick(16) {
+        0 => "=VLOOKUP(${want},Data!$$A$$1:$$C$$8,3,FALSE)",
+        1 => "=VLOOKUP(${want},Data!A:C,${1 + t.pick(4)},0)",
+        2 => "=INDEX(Data!${v},MATCH(${want},Data!${k},0))",
+        3 => "=MATCH(${want},${px_range(mut t, 0, 8, d)},${t.pick(3).to_i64() - 1})",
+        4 => "=XLOOKUP(${want},Data!${k},Data!${v},\"none\",${t.pick(3)},${if t.bool() { "1" } else { "-1" }})",
+        5 => "=XMATCH(${want},Data!${m})+1",
+        6 => "=COUNTIF(${px_range(mut t, 1, 8, d)},${want})",
+        7 => "=COUNTIFS(Data!${k},${want},Data!${m},${px_wanted(mut t, row)})",
+        8 => "=SUMIFS(Data!${v},Data!${k},${want})",
+        9 => "=SUMIFS(Data!${v},Data!${m},${want},Data!${k},${px_wanted(mut t, row)})",
+        10 => "=AVERAGEIFS(Data!${v},Data!${k},${want},Data!${v},\">0\")",
+        11 => "=SUMIF(Data!${k},${want},Data!${match t.pick(3) { 0 => "C1", 1 => "$$C$$3", _ => v }})",
+        12 => "=AVERAGEIF(Data!${v},${want})",
+        13 => "=MAXIFS(Data!${v},Data!${k},${want})-MINIFS(Data!${v},Data!${m},${want})",
+        14 => "=SUM(Data!${v})+IFERROR(VLOOKUP(${want},Data!B:C,2,FALSE),0)",
+        _ => "=${fz_a1(1, row, d)}&${fz_a1(2, row + 1, 0)}",
+    }
+}
+
+priv fn px_number(mut t: std.Tape) -> str {
+    match t.pick(8) {
+        0 => "=1/0",
+        1 => "x",
+        2 => "0.1",
+        3 => "10000000000000000",
+        4 => "-10000000000000000",
+        5 => "",
+        6 => "=D1+1",
+        _ => "${t.pick(9)}",
+    }
+}
+
+priv fn px_step(mut t: std.Tape, mut wb: Workbook) {
+    let rows = workbook_sheet_row_count(wb, PX)
+    let calc = workbook_sheet_row_count(wb, PY)
+    match t.pick(14) {
+        0 | 1 | 2 => {
+            let row = fz_u32(mut t, rows.to_u64() + 1)
+            let col = fz_u32(mut t, 2)
+            let _ = px_set(mut wb, PX, row, col, px_key(mut t))
+        },
+        3 | 4 => {
+            let row = fz_u32(mut t, rows.to_u64() + 1)
+            let _ = px_set(mut wb, PX, row, 2, px_number(mut t))
+        },
+        5 => { let _ = px_set(mut wb, PX, 0, 3, "${t.pick(5)}") },
+        6 => {
+            let row = fz_u32(mut t, calc.to_u64() + 1)
+            let _ = px_set(mut wb, PY, row, 0, px_key(mut t))
+        },
+        7 | 8 => {
+            let row = fz_u32(mut t, calc.to_u64() + 1)
+            let col = 1 + fz_u32(mut t, 3)
+            let _ = px_set(mut wb, PY, row, col, px_formula(mut t, row))
+        },
+        9 => {
+            // Several cells at once, maybe the same one twice
+            let writes: Vec<CellWriteOp> = Vec.new()
+            for _ in 0..2 + t.pick(9) {
+                let col = fz_u32(mut t, 3)
+                let text = if col == 2 { px_number(mut t) } else { px_key(mut t) }
+                writes.push(CellWriteOp { sheet: PX, row: fz_u32(mut t, 9), col, input: px_input(text) })
+            }
+            let _ = workbook_set_cells(mut wb, move writes)
+        },
+        10 => {
+            let sheet = if t.pick(3) == 0 { PY } else { PX }
+            let _ = workbook_insert_rows(mut wb, sheet, fz_u32(mut t, 10), 1 + fz_u32(mut t, 2))
+        },
+        11 => {
+            let sheet = if t.pick(3) == 0 { PY } else { PX }
+            let _ = workbook_delete_rows(mut wb, sheet, fz_u32(mut t, 10), 1 + fz_u32(mut t, 2))
+        },
+        12 => {
+            let sheet = if t.pick(3) == 0 { PY } else { PX }
+            let order = fz_permutation(mut t, wb, sheet)
+            let _ = workbook_reorder_rows(mut wb, sheet, move order)
+        },
+        _ => {
+            let sheet = if t.pick(3) == 0 { PY } else { PX }
+            let at = fz_u32(mut t, 4)
+            if t.bool() { let _ = workbook_insert_cols(mut wb, sheet, at, 1) } else { let _ = workbook_delete_cols(mut wb, sheet, at, 1) }
+        },
+    }
+}
+
+/// Lookups and criteria over cells that change in every way: after each step all results are what a
+/// workbook without indexes and history has, and undo and redo pass through the same states.
+test "fuzz_indexed_formulas_stay_right" (seed: u64, mut random: std.Tape) {
+    let wb = px_new(8, 4)
+    for row in 0u32..8 {
+        let _ = px_set(mut wb, PX, row, 0, px_key(mut random))
+        let _ = px_set(mut wb, PX, row, 1, px_key(mut random))
+        let _ = px_set(mut wb, PX, row, 2, px_number(mut random))
+        let _ = px_set(mut wb, PY, row, 0, px_key(mut random))
+        for col in 1u32..4 { let _ = px_set(mut wb, PY, row, col, px_formula(mut random, row)) }
+    }
+    wb.history = history_log_new()
+    assert px_check(wb) == ""
+    let states: Vec<Vec<str>> = [px_cells(wb, true)]
+    for _ in 0..12 {
+        let before = wb.history.undo_stack.len()
+        px_step(mut random, mut wb)
+        assert px_check(wb) == ""
+        if wb.history.undo_stack.len() > before { states.push(px_cells(wb, true)) }
+    }
+    assert px_undo_redo(mut wb, states) == ""
+}
+
+/// Formulas of all kinds on both sheets, moved around by rows and columns.
+test "fuzz_templates_follow_structure" (seed: u64, mut random: std.Tape) {
+    let wb = px_new(10, FUZZ_COLS)
+    let _ = workbook_set_defined_name(mut wb, "Rate", .None, "=Data!$$A$$3")
+    let _ = workbook_set_defined_name(mut wb, "Sales", .None, "=Data!$$B$$2:$$B$$6")
+    wb.history = history_log_new()
+    let states: Vec<Vec<str>> = [px_cells(wb, true)]
+    for _ in 0..14 {
+        let before = wb.history.undo_stack.len()
+        let sheet = SheetId { raw: fz_u32(mut random, 2) }
+        let rows = workbook_sheet_row_count(wb, sheet)
+        match random.pick(8) {
+            0 => { let _ = workbook_insert_rows(mut wb, sheet, fz_u32(mut random, rows.to_u64() + 1), 1 + fz_u32(mut random, 3)) },
+            1 => { let _ = workbook_delete_rows(mut wb, sheet, fz_u32(mut random, rows.to_u64() + 1), 1 + fz_u32(mut random, 3)) },
+            2 => {
+                let order = fz_permutation(mut random, wb, sheet)
+                let _ = workbook_reorder_rows(mut wb, sheet, move order)
+            },
+            3 => {
+                let at = fz_u32(mut random, 5)
+                if random.bool() { let _ = workbook_insert_cols(mut wb, sheet, at, 1) } else { let _ = workbook_delete_cols(mut wb, sheet, at, 1) }
+            },
+            4 => {
+                // A formula copied down, as most are
+                let col = fz_u32(mut random, 4)
+                let d = random.pick(4)
+                let up = fz_u32(mut random, 3)
+                let wide = random.bool()
+                let writes: Vec<CellWriteOp> = Vec.new()
+                for row in 2..std.num.max(rows, 3) {
+                    let a = fz_a1(col, row - up, d)
+                    let source = if wide { "=SUM(${a}:${fz_a1(col, row, 0)})" } else { "=${a}+Data!${fz_a1(0, row, 0)}" }
+                    writes.push(CellWriteOp { sheet, row, col: 4, input: CellInput.Formula { source: move source } })
+                }
+                let _ = workbook_set_cells(mut wb, move writes)
+            },
+            _ => {
+                let row = fz_u32(mut random, rows.to_u64() + 1)
+                let col = fz_u32(mut random, 5)
+                let input = fz_any_input(mut random, rows)
+                let _ = workbook_set_cell(mut wb, sheet, row, col, move input)
+            },
+        }
+        assert px_check(wb) == ""
+        if wb.history.undo_stack.len() > before { states.push(px_cells(wb, true)) }
+    }
+    assert px_undo_redo(mut wb, states) == ""
+}

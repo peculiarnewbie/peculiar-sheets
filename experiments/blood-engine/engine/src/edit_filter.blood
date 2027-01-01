@@ -1,0 +1,282 @@
+namespace engine
+
+// Which formulas an edited cell really concerns.
+//
+// 5000 formulas `=VLOOKUP(A2, Products!A1:D50000, 2, FALSE)` all depend on every price, but another
+// price only changes the results of those that look for this product. For a few edited cells it pays to
+// ask each formula reading a range around them, by what its functions search for. The dependency graph
+// has no part in this: formulas it finds through single cells, and through cells that are recalculated,
+// are evaluated in any case.
+
+/// With more cells written at once, evaluating the formulas is cheaper than asking them.
+priv const MAX_FILTERED_EDITS: u64 = 8
+
+priv struct CellEdit {
+    at: CellAddr
+    old: CellValue
+    new: CellValue
+}
+
+/// Values written since the last recalculation.
+priv struct CellEdits {
+    tracking: bool
+    /// Some were not recorded, or cells moved since
+    incomplete: bool
+    items: Vec<CellEdit>
+}
+
+priv fn cell_edits_new() -> CellEdits { CellEdits { tracking: false, incomplete: false, items: Vec.new() } }
+
+/// Record the values of the next `count` cells to be written.
+priv fn track_edits(mut wb: Workbook, count: u64) {
+    if wb.cell_edits.items.len() + count > MAX_FILTERED_EDITS { wb.cell_edits.incomplete = true }
+    wb.cell_edits.tracking = !wb.cell_edits.incomplete && !wb.formulas.is_empty()
+}
+
+/// Add the formulas concerned by the recorded edits to `queue`. Returns the cells of `dirty_addrs` whose
+/// dependents have to be evaluated all.
+priv fn filter_edits(mut wb: Workbook, dirty_addrs: [CellAddr], mut queue: Vec<StableCellKey>) -> Vec<CellAddr> {
+    let CellEdits { incomplete, items: edits, .. } = move std.mem.replace(mut wb.cell_edits, cell_edits_new())
+    // An array can fill the cell, or make room for it
+    let all = incomplete || edits.is_empty() || !wb.spills.formulas.is_empty()
+    let rest: Vec<CellAddr> = Vec.new()
+    for i in 0..dirty_addrs.len() {
+        let at = dirty_addrs[i]
+        // A new formula is evaluated itself, and then whatever reads it
+        if workbook_is_formula(wb, at.sheet, at.row, at.col) { continue }
+        let known = false
+        if !all { for k in 0..edits.len() { known = known || edits[k].at == at } }
+        if !known {
+            rest.push(at)
+            continue
+        }
+        let readers: Vec<u32> = Vec.new()
+        point_readers(wb.deps, at, mut readers)
+        push_owner_keys(wb.deps, readers.view_of(), mut queue)
+        readers.clear()
+        range_readers(wb.deps, at, mut readers)
+        for k in 0..readers.len() {
+            let key = wb.deps.owners[readers[k].to_u64()].key
+            if formula_concerned(mut wb, key, at, edits) { queue.push(key) }
+        }
+    }
+    rest
+}
+
+priv fn formula_concerned(mut wb: Workbook, key: StableCellKey, at: CellAddr, edits: Vec<CellEdit>) -> bool {
+    let template = match wb.formulas.get_view(key) {
+        .Some(rec) => rec.template_id,
+        .None => return true,
+    }
+    let t = template.to_u64()
+    let traits = wb.templates.items[t].traits
+    if traits.live || traits.names || traits.array || traits.unresolved { return true }
+    let .Some(row) = workbook_get_physical_row(wb, key.sheet, key.row_id) else { return true }
+    template_write_out(mut wb.templates, template, row, key.col)
+    for i in 0..edits.len() {
+        if edits[i].at != at { continue }
+        if edit_concerns(wb, key.sheet, wb.templates.items[t].arena, edits[i], edits.len() == 1) { return true }
+    }
+    false
+}
+
+/// What a function makes of an edited cell.
+priv enum Concern {
+    /// The function has to be evaluated
+    Yes
+    /// It makes no difference to the ranges in these nodes, one bit for each
+    No { nodes: u64 }
+    Unknown
+}
+
+/// Whether a formula can give another result after an edit. `alone` if no other cell was edited.
+priv fn edit_concerns(wb: Workbook, sheet: SheetId, a: ExprArena, e: CellEdit, alone: bool) -> bool {
+    if a.nodes.len() > 64 { return true }
+    let unaffected: u64 = 0
+    for i in 0..a.nodes.len() {
+        let ExprNode.Call { name, arg_start, arg_count } = a.nodes[i] else { continue }
+        let c = FnCall { wb, sheet, arena: a, start: arg_start.to_u64(), count: arg_count.to_u64() }
+        match call_concern(c, name, e, alone) {
+            Concern.Yes => return true,
+            Concern.No { nodes } => { unaffected = unaffected | nodes },
+            Concern.Unknown => {
+                // It reads more than the range in its third argument
+                if arg_count == 3 && (name == "SUMIF" || name == "AVERAGEIF") { return true }
+            },
+        }
+    }
+    if unaffected == 0 { return true }
+    for i in 0..a.nodes.len() {
+        match a.nodes[i] {
+            ExprNode.RangeRef { r } => {
+                if unaffected & (1u64 << i) != 0 { continue }
+                let target = resolve_ref_sheet(r.sheet_name, r.target_sheet, sheet, wb)
+                if target is .Some(sid) && target_has(range_target(r, sid), e.at) { return true }
+            },
+            ExprNode.SpillRef { .. } => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn target_has(t: RangeTarget, at: CellAddr) -> bool {
+    at.sheet == t.sheet && at.row >= t.start_row && at.row <= t.end_row && at.col >= t.start_col && at.col <= t.end_col
+}
+
+priv fn call_concern(c: FnCall, name: str, e: CellEdit, alone: bool) -> Concern {
+    match name {
+        "VLOOKUP" | "MATCH" | "XLOOKUP" | "XMATCH" => lookup_concern(c, name, e) ?? Concern.Unknown,
+        "INDEX" => index_concern(c, e) ?? Concern.Unknown,
+        "COUNTIF" | "COUNTIFS" | "SUMIF" | "SUMIFS" | "AVERAGEIF" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
+            criteria_concern(c, name, e, alone) ?? Concern.Unknown
+        },
+        _ => Concern.Unknown,
+    }
+}
+
+/// What a lookup searches for.
+priv struct Wanted {
+    value: CellValue
+    pattern: Option<WildcardPattern>
+}
+
+priv fn wanted_value(c: FnCall, how: ExactLookup) -> Option<Wanted> {
+    if !is_scalar_expr(c.arena, arg_node(c, 0)) { return .None }
+    let value = raw_arg(c, 0)
+    if how.empty_is_zero && value is CellValue.Empty { value = CellValue.Int { val: 0 } }
+    let pattern: Option<WildcardPattern> = .None
+    if how.wildcards && value is CellValue.Text { val } { pattern = .Some(wildcard_compile(val)) }
+    .Some(Wanted { value: move value, pattern: move pattern })
+}
+
+priv fn node_bit(c: FnCall, k: u64) -> u64 { 1u64 << arg_node(c, k).to_u64() }
+
+priv fn concern_if(yes: bool, nodes: u64) -> Concern { if yes { Concern.Yes } else { Concern.No { nodes } } }
+
+/// Formulas that find a row by its key: they care for the key cells that are or were equal to the wanted
+/// one, and for results in the rows of such keys. Which of several it is does not matter here.
+priv fn lookup_concern(c: FnCall, name: str, e: CellEdit) -> Option<Concern> {
+    let how = exact_lookup(c, name)?
+    let keys = range_arg_rect(c, 1)?
+    let want = wanted_value(c, how)?
+    // An error is the result whatever the cells hold
+    let failed = want.value is CellValue.Err { .. }
+    let nodes = node_bit(c, 1)
+    let on_keys = rect_has(keys, e.at)
+    if name == "VLOOKUP" {
+        let across = scalar_arg(c, 2, 0.0)?
+        if failed || !on_keys { return .Some(Concern.No { nodes }) }
+        let yes = e.at.col == keys.start_col && key_edited(want, e)
+        if std.f64.trunc(across) == (e.at.col - keys.start_col).to_f64() + 1.0 {
+            yes = yes || lookup_equals(want.value, want.pattern, workbook_get_value(c.wb, keys.sheet, e.at.row, keys.start_col))
+        }
+        return .Some(concern_if(yes, nodes))
+    }
+    if keys.start_row != keys.end_row && keys.start_col != keys.end_col { return .None }
+    let yes = !failed && on_keys && key_edited(want, e)
+    if name == "XLOOKUP" {
+        let results = range_arg_rect(c, 2)?
+        nodes = nodes | node_bit(c, 2)
+        if !failed && rect_has(results, e.at) {
+            let key = workbook_get_value(
+                c.wb,
+                keys.sheet,
+                std.u32.saturating_add(keys.start_row, e.at.row - results.start_row),
+                std.u32.saturating_add(keys.start_col, e.at.col - results.start_col),
+            )
+            yes = yes || lookup_equals(want.value, want.pattern, key)
+        }
+    }
+    .Some(concern_if(yes, nodes))
+}
+
+priv fn key_edited(want: Wanted, e: CellEdit) -> bool {
+    lookup_equals(want.value, want.pattern, e.old) || lookup_equals(want.value, want.pattern, e.new)
+}
+
+priv fn rect_has(r: ResolvedRangeRect, at: CellAddr) -> bool {
+    at.sheet == r.sheet && at.row >= r.start_row && at.row <= r.end_row && at.col >= r.start_col && at.col <= r.end_col
+}
+
+/// `INDEX(D1:D50000, MATCH(A2, A1:A50000, 0))` reads the results in the rows of the wanted key.
+priv fn index_concern(c: FnCall, e: CellEdit) -> Option<Concern> {
+    if c.count < 2 || c.count > 3 { return .None }
+    let results = range_arg_rect(c, 0)?
+    if results.start_row == results.end_row { return .None }
+    let ExprNode.Call { name, arg_start, arg_count } = c.arena.nodes[arg_node(c, 1).to_u64()] else { return .None }
+    if name != "MATCH" && name != "XMATCH" { return .None }
+    let m = FnCall { wb: c.wb, sheet: c.sheet, arena: c.arena, start: arg_start.to_u64(), count: arg_count.to_u64() }
+    let how = exact_lookup(m, name)?
+    let keys = range_arg_rect(m, 1)?
+    if keys.start_col != keys.end_col { return .None }
+    let want = wanted_value(m, how)?
+    let yes = false
+    if rect_has(results, e.at) && !(want.value is CellValue.Err { .. }) {
+        let row = std.u32.saturating_add(keys.start_row, e.at.row - results.start_row)
+        yes = lookup_equals(want.value, want.pattern, workbook_get_value(c.wb, keys.sheet, row, keys.start_col))
+    }
+    .Some(concern_if(yes, node_bit(c, 0)))
+}
+
+/// Formulas over the rows that meet some criteria: they care for a row that begins or ceases to, and for
+/// the values in rows that do.
+priv fn criteria_concern(c: FnCall, name: str, e: CellEdit, alone: bool) -> Option<Concern> {
+    let first = first_criteria_arg(name)
+    let pairs: Vec<(ResolvedRangeRect, Criteria)> = Vec.new()
+    let nodes: u64 = 0
+    for pair in 0..criteria_pair_count(c, name)? {
+        let rect = range_arg_rect(c, first + 2 * pair)?
+        pairs.push((rect, criterion_arg(c, first + 2 * pair + 1)?))
+        nodes = nodes | node_bit(c, first + 2 * pair)
+    }
+    for i in 0..pairs.len() {
+        let rect = pairs[i].0
+        if !rect_has(rect, e.at) { continue }
+        let was = criteria_matches(pairs[i].1, e.old)
+        let is_now = criteria_matches(pairs[i].1, e.new)
+        // `SUMIF(A1:A9, ">5")` adds up the same cells
+        if first == 0 && c.count == 2 && name != "COUNTIF" && name != "COUNTIFS" && (was || is_now) { return .Some(Concern.Yes) }
+        if was == is_now { continue }
+        // Other cells of the row may have changed as well
+        if !alone || criteria_met(c, pairs, i, e.at.row - rect.start_row, e.at.col - rect.start_col) { return .Some(Concern.Yes) }
+    }
+    let values: Option<(SheetId, u32, u32)> = .None
+    if first == 1 {
+        let rect = range_arg_rect(c, 0)?
+        nodes = nodes | node_bit(c, 0)
+        if rect_has(rect, e.at) { values = .Some((rect.sheet, rect.start_row, rect.start_col)) }
+    } else if c.count == 3 && (name == "SUMIF" || name == "AVERAGEIF") {
+        // Only the first cell counts; the size is that of the other range
+        let (sheet, row, col) = match c.arena.nodes[arg_node(c, 2).to_u64()] {
+            ExprNode.RangeRef { .. } => {
+                let rect = range_arg_rect(c, 2)?
+                (rect.sheet, rect.start_row, rect.start_col)
+            },
+            ExprNode.CellRef { r } => (resolve_ref_sheet(r.sheet_name, r.target_sheet, c.sheet, c.wb)?, r.row, r.col),
+            _ => return .None,
+        }
+        nodes = nodes | node_bit(c, 2)
+        if e.at.sheet == sheet && e.at.row >= row && e.at.col >= col { values = .Some((sheet, row, col)) }
+    }
+    if values is .Some((_, row, col)) {
+        if criteria_met(c, pairs, pairs.len(), e.at.row - row, e.at.col - col) { return .Some(Concern.Yes) }
+    }
+    .Some(Concern.No { nodes })
+}
+
+/// Whether the cells at this place of their ranges meet all criteria but the one at `skip`.
+priv fn criteria_met(c: FnCall, pairs: Vec<(ResolvedRangeRect, Criteria)>, skip: u64, down: u32, right: u32) -> bool {
+    for i in 0..pairs.len() {
+        if i == skip { continue }
+        let rect = pairs[i].0
+        let v = workbook_get_value(
+            c.wb,
+            rect.sheet,
+            std.u32.saturating_add(rect.start_row, down),
+            std.u32.saturating_add(rect.start_col, right),
+        )
+        if !criteria_matches(pairs[i].1, v) { return false }
+    }
+    true
+}

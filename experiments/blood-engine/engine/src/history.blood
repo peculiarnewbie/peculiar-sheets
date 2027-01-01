@@ -2,36 +2,99 @@ namespace engine
 
 pub const MAX_HISTORY_ENTRIES: u64 = 200
 
-/// Compact AST patch for a single formula modified by a structural op.
+/// A formula before and after an operation, as templates of `FormulaPatches.pool`.
+@derive(Copy)
 pub struct FormulaPatch {
     pub key: StableCellKey
-    pub old_ast: ExprArena
-    pub new_ast: ExprArena
+    pub old: u32
+    pub new: u32
 }
 
-/// Snapshot of a formula that resided inside a deleted row.
+/// Formulas an operation rewrote in place.
+pub struct FormulaPatches {
+    priv pool: FormulaTemplates
+    priv items: Vec<FormulaPatch>
+}
+
+priv fn formula_patches_new() -> FormulaPatches {
+    FormulaPatches { pool: formula_templates_new(), items: Vec.new() }
+}
+
+/// Snapshot of a formula that resided inside a deleted row or column.
 pub struct DeletedFormulaSnapshot {
     pub key: StableCellKey
-    pub ast: ExprArena
+    pub template_id: u32
     pub raw_source: Option<str>
     /// See `FormulaRecord.stamp`
     pub stamp: u64 = 0
 }
 
-/// Compact per-cell undo item (stores only changed cells, never whole sheets).
-pub struct CellUndoItem {
-    pub sheet: SheetId
-    pub row_id: RowId
-    pub col: u32
-    pub old_raw: RawCell
-    pub old_ast: Option<ExprArena>
-    pub old_raw_source: Option<str>
-    pub new_raw: RawCell
-    pub new_ast: Option<ExprArena>
-    pub new_raw_source: Option<str>
-    /// See `FormulaRecord.stamp`
-    pub old_stamp: u64 = 0
-    pub new_stamp: u64 = 0
+/// Formulas that deleting rows or columns took away or broke. All others follow from the operation:
+/// inserting the cells again moves their references back. Keys are those before the operation.
+pub struct LostFormulas {
+    priv pool: FormulaTemplates
+    priv deleted: Vec<DeletedFormulaSnapshot>
+    /// Formulas with a reference into the deleted cells, as they were
+    priv broken: Vec<(StableCellKey, u32)>
+}
+
+priv fn lost_formulas_new() -> LostFormulas {
+    LostFormulas { pool: formula_templates_new(), deleted: Vec.new(), broken: Vec.new() }
+}
+
+// ── Cell Batches ────────────────────────────────────────────────────────────
+
+const UNDO_EMPTY: u32 = 0xFFFFFFFF
+const UNDO_FORMULA: u32 = 0x80000000
+
+/// A written cell and where the content is that it does not have at the moment.
+@derive(Copy)
+priv struct UndoCell {
+    row_id: RowId
+    sheet: SheetId
+    col: u32
+    /// `UNDO_EMPTY`, or a position in `values`, or with `UNDO_FORMULA` added one in `formulas`
+    content: u32
+}
+
+@derive(Copy)
+priv struct UndoFormula {
+    stamp: u64
+    template_id: u32
+    /// Position in `sources` from 1 on, or 0
+    source: u32
+}
+
+/// Written cells with their other content: the old one, and once undone, the new one. Undo and redo
+/// exchange it with what the sheet has.
+pub struct CellUndoBatch {
+    priv cells: Vec<UndoCell>
+    priv values: Vec<RawCell>
+    priv formulas: Vec<UndoFormula>
+    priv sources: Vec<str>
+    priv pool: FormulaTemplates
+}
+
+priv fn cell_undo_batch_new() -> CellUndoBatch {
+    CellUndoBatch { cells: Vec.new(), values: Vec.new(), formulas: Vec.new(), sources: Vec.new(), pool: formula_templates_new() }
+}
+
+/// Keep a literal. Returns its `UndoCell.content`.
+priv fn undo_keep_value(mut b: CellUndoBatch, move raw: RawCell) -> u32 {
+    if raw is RawCell.Empty { return UNDO_EMPTY }
+    b.values.push(move raw)
+    b.values.len().to_u32() - 1
+}
+
+/// Keep a formula, whose template is already in the pool of the batch.
+priv fn undo_keep_formula(mut b: CellUndoBatch, template_id: u32, stamp: u64, move raw_source: Option<str>) -> u32 {
+    let source: u32 = 0
+    if move raw_source is .Some(text) {
+        b.sources.push(move text)
+        source = b.sources.len().to_u32()
+    }
+    b.formulas.push(UndoFormula { stamp, template_id, source })
+    UNDO_FORMULA + (b.formulas.len().to_u32() - 1)
 }
 
 /// Format change of one cell. The default format stands for "no format of its own".
@@ -52,7 +115,7 @@ pub struct AppendedRowsInfo {
 
 pub enum HistoryEntry {
     CellBatch {
-        items: Vec<CellUndoItem>
+        items: CellUndoBatch
         appended_rows: Vec<AppendedRowsInfo>
     }
     InsertRows {
@@ -60,37 +123,31 @@ pub enum HistoryEntry {
         at_row: u32
         count: u32
         inserted_ids: Vec<RowId>
-        formula_patches: Vec<FormulaPatch>
         name_patches: Vec<NamePatch>
     }
     DeleteRows {
         sheet: SheetId
         at_row: u32
         deleted_rows: Vec<DeletedRowData>
-        deleted_formulas: Vec<DeletedFormulaSnapshot>
-        formula_patches: Vec<FormulaPatch>
+        lost: LostFormulas
         name_patches: Vec<NamePatch>
     }
-    /// Formula patches of column ops use the keys formulas have after the op.
     InsertCols {
         sheet: SheetId
         at_col: u32
         count: u32
-        formula_patches: Vec<FormulaPatch>
         name_patches: Vec<NamePatch>
     }
     DeleteCols {
         sheet: SheetId
         deleted_cols: DeletedColsData
-        deleted_formulas: Vec<DeletedFormulaSnapshot>
-        formula_patches: Vec<FormulaPatch>
+        lost: LostFormulas
         name_patches: Vec<NamePatch>
     }
     ReorderRows {
         sheet: SheetId
         old_order: Vec<RowId>
         new_order: Vec<RowId>
-        formula_patches: Vec<FormulaPatch>
         name_patches: Vec<NamePatch>
     }
     RowHeight {
@@ -163,7 +220,7 @@ pub enum HistoryEntry {
         sheet: SheetId
         old_objects: SheetObjects
         new_objects: SheetObjects
-        formula_patches: Vec<FormulaPatch>
+        formula_patches: FormulaPatches
         name_patches: Vec<NamePatch>
     }
     /// Rows the filter began or ceased to hide, and what became of them
@@ -190,7 +247,7 @@ pub enum HistoryEntry {
         old_name: str
         new_name: str
         /// Formulas that were waiting for a sheet called `new_name`
-        formula_patches: Vec<FormulaPatch>
+        formula_patches: FormulaPatches
         name_patches: Vec<NamePatch>
     }
     DefinedNames {

@@ -1,0 +1,489 @@
+namespace engine
+
+// Shared formula bodies.
+//
+// A column of 50000 formulas `=B2*C2`, `=B3*C3`, ... is one expression seen from different cells. The
+// pool keeps it once, together with the cell it is written out for; a `FormulaRecord` only has the id.
+// Two formulas share a template when they are the same apart from relative references, which have to
+// have the same distance from their cells.
+//
+// So whatever moves a formula to another row or column without moving its references along, or the
+// other way round, has to give it another template (`row_moves.blood`, `take_formula`).
+
+@derive(Copy)
+priv struct FormulaTraits {
+    /// See `ast_is_live`, `ast_is_volatile`, `may_be_array`, `ast_has_subtotal`, `ast_has_sparkline`
+    live: bool
+    volatile: bool
+    array: bool
+    subtotal: bool
+    sparkline: bool
+    /// Needs `expand_names`
+    names: bool
+    /// Names a sheet that did not exist when the formula was entered
+    unresolved: bool
+    /// Its dependencies are more than its references, so they are entered anew when cells move
+    special: bool
+    /// Has ROW, COLUMN, ROWS or COLUMNS of a reference, whose result follows the place of cells
+    positional: bool
+}
+
+/// Rows of one reference. Those not locked count from the row of the formula, wrapping around.
+@derive(Copy)
+priv struct TemplateRef {
+    /// `.None` for the sheet of the formula
+    sheet: Option<SheetId>
+    row0: u32
+    row1: u32
+    locked0: bool
+    locked1: bool
+    is_range: bool
+    kind: RangeKind
+}
+
+priv struct FormulaTemplate {
+    /// Written out for the cell in this row and column
+    arena: ExprArena
+    row: u32
+    col: u32
+    uses: u32
+    hash: u64
+    traits: FormulaTraits
+    refs: Vec<TemplateRef>
+}
+
+pub struct FormulaTemplates {
+    priv items: Vec<FormulaTemplate>
+    priv free: Vec<u32>
+    /// One template for each hash. If ever two differ and have the same hash, the second is not shared.
+    priv by_hash: Map<u64, u32>
+}
+
+priv fn formula_templates_new() -> FormulaTemplates {
+    FormulaTemplates { items: Vec.new(), free: Vec.new(), by_hash: Map.new() }
+}
+
+// ── Comparing ───────────────────────────────────────────────────────────────
+
+/// A coordinate as the template sees it.
+@overflow(wrap)
+priv fn relative_coord(x: u32, locked: bool, base: u32) -> u32 {
+    if locked { x } else { x - base }
+}
+
+@overflow(wrap)
+priv fn absolute_coord(x: u32, locked: bool, base: u32) -> u32 {
+    if locked { x } else { x + base }
+}
+
+priv fn hash_text(h: u64, s: str) -> u64 {
+    std.hash.wymix(h ^ 0xa0761d6478bd642f, std.hash.wyhash(s, 7) ^ s.len())
+}
+
+@overflow(wrap)
+priv fn hash_num(h: u64, x: u64) -> u64 {
+    std.hash.wymix(h ^ 0xe7037ed1a0b428db, x + 0x9e3779b97f4a7c15)
+}
+
+priv fn flag_bit(on: bool, bit: u64) -> u64 { if on { bit } else { 0 } }
+
+priv fn hash_opt_text(h: u64, s: Option<str>) -> u64 {
+    match s {
+        .Some(text) => hash_text(h, text),
+        .None => hash_num(h, 1),
+    }
+}
+
+priv fn hash_opt_sheet(h: u64, s: Option<SheetId>) -> u64 {
+    match s {
+        .Some(id) => hash_num(h, id.raw.to_u64() + 2),
+        .None => hash_num(h, 1),
+    }
+}
+
+priv fn hash_cell_ref(h: u64, r: CellRefNode, row: u32, col: u32) -> u64 {
+    let x = hash_opt_sheet(hash_opt_text(h, r.sheet_name), r.target_sheet)
+    x = hash_num(x, (relative_coord(r.row, r.row_abs, row).to_u64() << 32) | relative_coord(r.col, r.col_abs, col).to_u64())
+    hash_num(x, flag_bit(r.row_abs, 1) | flag_bit(r.col_abs, 2))
+}
+
+/// Whether the rows, or columns, of a range are open. These do not move with the formula.
+priv fn rows_fixed(k: RangeKind) -> bool { k == RangeKind.WholeCols }
+priv fn cols_fixed(k: RangeKind) -> bool { k == RangeKind.WholeRows }
+
+priv fn range_kind_tag(k: RangeKind) -> u64 {
+    match k {
+        RangeKind.Bounded => 0,
+        RangeKind.WholeCols => 1,
+        RangeKind.WholeRows => 2,
+    }
+}
+
+priv fn hash_range_ref(h: u64, r: RangeRefNode, row: u32, col: u32) -> u64 {
+    let x = hash_opt_sheet(hash_opt_text(h, r.sheet_name), r.target_sheet)
+    let fr = rows_fixed(r.kind)
+    let fc = cols_fixed(r.kind)
+    let r0 = relative_coord(r.start_row, r.start_row_abs || fr, row)
+    let r1 = relative_coord(r.end_row, r.end_row_abs || fr, row)
+    let c0 = relative_coord(r.start_col, r.start_col_abs || fc, col)
+    let c1 = relative_coord(r.end_col, r.end_col_abs || fc, col)
+    x = hash_num(x, (r0.to_u64() << 32) | c0.to_u64())
+    x = hash_num(x, (r1.to_u64() << 32) | c1.to_u64())
+    hash_num(x, range_kind_tag(r.kind) | flag_bit(r.start_row_abs, 4) | flag_bit(r.end_row_abs, 8)
+        | flag_bit(r.start_col_abs, 16) | flag_bit(r.end_col_abs, 32))
+}
+
+/// Hash of a formula in the given cell that is the same for all cells it is copied to.
+priv fn formula_hash(a: ExprArena, row: u32, col: u32) -> u64 {
+    let h = hash_num(a.root.to_u64(), a.nodes.len())
+    for i in 0..a.nodes.len() {
+        h = match a.nodes[i] {
+            ExprNode.Num { val } => hash_num(h ^ 1, std.f64.to_bits(val)),
+            ExprNode.Bool { val } => hash_num(h ^ 2, if val { 1 } else { 0 }),
+            ExprNode.Str { val } => hash_text(h ^ 3, val),
+            ExprNode.Err { err } => hash_text(h ^ 4, cell_error_code(err)),
+            ExprNode.CellRef { r } => hash_cell_ref(h ^ 5, r, row, col),
+            ExprNode.RangeRef { r } => hash_range_ref(h ^ 6, r, row, col),
+            ExprNode.SpillRef { r } => hash_cell_ref(h ^ 7, r, row, col),
+            ExprNode.NameRef { name } => hash_text(h ^ 8, name),
+            ExprNode.TableRef { r } => hash_opt_text(hash_text(h ^ 9, r.table), r.first_col),
+            ExprNode.EmptyArg => hash_num(h ^ 10, 0),
+            ExprNode.ArrayLit { rows, cols, .. } => hash_num(h ^ 11, (rows.to_u64() << 32) | cols.to_u64()),
+            ExprNode.Unary { operand, .. } => hash_num(h ^ 12, operand.to_u64()),
+            ExprNode.Binary { op, left, right } => {
+                hash_text(hash_num(h ^ 13, (left.to_u64() << 32) | right.to_u64()), binary_symbol(op))
+            },
+            ExprNode.Call { name, arg_start, arg_count } => {
+                hash_num(hash_text(h ^ 14, name), (arg_start.to_u64() << 32) | arg_count.to_u64())
+            },
+        }
+    }
+    for i in 0..a.call_args.len() { h = hash_num(h, a.call_args[i].to_u64()) }
+    h
+}
+
+priv fn same_cell_ref(a: CellRefNode, b: CellRefNode, at: (u32, u32), bt: (u32, u32)) -> bool {
+    a.row_abs == b.row_abs && a.col_abs == b.col_abs && a.target_sheet == b.target_sheet
+        && relative_coord(a.row, a.row_abs, at.0) == relative_coord(b.row, b.row_abs, bt.0)
+        && relative_coord(a.col, a.col_abs, at.1) == relative_coord(b.col, b.col_abs, bt.1)
+        && a.sheet_name == b.sheet_name
+}
+
+priv fn same_range_ref(a: RangeRefNode, b: RangeRefNode, at: (u32, u32), bt: (u32, u32)) -> bool {
+    if a.kind != b.kind || a.target_sheet != b.target_sheet || a.sheet_name != b.sheet_name { return false }
+    if a.start_row_abs != b.start_row_abs || a.end_row_abs != b.end_row_abs { return false }
+    if a.start_col_abs != b.start_col_abs || a.end_col_abs != b.end_col_abs { return false }
+    let fr = rows_fixed(a.kind)
+    let fc = cols_fixed(a.kind)
+    relative_coord(a.start_row, a.start_row_abs || fr, at.0) == relative_coord(b.start_row, b.start_row_abs || fr, bt.0)
+        && relative_coord(a.end_row, a.end_row_abs || fr, at.0) == relative_coord(b.end_row, b.end_row_abs || fr, bt.0)
+        && relative_coord(a.start_col, a.start_col_abs || fc, at.1) == relative_coord(b.start_col, b.start_col_abs || fc, bt.1)
+        && relative_coord(a.end_col, a.end_col_abs || fc, at.1) == relative_coord(b.end_col, b.end_col_abs || fc, bt.1)
+}
+
+priv fn same_node(a: ExprNode, b: ExprNode, at: (u32, u32), bt: (u32, u32)) -> bool {
+    match a {
+        ExprNode.Num { val } => match b {
+            ExprNode.Num { val: w } => std.f64.to_bits(val) == std.f64.to_bits(w),
+            _ => false,
+        },
+        ExprNode.Bool { val } => match b { ExprNode.Bool { val: w } => val == w, _ => false },
+        ExprNode.Str { val } => match b { ExprNode.Str { val: w } => val == w, _ => false },
+        ExprNode.Err { err } => match b { ExprNode.Err { err: e } => err == e, _ => false },
+        ExprNode.CellRef { r } => match b { ExprNode.CellRef { r: s } => same_cell_ref(r, s, at, bt), _ => false },
+        ExprNode.SpillRef { r } => match b { ExprNode.SpillRef { r: s } => same_cell_ref(r, s, at, bt), _ => false },
+        ExprNode.RangeRef { r } => match b { ExprNode.RangeRef { r: s } => same_range_ref(r, s, at, bt), _ => false },
+        ExprNode.NameRef { name } => match b { ExprNode.NameRef { name: n } => name == n, _ => false },
+        ExprNode.TableRef { r } => match b {
+            ExprNode.TableRef { r: s } => {
+                r.table == s.table && r.area == s.area && r.first_col == s.first_col && r.last_col == s.last_col
+                    && r.spelled_out == s.spelled_out
+            },
+            _ => false,
+        },
+        ExprNode.EmptyArg => b is ExprNode.EmptyArg,
+        ExprNode.ArrayLit { rows, cols, items } => match b {
+            ExprNode.ArrayLit { rows: br, cols: bc, items: other } => {
+                if rows != br || cols != bc || items.len() != other.len() { return false }
+                for i in 0..items.len() {
+                    if !cell_value_exact_eq(items[i], other[i]) { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        ExprNode.Unary { op, operand } => match b {
+            ExprNode.Unary { op: o, operand: x } => op == o && operand == x,
+            _ => false,
+        },
+        ExprNode.Binary { op, left, right } => match b {
+            ExprNode.Binary { op: o, left: l, right: r } => op == o && left == l && right == r,
+            _ => false,
+        },
+        ExprNode.Call { name, arg_start, arg_count } => match b {
+            ExprNode.Call { name: n, arg_start: s, arg_count: c } => arg_start == s && arg_count == c && name == n,
+            _ => false,
+        },
+    }
+}
+
+/// Whether two formulas, each written out for a cell, are copies of each other.
+priv fn same_formula(a: ExprArena, at: (u32, u32), b: ExprArena, bt: (u32, u32)) -> bool {
+    if a.root != b.root || a.nodes.len() != b.nodes.len() || a.call_args.len() != b.call_args.len() { return false }
+    for i in 0..a.nodes.len() {
+        if !same_node(a.nodes[i], b.nodes[i], at, bt) { return false }
+    }
+    for i in 0..a.call_args.len() {
+        if a.call_args[i] != b.call_args[i] { return false }
+    }
+    true
+}
+
+// ── Writing Out ─────────────────────────────────────────────────────────────
+
+/// Rewrite a formula written out for one cell for another one. Nothing is allocated.
+priv fn rebase_formula(mut a: ExprArena, from: (u32, u32), to: (u32, u32)) {
+    if from.0 == to.0 && from.1 == to.1 { return }
+    for i in 0..a.nodes.len() {
+        if !(a.nodes[i] is ExprNode.CellRef { .. } | ExprNode.RangeRef { .. } | ExprNode.SpillRef { .. }) { continue }
+        a.nodes[i] = match move std.mem.replace(mut a.nodes[i], ExprNode.EmptyArg) {
+            ExprNode.CellRef { r } => {
+                r.row = absolute_coord(relative_coord(r.row, r.row_abs, from.0), r.row_abs, to.0)
+                r.col = absolute_coord(relative_coord(r.col, r.col_abs, from.1), r.col_abs, to.1)
+                ExprNode.CellRef { r: move r }
+            },
+            ExprNode.SpillRef { r } => {
+                r.row = absolute_coord(relative_coord(r.row, r.row_abs, from.0), r.row_abs, to.0)
+                r.col = absolute_coord(relative_coord(r.col, r.col_abs, from.1), r.col_abs, to.1)
+                ExprNode.SpillRef { r: move r }
+            },
+            ExprNode.RangeRef { r } => {
+                let fr = rows_fixed(r.kind)
+                let fc = cols_fixed(r.kind)
+                let (r0, r1) = (r.start_row_abs || fr, r.end_row_abs || fr)
+                let (c0, c1) = (r.start_col_abs || fc, r.end_col_abs || fc)
+                r.start_row = absolute_coord(relative_coord(r.start_row, r0, from.0), r0, to.0)
+                r.end_row = absolute_coord(relative_coord(r.end_row, r1, from.0), r1, to.0)
+                r.start_col = absolute_coord(relative_coord(r.start_col, c0, from.1), c0, to.1)
+                r.end_col = absolute_coord(relative_coord(r.end_col, c1, from.1), c1, to.1)
+                ExprNode.RangeRef { r: move r }
+            },
+            other => move other,
+        }
+    }
+}
+
+/// The formula of a template as it reads in a cell.
+priv fn template_formula(p: FormulaTemplates, t: u32, row: u32, col: u32) -> ExprArena {
+    let i = t.to_u64()
+    let a = expr_arena_clone(p.items[i].arena)
+    rebase_formula(mut a, (p.items[i].row, p.items[i].col), (row, col))
+    a
+}
+
+/// Take the formula of a template out of the pool, written out for a cell, and leave nothing until
+/// `template_put_back`. Evaluation needs the whole workbook besides the formula.
+priv fn template_take(mut p: FormulaTemplates, t: u32, row: u32, col: u32) -> ExprArena {
+    template_write_out(mut p, t, row, col)
+    std.mem.replace(mut p.items[t.to_u64()].arena, expr_arena_new())
+}
+
+priv fn template_put_back(mut p: FormulaTemplates, t: u32, move a: ExprArena) {
+    p.items[t.to_u64()].arena = move a
+}
+
+/// Have the pool's own copy written out for a cell.
+priv fn template_write_out(mut p: FormulaTemplates, t: u32, row: u32, col: u32) {
+    let i = t.to_u64()
+    let from = (p.items[i].row, p.items[i].col)
+    if from.0 == row && from.1 == col { return }
+    rebase_formula(mut p.items[i].arena, from, (row, col))
+    p.items[i].row = row
+    p.items[i].col = col
+}
+
+// ── Pool ────────────────────────────────────────────────────────────────────
+
+priv fn formula_traits(a: ExprArena) -> FormulaTraits {
+    let t = FormulaTraits {
+        live: ast_is_live(a),
+        volatile: ast_is_volatile(a),
+        array: may_be_array(a, a.root),
+        subtotal: ast_has_subtotal(a),
+        sparkline: ast_has_sparkline(a),
+        names: ast_has_names(a),
+        unresolved: ast_has_unresolved_sheet(a),
+        special: false,
+        positional: false,
+    }
+    for i in 0..a.nodes.len() {
+        let ExprNode.Call { name, arg_count, .. } = a.nodes[i] else { continue }
+        match name {
+            "ROW" | "COLUMN" | "ROWS" | "COLUMNS" => { t.positional = true },
+            "SUMIF" | "AVERAGEIF" => { if arg_count == 3 { t.special = true } },
+            _ => {},
+        }
+    }
+    if t.live || t.names || t.unresolved { t.special = true }
+    t
+}
+
+priv fn template_refs(a: ExprArena, row: u32) -> Vec<TemplateRef> {
+    let out: Vec<TemplateRef> = Vec.new()
+    for i in 0..a.nodes.len() {
+        match a.nodes[i] {
+            ExprNode.CellRef { r } | ExprNode.SpillRef { r } => {
+                let at = relative_coord(r.row, r.row_abs, row)
+                out.push(TemplateRef {
+                    sheet: r.target_sheet,
+                    row0: at,
+                    row1: at,
+                    locked0: r.row_abs,
+                    locked1: r.row_abs,
+                    is_range: false,
+                    kind: RangeKind.Bounded,
+                })
+            },
+            ExprNode.RangeRef { r } => {
+                let fixed = rows_fixed(r.kind)
+                out.push(TemplateRef {
+                    sheet: r.target_sheet,
+                    row0: relative_coord(r.start_row, r.start_row_abs || fixed, row),
+                    row1: relative_coord(r.end_row, r.end_row_abs || fixed, row),
+                    locked0: r.start_row_abs || fixed,
+                    locked1: r.end_row_abs || fixed,
+                    is_range: true,
+                    kind: r.kind,
+                })
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// Id of the template for a formula written out for a cell, counting one more use.
+priv fn template_intern(mut p: FormulaTemplates, move a: ExprArena, row: u32, col: u32) -> u32 {
+    let hash = formula_hash(a, row, col)
+    if template_find(p, a, hash, row, col) is .Some(t) {
+        p.items[t.to_u64()].uses = p.items[t.to_u64()].uses + 1
+        return t
+    }
+    let traits = formula_traits(a)
+    let refs = template_refs(a, row)
+    template_add(mut p, FormulaTemplate { arena: move a, row, col, uses: 1, hash, traits, refs: move refs })
+}
+
+priv fn template_find(p: FormulaTemplates, a: ExprArena, hash: u64, row: u32, col: u32) -> Option<u32> {
+    let t = p.by_hash.lookup(hash)?
+    let i = t.to_u64()
+    if same_formula(a, (row, col), p.items[i].arena, (p.items[i].row, p.items[i].col)) { .Some(t) } else { .None }
+}
+
+priv fn template_add(mut p: FormulaTemplates, move item: FormulaTemplate) -> u32 {
+    let hash = item.hash
+    let t = match try p.free.pop() {
+        .Ok(slot) => {
+            p.items[slot.to_u64()] = move item
+            slot
+        },
+        .Err(_) => {
+            p.items.push(move item)
+            p.items.len().to_u32() - 1
+        },
+    }
+    if !p.by_hash.contains(hash) { p.by_hash.insert(hash, t) }
+    t
+}
+
+/// Id in this pool for a template of another one, counting one more use.
+priv fn template_import(mut p: FormulaTemplates, from: FormulaTemplates, t: u32) -> u32 {
+    let i = t.to_u64()
+    let hash = from.items[i].hash
+    if template_find(p, from.items[i].arena, hash, from.items[i].row, from.items[i].col) is .Some(known) {
+        p.items[known.to_u64()].uses = p.items[known.to_u64()].uses + 1
+        return known
+    }
+    template_add(mut p, FormulaTemplate {
+        arena: expr_arena_clone(from.items[i].arena),
+        row: from.items[i].row,
+        col: from.items[i].col,
+        uses: 1,
+        hash,
+        traits: from.items[i].traits,
+        refs: from.items[i].refs.view_of().to_vec(),
+    })
+}
+
+/// Count one use less, and drop the template with the last one.
+priv fn template_release(mut p: FormulaTemplates, t: u32) {
+    let i = t.to_u64()
+    p.items[i].uses = p.items[i].uses - 1
+    if p.items[i].uses > 0 { return }
+    let hash = p.items[i].hash
+    if p.by_hash.lookup(hash) == .Some(t) { let _ = p.by_hash.remove(hash) }
+    p.items[i].arena = expr_arena_new()
+    p.items[i].refs = Vec.new()
+    p.free.push(t)
+}
+
+// ── Formulas of a Workbook ──────────────────────────────────────────────────
+
+/// What only few formulas have.
+priv struct FormulaExtra {
+    /// Original text, kept only when it failed to parse. Valid formulas are formatted from the template.
+    raw_source: Option<str> = .None
+    /// The formula with its defined names replaced by what they stand for; `.None` when it has none.
+    resolved: Option<ExprArena> = .None
+    /// Targets of INDIRECT and OFFSET calls entered in the dependency graph.
+    live_refs: Vec<RangeTarget>
+}
+
+/// A formula taken out of the workbook. It still counts as a use of its template.
+priv struct TakenFormula {
+    template: u32
+    cached: CellValue
+    raw_source: Option<str>
+    stamp: u64
+    drawn: Option<SparklineData>
+}
+
+priv fn formula_cell(wb: Workbook, key: StableCellKey) -> (u32, u32) {
+    (workbook_get_physical_row(wb, key.sheet, key.row_id) ?? 0, key.col)
+}
+
+/// The formula of a cell as entered, or `.None` if there is none.
+priv fn formula_ast(wb: Workbook, key: StableCellKey) -> Option<ExprArena> {
+    let t = match wb.formulas.get_view(key) {
+        .Some(rec) => rec.template_id,
+        .None => return .None,
+    }
+    let (row, col) = formula_cell(wb, key)
+    .Some(template_formula(wb.templates, t, row, col))
+}
+
+/// Text of a formula that could not be parsed.
+priv fn formula_raw_source(wb: Workbook, key: StableCellKey) -> Option<str> {
+    if wb.formula_extras.is_empty() { return .None }
+    match wb.formula_extras.get_view(key) {
+        .Some(extra) => clone_opt_str(extra.raw_source),
+        .None => .None,
+    }
+}
+
+/// The formula of a cell with its defined names expanded.
+priv fn formula_program(wb: Workbook, key: StableCellKey) -> Option<ExprArena> {
+    if !wb.formula_extras.is_empty() {
+        if wb.formula_extras.get_view(key) is .Some(extra) {
+            if extra.resolved is .Some(program) { return .Some(expr_arena_clone(program)) }
+        }
+    }
+    formula_ast(wb, key)
+}
+
+priv fn formula_traits_of(wb: Workbook, key: StableCellKey) -> Option<FormulaTraits> {
+    match wb.formulas.get_view(key) {
+        .Some(rec) => .Some(wb.templates.items[rec.template_id.to_u64()].traits),
+        .None => .None,
+    }
+}

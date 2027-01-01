@@ -1,0 +1,408 @@
+namespace engine
+
+// Formulas following rows and columns that are inserted, deleted or reordered.
+//
+// In a sheet where each formula reads cells of its own row, moving the rows below an inserted one
+// changes no template: every reference keeps its distance. Only formulas whose references end up at
+// another distance get another template, and only those whose input changed are evaluated. Row tokens
+// keep the dependency graph right for all of them (`depgraph.blood`).
+
+/// Relative references this close only need a look at the rows near the edit.
+priv const NEAR_ROWS: u32 = 64
+
+priv enum RowEdit {
+    Insert { at: u32, count: u32 }
+    Delete { at: u32, count: u32 }
+    Reorder
+}
+
+/// What an edit means for the formulas of a template.
+@derive(Copy)
+priv enum TemplateReach {
+    /// Nothing
+    Safe
+    /// Something only for those within `NEAR_ROWS` of the edit
+    Near
+    Far
+}
+
+/// Where the rows of a reference go.
+@derive(Copy)
+priv struct MovedRows {
+    row0: u32
+    row1: u32
+    /// Nothing is left of it
+    broken: bool
+    /// Undoing the edit would not bring it back
+    lossy: bool
+    /// It covers other cells than before
+    resized: bool
+}
+
+priv fn moved_row(edit: RowEdit, order: [u32], row: u32) -> u32 {
+    match edit {
+        RowEdit.Insert { at, count } => if row >= at { row + count } else { row },
+        RowEdit.Delete { at, count } => if row >= at + count { row - count } else { row },
+        RowEdit.Reorder => if row.to_u64() < order.len() { order[row.to_u64()] } else { row },
+    }
+}
+
+/// Row a formula was in before the edit.
+priv fn former_row(edit: RowEdit, back: [u32], row: u32) -> u32 {
+    match edit {
+        RowEdit.Insert { at, count } => if row >= at + count { row - count } else { row },
+        RowEdit.Delete { at, count } => if row >= at { row + count } else { row },
+        RowEdit.Reorder => if row.to_u64() < back.len() { back[row.to_u64()] } else { row },
+    }
+}
+
+/// The same rules as `ast_shift_rows_insert`, `ast_shift_rows_delete` and `ast_remap_rows_reorder`.
+priv fn moved_rows(edit: RowEdit, order: [u32], r: TemplateRef, row0: u32, row1: u32) -> MovedRows {
+    let out = MovedRows { row0, row1, broken: false, lossy: false, resized: false }
+    if r.kind == RangeKind.WholeCols {
+        out.resized = true
+        return out
+    }
+    match edit {
+        RowEdit.Insert { .. } => {
+            out.row0 = moved_row(edit, order, row0)
+            out.row1 = moved_row(edit, order, row1)
+            out.resized = (out.row0 == row0) != (out.row1 == row1)
+        },
+        RowEdit.Delete { at, count } => {
+            let end = at + count
+            let lo = std.num.min(row0, row1)
+            let hi = std.num.max(row0, row1)
+            if hi < at { return out }
+            out.lossy = (lo >= at && lo < end) || hi < end
+            if lo >= at && hi < end {
+                out.broken = true
+                return out
+            }
+            let next_lo = if lo < at { lo } else if lo < end { at } else { lo - count }
+            let next_hi = if hi < end { at - 1 } else { hi - count }
+            out.resized = lo < end
+            out.row0 = if row0 <= row1 { next_lo } else { next_hi }
+            out.row1 = if row0 <= row1 { next_hi } else { next_lo }
+        },
+        RowEdit.Reorder => {
+            if r.is_range {
+                out.resized = true
+            } else {
+                out.row0 = moved_row(edit, order, row0)
+                out.row1 = out.row0
+            }
+        },
+    }
+    out
+}
+
+priv fn template_reach(t: FormulaTemplate, sheet: SheetId, edit: RowEdit) -> TemplateReach {
+    if t.uses == 0 { return TemplateReach.Safe }
+    if t.traits.special { return TemplateReach.Far }
+    if t.refs.is_empty() { return TemplateReach.Safe }
+    if t.traits.positional { return TemplateReach.Far }
+    let reach = TemplateReach.Safe
+    for i in 0..t.refs.len() {
+        let r = t.refs[i]
+        let fixed = r.locked0 && r.locked1
+        if r.sheet is .Some(other) && other != sheet {
+            if !fixed { return TemplateReach.Far }
+            continue
+        }
+        if r.kind == RangeKind.WholeCols { return TemplateReach.Far }
+        let at = match edit {
+            RowEdit.Insert { at, .. } => at,
+            RowEdit.Delete { at, .. } => at,
+            RowEdit.Reorder => return TemplateReach.Far,
+        }
+        if fixed {
+            if r.row0 >= at || r.row1 >= at { return TemplateReach.Far }
+            continue
+        }
+        if r.locked0 || r.locked1 || r.sheet.is_some() { return TemplateReach.Far }
+        if !is_near(r.row0) || !is_near(r.row1) { return TemplateReach.Far }
+        reach = TemplateReach.Near
+    }
+    reach
+}
+
+/// Whether a distance, which wraps around for rows above, is small.
+priv fn is_near(distance: u32) -> bool {
+    distance <= NEAR_ROWS || distance >= std.u32.MAX - NEAR_ROWS
+}
+
+/// Changes to make once all formulas have been looked at.
+priv struct RowMoves {
+    /// Positions in `Workbook.formulas` with their new template, counted already
+    swaps: Vec<(u64, u32)>
+    /// Formulas to enter anew
+    renewed: Vec<(StableCellKey, ExprArena)>
+    /// For each template what it last became, and for which rows of its references
+    memo: Map<u32, TemplateMove>
+}
+
+priv struct TemplateMove {
+    rows: Vec<(u32, u32)>
+    template: u32
+}
+
+/// Have the formulas follow rows that were just inserted or deleted in the sheet. Of deleted rows, the
+/// formulas have to be taken out before. Collects the formulas whose result can be another now, and in
+/// `lost` those that undoing it would not bring back.
+priv fn formulas_follow_rows(
+    mut wb: Workbook,
+    sheet: SheetId,
+    at: u32,
+    count: u32,
+    insert: bool,
+    mut lost: LostFormulas,
+    mut dirty_formulas: Vec<StableCellKey>,
+) {
+    if count == 0 { return }
+    let edit = if insert { RowEdit.Insert { at, count } } else { RowEdit.Delete { at, count } }
+    let moves = find_row_moves(mut wb, sheet, edit, [], [], mut lost, mut dirty_formulas)
+    apply_row_moves(mut wb, sheet, edit, [], move moves)
+}
+
+/// Have the formulas follow rows of the sheet that just changed places.
+priv fn formulas_follow_reorder(mut wb: Workbook, sheet: SheetId, old_to_new: [u32], mut dirty_formulas: Vec<StableCellKey>) {
+    let back: Vec<u32> = Vec.filled(old_to_new.len(), 0)
+    for i in 0..old_to_new.len() { back[old_to_new[i].to_u64()] = i.to_u32() }
+    let none = lost_formulas_new()
+    let moves = find_row_moves(mut wb, sheet, RowEdit.Reorder, old_to_new, back.view_of(), mut none, mut dirty_formulas)
+    apply_row_moves(mut wb, sheet, RowEdit.Reorder, old_to_new, move moves)
+}
+
+priv fn find_row_moves(
+    mut wb: Workbook,
+    sheet: SheetId,
+    edit: RowEdit,
+    order: [u32],
+    back: [u32],
+    mut lost: LostFormulas,
+    mut dirty_formulas: Vec<StableCellKey>,
+) -> RowMoves {
+    let moves = RowMoves { swaps: Vec.new(), renewed: Vec.new(), memo: Map.new() }
+    let known = wb.templates.items.len()
+    let reach: Vec<TemplateReach> = Vec.with_capacity(known)
+    let near = false
+    let far = false
+    for i in 0..known {
+        let r = template_reach(wb.templates.items[i], sheet, edit)
+        reach.push(r)
+        match r {
+            TemplateReach.Safe => {},
+            TemplateReach.Near => { near = true },
+            TemplateReach.Far => { far = true },
+        }
+    }
+    if near {
+        let (first, end) = match edit {
+            RowEdit.Insert { at, count } => (std.u32.saturating_sub(at, NEAR_ROWS + 1), at + count + NEAR_ROWS + 1),
+            RowEdit.Delete { at, .. } => (std.u32.saturating_sub(at, NEAR_ROWS + 1), at + NEAR_ROWS + 1),
+            RowEdit.Reorder => (0u32, 0u32),
+        }
+        if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
+            for row in first..std.num.min(end, sheet_row_count(wb.sheets[sidx])) {
+                for key in formula_keys_in_row(wb, sidx, row) {
+                    let .Some(i) = wb.formulas.index_of_opt(key) else { continue }
+                    let t = wb.formulas.values_view()[i].template_id.to_u64()
+                    if reach[t] is TemplateReach.Near {
+                        follow_rows(mut wb, i, sheet, edit, order, back, mut moves, mut lost, mut dirty_formulas)
+                    }
+                }
+            }
+        }
+    }
+    if far {
+        for i in 0..wb.formulas.len() {
+            let t = wb.formulas.values_view()[i].template_id.to_u64()
+            if reach[t] is TemplateReach.Far {
+                follow_rows(mut wb, i, sheet, edit, order, back, mut moves, mut lost, mut dirty_formulas)
+            }
+        }
+    }
+    moves
+}
+
+/// Work out what becomes of one formula.
+priv fn follow_rows(
+    mut wb: Workbook,
+    i: u64,
+    sheet: SheetId,
+    edit: RowEdit,
+    order: [u32],
+    back: [u32],
+    mut moves: RowMoves,
+    mut lost: LostFormulas,
+    mut dirty_formulas: Vec<StableCellKey>,
+) {
+    let key = wb.formulas.keys_view()[i]
+    let template = wb.formulas.values_view()[i].template_id
+    let t = template.to_u64()
+    let .Some(row) = workbook_get_physical_row(wb, key.sheet, key.row_id) else { return }
+    let on_sheet = key.sheet == sheet
+    let old_row = if on_sheet { former_row(edit, back, row) } else { row }
+    let traits = wb.templates.items[t].traits
+
+    let rows: Vec<(u32, u32)> = Vec.with_capacity(wb.templates.items[t].refs.len())
+    let changed = false
+    let moved = false
+    let resized = false
+    let broken = false
+    let lossy = false
+    for k in 0..wb.templates.items[t].refs.len() {
+        let r = wb.templates.items[t].refs[k]
+        let row0 = absolute_coord(r.row0, r.locked0, old_row)
+        let row1 = absolute_coord(r.row1, r.locked1, old_row)
+        let next = MovedRows { row0, row1, broken: false, lossy: false, resized: false }
+        if (r.sheet ?? key.sheet) == sheet { next = moved_rows(edit, order, r, row0, row1) }
+        moved = moved || next.row0 != row0 || next.row1 != row1
+        resized = resized || next.resized
+        broken = broken || next.broken
+        lossy = lossy || next.lossy
+        let placed = (relative_coord(next.row0, r.locked0, row), relative_coord(next.row1, r.locked1, row))
+        changed = changed || placed.0 != r.row0 || placed.1 != r.row1
+        rows.push(placed)
+    }
+    if lossy { lost.broken.push((key, template_import(mut lost.pool, wb.templates, template))) }
+    if broken || traits.special {
+        if !on_sheet && !dep_graph_refers_to(wb.deps, key, sheet) { return }
+        let ast = template_formula(wb.templates, template, old_row, key.col)
+        edit_rows(mut ast, key.sheet, sheet, edit, order)
+        moves.renewed.push((key, move ast))
+        dirty_formulas.push(key)
+        return
+    }
+    if resized || (moved && traits.positional) { dirty_formulas.push(key) }
+    if !changed { return }
+    if moves.memo.get_view(template) is .Some(last) {
+        if last.rows == rows {
+            let next = last.template
+            wb.templates.items[next.to_u64()].uses = wb.templates.items[next.to_u64()].uses + 1
+            moves.swaps.push((i, next))
+            return
+        }
+    }
+    let ast = template_formula(wb.templates, template, old_row, key.col)
+    edit_rows(mut ast, key.sheet, sheet, edit, order)
+    let next = template_intern(mut wb.templates, move ast, row, key.col)
+    moves.swaps.push((i, next))
+    moves.memo.insert(template, TemplateMove { rows: move rows, template: next })
+}
+
+priv fn edit_rows(mut ast: ExprArena, owner: SheetId, sheet: SheetId, edit: RowEdit, order: [u32]) {
+    let _ = match edit {
+        RowEdit.Insert { at, count } => ast_shift_rows_insert(mut ast, owner, sheet, at, count),
+        RowEdit.Delete { at, count } => ast_shift_rows_delete(mut ast, owner, sheet, at, count),
+        RowEdit.Reorder => ast_remap_rows_reorder(mut ast, owner, sheet, order),
+    }
+}
+
+priv fn apply_row_moves(mut wb: Workbook, sheet: SheetId, edit: RowEdit, order: [u32], move moves: RowMoves) {
+    let RowMoves { swaps, renewed, .. } = move moves
+    // Templates are released last, as `memo` and `reach` went by their ids
+    for k in 0..swaps.len() {
+        let (i, next) = swaps[k]
+        let old = next
+        wb.formulas.with_value_mut(i) { mut rec => old = std.mem.replace(mut rec.template_id, next) }
+        template_release(mut wb.templates, old)
+    }
+    let taken: Vec<(StableCellKey, TakenFormula)> = Vec.with_capacity(renewed.len())
+    for (key, ast) in move renewed {
+        let .Some(f) = move take_formula(mut wb, key) else { continue }
+        template_release(mut wb.templates, f.template)
+        let (row, col) = formula_cell(wb, key)
+        if ast_has_unresolved_sheet(ast) { ast_bind_known_sheets(mut ast, wb.sheet_id_by_lower_name) }
+        f.template = template_intern(mut wb.templates, move ast, row, col)
+        taken.push((key, move f))
+    }
+    match edit {
+        RowEdit.Insert { at, count } => dep_graph_shift_rows(mut wb.deps, sheet, at, count, true),
+        RowEdit.Delete { at, count } => dep_graph_shift_rows(mut wb.deps, sheet, at, count, false),
+        RowEdit.Reorder => dep_graph_reorder_rows(mut wb.deps, sheet, order),
+    }
+    for (key, f) in move taken { install_template(mut wb, key, move f) }
+}
+
+/// Keys of the formulas in a row.
+priv fn formula_keys_in_row(wb: Workbook, sidx: u64, row: u32) -> Vec<StableCellKey> {
+    let out: Vec<StableCellKey> = Vec.new()
+    let .Some(row_id) = sheet_get_row_id(wb.sheets[sidx], row) else { return out }
+    let slot = wb.sheets[sidx].phys_to_slot[row.to_u64()].to_u64()
+    for col in 0..row_cells_len(wb.sheets[sidx].row_slots[slot]) {
+        if row_cells_get(wb.sheets[sidx].row_slots[slot], col) is RawCell.Formula {
+            out.push(StableCellKey { sheet: wb.sheets[sidx].id, row_id, col })
+        }
+    }
+    out
+}
+
+// ── Columns ─────────────────────────────────────────────────────────────────
+
+priv struct HeldFormula {
+    key: StableCellKey
+    ast: ExprArena
+    rec: TakenFormula
+}
+
+priv fn install_held(mut wb: Workbook, move held: Vec<HeldFormula>) {
+    for h in move held {
+        let HeldFormula { key, ast, rec } = move h
+        let (row, col) = formula_cell(wb, key)
+        rec.template = template_intern(mut wb.templates, move ast, row, col)
+        install_template(mut wb, key, move rec)
+    }
+}
+
+/// Have the formulas follow columns that were just inserted or deleted in the sheet. Of deleted ones, the
+/// formulas have to be taken out before. All formulas that read the sheet are collected, by the keys
+/// they have now; those in `dirty_formulas` before get these keys as well.
+priv fn formulas_follow_cols(
+    mut wb: Workbook,
+    sheet: SheetId,
+    at: u32,
+    count: u32,
+    insert: bool,
+    mut lost: LostFormulas,
+    mut dirty_formulas: Vec<StableCellKey>,
+) {
+    shift_key_cols(mut dirty_formulas, sheet, at, count, insert)
+    let keys = dep_graph_referencers_of_sheet(wb.deps, sheet)
+    let readers = keys.len()
+    for key in formula_keys_from_col(wb, sheet, at) {
+        if !dep_graph_refers_to(wb.deps, key, sheet) { keys.push(key) }
+    }
+    let held: Vec<HeldFormula> = Vec.new()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let .Some(next_key) = shift_key_col(key, sheet, at, count, insert) else {
+            uninstall_formula(mut wb, key)
+            continue
+        }
+        if i < readers { dirty_formulas.push(next_key) }
+        let .Some(ast) = move formula_ast(wb, key) else { continue }
+        let next = expr_arena_clone(ast)
+        let changed = if insert {
+            ast_shift_cols_insert(mut next, key.sheet, sheet, at, count)
+        } else {
+            ast_shift_cols_delete(mut next, key.sheet, sheet, at, count)
+        }
+        if !changed && next_key == key { continue }
+        if changed && !insert {
+            let restored = expr_arena_clone(next)
+            let _ = ast_shift_cols_insert(mut restored, key.sheet, sheet, at, count)
+            if !same_formula(restored, (0, 0), ast, (0, 0)) {
+                if wb.formulas.get_view(key) is .Some(rec) {
+                    lost.broken.push((key, template_import(mut lost.pool, wb.templates, rec.template_id)))
+                }
+            }
+        }
+        // All leave before any returns: old and new keys overlap
+        let .Some(rec) = move take_formula(mut wb, key) else { continue }
+        template_release(mut wb.templates, rec.template)
+        held.push(HeldFormula { key: next_key, ast: move next, rec: move rec })
+    }
+    install_held(mut wb, move held)
+}

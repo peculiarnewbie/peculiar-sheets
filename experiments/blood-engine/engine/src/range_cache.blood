@@ -54,10 +54,12 @@ pub struct SheetRangeCache {
 pub struct RangeAggCache {
     pub min_cells: u64
     pub sheets: Map<SheetId, SheetRangeCache>
+    /// See `lookup_index.blood`
+    priv keys: KeyIndexes
 }
 
 pub fn range_agg_cache_new() -> RangeAggCache {
-    RangeAggCache { min_cells: RANGE_CACHE_MIN_CELLS, sheets: Map.new() }
+    RangeAggCache { min_cells: RANGE_CACHE_MIN_CELLS, sheets: Map.new(), keys: key_indexes_new() }
 }
 
 // ── Scan ────────────────────────────────────────────────────────────────────
@@ -218,13 +220,11 @@ pub fn range_cache_prepare(mut wb: Workbook, owner_sheet: SheetId, arena: ExprAr
             range_cache_store(mut wb, t, range_agg_scan(wb, t))
         }
     }
+    key_index_prepare(mut wb, owner_sheet, arena)
 }
 
 priv fn range_cache_store(mut wb: Workbook, t: RangeTarget, agg: CachedRangeAgg) {
-    let live = match wb.deps.range_dependents.get_view(t.sheet) {
-        .Some(ranges) => ranges.len(),
-        .None => 0,
-    }
+    let live = dep_graph_range_count(wb.deps, t.sheet)
     let updated = wb.range_agg_cache.sheets.modify(t.sheet) { mut entries =>
         if entries.index.lookup(t) is .Some(i) {
             entries.aggs[i] = agg
@@ -255,12 +255,13 @@ priv fn range_cache_store(mut wb: Workbook, t: RangeTarget, agg: CachedRangeAgg)
 
 pub fn range_cache_invalidate_sheet(mut cache: RangeAggCache, sheet: SheetId) {
     let _ = cache.sheets.remove(sheet)
+    key_index_forget_sheet(mut cache.keys, sheet)
 }
 
-/// Value of a cell about to be written, or `.None` when no cached range could contain it.
+/// Value of a cell about to be written, or `.None` when nothing depends on knowing it.
 /// Pass it to `range_cache_note_write` once the cell has its new content.
 pub fn range_cache_value_before(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> Option<CellValue> {
-    if wb.range_agg_cache.sheets.contains(sheet) {
+    if wb.cell_edits.tracking || !wb.range_agg_cache.keys.items.is_empty() || wb.range_agg_cache.sheets.contains(sheet) {
         .Some(workbook_get_value(wb, sheet, row, col))
     } else {
         .None
@@ -270,7 +271,15 @@ pub fn range_cache_value_before(wb: Workbook, sheet: SheetId, row: u32, col: u32
 pub fn range_cache_note_write(mut wb: Workbook, sheet: SheetId, row: u32, col: u32, before: Option<CellValue>) {
     let .Some(old) = before else { return }
     let new = workbook_get_value(wb, sheet, row, col)
-    range_cache_note_change(mut wb.range_agg_cache, CellAddr { sheet, row, col }, old, new)
+    let at = CellAddr { sheet, row, col }
+    note_value_change(mut wb, at, old, new)
+    if wb.cell_edits.tracking { wb.cell_edits.items.push(CellEdit { at, old: cell_value_clone(old), new: move new }) }
+}
+
+/// Bring cached aggregates and key indexes up to date with a cell that has a new value.
+priv fn note_value_change(mut wb: Workbook, at: CellAddr, old: CellValue, new: CellValue) {
+    range_cache_note_change(mut wb.range_agg_cache, at, old, new)
+    if !wb.range_agg_cache.keys.items.is_empty() { key_index_note_change(mut wb, at) }
 }
 
 /// Bring every cached range containing `addr` up to date with a changed value.

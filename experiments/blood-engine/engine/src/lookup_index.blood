@@ -1,0 +1,478 @@
+namespace engine
+
+// Indexes of key columns, so that `VLOOKUP(A2, Products!A1:D50000, 2, FALSE)` and
+// `SUMIFS(D1:D50000, B1:B50000, "Chairs")` go straight to the rows with that key.
+//
+// An index covers all rows of one column, or of up to four columns together, and serves every range in
+// them. It is kept in step with each change of a value, like the cached aggregates beside it, and
+// dropped whenever cells move (`range_cache_invalidate_sheet`). Evaluation only reads indexes: they are
+// made right before (`key_index_prepare`), once a second formula would scan the same columns. Whatever
+// an index cannot answer exactly (wildcards, comparisons, blanks) is scanned as before.
+
+/// Shorter ranges are cheaper to scan than to index.
+priv const KEY_INDEX_MIN_ROWS: u64 = 32
+
+/// An index is made when the rows scanned without it would be this many times those of the sheet.
+priv const KEY_INDEX_PATIENCE: u64 = 2
+
+/// Indexes kept at a time. The one not used for longest makes room.
+priv const MAX_KEY_INDEXES: u64 = 24
+
+/// In place of a bucket: the row has no key.
+priv const NO_KEY: u32 = 0xFFFFFFFF
+/// The row holds NaN, which equals every number.
+priv const ODD_KEY: u32 = 0xFFFFFFFE
+priv const NO_ROW: u32 = 0xFFFFFFFF
+
+/// Equal keys have the same hash. With 128 bits different ones have different hashes.
+@derive(Copy, Eq, Hash)
+priv struct KeyHash {
+    a: u64
+    b: u64
+}
+
+/// Columns of an index, in ascending order.
+@derive(Copy, Eq, Hash)
+priv struct KeyColumns {
+    sheet: SheetId
+    /// What counts as equal: as in MATCH, where the text "1" is not the number 1, or as in COUNTIF
+    lookup: bool
+    count: u32
+    cols: (u32, u32, u32, u32)
+}
+
+/// Rows with the same key, as a list from top to bottom.
+@derive(Copy)
+priv struct KeyBucket {
+    first: u32
+    last: u32
+    count: u32
+}
+
+priv struct KeyIndex {
+    columns: KeyColumns
+    by_key: Map<KeyHash, u32>
+    buckets: Vec<KeyBucket>
+    /// By physical row. Rows past the end have no key.
+    bucket_of: Vec<u32>
+    next: Vec<u32>
+    prev: Vec<u32>
+    odd_rows: u64
+    used: u64
+}
+
+priv struct KeyIndexes {
+    items: Vec<KeyIndex>
+    /// Rows scanned for lack of an index
+    scanned: Map<KeyColumns, u64>
+    clock: u64
+    min_rows: u64
+    patience: u64
+}
+
+priv fn key_indexes_new() -> KeyIndexes {
+    KeyIndexes { items: Vec.new(), scanned: Map.new(), clock: 0, min_rows: KEY_INDEX_MIN_ROWS, patience: KEY_INDEX_PATIENCE }
+}
+
+// ── Keys ────────────────────────────────────────────────────────────────────
+
+@overflow(wrap)
+priv fn key_hash_start(tag: u64) -> KeyHash {
+    KeyHash { a: tag * 0x9e3779b97f4a7c15, b: tag * 0xc2b2ae3d27d4eb4f }
+}
+
+priv fn key_hash_add(h: KeyHash, x: u64) -> KeyHash {
+    KeyHash {
+        a: std.hash.wymix(h.a ^ x ^ 0xa0761d6478bd642f, 0xe7037ed1a0b428db),
+        b: std.hash.wymix(h.b ^ x ^ 0x8ebc6af09c88c6e3, 0x589965cc75374cc3) ^ h.a,
+    }
+}
+
+/// `.None` for NaN.
+priv fn number_key(x: f64) -> Option<KeyHash> {
+    if x != x { return .None }
+    // -0 equals 0
+    let bits = if x == 0.0 { 0u64 } else { std.f64.to_bits(x) }
+    .Some(key_hash_add(key_hash_start(1), bits))
+}
+
+priv fn bool_key(b: bool) -> KeyHash { key_hash_add(key_hash_start(2), if b { 1 } else { 0 }) }
+
+priv fn error_key(err: CellError) -> KeyHash { folded_text_key(4, cell_error_code(err)) }
+
+/// Text is equal scalar by scalar after folding, as in `std.text.eq_fold` and `wildcard_matches`.
+priv fn folded_text_key(tag: u64, s: str) -> KeyHash {
+    let h = key_hash_start(tag)
+    let at: u64 = 0
+    while at < s.len() {
+        let b = s.byte(at)
+        if b < 128 {
+            h = key_hash_add(h, if b >= 65 && b <= 90 { b.to_u64() + 32 } else { b.to_u64() })
+            at = at + 1
+        } else {
+            let d = std.text.decode_char(s, at)
+            let folded: u32 = std.text.fold_char(d.c)
+            h = key_hash_add(h, folded.to_u64())
+            at = at + d.len
+        }
+    }
+    h
+}
+
+/// Key of the texts a pattern matches, or `.None` if it has wildcards.
+priv fn pattern_key(p: WildcardPattern) -> Option<KeyHash> {
+    let h = key_hash_start(3)
+    for i in 0..p.tokens.len() {
+        if p.tokens[i] == WILD_STAR || p.tokens[i] == WILD_ANY { return .None }
+        h = key_hash_add(h, p.tokens[i].to_u64())
+    }
+    .Some(h)
+}
+
+/// What a cell, or a whole row, contributes to an index.
+@derive(Copy)
+priv enum RowKey {
+    Absent
+    Odd
+    Key { h: KeyHash }
+}
+
+priv fn cell_key(v: CellValue, lookup: bool) -> RowKey {
+    let found: Option<KeyHash> = match v {
+        CellValue.Empty => return RowKey.Absent,
+        CellValue.Int { val } => number_key(val.to_f64()),
+        CellValue.Float { val } => number_key(val),
+        CellValue.Bool { val } => .Some(bool_key(val)),
+        CellValue.Err { err } => {
+            if lookup { return RowKey.Absent }
+            .Some(error_key(err))
+        },
+        CellValue.Text { val } => {
+            if lookup { return RowKey.Key { h: folded_text_key(3, val) } }
+            // COUNTIF takes numbers written as text for numbers
+            match criteria_parse_number(val) {
+                .Some(n) => number_key(n),
+                .None => .Some(folded_text_key(3, val)),
+            }
+        },
+    }
+    match found {
+        .Some(h) => RowKey.Key { h },
+        .None => if lookup { RowKey.Odd } else { RowKey.Absent },
+    }
+}
+
+priv fn key_column(c: KeyColumns, i: u32) -> u32 {
+    if i == 0 { c.cols.0 } else if i == 1 { c.cols.1 } else if i == 2 { c.cols.2 } else { c.cols.3 }
+}
+
+priv fn row_key(wb: Workbook, c: KeyColumns, row: u32) -> RowKey {
+    if c.count == 1 { return cell_key(workbook_get_value(wb, c.sheet, row, c.cols.0), c.lookup) }
+    let h = key_hash_start(5)
+    for i in 0..c.count {
+        match cell_key(workbook_get_value(wb, c.sheet, row, key_column(c, i)), c.lookup) {
+            RowKey.Key { h: part } => { h = key_hash_join(h, part) },
+            // A criterion that an index is used for matches neither
+            RowKey.Absent | RowKey.Odd => return RowKey.Absent,
+        }
+    }
+    RowKey.Key { h }
+}
+
+priv fn key_hash_join(h: KeyHash, part: KeyHash) -> KeyHash { key_hash_add(key_hash_add(h, part.a), part.b) }
+
+// ── Keeping an Index ────────────────────────────────────────────────────────
+
+priv fn key_index_build(wb: Workbook, columns: KeyColumns) -> KeyIndex {
+    let rows = workbook_sheet_row_count(wb, columns.sheet)
+    let out = KeyIndex {
+        columns,
+        by_key: Map.new(),
+        buckets: Vec.new(),
+        bucket_of: Vec.with_capacity(rows.to_u64()),
+        next: Vec.with_capacity(rows.to_u64()),
+        prev: Vec.with_capacity(rows.to_u64()),
+        odd_rows: 0,
+        used: 0,
+    }
+    for row in 0..rows { key_index_put(mut out, row, row_key(wb, columns, row)) }
+    out
+}
+
+/// Enter the key a row has now.
+priv fn key_index_put(mut x: KeyIndex, row: u32, key: RowKey) {
+    let at = row.to_u64()
+    while x.bucket_of.len() <= at {
+        x.bucket_of.push(NO_KEY)
+        x.next.push(NO_ROW)
+        x.prev.push(NO_ROW)
+    }
+    let bucket = match key {
+        RowKey.Absent => NO_KEY,
+        RowKey.Odd => ODD_KEY,
+        RowKey.Key { h } => {
+            let fresh = x.buckets.len().to_u32()
+            let slot = x.by_key.ensure(h, fresh)
+            let b = x.by_key.values_view()[slot]
+            if b == fresh { x.buckets.push(KeyBucket { first: NO_ROW, last: NO_ROW, count: 0 }) }
+            b
+        },
+    }
+    let old = x.bucket_of[at]
+    if old == bucket { return }
+    if old == ODD_KEY { x.odd_rows = x.odd_rows - 1 } else if old != NO_KEY { key_index_unlink(mut x, row, old) }
+    x.bucket_of[at] = bucket
+    if bucket == ODD_KEY { x.odd_rows = x.odd_rows + 1 } else if bucket != NO_KEY { key_index_link(mut x, row, bucket) }
+}
+
+priv fn key_index_unlink(mut x: KeyIndex, row: u32, bucket: u32) {
+    let b = x.buckets[bucket.to_u64()]
+    let before = x.prev[row.to_u64()]
+    let after = x.next[row.to_u64()]
+    if before == NO_ROW { b.first = after } else { x.next[before.to_u64()] = after }
+    if after == NO_ROW { b.last = before } else { x.prev[after.to_u64()] = before }
+    b.count = b.count - 1
+    x.buckets[bucket.to_u64()] = b
+}
+
+priv fn key_index_link(mut x: KeyIndex, row: u32, bucket: u32) {
+    let b = x.buckets[bucket.to_u64()]
+    let before = NO_ROW
+    if b.count > 0 && row > b.last {
+        before = b.last
+    } else if b.count > 0 && row > b.first {
+        before = b.first
+        if b.count <= 32 {
+            while x.next[before.to_u64()] < row { before = x.next[before.to_u64()] }
+        } else {
+            // With many rows in the bucket, one is close
+            before = row - 1
+            while x.bucket_of[before.to_u64()] != bucket { before = before - 1 }
+        }
+    }
+    let after = if before == NO_ROW { b.first } else { x.next[before.to_u64()] }
+    x.prev[row.to_u64()] = before
+    x.next[row.to_u64()] = after
+    if before == NO_ROW { b.first = row } else { x.next[before.to_u64()] = row }
+    if after == NO_ROW { b.last = row } else { x.prev[after.to_u64()] = row }
+    b.count = b.count + 1
+    x.buckets[bucket.to_u64()] = b
+}
+
+/// Bring the indexes up to date with a cell that has another value now.
+priv fn key_index_note_change(mut wb: Workbook, at: CellAddr) {
+    let i: u64 = 0
+    while i < wb.range_agg_cache.keys.items.len() {
+        let c = wb.range_agg_cache.keys.items[i].columns
+        let concerned = false
+        if c.sheet == at.sheet {
+            for k in 0..c.count { concerned = concerned || key_column(c, k) == at.col }
+        }
+        if concerned {
+            let key = row_key(wb, c, at.row)
+            key_index_put(mut wb.range_agg_cache.keys.items[i], at.row, key)
+            // Keys that went away leave empty buckets
+            if wb.range_agg_cache.keys.items[i].buckets.len() > 2 * wb.range_agg_cache.keys.items[i].bucket_of.len() + 1024 {
+                key_index_drop(mut wb.range_agg_cache.keys, i)
+                continue
+            }
+        }
+        i = i + 1
+    }
+}
+
+priv fn key_index_drop(mut x: KeyIndexes, i: u64) {
+    let last = x.items.len() - 1
+    if i != last { x.items.swap(i, last) }
+    x.items.truncate(last)
+}
+
+priv fn key_index_forget_sheet(mut x: KeyIndexes, sheet: SheetId) {
+    let i: u64 = 0
+    while i < x.items.len() {
+        if x.items[i].columns.sheet == sheet { key_index_drop(mut x, i) } else { i = i + 1 }
+    }
+    if !x.scanned.is_empty() { x.scanned.clear() }
+}
+
+priv fn key_index_find(wb: Workbook, c: KeyColumns) -> Option<u64> {
+    for i in 0..wb.range_agg_cache.keys.items.len() {
+        if wb.range_agg_cache.keys.items[i].columns == c { return .Some(i) }
+    }
+    .None
+}
+
+/// Make an index if it is worth it. `rows` is how many rows a formula would scan without.
+priv fn key_index_want(mut wb: Workbook, c: KeyColumns, rows: u64) {
+    if rows < wb.range_agg_cache.keys.min_rows { return }
+    let now = wb.range_agg_cache.keys.clock + 1
+    wb.range_agg_cache.keys.clock = now
+    if key_index_find(wb, c) is .Some(i) {
+        wb.range_agg_cache.keys.items[i].used = now
+        return
+    }
+    let spent = (wb.range_agg_cache.keys.scanned.lookup(c) ?? 0) + rows
+    if spent < wb.range_agg_cache.keys.patience * workbook_sheet_row_count(wb, c.sheet).to_u64() {
+        if wb.range_agg_cache.keys.scanned.len() >= 256 { wb.range_agg_cache.keys.scanned.clear() }
+        wb.range_agg_cache.keys.scanned.insert(c, spent)
+        return
+    }
+    let _ = wb.range_agg_cache.keys.scanned.remove(c)
+    let made = key_index_build(wb, c)
+    made.used = now
+    if wb.range_agg_cache.keys.items.len() >= MAX_KEY_INDEXES {
+        let oldest: u64 = 0
+        for i in 1..wb.range_agg_cache.keys.items.len() {
+            if wb.range_agg_cache.keys.items[i].used < wb.range_agg_cache.keys.items[oldest].used { oldest = i }
+        }
+        key_index_drop(mut wb.range_agg_cache.keys, oldest)
+    }
+    wb.range_agg_cache.keys.items.push(move made)
+}
+
+// ── Asking ──────────────────────────────────────────────────────────────────
+
+/// First row from `row0` up to but not including `end` with a key, or the last one with `reverse`.
+priv fn key_index_row(x: KeyIndex, h: KeyHash, row0: u32, end: u32, reverse: bool) -> Option<u32> {
+    let bucket = x.by_key.lookup(h)?
+    let b = x.buckets[bucket.to_u64()]
+    if b.count == 0 { return .None }
+    let row = if reverse { b.last } else { b.first }
+    if reverse {
+        while row != NO_ROW && row >= end { row = x.prev[row.to_u64()] }
+        if row == NO_ROW || row < row0 { return .None }
+    } else {
+        while row < row0 { row = x.next[row.to_u64()] }
+        if row >= end { return .None }
+    }
+    .Some(row)
+}
+
+/// Key a lookup searches for, or `.None` when only a scan can tell.
+priv fn lookup_key(want: CellValue, pattern: Option<WildcardPattern>) -> Option<KeyHash> {
+    if pattern is .Some(p) { return pattern_key(p) }
+    match cell_key(want, true) {
+        RowKey.Key { h } => .Some(h),
+        RowKey.Absent | RowKey.Odd => .None,
+    }
+}
+
+priv fn lookup_columns(sheet: SheetId, col: u32) -> KeyColumns {
+    KeyColumns { sheet, lookup: true, count: 1, cols: (col, 0, 0, 0) }
+}
+
+/// What `find_exact` finds in the first `n` cells of a lane, or `.None` if there is no index for it.
+priv fn find_indexed(
+    c: FnCall,
+    lane: Lane,
+    n: u64,
+    want: CellValue,
+    pattern: Option<WildcardPattern>,
+    reverse: bool,
+) -> Option<Option<u64>> {
+    if !lane.vertical || lane.grid.computed.is_some() || c.wb.range_agg_cache.keys.items.is_empty() { return .None }
+    let i = key_index_find(c.wb, lookup_columns(lane.grid.sheet, lane.grid.col0))?
+    if c.wb.range_agg_cache.keys.items[i].odd_rows > 0 { return .None }
+    let h = lookup_key(want, pattern)?
+    let row0 = lane.grid.row0
+    match key_index_row(c.wb.range_agg_cache.keys.items[i], h, row0, row0 + n.to_u32(), reverse) {
+        .Some(row) => .Some(.Some((row - row0).to_u64())),
+        .None => .Some(.None),
+    }
+}
+
+// ── Preparing ───────────────────────────────────────────────────────────────
+
+/// Whether an expression can be evaluated on the side: it reads single cells only.
+priv fn is_scalar_expr(a: ExprArena, node: u32) -> bool {
+    match a.nodes[node.to_u64()] {
+        ExprNode.Unary { operand, .. } => is_scalar_expr(a, operand),
+        ExprNode.Binary { left, right, .. } => is_scalar_expr(a, left) && is_scalar_expr(a, right),
+        ExprNode.Call { arg_start, arg_count, .. } => {
+            for k in arg_start..arg_start + arg_count {
+                if !is_scalar_expr(a, a.call_args[k.to_u64()]) { return false }
+            }
+            true
+        },
+        ExprNode.RangeRef { .. } | ExprNode.SpillRef { .. } | ExprNode.ArrayLit { .. } => false,
+        ExprNode.NameRef { .. } | ExprNode.TableRef { .. } => false,
+        _ => true,
+    }
+}
+
+/// Argument `k` as a number, `missing` when it is left out, or `.None` when it is not known.
+priv fn scalar_arg(c: FnCall, k: u64, missing: f64) -> Option<f64> {
+    if !has_arg(c, k) { return .Some(missing) }
+    if !is_scalar_expr(c.arena, arg_node(c, k)) { return .None }
+    cell_value_as_f64(raw_arg(c, k))
+}
+
+/// A lookup function that searches for equal keys.
+@derive(Copy)
+priv struct ExactLookup {
+    wildcards: bool
+    /// As VLOOKUP does, search for 0 when the wanted cell is empty
+    empty_is_zero: bool
+}
+
+priv fn exact_lookup(c: FnCall, name: str) -> Option<ExactLookup> {
+    let (mode, wild) = match name {
+        "VLOOKUP" => {
+            if c.count != 4 { return .None }
+            (scalar_arg(c, 3, 0.0)?, true)
+        },
+        "MATCH" => {
+            if c.count != 3 { return .None }
+            (scalar_arg(c, 2, 0.0)?, true)
+        },
+        "XLOOKUP" => {
+            if c.count < 3 || c.count > 6 { return .None }
+            (scalar_arg(c, 4, 0.0)?, false)
+        },
+        "XMATCH" => {
+            if c.count < 2 || c.count > 4 { return .None }
+            (scalar_arg(c, 2, 0.0)?, false)
+        },
+        _ => return .None,
+    }
+    if wild { return if mode == 0.0 { .Some(ExactLookup { wildcards: true, empty_is_zero: true }) } else { .None } }
+    mode = std.f64.trunc(mode)
+    if mode == 0.0 || mode == 2.0 { .Some(ExactLookup { wildcards: mode == 2.0, empty_is_zero: false }) } else { .None }
+}
+
+/// Rectangle of argument `k` if it is a range on a sheet there is.
+priv fn range_arg_rect(c: FnCall, k: u64) -> Option<ResolvedRangeRect> {
+    let node = arg_node(c, k)
+    let ExprNode.RangeRef { .. } = c.arena.nodes[node.to_u64()] else { return .None }
+    let rect = workbook_resolve_range_arg(c.wb, c.sheet, c.arena, node)?
+    if rect.empty { .None } else { .Some(rect) }
+}
+
+/// Have the indexes ready that evaluating a formula can use. Like `range_cache_prepare`, which calls it.
+priv fn key_index_prepare(mut wb: Workbook, owner_sheet: SheetId, arena: ExprArena) {
+    for i in 0..arena.nodes.len() {
+        let ExprNode.Call { name, arg_start, arg_count } = arena.nodes[i] else { continue }
+        let wanted = wanted_index(FnCall { wb, sheet: owner_sheet, arena, start: arg_start.to_u64(), count: arg_count.to_u64() }, name)
+        if wanted is .Some((columns, rows)) { key_index_want(mut wb, columns, rows) }
+    }
+}
+
+priv fn wanted_index(c: FnCall, name: str) -> Option<(KeyColumns, u64)> {
+    match name {
+        "VLOOKUP" | "MATCH" | "XLOOKUP" | "XMATCH" => {
+            let _ = exact_lookup(c, name)?
+            let rect = range_arg_rect(c, 1)?
+            if name != "VLOOKUP" && rect.start_col != rect.end_col { return .None }
+            .Some((lookup_columns(rect.sheet, rect.start_col), used_rows(c.wb, rect)))
+        },
+        "COUNTIF" | "COUNTIFS" | "SUMIF" | "SUMIFS" | "AVERAGEIF" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
+            wanted_criteria_index(c, name)
+        },
+        _ => .None,
+    }
+}
+
+priv fn used_rows(wb: Workbook, r: ResolvedRangeRect) -> u64 {
+    let end = std.num.min(r.end_row.to_u64() + 1, workbook_sheet_row_count(wb, r.sheet).to_u64())
+    if end > r.start_row.to_u64() { end - r.start_row.to_u64() } else { 0 }
+}

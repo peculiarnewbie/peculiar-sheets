@@ -1,28 +1,98 @@
 namespace engine
 
-/// Range dependency entry registered per target SheetId so e.g. `=SUM(A1:A50000)`
-/// adds 1 entry instead of 50,000 point-dependency edges.
+// Which formulas read which cells.
+//
+// Single cells and ranges are kept apart: `=SUM(A1:A50000)` is one entry, and formulas that read the
+// same range share it. Entries refer to each other by position, so that 50000 rows of formulas take
+// a few megabytes and adding or removing a formula only touches its own entries.
+//
+// Rows of single cells are kept as tokens, which stay with a row when others are inserted, deleted or
+// reordered around it: such an operation only edits the list of tokens of the sheet (`RowAxis`).
+
+priv const NO_LINK: u32 = 0xFFFFFFFF
+
+/// Tokens of inserted rows start here. Below, a token is the row it stood for at first.
+priv const FIRST_NEW_TOKEN: u32 = 0x80000000
+
 @derive(Copy, Eq, Hash)
-pub struct RangeDepEntry {
-    pub owner: StableCellKey
-    pub start_row: u32
-    pub end_row: u32
-    pub start_col: u32
-    pub end_col: u32
+priv struct PointKey {
+    sheet: u32
+    token: u32
+    col: u32
 }
 
-/// Two-tier dependency graph:
-/// 1. Point dependencies: CellAddr -> Vec<StableCellKey> (O(1) lookup)
-/// 2. Range dependencies: target SheetId -> Vec<RangeDepEntry> (bounding-box check)
-/// Plus reverse owner indices for O(deg) unregister and sheet-level referencer sets
-/// so structural ops only touch formulas that actually reference the mutated sheet.
+/// One formula reading one cell. The links form a list per cell read and one per formula.
+@derive(Copy)
+priv struct PointEdge {
+    owner: u32
+    target: u32
+    next_reader: u32
+    prev_reader: u32
+    next_target: u32
+}
+
+/// Cells of one sheet that formulas read as a range. The rows are physical ones.
+@derive(Copy)
+priv struct RangeGroup {
+    target: RangeTarget
+    readers: u32
+    /// Position in the list of its sheet
+    at: u32
+}
+
+@derive(Copy)
+priv struct RangeEdge {
+    owner: u32
+    group: u32
+    next_reader: u32
+    prev_reader: u32
+    next_target: u32
+}
+
+@derive(Copy)
+priv struct DepOwner {
+    key: StableCellKey
+    points: u32
+    ranges: u32
+    /// Other sheets it refers to, as a list in `sheet_links`
+    sheets: u32
+    reads_own_sheet: bool
+    used: bool
+}
+
+@derive(Copy)
+priv struct SheetLink {
+    sheet: SheetId
+    next: u32
+}
+
+/// Tokens of the first rows of a sheet; the rows below count on from `tail`.
+priv struct RowAxis {
+    tokens: Vec<u32>
+    tail: u32
+}
+
 pub struct DepGraph {
-    pub point_dependents: Map<CellAddr, Vec<StableCellKey>>
-    pub range_dependents: Map<SheetId, Vec<RangeDepEntry>>
-    pub owner_points: Map<StableCellKey, Vec<CellAddr>>
-    pub owner_range_sheets: Map<StableCellKey, Vec<SheetId>>
-    pub owner_ref_sheets: Map<StableCellKey, Vec<SheetId>>
-    pub sheet_referencers: Map<SheetId, Set<StableCellKey>>
+    priv owners: Vec<DepOwner>
+    priv free_owners: Vec<u32>
+    priv owner_index: Map<StableCellKey, u32>
+    /// First reader of each cell. Cells nobody reads any more stay until `compact_points`.
+    priv points: Map<PointKey, u32>
+    priv dead_points: u64
+    priv point_edges: Vec<PointEdge>
+    priv free_point_edges: Vec<u32>
+    priv groups: Vec<RangeGroup>
+    priv free_groups: Vec<u32>
+    priv group_index: Map<RangeTarget, u32>
+    priv sheet_groups: Map<SheetId, Vec<u32>>
+    priv range_edges: Vec<RangeEdge>
+    priv free_range_edges: Vec<u32>
+    priv sheet_links: Vec<SheetLink>
+    priv free_sheet_links: Vec<u32>
+    /// How many formulas refer to a sheet
+    priv sheet_readers: Map<SheetId, u64>
+    priv axes: Map<SheetId, RowAxis>
+    priv next_token: u32
     /// Formulas mentioning a defined name, directly or through other names, whether or not the
     /// name exists. By lowercase name.
     pub name_dependents: Map<str, Set<StableCellKey>>
@@ -31,12 +101,24 @@ pub struct DepGraph {
 
 pub fn dep_graph_new() -> DepGraph {
     DepGraph {
-        point_dependents: Map.new(),
-        range_dependents: Map.new(),
-        owner_points: Map.new(),
-        owner_range_sheets: Map.new(),
-        owner_ref_sheets: Map.new(),
-        sheet_referencers: Map.new(),
+        owners: Vec.new(),
+        free_owners: Vec.new(),
+        owner_index: Map.new(),
+        points: Map.new(),
+        dead_points: 0,
+        point_edges: Vec.new(),
+        free_point_edges: Vec.new(),
+        groups: Vec.new(),
+        free_groups: Vec.new(),
+        group_index: Map.new(),
+        sheet_groups: Map.new(),
+        range_edges: Vec.new(),
+        free_range_edges: Vec.new(),
+        sheet_links: Vec.new(),
+        free_sheet_links: Vec.new(),
+        sheet_readers: Map.new(),
+        axes: Map.new(),
+        next_token: FIRST_NEW_TOKEN,
         name_dependents: Map.new(),
         owner_names: Map.new(),
     }
@@ -44,63 +126,132 @@ pub fn dep_graph_new() -> DepGraph {
 
 priv fn vec_contains_key(xs: [StableCellKey], k: StableCellKey) -> bool {
     for i in 0..xs.len() {
-        if xs[i] == k {
-            return true
-        }
-    }
-    false
-}
-
-priv fn vec_contains_addr(xs: [CellAddr], a: CellAddr) -> bool {
-    for i in 0..xs.len() {
-        if xs[i] == a {
-            return true
-        }
+        if xs[i] == k { return true }
     }
     false
 }
 
 priv fn vec_contains_sheet(xs: [SheetId], s: SheetId) -> bool {
     for i in 0..xs.len() {
-        if xs[i] == s {
-            return true
-        }
+        if xs[i] == s { return true }
     }
     false
 }
 
-priv fn remove_key_from_vec(mut xs: Vec<StableCellKey>, target: StableCellKey) {
-    let i: u64 = 0
-    while i < xs.len() {
-        if xs[i] == target {
-            let last_idx = xs.len() - 1
-            if i != last_idx {
-                xs[i] = xs[last_idx]
-            }
-            let _ = try xs.pop()
-        } else {
-            i = i + 1
-        }
+// ── Rows & Tokens ───────────────────────────────────────────────────────────
+
+priv fn axis_token(axis: RowAxis, row: u32) -> u32 {
+    let n = axis.tokens.len()
+    if row.to_u64() < n { axis.tokens[row.to_u64()] } else { axis.tail + (row - n.to_u32()) }
+}
+
+priv fn row_token(g: DepGraph, sheet: SheetId, row: u32) -> u32 {
+    if g.axes.is_empty() { return row }
+    match g.axes.get_view(sheet) {
+        .Some(axis) => axis_token(axis, row),
+        .None => row,
     }
 }
 
-priv fn remove_owner_ranges_from_vec(mut xs: Vec<RangeDepEntry>, owner: StableCellKey) {
-    let i: u64 = 0
-    while i < xs.len() {
-        if xs[i].owner == owner {
-            let last_idx = xs.len() - 1
-            if i != last_idx {
-                xs[i] = xs[last_idx]
-            }
-            let _ = try xs.pop()
-        } else {
-            i = i + 1
-        }
+/// Physical row by token, for all rows whose token is not just the row.
+priv fn rows_by_token(g: DepGraph, sheet: SheetId) -> Option<Map<u32, u32>> {
+    let .Some(axis) = g.axes.get_view(sheet) else { return .None }
+    let out: Map<u32, u32> = Map.with_capacity(axis.tokens.len())
+    for i in 0..axis.tokens.len() { out.insert(axis.tokens[i], i.to_u32()) }
+    .Some(move out)
+}
+
+/// List the tokens of at least `rows` rows one by one.
+priv fn axis_extend(mut axis: RowAxis, rows: u64) {
+    if axis.tokens.len() >= rows { return }
+    axis.tokens.reserve(rows - axis.tokens.len())
+    while axis.tokens.len() < rows {
+        axis.tokens.push(axis.tail)
+        axis.tail = axis.tail + 1
     }
 }
+
+priv fn edit_axis(mut g: DepGraph, sheet: SheetId, f: |mut RowAxis| -> ()) {
+    if !g.axes.contains(sheet) { g.axes.insert(sheet, RowAxis { tokens: Vec.new(), tail: 0 }) }
+    let _ = g.axes.modify(sheet) { mut axis => f(mut axis) }
+}
+
+priv fn span_shifted(t: RangeTarget, at: u32, count: u32, insert: bool) -> RangeTarget {
+    // Open ends stay open
+    if t.end_row == std.u32.MAX { return t }
+    let out = t
+    if insert {
+        if t.start_row >= at { out.start_row = t.start_row + count }
+        if t.end_row >= at { out.end_row = t.end_row + count }
+        return out
+    }
+    let end = at + count
+    if t.end_row < at { return t }
+    out.start_row = if t.start_row < at { t.start_row } else if t.start_row < end { at } else { t.start_row - count }
+    // A range without a row left is not read any more
+    out.end_row = if t.end_row >= end { t.end_row - count } else if at > 0 { at - 1 } else { 0 }
+    out
+}
+
+/// Follow rows being inserted or deleted, as the references in formulas do. Formulas whose references
+/// break have to be unregistered before.
+priv fn dep_graph_shift_rows(mut g: DepGraph, sheet: SheetId, at: u32, count: u32, insert: bool) {
+    if g.owners.is_empty() { return }
+    let first = g.next_token
+    if insert { g.next_token = g.next_token + count }
+    edit_axis(mut g, sheet) { mut axis =>
+        let start = at.to_u64()
+        axis_extend(mut axis, start)
+        let n = axis.tokens.len()
+        let by = count.to_u64()
+        if insert {
+            for _ in 0..by { axis.tokens.push(0) }
+            axis.tokens.copy_within(start + by, start, n - start)
+            for i in 0..by { axis.tokens[start + i] = first + i.to_u32() }
+        } else {
+            let listed = std.num.min(n - start, by)
+            axis.tokens.copy_within(start, start + listed, n - start - listed)
+            axis.tokens.truncate(n - listed)
+            axis.tail = axis.tail + (by - listed).to_u32()
+        }
+    }
+    let .Some(ids) = g.sheet_groups.lookup(sheet) else { return }
+    let moved: Vec<u32> = Vec.new()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let old = g.groups[id.to_u64()].target
+        let next = span_shifted(old, at, count, insert)
+        if next == old { continue }
+        if g.group_index.lookup(old) == .Some(id) { let _ = g.group_index.remove(old) }
+        g.groups[id.to_u64()].target = next
+        moved.push(id)
+    }
+    for i in 0..moved.len() {
+        let t = g.groups[moved[i].to_u64()].target
+        // Two ranges can become the same; then new readers go to one of them
+        if !g.group_index.contains(t) { g.group_index.insert(t, moved[i]) }
+    }
+}
+
+/// Follow rows changing places. References to single cells go along, ranges stay.
+priv fn dep_graph_reorder_rows(mut g: DepGraph, sheet: SheetId, old_to_new: [u32]) {
+    if g.owners.is_empty() { return }
+    edit_axis(mut g, sheet) { mut axis =>
+        axis_extend(mut axis, old_to_new.len())
+        let old = axis.tokens.view_of().to_vec()
+        for i in 0..old_to_new.len() { axis.tokens[old_to_new[i].to_u64()] = old[i] }
+    }
+}
+
+// ── Registering ─────────────────────────────────────────────────────────────
 
 pub fn dep_graph_unregister(mut g: DepGraph, owner: StableCellKey) {
-    unregister_refs(mut g, owner)
+    if g.owner_index.remove(owner) is .Some(o) {
+        unregister_refs(mut g, o)
+        g.owners[o.to_u64()].used = false
+        g.free_owners.push(o)
+    }
+    if g.owner_names.is_empty() { return }
     if g.owner_names.remove(owner) is .Some(names) {
         for i in 0..names.len() {
             let empty_after = false
@@ -140,196 +291,398 @@ pub fn dep_graph_name_dependents(g: DepGraph, names: [str]) -> Vec<StableCellKey
     seen.items_view().to_vec()
 }
 
-priv fn unregister_refs(mut g: DepGraph, owner: StableCellKey) {
-    // Remove point dependencies
-    if g.owner_points.remove(owner) is .Some(addrs) {
-        for i in 0..addrs.len() {
-            let addr = addrs[i]
-            let empty_after = false
-            let _ = g.point_dependents.modify(addr) { mut dependents =>
-                remove_key_from_vec(mut dependents, owner)
-                if dependents.is_empty() {
-                    empty_after = true
-                }
-            }
-            if empty_after {
-                let _ = g.point_dependents.remove(addr)
-            }
+priv fn unregister_refs(mut g: DepGraph, o: u32) {
+    let at = o.to_u64()
+    let e = g.owners[at].points
+    while e != NO_LINK {
+        let edge = g.point_edges[e.to_u64()]
+        if edge.next_reader != NO_LINK { g.point_edges[edge.next_reader.to_u64()].prev_reader = edge.prev_reader }
+        if edge.prev_reader != NO_LINK {
+            g.point_edges[edge.prev_reader.to_u64()].next_reader = edge.next_reader
+        } else {
+            g.points.with_value_mut(edge.target.to_u64()) { mut head => head = edge.next_reader }
+            if edge.next_reader == NO_LINK { g.dead_points = g.dead_points + 1 }
         }
+        g.free_point_edges.push(e)
+        e = edge.next_target
     }
+    let r = g.owners[at].ranges
+    while r != NO_LINK {
+        let edge = g.range_edges[r.to_u64()]
+        let group = edge.group.to_u64()
+        if edge.next_reader != NO_LINK { g.range_edges[edge.next_reader.to_u64()].prev_reader = edge.prev_reader }
+        if edge.prev_reader != NO_LINK {
+            g.range_edges[edge.prev_reader.to_u64()].next_reader = edge.next_reader
+        } else {
+            g.groups[group].readers = edge.next_reader
+            if edge.next_reader == NO_LINK { drop_group(mut g, edge.group) }
+        }
+        g.free_range_edges.push(r)
+        r = edge.next_target
+    }
+    if g.owners[at].reads_own_sheet { count_sheet_reader(mut g, g.owners[at].key.sheet, false) }
+    let s = g.owners[at].sheets
+    while s != NO_LINK {
+        let link = g.sheet_links[s.to_u64()]
+        count_sheet_reader(mut g, link.sheet, false)
+        g.free_sheet_links.push(s)
+        s = link.next
+    }
+    g.owners[at].points = NO_LINK
+    g.owners[at].ranges = NO_LINK
+    g.owners[at].sheets = NO_LINK
+    g.owners[at].reads_own_sheet = false
+    if g.dead_points > 1024 && g.dead_points > g.points.len() / 2 { compact_points(mut g) }
+}
 
-    // Remove range dependencies
-    if g.owner_range_sheets.remove(owner) is .Some(sheets) {
-        for i in 0..sheets.len() {
-            let sid = sheets[i]
-            let empty_after = false
-            let _ = g.range_dependents.modify(sid) { mut entries =>
-                remove_owner_ranges_from_vec(mut entries, owner)
-                if entries.is_empty() {
-                    empty_after = true
-                }
-            }
-            if empty_after {
-                let _ = g.range_dependents.remove(sid)
-            }
+priv fn drop_group(mut g: DepGraph, id: u32) {
+    let target = g.groups[id.to_u64()].target
+    let at = g.groups[id.to_u64()].at.to_u64()
+    if g.group_index.lookup(target) == .Some(id) { let _ = g.group_index.remove(target) }
+    let moved: Option<u32> = .None
+    let _ = g.sheet_groups.modify(target.sheet) { mut ids =>
+        let last = ids.len() - 1
+        if at != last {
+            ids[at] = ids[last]
+            moved = .Some(ids[last])
         }
+        ids.truncate(last)
     }
+    if moved is .Some(other) { g.groups[other.to_u64()].at = at.to_u32() }
+    g.free_groups.push(id)
+}
 
-    // Remove from sheet_referencers
-    if g.owner_ref_sheets.remove(owner) is .Some(ref_sheets) {
-        for i in 0..ref_sheets.len() {
-            let sid = ref_sheets[i]
-            let empty_after = false
-            let _ = g.sheet_referencers.modify(sid) { mut set =>
-                let _ = set.remove(owner)
-                if set.len() == 0 {
-                    empty_after = true
-                }
-            }
-            if empty_after {
-                let _ = g.sheet_referencers.remove(sid)
-            }
-        }
+priv fn count_sheet_reader(mut g: DepGraph, sheet: SheetId, more: bool) {
+    let left: u64 = 1
+    let known = g.sheet_readers.modify(sheet) { mut n =>
+        n = if more { n + 1 } else { n - 1 }
+        left = n
     }
+    if !known { g.sheet_readers.insert(sheet, 1) }
+    if left == 0 { let _ = g.sheet_readers.remove(sheet) }
+}
+
+/// Forget the cells nobody reads any more.
+priv fn compact_points(mut g: DepGraph) {
+    let kept: Map<PointKey, u32> = Map.with_capacity(g.points.len() - g.dead_points)
+    for i in 0..g.points.len() {
+        let head = g.points.values_view()[i]
+        if head == NO_LINK { continue }
+        let at = kept.len().to_u32()
+        let e = head
+        while e != NO_LINK {
+            g.point_edges[e.to_u64()].target = at
+            e = g.point_edges[e.to_u64()].next_reader
+        }
+        kept.insert(g.points.keys_view()[i], head)
+    }
+    g.points = move kept
+    g.dead_points = 0
+}
+
+/// Make room for more formulas.
+priv fn dep_graph_reserve(mut g: DepGraph, formulas: u64) {
+    g.owners.reserve(formulas)
+    g.owner_index.reserve(formulas)
+    // Most read one or two cells
+    g.point_edges.reserve(2 * formulas)
+    g.points.reserve(formulas + formulas / 2)
+}
+
+/// Entry of a formula, making one if there is none.
+priv fn dep_owner(mut g: DepGraph, owner: StableCellKey) -> u32 {
+    if g.owner_index.lookup(owner) is .Some(o) { return o }
+    let fresh = DepOwner { key: owner, points: NO_LINK, ranges: NO_LINK, sheets: NO_LINK, reads_own_sheet: false, used: true }
+    let o = match try g.free_owners.pop() {
+        .Ok(slot) => {
+            g.owners[slot.to_u64()] = fresh
+            slot
+        },
+        .Err(_) => {
+            g.owners.push(fresh)
+            g.owners.len().to_u32() - 1
+        },
+    }
+    g.owner_index.insert(owner, o)
+    o
 }
 
 /// Record what a formula reads. Names in `arena` must be expanded already; those registered for
 /// the formula stay.
 pub fn dep_graph_register(mut g: DepGraph, owner: StableCellKey, arena: ExprArena) {
-    unregister_refs(mut g, owner)
+    let o = dep_owner(mut g, owner)
+    unregister_refs(mut g, o)
     let extracted = ast_extract_deps(arena, owner.sheet)
-
-    let uniq_points: Vec<CellAddr> = Vec.new()
-    let ref_sheets: Vec<SheetId> = Vec.new()
-    for i in 0..extracted.placed_sheets.len() {
-        let sid = extracted.placed_sheets[i]
-        if !vec_contains_sheet(ref_sheets.view_of(), sid) { ref_sheets.push(sid) }
-    }
-
+    for i in 0..extracted.placed_sheets.len() { add_sheet(mut g, o, extracted.placed_sheets[i]) }
     for i in 0..extracted.points.len() {
-        let addr = extracted.points[i]
-        if !vec_contains_addr(uniq_points.view_of(), addr) {
-            uniq_points.push(addr)
-            if !vec_contains_sheet(ref_sheets.view_of(), addr.sheet) {
-                ref_sheets.push(addr.sheet)
-            }
-            let existed = g.point_dependents.modify(addr) { mut v =>
-                if !vec_contains_key(v.view_of(), owner) {
-                    v.push(owner)
-                }
-            }
-            if !existed {
-                let v: Vec<StableCellKey> = Vec.with_capacity(2)
-                v.push(owner)
-                g.point_dependents.insert(move addr, move v)
-            }
-        }
+        add_point(mut g, o, extracted.points[i])
+        add_sheet(mut g, o, extracted.points[i].sheet)
     }
-
-    if !uniq_points.is_empty() {
-        g.owner_points.insert(move owner, move uniq_points)
-    }
-
-    let range_sheets: Vec<SheetId> = Vec.new()
     for i in 0..extracted.ranges.len() {
-        let rt = extracted.ranges[i]
-        if !vec_contains_sheet(range_sheets.view_of(), rt.sheet) {
-            range_sheets.push(rt.sheet)
+        add_range(mut g, o, extracted.ranges[i])
+        add_sheet(mut g, o, extracted.ranges[i].sheet)
+    }
+}
+
+priv fn add_sheet(mut g: DepGraph, o: u32, sheet: SheetId) {
+    let at = o.to_u64()
+    if sheet == g.owners[at].key.sheet {
+        if g.owners[at].reads_own_sheet { return }
+        g.owners[at].reads_own_sheet = true
+    } else {
+        let s = g.owners[at].sheets
+        while s != NO_LINK {
+            if g.sheet_links[s.to_u64()].sheet == sheet { return }
+            s = g.sheet_links[s.to_u64()].next
         }
-        if !vec_contains_sheet(ref_sheets.view_of(), rt.sheet) {
-            ref_sheets.push(rt.sheet)
-        }
-        let entry = RangeDepEntry {
-            owner,
-            start_row: rt.start_row,
-            end_row: rt.end_row,
-            start_col: rt.start_col,
-            end_col: rt.end_col,
-        }
-        let existed = g.range_dependents.modify(rt.sheet) { mut v =>
-            v.push(entry)
-        }
-        if !existed {
-            let v: Vec<RangeDepEntry> = Vec.with_capacity(4)
-            v.push(entry)
-            g.range_dependents.insert(move rt.sheet, move v)
+        let link = SheetLink { sheet, next: g.owners[at].sheets }
+        g.owners[at].sheets = put_sheet_link(mut g, link)
+    }
+    count_sheet_reader(mut g, sheet, true)
+}
+
+priv fn put_sheet_link(mut g: DepGraph, link: SheetLink) -> u32 {
+    match try g.free_sheet_links.pop() {
+        .Ok(slot) => {
+            g.sheet_links[slot.to_u64()] = link
+            slot
+        },
+        .Err(_) => {
+            g.sheet_links.push(link)
+            g.sheet_links.len().to_u32() - 1
+        },
+    }
+}
+
+priv fn add_point(mut g: DepGraph, o: u32, addr: CellAddr) {
+    let key = PointKey { sheet: addr.sheet.raw, token: row_token(g, addr.sheet, addr.row), col: addr.col }
+    let known = g.points.len()
+    let target = g.points.ensure(key, NO_LINK).to_u32()
+    let fresh = g.points.len() > known
+    let head = g.points.values_view()[target.to_u64()]
+    if head == NO_LINK {
+        if !fresh { g.dead_points = g.dead_points - 1 }
+    } else {
+        let e = g.owners[o.to_u64()].points
+        while e != NO_LINK {
+            if g.point_edges[e.to_u64()].target == target { return }
+            e = g.point_edges[e.to_u64()].next_target
         }
     }
-
-    if !range_sheets.is_empty() {
-        g.owner_range_sheets.insert(move owner, move range_sheets)
+    let edge = PointEdge { owner: o, target, next_reader: head, prev_reader: NO_LINK, next_target: g.owners[o.to_u64()].points }
+    let at = match try g.free_point_edges.pop() {
+        .Ok(slot) => {
+            g.point_edges[slot.to_u64()] = edge
+            slot
+        },
+        .Err(_) => {
+            g.point_edges.push(edge)
+            g.point_edges.len().to_u32() - 1
+        },
     }
+    if head != NO_LINK { g.point_edges[head.to_u64()].prev_reader = at }
+    g.points.with_value_mut(target.to_u64()) { mut first => first = at }
+    g.owners[o.to_u64()].points = at
+}
 
-    if !ref_sheets.is_empty() {
-        for i in 0..ref_sheets.len() {
-            let sid = ref_sheets[i]
-            let existed = g.sheet_referencers.modify(sid) { mut s =>
-                let _ = s.insert(move owner)
-            }
-            if !existed {
-                let s: Set<StableCellKey> = Set.new()
-                let _ = s.insert(move owner)
-                g.sheet_referencers.insert(move sid, move s)
-            }
-        }
-        g.owner_ref_sheets.insert(move owner, move ref_sheets)
+priv fn add_range(mut g: DepGraph, o: u32, t: RangeTarget) {
+    let id = g.group_index.lookup(t) ?? new_group(mut g, t)
+    let e = g.owners[o.to_u64()].ranges
+    while e != NO_LINK {
+        if g.range_edges[e.to_u64()].group == id { return }
+        e = g.range_edges[e.to_u64()].next_target
+    }
+    let head = g.groups[id.to_u64()].readers
+    let edge = RangeEdge { owner: o, group: id, next_reader: head, prev_reader: NO_LINK, next_target: g.owners[o.to_u64()].ranges }
+    let at = match try g.free_range_edges.pop() {
+        .Ok(slot) => {
+            g.range_edges[slot.to_u64()] = edge
+            slot
+        },
+        .Err(_) => {
+            g.range_edges.push(edge)
+            g.range_edges.len().to_u32() - 1
+        },
+    }
+    if head != NO_LINK { g.range_edges[head.to_u64()].prev_reader = at }
+    g.groups[id.to_u64()].readers = at
+    g.owners[o.to_u64()].ranges = at
+}
+
+priv fn new_group(mut g: DepGraph, t: RangeTarget) -> u32 {
+    let id = match try g.free_groups.pop() {
+        .Ok(slot) => slot,
+        .Err(_) => {
+            g.groups.push(RangeGroup { target: t, readers: NO_LINK, at: 0 })
+            g.groups.len().to_u32() - 1
+        },
+    }
+    g.group_index.insert(t, id)
+    g.sheet_groups.push_entry(t.sheet, id)
+    let at = match g.sheet_groups.get_view(t.sheet) { .Some(ids) => ids.len().to_u32() - 1, .None => 0 }
+    g.groups[id.to_u64()] = RangeGroup { target: t, readers: NO_LINK, at }
+    id
+}
+
+// ── Asking ──────────────────────────────────────────────────────────────────
+
+priv fn owner_refers_to(g: DepGraph, o: DepOwner, sheet: SheetId) -> bool {
+    if o.key.sheet == sheet { return o.reads_own_sheet }
+    let s = o.sheets
+    while s != NO_LINK {
+        if g.sheet_links[s.to_u64()].sheet == sheet { return true }
+        s = g.sheet_links[s.to_u64()].next
+    }
+    false
+}
+
+/// Whether a formula refers to a sheet.
+priv fn dep_graph_refers_to(g: DepGraph, owner: StableCellKey, sheet: SheetId) -> bool {
+    match g.owner_index.lookup(owner) {
+        .Some(o) => owner_refers_to(g, g.owners[o.to_u64()], sheet),
+        .None => false,
     }
 }
 
 pub fn dep_graph_referencers_of_sheet(g: DepGraph, sheet: SheetId) -> Vec<StableCellKey> {
     let out: Vec<StableCellKey> = Vec.new()
-    if g.sheet_referencers.get_view(sheet) is .Some(set_view) {
-        let items = set_view.items_view()
-        for i in 0..items.len() {
-            out.push(items[i])
-        }
+    if !g.sheet_readers.contains(sheet) { return out }
+    for i in 0..g.owners.len() {
+        if g.owners[i].used && owner_refers_to(g, g.owners[i], sheet) { out.push(g.owners[i].key) }
     }
     out
 }
 
-/// Collect all direct formula dependents of a physical cell address.
-pub fn dep_graph_direct_dependents(g: DepGraph, addr: CellAddr, mut out: Vec<StableCellKey>) {
-    if g.point_dependents.get_view(addr) is .Some(list) {
-        for i in 0..list.len() {
-            out.push(list[i])
-        }
-    }
-    if g.range_dependents.get_view(addr.sheet) is .Some(ranges) {
-        for i in 0..ranges.len() {
-            let r = ranges[i]
-            if addr.row >= r.start_row && addr.row <= r.end_row && addr.col >= r.start_col && addr.col <= r.end_col {
-                out.push(r.owner)
-            }
+/// Number of different ranges that formulas read on a sheet.
+priv fn dep_graph_range_count(g: DepGraph, sheet: SheetId) -> u64 {
+    match g.sheet_groups.get_view(sheet) { .Some(ids) => ids.len(), .None => 0 }
+}
+
+/// Formulas reading whole columns or whole rows of a sheet.
+priv fn dep_graph_open_range_readers(g: DepGraph, sheet: SheetId, mut out: Vec<StableCellKey>) {
+    let .Some(ids) = g.sheet_groups.get_view(sheet) else { return }
+    for i in 0..ids.len() {
+        let t = g.groups[ids[i].to_u64()].target
+        if t.end_row != std.u32.MAX && t.end_col != std.u32.MAX { continue }
+        let e = g.groups[ids[i].to_u64()].readers
+        while e != NO_LINK {
+            out.push(g.owners[g.range_edges[e.to_u64()].owner.to_u64()].key)
+            e = g.range_edges[e.to_u64()].next_reader
         }
     }
 }
 
-/// Collect the formulas reading any cell of an area; some may appear more than once.
-priv fn dep_graph_area_dependents(g: DepGraph, area: SpillArea, mut out: Vec<StableCellKey>) {
-    if area.rows.to_u64() * area.cols.to_u64() <= g.point_dependents.len() {
-        for r in 0..area.rows {
-            for c in 0..area.cols {
-                let at = CellAddr { sheet: area.sheet, row: area.row + r, col: area.col + c }
-                if g.point_dependents.get_view(at) is .Some(list) {
-                    for i in 0..list.len() { out.push(list[i]) }
-                }
-            }
+/// Whether a formula reads whole columns, and whole rows, of a sheet.
+priv fn dep_graph_reads_open(g: DepGraph, owner: StableCellKey, sheet: SheetId) -> (bool, bool) {
+    let .Some(o) = g.owner_index.lookup(owner) else { return (false, false) }
+    let rows = false
+    let cols = false
+    let e = g.owners[o.to_u64()].ranges
+    while e != NO_LINK {
+        let t = g.groups[g.range_edges[e.to_u64()].group.to_u64()].target
+        if t.sheet == sheet {
+            rows = rows || t.end_row == std.u32.MAX
+            cols = cols || t.end_col == std.u32.MAX
         }
-    } else {
-        for at in g.point_dependents.keys_view() {
-            if !area_has(area, at.sheet, at.row, at.col) { continue }
-            if g.point_dependents.get_view(at) is .Some(list) {
-                for i in 0..list.len() { out.push(list[i]) }
-            }
-        }
+        e = g.range_edges[e.to_u64()].next_target
     }
-    if g.range_dependents.get_view(area.sheet) is .Some(ranges) {
-        for i in 0..ranges.len() {
-            let r = ranges[i]
-            if area_touches(area, r.start_row, r.end_row, r.start_col, r.end_col) { out.push(r.owner) }
+    (rows, cols)
+}
+
+priv fn push_group_readers(g: DepGraph, id: u32, mut out: Vec<u32>) {
+    let e = g.groups[id.to_u64()].readers
+    while e != NO_LINK {
+        out.push(g.range_edges[e.to_u64()].owner)
+        e = g.range_edges[e.to_u64()].next_reader
+    }
+}
+
+priv fn push_point_readers(g: DepGraph, head: u32, mut out: Vec<u32>) {
+    let e = head
+    while e != NO_LINK {
+        out.push(g.point_edges[e.to_u64()].owner)
+        e = g.point_edges[e.to_u64()].next_reader
+    }
+}
+
+/// Collect the formulas reading a cell, as positions in `owners`; some may appear more than once.
+priv fn cell_readers(g: DepGraph, addr: CellAddr, mut out: Vec<u32>) {
+    point_readers(g, addr, mut out)
+    range_readers(g, addr, mut out)
+}
+
+/// The part of `cell_readers` that refers to the cell alone.
+priv fn point_readers(g: DepGraph, addr: CellAddr, mut out: Vec<u32>) {
+    let key = PointKey { sheet: addr.sheet.raw, token: row_token(g, addr.sheet, addr.row), col: addr.col }
+    if g.points.lookup(key) is .Some(head) { push_point_readers(g, head, mut out) }
+}
+
+/// The part of `cell_readers` that reads a range with the cell in it.
+priv fn range_readers(g: DepGraph, addr: CellAddr, mut out: Vec<u32>) {
+    if g.sheet_groups.is_empty() { return }
+    let .Some(ids) = g.sheet_groups.get_view(addr.sheet) else { return }
+    for i in 0..ids.len() {
+        let t = g.groups[ids[i].to_u64()].target
+        if addr.row >= t.start_row && addr.row <= t.end_row && addr.col >= t.start_col && addr.col <= t.end_col {
+            push_group_readers(g, ids[i], mut out)
         }
     }
 }
+
+priv fn push_owner_keys(g: DepGraph, found: [u32], mut out: Vec<StableCellKey>) {
+    for i in 0..found.len() { out.push(g.owners[found[i].to_u64()].key) }
+}
+
+/// Collect all direct formula dependents of a physical cell address.
+pub fn dep_graph_direct_dependents(g: DepGraph, addr: CellAddr, mut out: Vec<StableCellKey>) {
+    let found: Vec<u32> = Vec.new()
+    cell_readers(g, addr, mut found)
+    push_owner_keys(g, found.view_of(), mut out)
+}
+
+/// Collect the formulas reading any cell of an area; some may appear more than once.
+priv fn area_readers(g: DepGraph, area: SpillArea, mut out: Vec<u32>) {
+    if area.rows.to_u64() * area.cols.to_u64() <= g.points.len() {
+        for r in 0..area.rows {
+            let token = row_token(g, area.sheet, area.row + r)
+            for c in 0..area.cols {
+                let key = PointKey { sheet: area.sheet.raw, token, col: area.col + c }
+                if g.points.lookup(key) is .Some(head) { push_point_readers(g, head, mut out) }
+            }
+        }
+    } else {
+        let rows = rows_by_token(g, area.sheet)
+        let tail = match g.axes.get_view(area.sheet) { .Some(a) => (a.tokens.len().to_u32(), a.tail), .None => (0u32, 0u32) }
+        for i in 0..g.points.len() {
+            let key = g.points.keys_view()[i]
+            if key.sheet != area.sheet.raw { continue }
+            let row = key.token
+            if rows is .Some(known) {
+                if known.lookup(key.token) is .Some(r) {
+                    row = r
+                } else if key.token >= tail.1 && key.token < FIRST_NEW_TOKEN {
+                    row = tail.0 + (key.token - tail.1)
+                } else {
+                    continue
+                }
+            }
+            if area_has(area, area.sheet, row, key.col) { push_point_readers(g, g.points.values_view()[i], mut out) }
+        }
+    }
+    let .Some(ids) = g.sheet_groups.get_view(area.sheet) else { return }
+    for i in 0..ids.len() {
+        let t = g.groups[ids[i].to_u64()].target
+        if area_touches(area, t.start_row, t.end_row, t.start_col, t.end_col) { push_group_readers(g, ids[i], mut out) }
+    }
+}
+
+priv fn dep_graph_area_dependents(g: DepGraph, area: SpillArea, mut out: Vec<StableCellKey>) {
+    let found: Vec<u32> = Vec.new()
+    area_readers(g, area, mut found)
+    push_owner_keys(g, found.view_of(), mut out)
+}
+
+// ── Ordering ────────────────────────────────────────────────────────────────
 
 /// One formula to refresh. A cyclic one becomes `#CYCLE!`; any other is evaluated, even when it
 /// reads a cyclic cell, so that `IFERROR(A1, 7)` can handle the error.
@@ -346,22 +699,38 @@ pub struct RecalcPlan {
     pub steps: Vec<RecalcStep>
 }
 
-/// Formulas reachable from a change. The dependents of node `u` are
+/// Formulas reachable from a change, as positions in `DepGraph.owners`. The dependents of node `u` are
 /// `edges[edge_start[u]..edge_start[u + 1]]`, without duplicates; a formula reading its own cell
 /// is flagged in `reads_self` instead.
 priv struct AffectedGraph {
-    nodes: Vec<StableCellKey>
-    edge_start: Vec<u64>
-    edges: Vec<u64>
+    nodes: Vec<u32>
+    edge_start: Vec<u32>
+    edges: Vec<u32>
     reads_self: Vec<bool>
+    /// Node by owner: a map for few nodes, and for many a list with one more than the node, or 0
+    few: Map<u32, u32>
+    many: Vec<u32>
 }
 
-/// Index of `key` in the graph, adding it when it is new.
-priv fn affected_node(mut graph: AffectedGraph, mut index: Map<StableCellKey, u64>, key: StableCellKey) -> u64 {
-    if index.lookup(key) is .Some(i) { return i }
-    let i = graph.nodes.len()
-    index.insert(key, i)
-    graph.nodes.push(key)
+/// Index of a formula in the graph, adding it when it is new.
+priv fn affected_node(mut graph: AffectedGraph, owner: u32, owners: u64) -> u32 {
+    let i = graph.nodes.len().to_u32()
+    if graph.many.is_empty() {
+        let at = graph.few.ensure(owner, i)
+        let known = graph.few.values_view()[at]
+        if known != i { return known }
+        if graph.few.len() > 256 && graph.few.len() * 16 > owners {
+            graph.many = Vec.filled(owners, 0)
+            for k in 0..graph.nodes.len() { graph.many[graph.nodes[k].to_u64()] = k.to_u32() + 1 }
+            graph.many[owner.to_u64()] = i + 1
+            graph.few = Map.new()
+        }
+    } else {
+        let known = graph.many[owner.to_u64()]
+        if known != 0 { return known - 1 }
+        graph.many[owner.to_u64()] = i + 1
+    }
+    graph.nodes.push(owner)
     graph.reads_self.push(false)
     i
 }
@@ -380,59 +749,61 @@ priv fn affected_graph(
         edge_start: Vec.new(),
         edges: Vec.new(),
         reads_self: Vec.new(),
+        few: Map.new(),
+        many: Vec.new(),
     }
-    let index: Map<StableCellKey, u64> = Map.new()
-    let dependents: Vec<StableCellKey> = Vec.new()
-
+    let count = g.owners.len()
     for i in 0..dirty_formulas.len() {
-        let _ = affected_node(mut graph, mut index, dirty_formulas[i])
+        if g.owner_index.lookup(dirty_formulas[i]) is .Some(o) { let _ = affected_node(mut graph, o, count) }
     }
+    let dependents: Vec<u32> = Vec.new()
     for i in 0..dirty_addrs.len() {
-        dep_graph_direct_dependents(g, dirty_addrs[i], mut dependents)
-    }
-    for i in 0..dependents.len() {
-        let _ = affected_node(mut graph, mut index, dependents[i])
+        dependents.clear()
+        cell_readers(g, dirty_addrs[i], mut dependents)
+        for k in 0..dependents.len() { let _ = affected_node(mut graph, dependents[k], count) }
     }
 
     // `nodes` doubles as the breadth-first queue
-    let last_reader_of: Vec<u64> = Vec.new() // node + 1 whose edge to this one was added last
+    let last_reader_of: Vec<u32> = Vec.new() // node + 1 whose edge to this one was added last
     let u: u64 = 0
     while u < graph.nodes.len() {
-        graph.edge_start.push(graph.edges.len())
-        let key = graph.nodes[u]
+        graph.edge_start.push(graph.edges.len().to_u32())
+        let key = g.owners[graph.nodes[u].to_u64()].key
         dependents.clear()
         if sheet_index_by_id.lookup(key.sheet) is .Some(sidx) {
             if sheet_get_physical_row(sheets[sidx], key.row_id) is .Some(row) {
-                dep_graph_direct_dependents(g, CellAddr { sheet: key.sheet, row, col: key.col }, mut dependents)
+                cell_readers(g, CellAddr { sheet: key.sheet, row, col: key.col }, mut dependents)
             }
         }
         if spills.active.get_view(key) is .Some(s) {
-            dep_graph_area_dependents(g, s.area, mut dependents)
+            area_readers(g, s.area, mut dependents)
         } else if spills.blocked.get_view(key) is .Some(b) {
             if b.cyclic && pass.cyclic.contains(key) {
-                dep_graph_area_dependents(g, b.area, mut dependents)
+                area_readers(g, b.area, mut dependents)
             } else if b.cyclic {
                 // The cycle may be gone: evaluate its formulas, but as if the array were not there
-                let others: Vec<StableCellKey> = Vec.new()
-                dep_graph_area_dependents(g, b.area, mut others)
-                for j in 0..others.len() { let _ = affected_node(mut graph, mut index, others[j]) }
+                let others: Vec<u32> = Vec.new()
+                area_readers(g, b.area, mut others)
+                for j in 0..others.len() { let _ = affected_node(mut graph, others[j], count) }
             }
         }
         for j in 0..dependents.len() {
-            let v = affected_node(mut graph, mut index, dependents[j])
-            if v == u {
+            let v = affected_node(mut graph, dependents[j], count)
+            if v.to_u64() == u {
                 graph.reads_self[u] = true
                 continue
             }
-            while last_reader_of.len() <= v { last_reader_of.push(0) }
-            if last_reader_of[v] != u + 1 {
-                last_reader_of[v] = u + 1
+            while last_reader_of.len() <= v.to_u64() { last_reader_of.push(0) }
+            if last_reader_of[v.to_u64()] != u.to_u32() + 1 {
+                last_reader_of[v.to_u64()] = u.to_u32() + 1
                 graph.edges.push(v)
             }
         }
         u = u + 1
     }
-    graph.edge_start.push(graph.edges.len())
+    graph.edge_start.push(graph.edges.len().to_u32())
+    graph.few = Map.new()
+    graph.many = Vec.new()
     graph
 }
 
@@ -449,7 +820,23 @@ pub fn dep_plan_recalc(
     sheets: [Sheet],
     sheet_index_by_id: Map<SheetId, u64>,
 ) -> RecalcPlan {
-    plan_recalc(g, dirty_addrs, dirty_formulas, sheets, sheet_index_by_id, spill_table_new(), spill_pass_new())
+    let order = plan_recalc(g, dirty_addrs, dirty_formulas, sheets, sheet_index_by_id, spill_table_new(), spill_pass_new())
+    let steps: Vec<RecalcStep> = Vec.with_capacity(order.owners.len())
+    for i in 0..order.owners.len() { steps.push(order_step(g, order, i)) }
+    RecalcPlan { steps: move steps }
+}
+
+/// A `RecalcPlan` in a form that stays small for hundreds of thousands of formulas.
+priv struct RecalcOrder {
+    /// Positions in `DepGraph.owners`, in evaluation order
+    owners: Vec<u32>
+    /// Number of the cycle each belongs to from 1, or 0. Empty when there are no cycles.
+    cycles: Vec<u32>
+}
+
+priv fn order_step(g: DepGraph, order: RecalcOrder, i: u64) -> RecalcStep {
+    let cycle = if order.cycles.is_empty() { 0u32 } else { order.cycles[i] }
+    RecalcStep { key: g.owners[order.owners[i].to_u64()].key, is_cyclic: cycle != 0, component: cycle.to_u64() }
 }
 
 /// `dep_plan_recalc` with the cells arrays spill into: whoever reads one depends on the array.
@@ -461,36 +848,38 @@ priv fn plan_recalc(
     sheet_index_by_id: Map<SheetId, u64>,
     spills: SpillTable,
     pass: SpillPass,
-) -> RecalcPlan {
-    let graph = affected_graph(g, dirty_addrs, dirty_formulas, sheets, sheet_index_by_id, spills, pass)
-    let n = graph.nodes.len()
+) -> RecalcOrder {
+    let AffectedGraph { nodes, edge_start, edges, reads_self, .. } =
+        move affected_graph(g, dirty_addrs, dirty_formulas, sheets, sheet_index_by_id, spills, pass)
+    let n = nodes.len()
 
-    let visit: Vec<u64> = Vec.filled(n, 0) // visiting order from 1, 0 while unvisited
-    let low: Vec<u64> = Vec.filled(n, 0)
+    let visit: Vec<u32> = Vec.filled(n, 0) // visiting order from 1, 0 while unvisited
+    let low: Vec<u32> = Vec.filled(n, 0)
     let open: Vec<bool> = Vec.filled(n, false) // on `component_stack`
-    let next_edge = graph.edge_start.view_of().to_vec()
-    let component_stack: Vec<u64> = Vec.new()
-    let path: Vec<u64> = Vec.new()
-    let visited: u64 = 0
-    let emitted: Vec<RecalcStep> = Vec.with_capacity(n)
+    let next_edge = edge_start.view_of().to_vec()
+    let component_stack: Vec<u32> = Vec.new()
+    let path: Vec<u32> = Vec.new()
+    let visited: u32 = 0
+    let emitted: Vec<u32> = Vec.with_capacity(n)
+    let cycles: Vec<u32> = Vec.new()
 
     for root in 0..n {
         if visit[root] != 0 { continue }
-        path.push(root)
+        path.push(root.to_u32())
         while !path.is_empty() {
-            let u = path[path.len() - 1]
+            let u = path[path.len() - 1].to_u64()
             if visit[u] == 0 {
                 visited = visited + 1
                 visit[u] = visited
                 low[u] = visited
                 open[u] = true
-                component_stack.push(u)
+                component_stack.push(u.to_u32())
             }
-            if next_edge[u] < graph.edge_start[u + 1] {
-                let v = graph.edges[next_edge[u]]
+            if next_edge[u] < edge_start[u + 1] {
+                let v = edges[next_edge[u].to_u64()].to_u64()
                 next_edge[u] = next_edge[u] + 1
                 if visit[v] == 0 {
-                    path.push(v)
+                    path.push(v.to_u32())
                 } else if open[v] {
                     low[u] = std.num.min(low[u], visit[v])
                 }
@@ -498,29 +887,30 @@ priv fn plan_recalc(
             }
             path.truncate(path.len() - 1)
             if !path.is_empty() {
-                let parent = path[path.len() - 1]
+                let parent = path[path.len() - 1].to_u64()
                 low[parent] = std.num.min(low[parent], low[u])
             }
             if low[u] != visit[u] { continue }
             // `u` is the root of a component: everything above it on the stack
             let start = component_stack.len() - 1
-            while component_stack[start] != u { start = start - 1 }
-            let is_cyclic = component_stack.len() - start > 1 || graph.reads_self[u]
+            while component_stack[start] != u.to_u32() { start = start - 1 }
+            let is_cyclic = component_stack.len() - start > 1 || reads_self[u]
+            if is_cyclic { while cycles.len() < emitted.len() { cycles.push(0) } }
             for i in start..component_stack.len() {
-                let member = component_stack[i]
+                let member = component_stack[i].to_u64()
                 open[member] = false
-                emitted.push(RecalcStep { key: graph.nodes[member], is_cyclic, component: visit[u] })
+                emitted.push(nodes[member])
+                if is_cyclic { cycles.push(visit[u]) }
             }
             component_stack.truncate(start)
         }
     }
 
     // Components complete dependents first; reversed, every formula follows what it reads
-    let steps: Vec<RecalcStep> = Vec.with_capacity(n)
-    let i = n
-    while i > 0 {
-        i = i - 1
-        steps.push(emitted[i])
+    emitted.reverse()
+    if !cycles.is_empty() {
+        while cycles.len() < n { cycles.push(0) }
+        cycles.reverse()
     }
-    RecalcPlan { steps: move steps }
+    RecalcOrder { owners: move emitted, cycles: move cycles }
 }

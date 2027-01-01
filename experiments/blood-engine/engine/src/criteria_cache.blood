@@ -1,0 +1,138 @@
+namespace engine
+
+// Key indexes for COUNTIF, SUMIFS and their relatives.
+//
+// All criteria that ask for equality are looked up together: the index groups the rows by the values in
+// those columns (`lookup_index.blood`). Any others are then checked row by row, in the order a scan
+// has, so that sums are the same to the last bit.
+
+/// Key of the cells equal to what a criterion asks for, or `.None` when it asks for something else.
+priv fn criteria_key(c: Criteria) -> Option<KeyHash> {
+    if c.op != CriteriaOp.Eq { return .None }
+    match c.operand {
+        CriteriaOperand.Num { val } => number_key(val),
+        CriteriaOperand.Bool { val } => .Some(bool_key(val)),
+        CriteriaOperand.Err { err } => .Some(error_key(err)),
+        CriteriaOperand.Text { pattern, .. } => pattern_key(pattern),
+        CriteriaOperand.Blank | CriteriaOperand.BlankOrEmptyText => .None,
+    }
+}
+
+/// One column with the key wanted in it.
+@derive(Copy)
+priv struct KeyedColumn {
+    sheet: SheetId
+    row0: u32
+    col: u32
+    key: KeyHash
+}
+
+priv struct CriteriaKey {
+    columns: KeyColumns
+    key: KeyHash
+    row0: u32
+    /// How many of the criteria it covers
+    covered: u64
+}
+
+priv fn picked_col(picked: Vec<KeyedColumn>, i: u64) -> u32 { if i < picked.len() { picked[i].col } else { 0 } }
+
+/// Put the columns that start in the same row of the same sheet as the first one together.
+priv fn join_keyed_columns(parts: [KeyedColumn]) -> Option<CriteriaKey> {
+    if parts.len() == 0 { return .None }
+    let picked: Vec<KeyedColumn> = Vec.new()
+    for i in 0..parts.len() {
+        let p = parts[i]
+        if picked.len() == 4 || p.sheet != parts[0].sheet || p.row0 != parts[0].row0 { continue }
+        let at = picked.len()
+        let repeated = false
+        for k in 0..picked.len() { repeated = repeated || picked[k].col == p.col }
+        if repeated { continue }
+        picked.push(p)
+        while at > 0 && picked[at - 1].col > p.col {
+            picked[at] = picked[at - 1]
+            at = at - 1
+        }
+        picked[at] = p
+    }
+    let columns = KeyColumns {
+        sheet: parts[0].sheet,
+        lookup: false,
+        count: picked.len().to_u32(),
+        cols: (picked_col(picked, 0), picked_col(picked, 1), picked_col(picked, 2), picked_col(picked, 3)),
+    }
+    let key = picked[0].key
+    if picked.len() > 1 {
+        key = key_hash_start(5)
+        for i in 0..picked.len() { key = key_hash_join(key, picked[i].key) }
+    }
+    .Some(CriteriaKey { columns, key, row0: parts[0].row0, covered: picked.len() })
+}
+
+/// Rows of the criteria ranges that match all of them, counted from the first and in order, or `.None`
+/// if there is no index to tell.
+priv fn matching_rows(c: FnCall, pairs: [CriteriaRange]) -> Option<Vec<u32>> {
+    if c.wb.range_agg_cache.keys.items.is_empty() || pairs[0].grid.cols != 1 { return .None }
+    let parts: Vec<KeyedColumn> = Vec.with_capacity(pairs.len())
+    let rows = std.u64.MAX
+    for i in 0..pairs.len() {
+        if pairs[i].grid.computed.is_some() { return .None }
+        if criteria_key(pairs[i].criteria) is .Some(key) {
+            let g = pairs[i].grid
+            parts.push(KeyedColumn { sheet: g.sheet, row0: g.row0, col: g.col0, key })
+            // Past its used part a column is empty, which matches no key
+            rows = std.num.min(rows, g.used_rows)
+        }
+    }
+    let wanted = join_keyed_columns(parts.view_of())?
+    let i = key_index_find(c.wb, wanted.columns)?
+    let out: Vec<u32> = Vec.new()
+    let end = wanted.row0.to_u64() + rows
+    let row = key_index_row(c.wb.range_agg_cache.keys.items[i], wanted.key, wanted.row0, end.to_u32(), false) ?? NO_ROW
+    while row != NO_ROW && row.to_u64() < end {
+        let at = row - wanted.row0
+        if wanted.covered == pairs.len() || pairs_match(c, pairs, at.to_u64(), 0) { out.push(at) }
+        row = c.wb.range_agg_cache.keys.items[i].next[row.to_u64()]
+    }
+    .Some(move out)
+}
+
+/// Position of the first (range, criterion) pair in the arguments.
+priv fn first_criteria_arg(name: str) -> u64 {
+    match name {
+        "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => 1,
+        _ => 0,
+    }
+}
+
+/// Number of (range, criterion) pairs, or `.None` when the arguments do not add up.
+priv fn criteria_pair_count(c: FnCall, name: str) -> Option<u64> {
+    if name == "SUMIF" || name == "AVERAGEIF" { return if c.count == 2 || c.count == 3 { .Some(1) } else { .None } }
+    if name == "COUNTIF" { return if c.count == 2 { .Some(1) } else { .None } }
+    let first = first_criteria_arg(name)
+    if c.count < first + 2 || (c.count - first) % 2 != 0 { return .None }
+    .Some((c.count - first) / 2)
+}
+
+/// Criterion in argument `k`, or `.None` when it takes more than a few cells to know.
+priv fn criterion_arg(c: FnCall, k: u64) -> Option<Criteria> {
+    if !is_scalar_expr(c.arena, arg_node(c, k)) { return .None }
+    .Some(criteria_from_value(raw_arg(c, k)))
+}
+
+/// The index a function with criteria could use, and the rows it scans without.
+priv fn wanted_criteria_index(c: FnCall, name: str) -> Option<(KeyColumns, u64)> {
+    let first = first_criteria_arg(name)
+    let parts: Vec<KeyedColumn> = Vec.new()
+    let rows: u64 = 0
+    for pair in 0..criteria_pair_count(c, name)? {
+        let rect = range_arg_rect(c, first + 2 * pair)?
+        if rect.start_col != rect.end_col { return .None }
+        rows = std.num.max(rows, used_rows(c.wb, rect))
+        if rows < c.wb.range_agg_cache.keys.min_rows { return .None }
+        if criteria_key(criterion_arg(c, first + 2 * pair + 1)?) is .Some(key) {
+            parts.push(KeyedColumn { sheet: rect.sheet, row0: rect.start_row, col: rect.start_col, key })
+        }
+    }
+    .Some((join_keyed_columns(parts.view_of())?.columns, rows))
+}
