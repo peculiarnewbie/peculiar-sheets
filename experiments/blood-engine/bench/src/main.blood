@@ -29,8 +29,16 @@ priv fn println(s: str) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
 }
 
+/// Without arguments, the readable benchmark. With `--json` first, one of the machine readable ones
+/// that `scripts/run-benchmarks.ps1` compares with other engines:
+///   --json cat1 <runs> <warmup runs>
+///   --json xlsx <in.xlsx> <out folder> <runs> <warmup runs>
+///   --json read|cycle|cat1-mem [<in> <out folder>]   One pass, to measure peak memory from outside
+///   --json export-cat1 <out.pswb>
 pub fn main() -> u8 {
     provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 1 && args[0] == "--json" { return json_main(args) }
         let rows: u32 = 50000
         let cols: u32 = 4
 
@@ -255,7 +263,455 @@ pub fn main() -> u8 {
         assert engine.workbook_sheet_row_count(target, imported) == 50000
         println("11b. Import CSV into an empty sheet:      ${fmt_ms(dt_csv_in)}")
 
+        // 12. `.xlsx` of the whole workbook, in memory
+        let t_xs = std.perf.now_ns()
+        let xlsx: Vec<u8> = match move engine.workbook_save_xlsx(wb) {
+            .Ok(data) => move data
+            .Err(reason) => { println("xlsx save failed: $reason"); return 1 }
+        }
+        let dt_xs = std.perf.now_ns() - t_xs
+        println("12a. Save .xlsx (${xlsx.len()} bytes):           ${fmt_ms(dt_xs)}")
+        let t_xl = std.perf.now_ns()
+        let xlsx_loaded = engine.workbook_load_xlsx(xlsx.view_of())
+        let dt_xl = std.perf.now_ns() - t_xl
+        assert xlsx_loaded.is_ok()
+        println("12b. Load .xlsx + evaluate formulas:     ${fmt_ms(dt_xl)}")
+
+        // 13-15. Dynamic arrays, auto filter and conditional formats on the workload of `--json cat1`
+        let samples = Samples { names: [], values: [] }
+        let checks: Vec<str> = []
+        let (wb1, data1, summary1) = cat1_workbook(mut samples)
+        rules_benchmark(mut wb1, data1, summary1, mut samples, mut checks)
+        for i in 0..samples.names.len() {
+            let name = samples.names[i].clone()
+            if name.starts_with("filter") || name.starts_with("cf_") || name.starts_with("array_") {
+                println("13. ${name}: ${fmt_us_per_op(median(samples.values[i]), 1)} (median of ${samples.values[i].len()})")
+            }
+        }
+
         println("=== Benchmark Complete (all assertions passed) ===")
         0
     }
+}
+
+// ── Comparison with Other Engines ───────────────────────────────────────────
+// The other programs do the same steps on the same numbers. `checks` holds results that have to be
+// the same in all of them.
+
+const N: u64 = 50000
+
+/// Nanoseconds by name of the step
+priv struct Samples {
+    names: Vec<str>
+    values: Vec<Vec<u64>>
+}
+
+priv fn add(mut s: Samples, name: str, ns: u64) {
+    for i in 0..s.names.len() {
+        if s.names[i] == name { s.values[i].push(ns); return }
+    }
+    s.names.push(name.clone())
+    s.values.push([ns])
+}
+
+priv fn median(values: Vec<u64>) -> u64 {
+    let sorted = values.clone()
+    sorted.sort()
+    sorted[sorted.len() / 2]
+}
+
+priv fn json_samples(s: Samples) -> str {
+    let parts: Vec<str> = []
+    for i in 0..s.names.len() {
+        let numbers: Vec<str> = []
+        for k in 0..s.values[i].len() { numbers.push("${s.values[i][k]}") }
+        parts.push("\"${s.names[i]}\":[${std.text.join(numbers, ",")}]")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn number_of(v: engine.CellValue) -> f64 {
+    match v {
+        .Int { val } => val.to_f64()
+        .Float { val } => val
+        _ => std.f64.NAN
+    }
+}
+
+priv fn numbers_json(values: Vec<f64>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..values.len() { parts.push(if std.f64.is_finite(values[i]) { "${values[i]}" } else { "null" }) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn column(wb: engine.Workbook, sheet: engine.SheetId, first: u32, end: u32, col: u32) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for r in first..end { out.push(number_of(engine.workbook_get_value(wb, sheet, r, col))) }
+    out
+}
+
+priv fn check(mut checks: Vec<str>, name: str, values: Vec<f64>) {
+    let start = "\"$name\":"
+    let line = "$start${numbers_json(values)}"
+    for i in 0..checks.len() {
+        if checks[i].starts_with(start) { checks[i] = line; return }
+    }
+    checks.push(line)
+}
+
+/// ID, units, unit price and unit cost in cents, revenue, date
+priv fn cat1_numbers() -> Vec<i64> {
+    let flat: Vec<i64> = Vec.with_capacity(N * 6)
+    for r in 0..N {
+        let units = r * 7 % 97 + 1
+        let price = 500 + r * 37 % 9500
+        flat.push((r + 1).to_i64())
+        flat.push(units.to_i64())
+        flat.push(price.to_i64())
+        flat.push((300 + r * 29 % 5000).to_i64())
+        flat.push((units * price).to_i64())
+        flat.push((45000 + r % 730).to_i64())
+    }
+    flat
+}
+
+priv fn cat1_formulas(data: engine.SheetId, summary: engine.SheetId) -> Vec<engine.CellWriteOp> {
+    let writes: Vec<engine.CellWriteOp> = Vec.with_capacity(1005)
+    for r in 2..1002 {
+        writes.push(engine.CellWriteOp { sheet: data, row: (r - 1).to_u32(), col: 4, input: .Formula { source: "=B$r*C$r" } })
+    }
+    let totals = ["=SUM(Data!E2:E50000)", "=AVERAGE(Data!E2:E50000)", "=MIN(Data!E2:E50000)", "=MAX(Data!E2:E50000)", "=SUM(Data!E2:E1001)"]
+    for i in 0..totals.len() {
+        writes.push(engine.CellWriteOp { sheet: summary, row: i.to_u32(), col: 0, input: .Formula { source: totals[i].clone() } })
+    }
+    writes
+}
+
+/// Rows as the engine takes them over
+priv fn rows_of(flat: Vec<i64>) -> Vec<Vec<i64>> {
+    let rows: Vec<Vec<i64>> = Vec.with_capacity(N)
+    for r in 0..N {
+        let row: Vec<i64> = Vec.with_capacity(6)
+        for c in 0..6 { row.push(flat[r * 6 + c]) }
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn cat1_workbook(mut s: Samples) -> (engine.Workbook, engine.SheetId, engine.SheetId) {
+    let wb = engine.workbook_new()
+    let data = engine.workbook_create_sheet(mut wb, "Data", 50000, 6)
+    let summary = engine.workbook_create_sheet(mut wb, "Summary", 10, 4)
+    let flat = cat1_numbers()
+    // Includes splitting the flat numbers into rows, as other engines have to take them apart, too
+    let t0 = std.perf.now_ns()
+    let rows = rows_of(flat)
+    let t1 = std.perf.now_ns()
+    engine.workbook_bulk_load_i64(mut wb, data, move rows)
+    let t2 = std.perf.now_ns()
+    add(mut s, "bulk_load", t2 - t0)
+    add(mut s, "bulk_load_handover_only", t2 - t1)
+    let writes = cat1_formulas(data, summary)
+    let t3 = std.perf.now_ns()
+    let _ = engine.workbook_set_cells(mut wb, move writes)
+    add(mut s, "formula_init", std.perf.now_ns() - t3)
+    (move wb, data, summary)
+}
+
+/// One edit, and a read of the first total
+priv fn timed_edit(mut wb: engine.Workbook, data: engine.SheetId, summary: engine.SheetId, row: u32, col: u32, move input: engine.CellInput) -> u64 {
+    let t0 = std.perf.now_ns()
+    let _ = engine.workbook_set_cell(mut wb, data, row, col, move input)
+    let _ = number_of(engine.workbook_get_value(wb, summary, 0, 0)).black_box()
+    std.perf.now_ns() - t0
+}
+
+priv fn cat1_run(mut s: Samples, mut checks: Vec<str>) {
+    let (wb, data, summary) = cat1_workbook(mut s)
+    check(mut checks, "eval", column(wb, summary, 0, 5, 0))
+
+    for i in 0..20 {
+        add(mut s, "edit_b2", timed_edit(mut wb, data, summary, 1, 1, .Int { val: (50 + i).to_i64() }))
+    }
+    check(mut checks, "edit_b2", column(wb, summary, 0, 5, 0))
+    for i in 0..10 {
+        add(mut s, "edit_e25000", timed_edit(mut wb, data, summary, 24999, 4, .Int { val: (100000 + i).to_i64() }))
+    }
+    check(mut checks, "edit_e25000", column(wb, summary, 0, 5, 0))
+
+    let total = 0.0
+    for i in 0..100 {
+        let start = (i * 4999 % 49900).to_u32()
+        let t0 = std.perf.now_ns()
+        let slice = engine.workbook_read_viewport(mut wb, data, start, 50, 0, 6)
+        add(mut s, "viewport", std.perf.now_ns() - t0)
+        let .Some(vp) = slice else { continue }
+        for r in 0..vp.rows.len() {
+            for c in 0..vp.rows[r].cells.len() { total = total + number_of(vp.rows[r].cells[c].value) }
+        }
+    }
+    check(mut checks, "viewport", [total])
+
+    let _ = engine.workbook_set_cell(mut wb, data, 1, 1, .Int { val: 7 })
+    for _i in 0..10 {
+        let t0 = std.perf.now_ns()
+        let _ = engine.workbook_undo(mut wb)
+        let _ = engine.workbook_redo(mut wb)
+        let _ = number_of(engine.workbook_get_value(wb, summary, 0, 0)).black_box()
+        add(mut s, "undo_redo", std.perf.now_ns() - t0)
+    }
+    check(mut checks, "undo_redo", column(wb, summary, 0, 5, 0))
+
+    let t_ins = std.perf.now_ns()
+    let _ = engine.workbook_insert_rows(mut wb, data, 24999, 1)
+    add(mut s, "insert_25000", std.perf.now_ns() - t_ins)
+    let after = column(wb, summary, 0, 5, 0)
+    after.push(number_of(engine.workbook_get_value(wb, data, 25000, 0)))
+    check(mut checks, "insert_25000", after)
+    let _ = engine.workbook_delete_rows(mut wb, data, 24999, 1)
+
+    let t_del = std.perf.now_ns()
+    let _ = engine.workbook_delete_rows(mut wb, data, 24999, 1)
+    add(mut s, "delete_25000", std.perf.now_ns() - t_del)
+    after = column(wb, summary, 0, 5, 0)
+    after.push(number_of(engine.workbook_get_value(wb, data, 24999, 0)))
+    check(mut checks, "delete_25000", after)
+
+    let t_early = std.perf.now_ns()
+    let _ = engine.workbook_insert_rows(mut wb, data, 499, 1)
+    add(mut s, "insert_500", std.perf.now_ns() - t_early)
+    check(mut checks, "insert_500", column(wb, summary, 0, 5, 0))
+}
+
+/// The same numbers with prices in units instead of cents: totals of fractions depend on the order
+/// of additions, so the engine cannot adjust them and adds up the range again.
+priv fn cat1_decimal_run(mut s: Samples, mut checks: Vec<str>) {
+    let wb = engine.workbook_new()
+    let data = engine.workbook_create_sheet(mut wb, "Data", 50000, 6)
+    let summary = engine.workbook_create_sheet(mut wb, "Summary", 10, 4)
+    let flat = cat1_numbers()
+    let t0 = std.perf.now_ns()
+    let writes: Vec<engine.CellWriteOp> = Vec.with_capacity(N * 6)
+    for r in 0..N {
+        for c in 0..6 {
+            let n = flat[r * 6 + c]
+            let input: engine.CellInput = if c >= 2 && c <= 4 { .Float { val: n.to_f64() / 100.0 } } else { .Int { val: n } }
+            writes.push(engine.CellWriteOp { sheet: data, row: r.to_u32(), col: c.to_u32(), input: move input })
+        }
+    }
+    let _ = engine.workbook_set_cells(mut wb, move writes)
+    add(mut s, "bulk_load_undoable_cells", std.perf.now_ns() - t0)
+    let _ = engine.workbook_set_cells(mut wb, cat1_formulas(data, summary))
+    for i in 0..10 {
+        add(mut s, "edit_e25000_decimal", timed_edit(mut wb, data, summary, 24999, 4, .Float { val: (1000 + i).to_f64() + 0.25 }))
+    }
+    check(mut checks, "edit_e25000_decimal", column(wb, summary, 0, 5, 0))
+}
+
+const HIT_RGB: u32 = 0xFF0000
+
+/// Cells of a window that the "greater than" rule colors
+priv fn cf_hits(slice: Option<engine.ViewportSlice>) -> f64 {
+    let hits = 0.0
+    if slice is .Some(vp) {
+        for r in 0..vp.rows.len() {
+            for c in 0..vp.rows[r].cells.len() { if vp.rows[r].cells[c].fmt.fill_rgb == .Some(HIT_RGB) { hits = hits + 1.0 } }
+        }
+    }
+    hits
+}
+
+/// Auto filter over 50,000 rows, three conditional formats over 50,000 rows each, and arrays.
+priv fn rules_benchmark(mut wb: engine.Workbook, data: engine.SheetId, summary: engine.SheetId, mut s: Samples, mut checks: Vec<str>) {
+    let area = engine.AutoFilter { r0: 0, c0: 0, r1: 49999, c1: 5, col_filters: [] }
+    for _i in 0..5 {
+        let _ = engine.workbook_set_auto_filter(mut wb, data, .Some(area.clone()))
+        let t0 = std.perf.now_ns()
+        let done = engine.workbook_set_col_filter(mut wb, data, 4, .Some(.Compare { op: .Gt, value: "300000" }))
+        add(mut s, "filter_apply", std.perf.now_ns() - t0)
+        assert done.is_ok()
+        check(mut checks, "filter_hidden_rows", [engine.workbook_list_filtered_rows(wb, data).len().to_f64()])
+        let _ = engine.workbook_set_auto_filter(mut wb, data, .None)
+    }
+
+    let rules = [
+        engine.CondFormatRule { r0: 1, c0: 4, r1: 49999, c1: 4, priority: 0, kind: .CellIs { op: .Gt, val1: "300000", val2: .None }, fill_rgb: .Some(HIT_RGB) },
+        engine.CondFormatRule { r0: 1, c0: 2, r1: 49999, c1: 2, priority: 0, kind: .ColorScale3 { min_rgb: 0xF8696B, mid_rgb: 0xFFEB84, max_rgb: 0x63BE7B } },
+        engine.CondFormatRule { r0: 1, c0: 1, r1: 49999, c1: 1, priority: 0, kind: .DataBar { rgb: 0x638EC6 } },
+    ]
+    for i in 0..5 {
+        for k in 0..rules.len() { let _ = engine.workbook_add_cond_format(mut wb, data, rules[k]) }
+        let t0 = std.perf.now_ns()
+        let _ = engine.workbook_read_viewport(mut wb, data, 25000, 50, 0, 6)
+        add(mut s, "cf_viewport_first", std.perf.now_ns() - t0)
+        let hits = 0.0
+        for k in 0..100 {
+            let start = (k * 4999 % 49900).to_u32()
+            let t1 = std.perf.now_ns()
+            let slice = engine.workbook_read_viewport(mut wb, data, start, 50, 0, 6)
+            add(mut s, "cf_viewport", std.perf.now_ns() - t1)
+            hits = hits + cf_hits(slice)
+        }
+        check(mut checks, "cf_hits", [hits])
+        let _ = engine.workbook_set_cell(mut wb, data, 30000, 1, .Int { val: (20 + i).to_i64() })
+        let t2 = std.perf.now_ns()
+        let _ = engine.workbook_read_viewport(mut wb, data, 25000, 50, 0, 6)
+        add(mut s, "cf_viewport_after_edit", std.perf.now_ns() - t2)
+        let _ = engine.workbook_clear_cond_formats(mut wb, data)
+    }
+
+    for _i in 0..5 {
+        let t0 = std.perf.now_ns()
+        let _ = engine.workbook_set_cell(mut wb, summary, 0, 2, .Formula { source: "=SORT(FILTER(Data!E2:E50000,Data!E2:E50000>300000))" })
+        add(mut s, "array_sort_filter_50k", std.perf.now_ns() - t0)
+        let size = 0.0
+        if engine.workbook_get_spill_area(wb, summary, 0, 2) is .Some(spill) { size = spill.rows.to_f64() }
+        check(mut checks, "array_sort_filter_rows", [size])
+        let _ = engine.workbook_set_cell(mut wb, summary, 0, 2, .Empty)
+        let t1 = std.perf.now_ns()
+        let _ = engine.workbook_set_cell(mut wb, summary, 0, 2, .Formula { source: "=UNIQUE(Data!F2:F50000)" })
+        add(mut s, "array_unique_50k", std.perf.now_ns() - t1)
+        let _ = engine.workbook_set_cell(mut wb, summary, 0, 2, .Empty)
+    }
+}
+
+// ── Files ───────────────────────────────────────────────────────────────────
+
+priv fn load_file(path: str) -> engine.Workbook needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read(path)?
+    if path.ends_with(".pswb") {
+        return match move engine.workbook_load_snapshot(bytes.view_of()) {
+            .Ok(wb) => move wb
+            .Err(_) => { fail std.Malformed { at: 0 } }
+        }
+    }
+    match move engine.workbook_load_xlsx(bytes.view_of()) {
+        .Ok(loaded) => {
+            let engine.LoadedXlsx { wb, .. } = move loaded
+            move wb
+        }
+        .Err(_) => { fail std.Malformed { at: 0 } }
+    }
+}
+
+priv fn save_file(wb: engine.Workbook, path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if path.ends_with(".pswb") {
+        std.sys.Fs.write(path, engine.workbook_save_snapshot(wb))?
+        return
+    }
+    match move engine.workbook_save_xlsx(wb) {
+        .Ok(data) => std.sys.Fs.write(path, data)?
+        .Err(_) => { fail std.Malformed { at: 0 } }
+    }
+}
+
+priv fn totals_of(wb: engine.Workbook) -> Vec<f64> {
+    column(wb, engine.workbook_find_sheet_id(wb, "Summary") ?? wb.sheets[0].id, 1, 13, 1)
+}
+
+/// Load, change `Data!B2`, read the recalculated summary, save.
+priv fn file_cycle(input: str, output: str, units: i64, mut s: Samples, mut checks: Vec<str>, name: str) -> engine.Workbook
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let t0 = std.perf.now_ns()
+    let wb = load_file(input)?
+    let t1 = std.perf.now_ns()
+    let data = engine.workbook_find_sheet_id(wb, "Data") ?? wb.sheets[0].id
+    let _ = engine.workbook_set_cell(mut wb, data, 1, 1, .Int { val: units })
+    let totals = totals_of(wb)
+    add(mut s, "${name}_edit_recalc_read", std.perf.now_ns() - t1)
+    save_file(wb, output)?
+    add(mut s, name, std.perf.now_ns() - t0)
+    totals.push(units.to_f64())
+    check(mut checks, name, totals)
+    wb
+}
+
+priv fn xlsx_run(input: str, folder: str, units: i64, mut s: Samples, mut checks: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let snapshot = std.path.join(folder, "blood_native.pswb")
+    let output = std.path.join(folder, "blood_native.xlsx")
+    let t0 = std.perf.now_ns()
+    let wb = load_file(input)?
+    add(mut s, "read", std.perf.now_ns() - t0)
+    check(mut checks, "read", totals_of(wb))
+    let t1 = std.perf.now_ns()
+    save_file(wb, output)?
+    add(mut s, "write", std.perf.now_ns() - t1)
+    let t2 = std.perf.now_ns()
+    save_file(wb, snapshot)?
+    add(mut s, "pswb_write", std.perf.now_ns() - t2)
+    check(mut checks, "sizes", [std.sys.Fs.read(output)?.len().to_f64(), std.sys.Fs.read(snapshot)?.len().to_f64()])
+    let t3 = std.perf.now_ns()
+    let again = load_file(snapshot)?
+    add(mut s, "pswb_read", std.perf.now_ns() - t3)
+    check(mut checks, "pswb_read", totals_of(again))
+
+    let _ = file_cycle(snapshot, std.path.join(folder, "blood_native_cycle.pswb"), units, mut s, mut checks, "pswb_cycle")?
+    let open = file_cycle(input, output, units, mut s, mut checks, "cycle")?
+    // Once more with the workbook still open, as in a daemon
+    let data = engine.workbook_find_sheet_id(open, "Data") ?? open.sheets[0].id
+    let t4 = std.perf.now_ns()
+    let _ = engine.workbook_set_cell(mut open, data, 1, 1, .Int { val: 999 })
+    let totals = totals_of(open)
+    save_file(open, std.path.join(folder, "blood_native_warm.xlsx"))?
+    add(mut s, "warm_cycle", std.perf.now_ns() - t4)
+    totals.push(999.0)
+    check(mut checks, "warm_cycle", totals)
+}
+
+/// Adds what the runs after the warmup measured.
+priv fn keep(mut all: Samples, run: Samples) {
+    for i in 0..run.names.len() {
+        for k in 0..run.values[i].len() { add(mut all, run.names[i], run.values[i][k]) }
+    }
+}
+
+priv fn json_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let all = Samples { names: [], values: [] }
+    let checks: Vec<str> = []
+    let ran = try {
+        match args[1] {
+            "cat1" => {
+                let runs: u64 = std.num.parse_u64(args[2]) ?? 5
+                let warmup: u64 = std.num.parse_u64(args[3]) ?? 2
+                for i in 0..runs + warmup {
+                    let s = Samples { names: [], values: [] }
+                    cat1_run(mut s, mut checks)
+                    cat1_decimal_run(mut s, mut checks)
+                    if i >= warmup { keep(mut all, s) }
+                }
+                let ignored = Samples { names: [], values: [] }
+                let (wb, data, summary) = cat1_workbook(mut ignored)
+                rules_benchmark(mut wb, data, summary, mut all, mut checks)
+            }
+            "cat1-mem" => {
+                let (wb, _data, summary) = cat1_workbook(mut all)
+                check(mut checks, "eval", column(wb, summary, 0, 5, 0))
+            }
+            "export-cat1" => {
+                let (wb, _data, _summary) = cat1_workbook(mut all)
+                save_file(wb, args[2])?
+            }
+            "xlsx" => {
+                let runs: u64 = std.num.parse_u64(args[4]) ?? 5
+                let warmup: u64 = std.num.parse_u64(args[5]) ?? 1
+                for i in 0..runs + warmup {
+                    let s = Samples { names: [], values: [] }
+                    xlsx_run(args[2], args[3], (12345 + i).to_i64(), mut s, mut checks)?
+                    if i >= warmup { keep(mut all, s) }
+                }
+            }
+            "read" => check(mut checks, "read", totals_of(load_file(args[2])?))
+            "cycle" => { let _ = file_cycle(args[2], std.path.join(args[3], "blood_once.xlsx"), 12345, mut all, mut checks, "cycle")? }
+            other => {
+                std.sys.Stdio.eprintln("unknown benchmark $other")
+                return 1
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("file error: $kind"); false }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("not a workbook"); false }
+    }
+    println("{\"samples\":${json_samples(all)},\"checks\":{${std.text.join(checks, ",")}}}")
+    if ran { 0 } else { 1 }
 }
