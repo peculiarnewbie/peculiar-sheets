@@ -25,6 +25,11 @@ priv fn close_filter_popup(mut s: DesktopApp) {
     s.filter_popup_col = .None
     s.filter_popup_values = Vec.new()
     s.filter_popup_checked = Set.new()
+    s.filter_query = ""
+    s.filter_by_condition = false
+    s.filter_op_idx = 2
+    s.filter_value_input = ""
+    s.filter_error = .None
 }
 
 /// Of a column of the sheet, its place in the filter. `.None` when the filter does not have it.
@@ -413,6 +418,35 @@ priv fn app_open_filter_popup(mut s: DesktopApp, col: u32) needs { protocol.Tran
         for text in s.filter_popup_values { if wanted.contains(std.text.lower(text)) { let _ = checked.insert(text.clone()) } }
         s.filter_popup_checked = move checked
     }
+    match app_col_criteria(s, col) {
+        .Some(.Compare { op, value }) => {
+            s.filter_op_idx = filter_op_index(op)
+            s.filter_value_input = value.clone()
+        }
+        .Some(.TopN { count, top: true }) => {
+            s.filter_op_idx = 8
+            s.filter_value_input = "$count"
+        }
+        _ => {}
+    }
+}
+
+/// The place of an operator for `filter_parse_condition`; that of "greater than" for one it does not have.
+priv fn filter_op_index(op: engine.FilterOp) -> u8 {
+    for i in 0..8u8 { if filter_parse_condition(i, "1") is .Ok(.Compare { op: known, .. }) { if known == op { return i } } }
+    2
+}
+
+/// Places of the values that the popup lists.
+priv fn filter_found(s: DesktopApp) -> Vec<u64> { filter_search_matches(s.filter_popup_values, s.filter_query) }
+
+/// Check all values that the search finds, and leave the others as they are.
+priv fn app_check_found(mut s: DesktopApp) {
+    for i in filter_found(s) { let _ = s.filter_popup_checked.insert(s.filter_popup_values[i].clone()) }
+}
+
+priv fn app_uncheck_all(mut s: DesktopApp) {
+    for i in filter_found(s) { let _ = s.filter_popup_checked.remove(s.filter_popup_values[i]) }
 }
 
 priv fn app_check_all(mut s: DesktopApp) {
@@ -425,15 +459,27 @@ priv fn app_toggle_filter_value(mut s: DesktopApp, val: str) {
     if !s.filter_popup_checked.remove(val) { let _ = s.filter_popup_checked.insert(val.clone()) }
 }
 
-/// Everything checked means no condition.
+/// Everything checked means no condition. With a search, only what it finds counts.
 priv fn app_apply_filter_popup(mut s: DesktopApp) needs { protocol.Transport } {
     let .Some(col) = s.filter_popup_col else { return }
     let letter = engine.col_index_to_letters(col)
-    if s.filter_popup_checked.is_empty() {
+    if s.filter_by_condition {
+        match filter_parse_condition(s.filter_op_idx, s.filter_value_input) {
+            .Err(reason) => { s.filter_error = .Some(reason.clone()) }
+            .Ok(criteria) => {
+                close_filter_popup(mut s)
+                app_set_col_filter(mut s, col, .Some(criteria))
+            }
+        }
+        return
+    }
+    let chosen: Vec<str> = Vec.new()
+    for i in filter_found(s) { if s.filter_popup_checked.contains(s.filter_popup_values[i]) { chosen.push(s.filter_popup_values[i].clone()) } }
+    if chosen.is_empty() {
         s.status_msg = "Check at least one value of column $letter"
         return
     }
-    if s.filter_popup_checked.len() == s.filter_popup_values.len() {
+    if chosen.len() == s.filter_popup_values.len() {
         let old = app_col_criteria(s, col)
         close_filter_popup(mut s)
         // Another kind of condition was not shown as checks, so leaving them alone keeps it
@@ -442,9 +488,8 @@ priv fn app_apply_filter_popup(mut s: DesktopApp) needs { protocol.Transport } {
         } else { app_set_col_filter(mut s, col, .None) }
         return
     }
-    let values: Vec<str> = Vec.new()
-    for text in s.filter_popup_values { if !text.is_empty() && s.filter_popup_checked.contains(text) { values.push(text.clone()) } }
-    let include_blanks = s.filter_popup_checked.contains("")
+    let values: Vec<str> = [text.clone() for text in chosen if !text.is_empty()]
+    let include_blanks = values.len() < chosen.len()
     close_filter_popup(mut s)
     app_set_col_filter(mut s, col, .Some(.Values { values: move values, include_blanks }))
 }
@@ -465,7 +510,14 @@ priv fn app_set_col_filter(mut s: DesktopApp, col: u32, criteria: Option<engine.
                 sheet_id: remote_sheet_id(s), col_offset: .Some(offset), filter_kind: .Some("values"),
                 values: [protocol.CellText.new(text) for text in values], include_blanks,
             }
-            _ => .SetColFilter { sheet_id: remote_sheet_id(s), col_offset: .Some(offset), clear: true }
+            .Some(.Compare { op, value }) => .SetColFilter {
+                sheet_id: remote_sheet_id(s), col_offset: .Some(offset), filter_kind: .Some("compare"),
+                filter_op: .Some(protocol.filter_op_name(op)), filter_value: .Some(protocol.CellText.new(value)),
+            }
+            .Some(.TopN { count, top }) => .SetColFilter {
+                sheet_id: remote_sheet_id(s), col_offset: .Some(offset), filter_kind: .Some("top_n"), top_n: .Some(count), top,
+            }
+            .None => .SetColFilter { sheet_id: remote_sheet_id(s), col_offset: .Some(offset), clear: true }
         }
         remote_edit(mut s, [move op], done.clone(), same)
     } else {
@@ -498,14 +550,7 @@ priv fn app_add_cond_format(mut s: DesktopApp, kind: engine.CondRuleKind, what: 
         let _ = app_note_edit(mut s, before, result, done, done)
         return
     }
-    let d = protocol.cond_format_to_dto(rule)
-    let op = protocol.PatchOp.AddCondFormat {
-        sheet_id: remote_sheet_id(s), r0: .Some(r0), c0: .Some(remote_col(c0)), r1: .Some(r1), c1: .Some(remote_col(c1)),
-        rule_kind: d.kind.clone(), rule_op: d.op.clone(), val1: remote_text(d.val1), val2: remote_text(d.val2),
-        min_rgb: d.min_rgb.clone(), mid_rgb: d.mid_rgb.clone(), max_rgb: d.max_rgb.clone(), bar_rgb: d.bar_rgb.clone(),
-        fill_rgb: d.fill_rgb.clone(), text_rgb: d.text_rgb.clone(),
-    }
-    let _ = remote_edit(mut s, [move op], done.clone(), done)
+    let _ = remote_edit(mut s, [remote_cond_format_op(s, rule)], done.clone(), done)
 }
 
 priv fn remote_text(text: Option<str>) -> Option<protocol.CellText> {

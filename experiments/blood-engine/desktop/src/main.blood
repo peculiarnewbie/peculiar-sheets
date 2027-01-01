@@ -34,7 +34,7 @@ const THUMB_MIN: f32 = 28.0
 
 /// The longest menu, Format, just fits the default window.
 const PANEL_ROW_H: f32 = 20.0
-const PANEL_RULE_H: f32 = 5.0
+const PANEL_RULE_H: f32 = 3.0
 const PANEL_PAD: f32 = 4.0
 const MENU_W: f32 = 236.0
 const CONTEXT_W: f32 = 212.0
@@ -69,6 +69,7 @@ const ICON_STRIKETHROUGH: str = "\u{EDE0}"
 const ICON_CHECK: str = "\u{E73E}"
 const ICON_CLOSE: str = "\u{E711}"
 const ICON_ADD: str = "\u{E710}"
+const ICON_EDIT: str = "\u{E70F}"
 
 // ── Element Ids ─────────────────────────────────────────────────────────────
 
@@ -89,6 +90,8 @@ pub fn call_hint_id() -> ui.Id { app_id().child("assist_layer").child("assist").
 pub fn note_field_id() -> ui.Id { main_id().child("note").child("note_input") }
 pub fn link_field_id() -> ui.Id { main_id().child("link").child("link_input") }
 pub fn filter_panel_id() -> ui.Id { app_id().child("filter_popup").child("frame").child("panel") }
+pub fn filter_search_id() -> ui.Id { filter_panel_id().child("search").child("filter_search") }
+pub fn filter_value_id() -> ui.Id { filter_panel_id().child("operand").child("filter_value") }
 pub fn option_panel_id() -> ui.Id { app_id().child("option_list").child("frame").child("panel") }
 pub fn note_card_id() -> ui.Id { app_id().child("note_layer").child("card") }
 pub fn tabs_id() -> ui.Id { main_id().child("bottom").child("tabs") }
@@ -127,6 +130,12 @@ priv enum FocusTarget {
     Rename
     Note
     Link
+    /// The field of the open filter
+    Filter
+    /// What the open dialog starts with
+    Dialog
+    /// Stays in the dialog while it is open
+    DialogKeep
 }
 
 /// Fields keep the focus while their own text changes. Everything else gives it back to the grid,
@@ -138,7 +147,8 @@ priv fn focus_target_for(msg: AppMsg) -> FocusTarget {
             | .UpdateReplaceInput { .. } | .ToggleReplaceOption { .. } | .ReplaceAll | .UpdateColorHex { .. } | .PdfExported { .. }
             | .UpdateFormulaInput { .. } | .UpdateFindInput { .. } | .UpdateRenameInput { .. } | .RunFindOrGoto
             | .UpdateNoteInput { .. } | .UpdateLinkInput { .. }
-            | .DragChart { .. } | .UpdateNameBox { .. } | .ApplyPaste { .. } | .FileSaved { .. } | .FileError { .. } | .ServerNews { .. } => .Keep
+            | .UpdateFilterSearch { .. } | .UpdateFilterValue { .. }
+            | .DragChart { .. } | .DragChartCorner { .. } | .UpdateNameBox { .. } | .ApplyPaste { .. } | .FileSaved { .. } | .FileError { .. } | .ServerNews { .. } => .Keep
         .PickFormulaCell { .. } | .CycleFormulaRef | .AcceptSuggestion { .. } => .Editor
         .ToggleFind => .Find
         .ToggleReplace => .Replace
@@ -146,6 +156,11 @@ priv fn focus_target_for(msg: AppMsg) -> FocusTarget {
         .OpenNoteEditor | .CommitNote => .Note
         .OpenLinkEditor | .CommitLink => .Link
         .OpenRenameSheet | .CommitRenameSheet => .Rename
+        .OpenFilterPopup { .. } | .ToggleFilterValue { .. } | .FilterSelectAll | .FilterSelectNone | .SetFilterMode { .. } | .SetFilterOp { .. }
+            | .ApplyFilterPopup | .ToggleValidationDropdown => .Filter
+        // The button that was pressed is gone after these
+        .Builder { msg: .Open { .. } | .OpenChart { .. } | .NameSelect { .. } | .NameDelete { .. } | .CfRemove { .. } | .DvRemove { .. } | .SortRemove { .. } } => .Dialog
+        .Builder { .. } => .DialogKeep
         _ => .Grid
     }
 }
@@ -181,6 +196,7 @@ pub fn app_update_live(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<Ap
     let target = focus_target_for(msg)
     let start = std.perf.now_ns()
     let had_editor = s.editing && active_cell_drawn(s)
+    let had_dialog = app_open_builder(s).is_some()
 
     // The bars take room from the rows, so the state sees a window that much shorter
     let bars_h = extra_bars_h(s)
@@ -201,7 +217,13 @@ pub fn app_update_live(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<Ap
     }
     match target {
         // Scrolling the cell editor away hands the typing over to the formula bar
-        .Keep => { if had_editor && s.editing && !active_cell_drawn(s) { cmds.focus(formula_field_id()) } }
+        .Keep => {
+            if had_editor && s.editing && !active_cell_drawn(s) { cmds.focus(formula_field_id()) }
+            if had_dialog && app_open_builder(s).is_none() { cmds.focus(grid_id()) }
+        }
+        .Filter => cmds.focus(if s.filter_popup_col.is_none() { grid_id() } else if s.filter_by_condition { filter_value_id() } else { filter_search_id() })
+        .Dialog => cmds.focus(builder_focus_id(s) ?? grid_id())
+        .DialogKeep => { if app_open_builder(s).is_none() { cmds.focus(grid_id()) } }
         .Editor => cmds.focus(if s.editing { editor_id(s) } else { grid_id() })
         .Find => cmds.focus(if s.find_open { find_field_id() } else { grid_id() })
         .Replace => cmds.focus(if s.replace_open { find_field_id() } else { grid_id() })
@@ -413,7 +435,7 @@ priv fn cell_has_link(s: DesktopApp, row: u32, col: u32) -> bool {
 
 /// A drag keeps to what it began on: whole columns, whole rows, the fill handle, or cells.
 priv fn grid_drag_move(s: DesktopApp, start: GridZone, x: f32, y: f32) -> Option<AppMsg> {
-    let (r0, r1, _, c1) = app_selection(s)
+    let (_, r1, _, c1) = app_selection(s)
     let (from_row, from_col): (bool, bool) = match start {
         .Cell { row, col } => (row < s.freeze_rows, col < s.freeze_cols)
         .RowHeader { row } => (row < s.freeze_rows, false)
@@ -428,8 +450,8 @@ priv fn grid_drag_move(s: DesktopApp, start: GridZone, x: f32, y: f32) -> Option
         return .Some(.PickFormulaCell { row, col, extend: true })
     }
     if s.fill_drag_active {
-        let to = if row >= r0 && row <= r1 { r1 } else { row }
-        return if to == s.fill_preview_end_row { .None } else { .Some(.UpdateFillDrag { row }) }
+        let same = app_fill_preview(s, row, col) == (s.fill_preview_end_row, s.fill_preview_end_col)
+        return if same { .None } else { .Some(.UpdateFillDrag { row, col: .Some(col) }) }
     }
     match start {
         .ColHeader { .. } => if col == s.focus_col { .None } else { .Some(.SelectCol { col, extend: true }) }
@@ -489,6 +511,7 @@ priv fn grid_input(s: DesktopApp, move e: ui.InputEvent) -> ui.Reply<AppMsg> {
             if zone is .FilterButton { col } { return .Send(.OpenFilterPopup { col }) }
             if zone is .ListButton { return .Send(.ToggleValidationDropdown) }
             if zone is .ColEdge { col } && clicks >= 2 { return .Send(.AutoFitCol { col }) }
+            if zone is .FillHandle && clicks >= 2 { return .Send(.FillBeside) }
             if picks_cell(s, zone) is .Some((row, col)) {
                 // Without Shift, `grid_drag` begins the reference
                 return if e.mods.shift { .Send(.PickFormulaCell { row, col, extend: true }) } else { .Pass }
@@ -509,6 +532,7 @@ priv fn grid_input(s: DesktopApp, move e: ui.InputEvent) -> ui.Reply<AppMsg> {
         .Text { text } if !(e.mods.cmd || e.mods.ctrl) => .Send(.StartEditWithChar { ch: text.clone() })
         .Key { key: .Space, .. } => {
             if e.mods.cmd || e.mods.ctrl || e.mods.opt { return .Pass }
+            if e.mods.shift && !s.editing { return .Send(.SelectRow { row: s.anchor_row, extend: false }) }
             .Send(.StartEditWithChar { ch: " " })
         }
         _ => .Pass
@@ -676,6 +700,11 @@ priv fn paint_bottom_line(mut v: ui.View<AppMsg>, w: f32, color: ui.Color) {
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w, h: 1.0 }, fill: color, pin_y: .End })
 }
 
+/// Of a field that holds `text`. Without any, its hint is muted so it does not pass for a value.
+priv fn hinted_spec(mut v: ui.View<AppMsg>, p: Palette, w: ui.Sizing, border: ui.Color, text: str) -> ui.FieldSpec {
+    field_spec(mut v, if text.is_empty() { Palette { text: p.muted, ..p } } else { p }, w, border)
+}
+
 priv fn field_spec(mut v: ui.View<AppMsg>, p: Palette, w: ui.Sizing, border: ui.Color) -> ui.FieldSpec {
     let style = v.style(ui.Style {
         bg: .Some(p.field), color: .Some(p.text), caret_ink: .Some(p.accent), border: .Some(border), border_w: 1.0,
@@ -782,11 +811,21 @@ priv fn draw_file_menu(mut v: ui.View<AppMsg>, l: PanelLooks) {
     draw_item(mut v, l, Item { key: "exit", name: "Exit", hint: "Alt+F4" }, .RequestCloseWindow)
 }
 
+/// Opens a dialog.
+priv fn draw_builder_item(mut v: ui.View<AppMsg>, l: PanelLooks, key: str, name: str, kind: BuilderKind) {
+    draw_item(mut v, l, Item { key: key.clone(), name: name.clone() }, .Builder { msg: .Open { kind } })
+}
+
+const EDIT_ITEMS: u32 = 13
+const EDIT_RULES: u32 = 2
+
 priv fn draw_edit_menu(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLooks) {
     draw_item(mut v, l, Item { key: "undo", name: "Undo", hint: "Ctrl+Z", enabled: s.can_undo }, .Undo)
     draw_item(mut v, l, Item { key: "redo", name: "Redo", hint: "Ctrl+Y", enabled: s.can_redo }, .Redo)
     draw_rule(mut v, l, "rule_clip")
     draw_clipboard_items(mut v, l)
+    draw_item(mut v, l, Item { key: "fill_right", name: "Fill Right", hint: "Ctrl+R" }, .FillRight)
+    draw_builder_item(mut v, l, "fill_series", "Fill Series…", .FillSeries)
     draw_item(mut v, l, Item { key: "clear", name: "Clear Contents", hint: "Del" }, .ClearSelection)
     draw_rule(mut v, l, "rule_find")
     draw_item(mut v, l, Item { key: "all", name: "Select All", hint: "Ctrl+A" }, .SelectAll)
@@ -813,8 +852,8 @@ priv fn draw_structure_items(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLook
     draw_item(mut v, l, Item { key: "col_del", name: "Delete $col_noun", enabled: cols < s.total_cols }, .DeleteCol)
 }
 
-const FORMAT_ITEMS: u32 = 36
-const FORMAT_RULES: u32 = 7
+const FORMAT_ITEMS: u32 = 37
+const FORMAT_RULES: u32 = 6
 
 priv fn draw_format_menu(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLooks, f: engine.CellFormat) {
     draw_num_item(mut v, l, f, "general", "Automatic", "1234.5", .General)
@@ -857,8 +896,8 @@ priv fn draw_format_menu(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLooks, f
     draw_item(mut v, l, Item { key: "cond_bar", name: "Data Bar (Selection)" }, .AddCondFormatDataBar)
     draw_item(mut v, l, Item { key: "cond_scale", name: "Color Scale (Selection)" }, .AddCondFormatColorScale)
     draw_item(mut v, l, Item { key: "cond_positive", name: "Highlight > 0" }, .AddCondFormatHighlightPositive)
+    draw_builder_item(mut v, l, "cond_manage", "Manage Conditional Formats…", .CondFormat)
     draw_item(mut v, l, Item { key: "cond_clear", name: "Clear Conditional Formats", enabled: s.cond_format_count > 0 }, .ClearCondFormats)
-    draw_rule(mut v, l, "rule_clear")
     draw_item(mut v, l, Item { key: "clear", name: "Clear Formatting" }, .ClearFormat)
 }
 
@@ -920,6 +959,44 @@ priv fn draw_view_menu(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLooks) {
     draw_item(mut v, l, Item { key: "light", name: "Light Theme", checked: s.theme == .Light }, if s.theme == .Light { .CloseOverlays } else { .ToggleTheme })
 }
 
+const INSERT_ITEMS: u32 = 19
+const INSERT_RULES: u32 = 3
+
+priv fn draw_insert_menu(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLooks) {
+    draw_structure_items(s, mut v, l)
+    draw_rule(mut v, l, "rule_sheet")
+    draw_item(mut v, l, Item { key: "sheet", name: "New Sheet" }, .AddSheet)
+    draw_rule(mut v, l, "rule_objects")
+    draw_builder_item(mut v, l, "pivot", "Pivot Table…", .Pivot)
+    draw_object_items(s, mut v, l)
+    draw_rule(mut v, l, "rule_meta")
+    draw_meta_items(s, mut v, l)
+}
+
+const DATA_ITEMS: u32 = 14
+const DATA_RULES: u32 = 5
+
+priv fn draw_data_menu(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLooks) {
+    draw_sort_items(s, mut v, l)
+    draw_builder_item(mut v, l, "sort_range", "Sort Range…", .Sort)
+    draw_builder_item(mut v, l, "dedupe", "Remove Duplicates…", .Dedupe)
+    draw_builder_item(mut v, l, "split", "Text to Columns…", .Split)
+    draw_rule(mut v, l, "rule_freeze")
+    draw_item(mut v, l, Item { key: "freeze", name: "Freeze Top Row", checked: s.freeze_top_row }, .ToggleFreezeRow)
+    draw_rule(mut v, l, "rule_filter")
+    draw_item(mut v, l, Item { key: "filter", name: "Toggle Filter", hint: "Ctrl+Shift+L", checked: s.auto_filter.is_some() }, .ToggleAutoFilter)
+    draw_item(mut v, l, Item { key: "filter_again", name: "Reapply Filter", enabled: s.auto_filter.is_some() }, .ReapplyAutoFilter)
+    draw_rule(mut v, l, "rule_validation")
+    draw_builder_item(mut v, l, "validation", "Data Validation…", .Validation)
+    draw_item(mut v, l, Item { key: "clear_validation", name: "Clear Validation" }, .ClearValidation)
+    draw_builder_item(mut v, l, "names", "Name Manager…", .Names)
+    draw_rule(mut v, l, "rule_pivots")
+    draw_item(mut v, l, Item { key: "refresh_pivots", name: "Refresh Pivot Tables", enabled: !s.pivots.is_empty() }, .RefreshActivePivots)
+    draw_rule(mut v, l, "rule_recalc")
+    draw_item(mut v, l, Item { key: "recalc", name: "Recalculate Volatiles", hint: "F9" }, .RecalcVolatile)
+    draw_item(mut v, l, Item { key: "iterative", name: "Iterative Calculation", checked: app_calc_settings(s).iterative }, .ToggleIterativeCalc)
+}
+
 priv fn draw_open_menu(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     let x = 8.0f32
     for (_, menu, w) in MENU_TITLES {
@@ -929,11 +1006,14 @@ priv fn draw_open_menu(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     // Starts below the menu bar, whose other titles stay clickable
     v.col("menu_layer", ui.Box { h: .Fill }) { mut v =>
         v.spacer("bar", .Fill, .Fixed(MENU_H))
-        // Only these two can be taller than the window
+        // The short File menu always fits
         let room = full_window_h(s) - MENU_H - PANEL_PAD
         let full_h = match s.open_menu {
             .Format => panel_h(FORMAT_ITEMS, FORMAT_RULES)
             .View => view_menu_h(s)
+            .Edit => panel_h(EDIT_ITEMS, EDIT_RULES)
+            .Insert => panel_h(INSERT_ITEMS + extra_meta_items(s), INSERT_RULES)
+            .Data => panel_h(DATA_ITEMS, DATA_RULES)
             _ => 0.0
         }
         let max_h: Option<f32> = if full_h > room { .Some(room) } else { .None }
@@ -941,31 +1021,9 @@ priv fn draw_open_menu(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
             match s.open_menu {
                 .File => draw_file_menu(mut v, l)
                 .Edit => draw_edit_menu(s, mut v, l)
-                .Insert => {
-                    draw_structure_items(s, mut v, l)
-                    draw_rule(mut v, l, "rule_sheet")
-                    draw_item(mut v, l, Item { key: "sheet", name: "New Sheet" }, .AddSheet)
-                    draw_rule(mut v, l, "rule_objects")
-                    draw_object_items(s, mut v, l)
-                    draw_rule(mut v, l, "rule_meta")
-                    draw_meta_items(s, mut v, l)
-                }
+                .Insert => draw_insert_menu(s, mut v, l)
                 .Format => draw_format_menu(s, mut v, l, active_format(s))
-                .Data => {
-                    draw_sort_items(s, mut v, l)
-                    draw_rule(mut v, l, "rule_freeze")
-                    draw_item(mut v, l, Item { key: "freeze", name: "Freeze Top Row", checked: s.freeze_top_row }, .ToggleFreezeRow)
-                    draw_rule(mut v, l, "rule_filter")
-                    draw_item(mut v, l, Item { key: "filter", name: "Toggle Filter", hint: "Ctrl+Shift+L", checked: s.auto_filter.is_some() }, .ToggleAutoFilter)
-                    draw_item(mut v, l, Item { key: "filter_again", name: "Reapply Filter", enabled: s.auto_filter.is_some() }, .ReapplyAutoFilter)
-                    draw_rule(mut v, l, "rule_validation")
-                    draw_item(mut v, l, Item { key: "clear_validation", name: "Clear Validation" }, .ClearValidation)
-                    draw_rule(mut v, l, "rule_pivots")
-                    draw_item(mut v, l, Item { key: "refresh_pivots", name: "Refresh Pivot Tables", enabled: !s.pivots.is_empty() }, .RefreshActivePivots)
-                    draw_rule(mut v, l, "rule_recalc")
-                    draw_item(mut v, l, Item { key: "recalc", name: "Recalculate Volatiles", hint: "F9" }, .RecalcVolatile)
-                    draw_item(mut v, l, Item { key: "iterative", name: "Iterative Calculation", checked: app_calc_settings(s).iterative }, .ToggleIterativeCalc)
-                }
+                .Data => draw_data_menu(s, mut v, l)
                 .View => draw_view_menu(s, mut v, l)
                 .None => {}
             }
@@ -1366,11 +1424,12 @@ priv fn paint_cell(
     }
 
     if s.fill_drag_active {
-        let to = s.fill_preview_end_row
-        let (first, last) = if to > r1 { (r1 + 1, to) } else { (to, std.u32.saturating_sub(r0, 1)) }
-        if (to < r0 || to > r1) && span_overlaps(at, first, last, c0, c1) {
-            let _ = v.paint_rect(ui.PaintRect { at: inner, fill: ui.Color.over_srgb(base, p.accent, 0.12) })
-            paint_sides(mut v, w, h, 1.0, p.accent, span_sides(at, first, last, c0, c1))
+        if fill_plan(s, s.fill_preview_end_row, s.fill_preview_end_col) is .Some(f) {
+            let (top, left, bottom, right) = if f.across { f.target(r0, r1) } else { f.target(c0, c1) }
+            if span_overlaps(at, top, bottom, left, right) {
+                let _ = v.paint_rect(ui.PaintRect { at: inner, fill: ui.Color.over_srgb(base, p.accent, 0.12) })
+                paint_sides(mut v, w, h, 1.0, p.accent, span_sides(at, top, bottom, left, right))
+            }
         }
     }
 }
@@ -2004,6 +2063,9 @@ priv fn draw_shortcuts(s: DesktopApp, mut v: ui.View<AppMsg>) {
     v.key(.Char { ch: 'v' }, ctrl, .RequestPaste)
     v.key(.Char { ch: 'v' }, ctrl_shift, .OpenPasteSpecial)
     v.key(.Char { ch: 'd' }, ctrl, .FillDown)
+    v.key(.Char { ch: 'r' }, ctrl, .FillRight)
+    v.key(.Char { ch: ';' }, ctrl, .InsertToday)
+    if !s.editing { v.key(.Space, ctrl, .SelectCol { col: s.anchor_col, extend: false }) }
     v.key(.Char { ch: 'f' }, ctrl, .ToggleFind)
     v.key(.Char { ch: 'h' }, ctrl, .ToggleReplace)
     v.key(.Char { ch: 'p' }, ctrl, .TriggerExportPdf)
@@ -2043,6 +2105,8 @@ pub fn draw(s: DesktopApp, mut v: ui.View<AppMsg>) {
         if !s.charts.is_empty() { draw_charts(s, p, mut v) }
         if s.pending_confirm is .Some(action) {
             draw_confirm(s, p, action, mut v)
+        } else if app_open_builder(s) is .Some(kind) {
+            draw_builder(s, p, kind, mut v)
         } else if s.context_menu is .Some(cm) {
             draw_context_menu(s, p, cm, mut v)
         } else if s.open_menu != .None {

@@ -168,6 +168,8 @@ pub struct DesktopApp {
     /// selection's own last row for no fill.
     pub fill_drag_active: bool
     pub fill_preview_end_row: u32
+    /// The same for a drag to the side. At most one of the two lies outside the selection.
+    pub fill_preview_end_col: u32
 
     /// Header edge being dragged. `app_col_width` and `rows` already show the preview size, but the
     /// workbook changes only at the end.
@@ -205,6 +207,8 @@ pub struct DesktopApp {
     pub charts: Vec<engine.EvaluatedChart>
     pub charts_at: Option<(engine.SheetId, u64)>
     pub chart_drag: Option<ChartDrag>
+    /// A chart whose corner is being dragged.
+    pub chart_resize: Option<ChartResizeState>
     /// Of the drawn cells, by row and column.
     pub sparklines: Map<(u32, u32), engine.SparklineData>
 
@@ -225,6 +229,15 @@ pub struct DesktopApp {
     pub filter_popup_col: Option<u32>
     pub filter_popup_values: Vec<str>
     pub filter_popup_checked: Set<str>
+    /// The search of the open filter, and its condition, which counts in place of the values while
+    /// `filter_by_condition`. The operator is one of `filter_parse_condition`.
+    pub filter_query: str
+    pub filter_by_condition: bool
+    pub filter_op_idx: u8
+    pub filter_value_input: str
+    pub filter_error: Option<str>
+
+    pub builders: Builders
 
     /// The bar for a note or a link, at most one of them, and the cell it is for.
     pub note_editor_open: bool
@@ -341,6 +354,11 @@ pub enum AppMsg {
     /// Like `RequestPaste`, but only part of what was copied, or turned around.
     PasteSpecial { mode: engine.PasteMode, transpose: bool }
     FillDown
+    /// Ctrl+R: copy the first selected column to the others.
+    FillRight
+    /// Ctrl+;: the date of the clock.
+    InsertToday
+    Builder { msg: BuilderMsg }
 
     Undo
     Redo
@@ -388,6 +406,11 @@ pub enum AppMsg {
     ToggleFilterValue { val: str }
     FilterSelectAll
     FilterSelectNone
+    UpdateFilterSearch { text: str }
+    /// Filter by values or by a condition.
+    SetFilterMode { by_condition: bool }
+    SetFilterOp { op_idx: u8 }
+    UpdateFilterValue { text: str }
     ApplyFilterPopup
     ClearColFilter { col: u32 }
 
@@ -408,6 +431,9 @@ pub enum AppMsg {
     MoveChart { chart_id: u32, anchor_col: u32, anchor_row: u32 }
     /// Shows the chart this far from its place, until `MoveChart` gives it a new one.
     DragChart { chart_id: u32, dx: f32, dy: f32 }
+    /// The bottom right corner of a chart is dragged, from a point of the window to another.
+    DragChartCorner { chart_id: u32, start_x: f32, start_y: f32, x: f32, y: f32 }
+    EndChartResize
     RefreshActivePivots
 
     // Validation
@@ -481,8 +507,11 @@ pub enum AppMsg {
 
     // Fill handle
     StartFillDrag
-    UpdateFillDrag { row: u32 }
+    /// Without a column, the drag goes down or up only.
+    UpdateFillDrag { row: u32, col: Option<u32> = .None }
     EndFillDrag
+    /// The fill handle was clicked twice: fill down as far as the column beside goes.
+    FillBeside
 
     // Header edges; a selected group of whole columns or rows is resized together
     StartColResize { col: u32, x: f32 }
@@ -615,6 +644,7 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         after_save_action: .None,
         fill_drag_active: false,
         fill_preview_end_row: 0,
+        fill_preview_end_col: 0,
         resizing_col: .None,
         resize_col_origin_x: 0.0,
         resize_col_origin_w: 0.0,
@@ -639,6 +669,7 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         charts: Vec.new(),
         charts_at: .None,
         chart_drag: .None,
+        chart_resize: .None,
         sparklines: Map.new(),
         active_hyperlink: .None,
         active_comment: .None,
@@ -650,6 +681,12 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         filter_popup_col: .None,
         filter_popup_values: Vec.new(),
         filter_popup_checked: Set.new(),
+        filter_query: "",
+        filter_by_condition: false,
+        filter_op_idx: 0,
+        filter_value_input: "",
+        filter_error: .None,
+        builders: builders_closed(),
         note_editor_open: false,
         note_input: "",
         link_editor_open: false,
@@ -1503,47 +1540,11 @@ priv fn app_fill_down(mut s: DesktopApp) needs { protocol.Transport } {
     let _ = engine.workbook_apply_batch(mut s.wb, move cmds)
 }
 
-/// Copies the values and formats of the selection down or up to the previewed row, as one undo step,
-/// and selects the result.
+/// Continues the selection to the previewed row or column, as one undo step, and selects the result.
 priv fn app_end_fill_drag(mut s: DesktopApp) needs { protocol.Transport } {
     if !s.fill_drag_active { return }
     s.fill_drag_active = false
-    let (r0, r1, c0, c1) = app_selection(s)
-    let target = s.fill_preview_end_row
-    if target >= r0 && target <= r1 { return }
-    if s.remote.live {
-        let all = range_ref_label(std.num.min<u32>(r0, target), c0, std.num.max<u32>(r1, target), c1)
-        if !remote_fill(mut s, all, range_ref_label(r0, c0, r1, c1)) { return }
-    } else {
-        app_fill_local(mut s, target)
-    }
-    s.anchor_row = std.num.min<u32>(r0, target)
-    s.focus_row = std.num.max<u32>(r1, target)
-    s.anchor_col = c0
-    s.focus_col = c1
-}
-
-priv fn app_fill_local(mut s: DesktopApp, target: u32) {
-    let (r0, r1, c0, c1) = app_selection(s)
-    let writes: Vec<engine.CellWriteOp> = Vec.new()
-    for cmd in move build_autofill_commands(s.wb, s.active_sheet, r0, r1, c0, c1, target) {
-        if move cmd is .SetCell { sheet, row, col, input } {
-            writes.push(engine.CellWriteOp { sheet, row, col, input: move input })
-        }
-    }
-    s.status_msg = "Filled ${app_count(writes.len(), "cell")}"
-    engine.history_begin_group(mut s.wb.history)
-    let _ = engine.workbook_set_cells(mut s.wb, move writes)
-    let edits: Vec<engine.CellFormatEdit> = Vec.new()
-    let (first, end) = if target > r1 { (r1 + 1, target + 1) } else { (target, r0) }
-    for row in first..end {
-        let from = autofill_source_row(r0, r1, row)
-        for col in c0..=c1 {
-            app_push_format(s, mut edits, row, col, engine.workbook_get_cell_format(s.wb, s.active_sheet, from, col))
-        }
-    }
-    let _ = engine.workbook_set_cell_formats(mut s.wb, s.active_sheet, move edits)
-    engine.history_end_group(mut s.wb.history)
+    app_fill_to(mut s, s.fill_preview_end_row, s.fill_preview_end_col)
 }
 
 // ── Formatting ──────────────────────────────────────────────────────────────
@@ -2052,8 +2053,12 @@ priv enum AppMsgKind {
 priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
     match msg {
         .SwitchSheet { .. } | .StepSheet { .. } if app_picks_refs(s) || (s.editing && s.edit_home.is_some()) => .KeepsEdit
+        // The date goes into what is being typed
+        .InsertToday if s.editing => .KeepsEdit
+        .Builder { msg: .Open { .. } | .OpenChart { .. } } => .CommitsEdit
+        .Builder { .. } => .KeepsEdit
         .Resized { .. } | .Wheel { .. } | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
-            | .UpdateColResize { .. } | .UpdateRowResize { .. } | .DragChart { .. }
+            | .UpdateColResize { .. } | .UpdateRowResize { .. } | .DragChart { .. } | .DragChartCorner { .. }
             | .StepZoom { .. } | .SetZoom { .. } => .View
         .EditFormulaField { .. } | .PickFormulaCell { .. } | .CycleFormulaRef
             | .MoveSuggestion { .. } | .AcceptSuggestion { .. } | .CloseSuggestions
@@ -2063,7 +2068,8 @@ priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
             | .UpdateRenameInput { .. } | .CancelRenameSheet
             | .ToggleFind | .UpdateFindInput { .. } | .CloseFind
             | .ToggleTheme | .ToggleFreezeRow | .SetFreeze { .. } | .FreezeToActiveCell | .CancelNameBox | .CloseOverlays
-            | .ToggleFilterValue { .. } | .FilterSelectAll | .FilterSelectNone | .PickValidationOption { .. }
+            | .ToggleFilterValue { .. } | .FilterSelectAll | .FilterSelectNone
+            | .UpdateFilterSearch { .. } | .SetFilterMode { .. } | .SetFilterOp { .. } | .UpdateFilterValue { .. } | .PickValidationOption { .. }
             | .UpdateNoteInput { .. } | .CancelNote | .UpdateLinkInput { .. } | .CancelLink
             | .FileError { .. } | .ServerNews { .. } => .KeepsEdit
         .NewBlank | .LoadSample50k | .TriggerOpen | .RequestCloseWindow
@@ -2086,7 +2092,7 @@ priv fn app_spares_clip(msg: AppMsg) -> bool {
             | .CommitEdit { .. } | .CancelEdit | .PickValidationOption { .. } | .ClearSelection => true
         .Copy | .Cut | .RequestPaste | .ApplyPaste { .. } | .OpenPasteSpecial | .TogglePasteTranspose | .PasteSpecial { .. } => true
         .StartFillDrag | .UpdateFillDrag { .. } | .StartColResize { .. } | .UpdateColResize { .. }
-            | .StartRowResize { .. } | .UpdateRowResize { .. } | .DragChart { .. } => true
+            | .StartRowResize { .. } | .UpdateRowResize { .. } | .DragChart { .. } | .DragChartCorner { .. } => true
         // The results of the copied formulas have been kept
         .RecalcVolatile => true
         .ToggleTheme | .StepZoom { .. } | .SetZoom { .. } | .ToggleMenu { .. } | .OpenContextMenu { .. } | .CloseOverlays
@@ -2108,7 +2114,8 @@ priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
     }
     // `ApplyFilterPopup` needs what is checked, and closes the popup itself
     if !(msg is .Resized { .. } | .OpenFilterPopup { .. } | .ToggleFilterValue { .. } | .FilterSelectAll | .FilterSelectNone
-        | .ApplyFilterPopup) { close_filter_popup(mut s) }
+        | .UpdateFilterSearch { .. } | .SetFilterMode { .. } | .SetFilterOp { .. } | .UpdateFilterValue { .. } | .ApplyFilterPopup) { close_filter_popup(mut s) }
+    if !(msg is .Resized { .. } | .Builder { .. }) && app_open_builder(s).is_some() { s.builders = builders_closed() }
     if !(msg is .Resized { .. } | .ToggleValidationDropdown) { s.validation_dropdown_open = false }
     if msg is .CloseOverlays | .CancelEdit { s.comment_popup_open = false }
     if !(msg is .Resized { .. } | .TogglePasteTranspose) { s.paste_special_open = false }
@@ -2118,6 +2125,7 @@ priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
     if !(msg is .UpdateNameBox { .. } | .CommitNameBox) { s.name_box_editing = false }
     if !(msg is .UpdateFillDrag { .. } | .EndFillDrag) { s.fill_drag_active = false }
     s.chart_drag = .None
+    if !(msg is .EndChartResize) { s.chart_resize = .None }
     if !(msg is .EndColResize) { s.resizing_col = .None }
     if !(msg is .EndRowResize) { s.resizing_row = .None }
     // A save that was cancelled or failed must not close the document after a later one
@@ -2250,6 +2258,12 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         }
         .ApplyPaste { text } => app_paste(mut s, text)
         .FillDown => app_fill_down(mut s)
+        .FillRight => app_fill_right(mut s)
+        .InsertToday => {
+            app_insert_today(mut s)
+            if s.editing { return .FocusFormulaBar }
+        }
+        .Builder { msg } => app_builder_msg(mut s, move msg)
 
         // While typing, Undo takes back the typing
         .Undo => {
@@ -2343,8 +2357,24 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .ToggleIterativeCalc => app_toggle_iterative(mut s)
         .OpenFilterPopup { col } => app_open_filter_popup(mut s, col)
         .ToggleFilterValue { val } => app_toggle_filter_value(mut s, val)
-        .FilterSelectAll => app_check_all(mut s)
-        .FilterSelectNone => { s.filter_popup_checked = Set.new() }
+        .FilterSelectAll => app_check_found(mut s)
+        .FilterSelectNone => app_uncheck_all(mut s)
+        .UpdateFilterSearch { text } => {
+            s.filter_query = move text
+            s.filter_error = .None
+        }
+        .SetFilterMode { by_condition } => {
+            s.filter_by_condition = by_condition
+            s.filter_error = .None
+        }
+        .SetFilterOp { op_idx } => {
+            s.filter_op_idx = op_idx
+            s.filter_error = .None
+        }
+        .UpdateFilterValue { text } => {
+            s.filter_value_input = move text
+            s.filter_error = .None
+        }
         .ApplyFilterPopup => app_apply_filter_popup(mut s)
         .ClearColFilter { col } => app_set_col_filter(mut s, col, .None)
         .AddCondFormatDataBar => app_add_cond_format(mut s, .DataBar { rgb: BAR_RGB }, "Data bars")
@@ -2358,6 +2388,8 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .InsertChartFromSelection { kind } => app_insert_chart(mut s, kind)
         .RemoveChart { chart_id } => app_remove_chart(mut s, chart_id)
         .MoveChart { chart_id, anchor_col, anchor_row } => app_move_chart(mut s, chart_id, anchor_col, anchor_row)
+        .DragChartCorner { chart_id, start_x, start_y, x, y } => app_drag_chart_corner(mut s, chart_id, (start_x, start_y), (x, y))
+        .EndChartResize => app_end_chart_resize(mut s)
         .DragChart { chart_id, dx, dy } => { s.chart_drag = .Some(ChartDrag { id: chart_id, dx, dy }) }
         .RefreshActivePivots => app_refresh_pivots(mut s)
         .ToggleValidationDropdown => app_toggle_dropdown(mut s)
@@ -2442,15 +2474,21 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .StartFillDrag => {
             s.fill_drag_active = true
             s.fill_preview_end_row = r1
+            s.fill_preview_end_col = c1
         }
-        .UpdateFillDrag { row } => {
+        .UpdateFillDrag { row, col } => {
             if s.fill_drag_active {
-                let to = std.num.min<u32>(row, s.total_rows - 1)
-                s.fill_preview_end_row = if to >= r0 && to <= r1 { r1 } else { to }
-                app_reveal_row(mut s, to)
+                let to_row = std.num.min<u32>(row, s.total_rows - 1)
+                let to_col = std.num.min<u32>(col ?? c1, s.display_col_count - 1)
+                let (end_row, end_col) = app_fill_preview(s, to_row, to_col)
+                s.fill_preview_end_row = end_row
+                s.fill_preview_end_col = end_col
+                app_reveal_row(mut s, to_row)
+                if col.is_some() { app_reveal_col(mut s, to_col) }
             }
         }
         .EndFillDrag => app_end_fill_drag(mut s)
+        .FillBeside => app_fill_beside(mut s)
 
         .StartColResize { col, x } => app_start_col_resize(mut s, col, x)
         .UpdateColResize { x } => {

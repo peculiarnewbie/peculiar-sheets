@@ -12,6 +12,17 @@ const LEGEND_H: f32 = 22.0
 const LABEL_PT: f32 = 10.5
 const LABEL_H: f32 = 14.0
 const LABEL_GAP: f32 = 6.0
+const AXIS_TITLE_H: f32 = 16.0
+/// Side of the corner that resizes a chart
+const GRIP: f32 = 16.0
+/// Of all stacked bars of a chart
+const MAX_STACK_PARTS: u64 = 600
+/// More values than this would not be readable anyway
+const MAX_DATA_LABELS: u64 = 150
+/// Of the radius of a donut
+const DONUT_HOLE: f32 = 0.56
+/// Smaller slices have no room for a value
+const MIN_LABELED_SLICE: f64 = 0.05
 /// Below this, a chart has no room for a plot
 const MIN_PLOT: f32 = 40.0
 
@@ -265,8 +276,9 @@ priv fn fill_rect(mut ctx: ui.canvas.Ctx, r: ui.Rect, ink: ui.Color) {
     ctx.tri_solid(d, ui.canvas.Pt.new(r.x + r.w / 2.0, r.y), c, ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC)
 }
 
+/// `value` is what it stands for.
 @derive(Copy)
-priv struct Block { at: ui.Rect, ink: ui.Color }
+priv struct Block { at: ui.Rect, ink: ui.Color, value: f64 }
 
 priv fn draw_blocks(blocks: Vec<Block>, w: f32, h: f32, mut v: ui.View<AppMsg>) {
     for part in 0..(blocks.len() + RECTS_PER_CANVAS - 1) / RECTS_PER_CANVAS {
@@ -331,8 +343,10 @@ priv fn axis_label(a: Axis, x: f64) -> str {
 /// so close together that they would look flat.
 priv fn value_axis(c: engine.EvaluatedChart, parts: f64) -> Option<Axis> {
     let range: Option<(f64, f64)> = .None
-    for i in 0..chart_series_count(c) {
-        let .Some((a, b)) = value_range(c.series[i].values) else { continue }
+    let stacked = is_stacked(c.kind)
+    let count = if stacked { category_count(c) } else { chart_series_count(c) }
+    for i in 0..count {
+        let .Some((a, b)) = (if stacked { stack_ends(c, i) } else { value_range(c.series[i].values) }) else { continue }
         range = match range {
             .Some((lo, hi)) => .Some((std.num.min<f64>(lo, a), std.num.max<f64>(hi, b)))
             .None => .Some((a, b))
@@ -340,8 +354,30 @@ priv fn value_axis(c: engine.EvaluatedChart, parts: f64) -> Option<Axis> {
     }
     let .Some((lo, hi)) = range else { return .None }
     let size = std.num.max<f64>(std.f64.abs(lo), std.f64.abs(hi))
+    // Values stand beyond the ends of what they are for
+    if c.show_data_labels && !stacked {
+        let room = 0.08 * (std.num.max<f64>(hi, 0.0) - std.num.min<f64>(lo, 0.0))
+        if hi > 0.0 { hi = hi + room }
+        if lo < 0.0 { lo = lo - room }
+    }
     let close = (c.kind == .Line || c.kind == .Scatter) && hi > lo && hi - lo < 0.4 * size
     .Some(if close { axis_over(lo, hi, parts) } else { axis_over(std.num.min<f64>(lo, 0.0), std.num.max<f64>(hi, 0.0), parts) })
+}
+
+priv fn is_stacked(kind: engine.ChartKind) -> bool { kind is .StackedColumn | .StackedBar }
+
+/// How far the values of a category reach on both sides of zero when they are put on each other. `.None` if
+/// it has none.
+priv fn stack_ends(c: engine.EvaluatedChart, i: u64) -> Option<(f64, f64)> {
+    let (low, high, any) = (0.0f64, 0.0f64, false)
+    for k in 0..chart_series_count(c) {
+        if i >= c.series[k].values.len() { continue }
+        let .Some(x) = c.series[k].values[i] else { continue }
+        if !std.f64.is_finite(x) { continue }
+        any = true
+        if x < 0.0 { low = low + x } else { high = high + x }
+    }
+    if any { .Some((low, high)) } else { .None }
 }
 
 // ── Text ────────────────────────────────────────────────────────────────────
@@ -405,7 +441,14 @@ priv struct CardPart { card: ui.Rect, shown: ui.Rect, pane: u64 }
 /// None if the chart is scrolled away; more than one if frozen rows or columns cut through it.
 priv fn chart_parts(s: DesktopApp, c: engine.EvaluatedChart) -> Vec<CardPart> {
     let out: Vec<CardPart> = Vec.new()
-    let (w, h) = (std.num.max<f32>(app_zoomed(s, c.width_px.to_f32()), 1.0), std.num.max<f32>(app_zoomed(s, c.height_px.to_f32()), 1.0))
+    let (width, height) = (c.width_px, c.height_px)
+    if s.chart_resize is .Some(st) {
+        if st.id == c.id {
+            width = st.width_px
+            height = st.height_px
+        }
+    }
+    let (w, h) = (std.num.max<f32>(app_zoomed(s, width.to_f32()), 1.0), std.num.max<f32>(app_zoomed(s, height.to_f32()), 1.0))
     let (move_x, move_y) = match s.chart_drag {
         .Some(d) => if d.id == c.id { (d.dx, d.dy) } else { (0.0f32, 0.0f32) }
         .None => (0.0f32, 0.0f32)
@@ -446,6 +489,17 @@ priv fn chart_drop_cell(s: DesktopApp, x: f32, y: f32) -> (u32, u32) {
 
 priv fn chart_drag_msg(s: DesktopApp, id: u32, card: ui.Rect, e: ui.DragEvent) -> Option<AppMsg> {
     let (dx, dy) = (e.x - e.start_x, e.y - e.start_y)
+    let right = e.rect.x + e.rect.w
+    let bottom = e.rect.y + e.rect.h
+    let corner = s.chart_resize.is_some() || (s.chart_drag.is_none() && e.start_x >= right - GRIP && e.start_y >= bottom - GRIP)
+    if corner {
+        return match e.kind {
+            .Start => .None
+            .Move => .Some(.DragChartCorner { chart_id: id, start_x: e.start_x, start_y: e.start_y, x: e.x, y: e.y })
+            .End => if s.chart_resize.is_some() { .Some(.EndChartResize) } else { .None }
+            .Cancel => .Some(.CloseOverlays)
+        }
+    }
     match e.kind {
         .Start => .None
         .Move => .Some(.DragChart { chart_id: id, dx, dy })
@@ -498,12 +552,19 @@ priv fn draw_card(s: DesktopApp, p: Palette, c: engine.EvaluatedChart, at: ui.Re
     let name = if c.title.is_empty() { "Chart" } else { c.title.clone() }
     let id = c.id
     v.col("card", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h), style: card }) { mut v =>
+        // The grip: dots that get more towards the corner
+        for i in 0..3u32 { for k in 0..=i {
+            let _ = paint_block(mut v, at.w - 6.0 - 4.0 * k.to_f32(), at.h - 14.0 + 4.0 * i.to_f32(), 2.0, 2.0, p.muted)
+        } }
         v.row("head", ui.Box { h: .Fixed(CARD_HEAD_H), pad: ui.Insets { left: CARD_PAD + 2.0, right: 5.0 }, gap: 8.0, align: .Center }) { mut v =>
             let _ = paint_block(mut v, 1.0, CARD_HEAD_H - 1.0, at.w - 2.0, 1.0, p.divider)
             let label = chart_kind_label(c.kind)
-            let room = at.w - CARD_PAD - 2.0 - 5.0 - 22.0 - 16.0 - v.measure_text(label, font_text(LABEL_PT)) - 2.0
+            let room = at.w - CARD_PAD - 2.0 - 5.0 - 2.0 * 22.0 - 24.0 - v.measure_text(label, font_text(LABEL_PT)) - 2.0
             v.text_box("title", fit_text(name, font_bold(12.5), std.num.max<f32>(room, 0.0), mut v), .Fill, .Hug, title)
             v.text("kind", label, kind)
+            v.row("edit", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), style: close, align: .Center, justify: .Center }) { mut v => v.text("mark", ICON_EDIT, cross) }
+            v.on_click(.Builder { msg: .OpenChart { chart_id: id } })
+            v.describe_label("Edit the chart $name")
             v.row("remove", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), style: close, align: .Center, justify: .Center }) { mut v => v.text("mark", ICON_CLOSE, cross) }
             v.on_click(.RemoveChart { chart_id: id })
             v.describe_label("Remove the chart $name")
@@ -517,8 +578,10 @@ priv fn draw_card(s: DesktopApp, p: Palette, c: engine.EvaluatedChart, at: ui.Re
     }
     v.on_drag { e => chart_drag_msg(s, id, at, e) }
     // The sheet scrolls under a chart as well
-    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
-        if e.kind is .Wheel { dx, dy, .. } { .Send(.Wheel { dx, dy, shift: e.mods.shift }) } else { .Pass }
+    v.on_input_masked(ui.InputMask.of(.Wheel).with(.Down)) { move e =>
+        if e.kind is .Wheel { dx, dy, .. } { return .Send(.Wheel { dx, dy, shift: e.mods.shift }) }
+        // A single press may begin a drag
+        if e.kind is .Down { button: .Left, clicks } && clicks >= 2 && e.y < CARD_HEAD_H { .Send(.Builder { msg: .OpenChart { chart_id: id } }) } else { .Pass }
     }
     v.describe_label("${chart_kind_label(c.kind)} chart $name")
 }
@@ -534,23 +597,46 @@ priv fn category_count(c: engine.EvaluatedChart) -> u64 {
 
 priv fn category_name(c: engine.EvaluatedChart, i: u64) -> str { if i < c.categories.len() { c.categories[i].clone() } else { "${i + 1}" } }
 
+priv fn is_flat(kind: engine.ChartKind) -> bool { kind is .Bar | .StackedBar }
+
 priv fn draw_chart_body(p: Palette, c: engine.EvaluatedChart, w: f32, h: f32, mut v: ui.View<AppMsg>) {
-    if c.kind == .Pie { return draw_pie(p, c, w, h, mut v) }
+    if c.kind is .Pie | .Donut { return draw_pie(p, c, w, h, mut v) }
+    let flat = is_flat(c.kind)
     let legend = c.show_legend && !c.series.is_empty() && h - LEGEND_H >= MIN_PLOT
     let plot_h = if legend { h - LEGEND_H } else { h }
-    let axis = value_axis(c, std.f64.clamp((if c.kind == .Bar { w / 80.0 } else { plot_h / 40.0 }).to_f64(), 2.0, 6.0))
-    if axis is .Some(a) {
-        v.stack("plot", ui.Box { w: .Fixed(w), h: .Fixed(plot_h) }) { mut v =>
-            match c.kind {
-                .Bar => draw_bar_plot(p, c, a, w, plot_h, mut v)
-                .Scatter => draw_scatter_plot(p, c, a, w, plot_h, mut v)
-                _ => draw_upright_plot(p, c, a, w, plot_h, mut v)
-            }
-        }
-    } else {
+    let Option.Some(a) = value_axis(c, std.f64.clamp((if flat { w / 80.0 } else { plot_h / 40.0 }).to_f64(), 2.0, 6.0)) else {
         draw_no_data(p, w, plot_h, mut v)
+        if legend { draw_legend_row(p, c, w, mut v) }
+        return
     }
+    // The axis of the categories is the left one of flat bars
+    let (bottom, left) = if flat { (c.y_axis_title.trim(), c.x_axis_title.trim()) } else { (c.x_axis_title.trim(), c.y_axis_title.trim()) }
+    // `ui` does not turn text on Windows, so the title of the left axis is above it
+    let below = !bottom.is_empty() && plot_h - AXIS_TITLE_H >= MIN_PLOT
+    if below { plot_h = plot_h - AXIS_TITLE_H }
+    let above = !left.is_empty() && plot_h - AXIS_TITLE_H >= MIN_PLOT
+    if above {
+        plot_h = plot_h - AXIS_TITLE_H
+        draw_axis_title(p, "title_left", left, w, .Left, mut v)
+    }
+    draw_plot(p, c, a, w, plot_h, mut v)
+    if below { draw_axis_title(p, "title_bottom", bottom, w, .Center, mut v) }
     if legend { draw_legend_row(p, c, w, mut v) }
+}
+
+priv fn draw_axis_title(p: Palette, key: str, text: str, w: f32, align: ui.TextAlign, mut v: ui.View<AppMsg>) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(AXIS_TITLE_H) }) { mut v => paint_label(mut v, text, 0.0, AXIS_TITLE_H / 2.0 + 1.0, w, align, p.text) }
+    v.describe_label(text)
+}
+
+priv fn draw_plot(p: Palette, c: engine.EvaluatedChart, a: Axis, w: f32, h: f32, mut v: ui.View<AppMsg>) {
+    v.stack("plot", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        match c.kind {
+            .Bar | .StackedBar => draw_bar_plot(p, c, a, w, h, mut v)
+            .Scatter => draw_scatter_plot(p, c, a, w, h, mut v)
+            _ => draw_upright_plot(p, c, a, w, h, mut v)
+        }
+    }
 }
 
 priv fn draw_no_data(p: Palette, w: f32, h: f32, mut v: ui.View<AppMsg>) {
@@ -580,6 +666,67 @@ priv fn draw_legend_row(p: Palette, c: engine.EvaluatedChart, w: f32, mut v: ui.
         }
         if more > 0 { paint_label(mut v, "+$more", x, LEGEND_H - 6.5, 30.0, .Left, p.muted) }
     }
+}
+
+// ── Charts: Values ──────────────────────────────────────────────────────────
+
+/// A value written on a chart, around a point.
+priv struct DataLabel { text: str, x: f32, y: f32, ink: ui.Color }
+
+/// Short enough to stand beside what it is for: 950, 12.5K, 3.2M.
+priv fn compact_number(x: f64) -> str {
+    let size = std.f64.abs(x)
+    if size >= 1e15 { return engine.cell_value_to_display(engine.workbook_normalize_num(x)) }
+    let (unit, mark): (f64, str) = if size >= 1e12 { (1e12, "T") } else if size >= 1e9 { (1e9, "B") } else if size >= 1e6 { (1e6, "M") } else if size >= 1e4 { (1e3, "K") } else { (1.0, "") }
+    if unit > 1.0 { return "${short_decimals(std.f64.round(x / unit * 10.0) / 10.0)}$mark" }
+    if size > 0.0 && size < 0.01 { return engine.cell_value_to_display(engine.workbook_normalize_num(x)) }
+    short_decimals(std.f64.round(x * 100.0) / 100.0)
+}
+
+/// Without zeros at the end: 12.5, not 12.50.
+priv fn short_decimals(x: f64) -> str {
+    let text = format_stat_num(x)
+    if !text.contains(".") { return text }
+    while text.ends_with("0") { text = text[0..text.len() - 1].clone() }
+    if text.ends_with(".") { text[0..text.len() - 1].clone() } else { text }
+}
+
+/// Over what the plot has drawn so far. One that would lie on another is left out.
+priv fn draw_data_labels(labels: Vec<DataLabel>, w: f32, h: f32, mut v: ui.View<AppMsg>) {
+    if labels.is_empty() { return }
+    v.stack("labels", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        let taken: Vec<ui.Rect> = Vec.new()
+        for i in 0..labels.len() {
+            if taken.len() >= MAX_DATA_LABELS { break }
+            let text_w = v.measure_text(labels[i].text, font_text(LABEL_PT)) + 4.0
+            let x = std.f32.clamp(labels[i].x - text_w / 2.0, 0.0, std.num.max<f32>(w - text_w, 0.0))
+            let y = std.f32.clamp(labels[i].y - LABEL_H / 2.0, 0.0, std.num.max<f32>(h - LABEL_H, 0.0))
+            let free = true
+            for t in taken { if x < t.x + t.w && x + text_w > t.x && y < t.y + t.h && y + LABEL_H > t.y { free = false } }
+            if !free { continue }
+            taken.push(ui.Rect { x, y, w: text_w, h: LABEL_H })
+            paint_label(mut v, labels[i].text, x, y + LABEL_H / 2.0, text_w, .Center, labels[i].ink)
+        }
+    }
+}
+
+/// At the ends of bars, or inside the parts of stacked ones that have room.
+priv fn block_labels(p: Palette, blocks: Vec<Block>, stacked: bool, flat: bool, mut v: ui.View<AppMsg>) -> Vec<DataLabel> {
+    let out: Vec<DataLabel> = Vec.new()
+    for b in blocks {
+        let text = compact_number(b.value)
+        let (x, y) = (b.at.x + b.at.w / 2.0, b.at.y + b.at.h / 2.0)
+        let text_w = v.measure_text(text, font_text(LABEL_PT)) + 4.0
+        if stacked {
+            if b.at.h >= LABEL_H - 2.0 && b.at.w >= text_w - 2.0 { out.push(DataLabel { text: move text, x, y, ink: ink_on(b.ink) }) }
+        } else if flat {
+            if b.at.h < LABEL_H * 0.6 { continue }
+            out.push(DataLabel { text: move text, x: if b.value < 0.0 { b.at.x - text_w / 2.0 - 2.0 } else { b.at.x + b.at.w + text_w / 2.0 + 2.0 }, y, ink: p.text })
+        } else {
+            out.push(DataLabel { text: move text, x, y: if b.value < 0.0 { b.at.y + b.at.h + LABEL_H / 2.0 } else { b.at.y - LABEL_H / 2.0 }, ink: p.text })
+        }
+    }
+    out
 }
 
 // ── Charts: Plots ───────────────────────────────────────────────────────────
@@ -620,12 +767,20 @@ priv fn draw_upright_plot(p: Palette, c: engine.EvaluatedChart, a: Axis, w: f32,
     let r = paint_value_axis(p, a, w, h, mut v)
     if r.w < 8.0 || r.h < 8.0 { return }
     paint_category_axis(p, c, r, h, mut v)
-    if c.kind == .Column { return draw_blocks(bar_blocks(c, a, r, false), w, h, mut v) }
+    if c.kind is .Column | .StackedColumn { return draw_bars(p, c, a, r, w, h, mut v) }
 
     let slot = r.w / category_count(c).to_f32()
     let base = r.y + r.h * (1.0 - share(std.f64.clamp(0.0, a.lo, a.hi), a.lo, a.hi))
+    let labels: Vec<DataLabel> = Vec.new()
     for i in 0..chart_series_count(c) {
         let color = ui.Color.from_rgb(c.series[i].color_rgb, 1.0)
+        if c.show_data_labels && c.series[i].values.len() <= MAX_DOTTED_POINTS {
+            for n in 0..c.series[i].values.len() {
+                let .Some(x) = c.series[i].values[n] else { continue }
+                if !std.f64.is_finite(x) { continue }
+                labels.push(DataLabel { text: compact_number(x), x: r.x + slot * (n.to_f32() + 0.5), y: r.y + r.h * (1.0 - share(x, a.lo, a.hi)) - LABEL_H / 2.0 - 4.0, ink: p.text })
+            }
+        }
         let points = line_points(c.series[i].values, { n => r.x + slot * (n.to_f32() + 0.5) }, { x => r.y + r.h * (1.0 - share(x, a.lo, a.hi)) })
         if c.kind == .Area {
             for part in 0..(points.len() + AREA_PARTS_PER_CANVAS - 1) / AREA_PARTS_PER_CANVAS {
@@ -650,6 +805,61 @@ priv fn draw_upright_plot(p: Palette, c: engine.EvaluatedChart, a: Axis, w: f32,
             }
         }
     }
+    draw_data_labels(labels, w, h, mut v)
+}
+
+/// The bars of a chart of columns or bars, and their values if it shows those.
+priv fn draw_bars(p: Palette, c: engine.EvaluatedChart, a: Axis, r: ui.Rect, w: f32, h: f32, mut v: ui.View<AppMsg>) {
+    let (stacked, flat) = (is_stacked(c.kind), is_flat(c.kind))
+    let blocks = if stacked { stacked_blocks(c, a, r, flat) } else { bar_blocks(c, a, r, flat) }
+    draw_blocks(blocks, w, h, mut v)
+    if c.show_data_labels { draw_data_labels(block_labels(p, blocks, stacked, flat, mut v), w, h, mut v) }
+}
+
+/// One bar for each category with its values on each other: those above zero away from it on one side, the
+/// others on the other side.
+priv fn stacked_blocks(c: engine.EvaluatedChart, a: Axis, r: ui.Rect, flat: bool) -> Vec<Block> {
+    let out: Vec<Block> = Vec.new()
+    let run = if flat { r.h } else { r.w }
+    let count = category_count(c)
+    // At least three pixels for a bar, and no more parts than can be drawn quickly
+    let size = bucket_size(count, std.num.max<u64>(std.num.min<u64>((run / 3.0).to_u64(), MAX_STACK_PARTS / std.num.max<u64>(chart_series_count(c), 1)), 1))
+    let places = (count + size - 1) / size
+    let slot = run / places.to_f32()
+    let thick = std.num.max<f32>(std.f32.floor(std.num.min<f32>(slot * 0.68, 56.0)), 1.0)
+    for i in 0..places {
+        // Of categories that are joined, the one with the highest stack
+        let at = i * size
+        let most = -1.0
+        for k in i * size..std.num.min<u64>((i + 1) * size, count) {
+            let .Some((low, high)) = stack_ends(c, k) else { continue }
+            if high - low > most {
+                most = high - low
+                at = k
+            }
+        }
+        let side = std.f32.round((if flat { r.y } else { r.x }) + slot * i.to_f32() + (slot - thick) / 2.0)
+        let (low, high) = (0.0f64, 0.0f64)
+        for k in 0..chart_series_count(c) {
+            if at >= c.series[k].values.len() { continue }
+            let .Some(x) = c.series[k].values[at] else { continue }
+            if x == 0.0 || !std.f64.is_finite(x) { continue }
+            let from = if x < 0.0 { low } else { high }
+            let to = from + x
+            if x < 0.0 { low = to } else { high = to }
+            let (s0, s1) = (share(std.num.min<f64>(from, to), a.lo, a.hi), share(std.num.max<f64>(from, to), a.lo, a.hi))
+            // Both ends in whole pixels, so that one part ends where the next begins
+            let block = if flat {
+                let (x0, x1) = (std.f32.round(r.x + r.w * s0), std.f32.round(r.x + r.w * s1))
+                ui.Rect { x: x0, y: side, w: x1 - x0, h: thick }
+            } else {
+                let (y0, y1) = (std.f32.round(r.y + r.h * (1.0 - s1)), std.f32.round(r.y + r.h * (1.0 - s0)))
+                ui.Rect { x: side, y: y0, w: thick, h: y1 - y0 }
+            }
+            if block.w > 0.0 && block.h > 0.0 { out.push(Block { at: block, ink: ui.Color.from_rgb(c.series[k].color_rgb, 1.0), value: x }) }
+        }
+    }
+    out
 }
 
 /// The bars of all series, side by side within each category: upright, or `flat` from the left.
@@ -684,7 +894,7 @@ priv fn bar_blocks(c: engine.EvaluatedChart, a: Axis, r: ui.Rect, flat: bool) ->
             // Whole pixels all around are crisp
             let (x0, y0) = (std.f32.round(at.x), std.f32.round(at.y))
             at = ui.Rect { x: x0, y: y0, w: std.num.max<f32>(std.f32.round(at.x + at.w) - x0, 1.0), h: std.num.max<f32>(std.f32.round(at.y + at.h) - y0, 1.0) }
-            out.push(Block { at, ink: ui.Color.from_rgb(c.series[k].color_rgb, 1.0) })
+            out.push(Block { at, ink: ui.Color.from_rgb(c.series[k].color_rgb, 1.0), value: x })
         }
     }
     out
@@ -715,7 +925,7 @@ priv fn draw_bar_plot(p: Palette, c: engine.EvaluatedChart, a: Axis, w: f32, h: 
         paint_label(mut v, category_name(c, i), 0.0, r.y + slot * (i.to_f32() + 0.5), left - LABEL_GAP, .Right, p.muted)
         i = i + every
     }
-    draw_blocks(bar_blocks(c, a, r, true), w, h, mut v)
+    draw_bars(p, c, a, r, w, h, mut v)
 }
 
 /// The number of a category, or its place if one of them is no number.
@@ -747,6 +957,7 @@ priv fn draw_scatter_plot(p: Palette, c: engine.EvaluatedChart, a: Axis, w: f32,
     paint_bottom_axis(p, across, inner, h, mut v)
 
     let dots: Vec<(ui.canvas.Pt, ui.Color)> = Vec.new()
+    let labels: Vec<DataLabel> = Vec.new()
     let series = chart_series_count(c)
     let every = bucket_size(xs.len() * series, MAX_SCATTER_POINTS)
     for k in 0..series {
@@ -755,7 +966,9 @@ priv fn draw_scatter_plot(p: Palette, c: engine.EvaluatedChart, a: Axis, w: f32,
             if i % every != 0 { continue }
             let .Some(y) = c.series[k].values[i] else { continue }
             if !std.f64.is_finite(y) { continue }
-            dots.push((ui.canvas.Pt.new(inner.x + inner.w * share(xs[i], across.lo, across.hi), inner.y + inner.h * (1.0 - share(y, a.lo, a.hi))), color))
+            let pt = ui.canvas.Pt.new(inner.x + inner.w * share(xs[i], across.lo, across.hi), inner.y + inner.h * (1.0 - share(y, a.lo, a.hi)))
+            dots.push((pt, color))
+            if c.show_data_labels && xs.len() <= MAX_DOTTED_POINTS { labels.push(DataLabel { text: compact_number(y), x: pt.x, y: pt.y - LABEL_H / 2.0 - 5.0, ink: p.text }) }
         }
     }
     let per_canvas = DISCS_PER_CANVAS / 2
@@ -768,6 +981,7 @@ priv fn draw_scatter_plot(p: Palette, c: engine.EvaluatedChart, a: Axis, w: f32,
             }
         }
     }
+    draw_data_labels(labels, w, h, mut v)
 }
 
 // ── Charts: Pies ────────────────────────────────────────────────────────────
@@ -802,7 +1016,7 @@ priv fn pie_point(center: ui.canvas.Pt, radius: f32, turn: f32) -> ui.canvas.Pt 
     ui.canvas.Pt.new(center.x + radius * std.f32.cos(angle), center.y + radius * std.f32.sin(angle))
 }
 
-/// The pie at the left, its categories with their shares at the right.
+/// The pie at the left, its categories with their shares at the right. A donut has a hole that shows the card.
 priv fn draw_pie(p: Palette, c: engine.EvaluatedChart, w: f32, h: f32, mut v: ui.View<AppMsg>) {
     let slices = pie_slices(p, c)
     if slices.is_empty() { return draw_no_data(p, w, h, mut v) }
@@ -812,26 +1026,42 @@ priv fn draw_pie(p: Palette, c: engine.EvaluatedChart, w: f32, h: f32, mut v: ui
     let pie_w = w - legend_w
     let radius = std.num.min<f32>(pie_w, h) / 2.0 - 4.0
     let center = ui.canvas.Pt.new(pie_w / 2.0, h / 2.0)
+    let donut = c.kind == .Donut
+    let labels: Vec<DataLabel> = Vec.new()
+    if c.show_data_labels {
+        let before = 0.0
+        for i in 0..slices.len() {
+            let part = slices[i].value / total
+            let at = pie_point(center, radius * (if donut { (1.0 + DONUT_HOLE) / 2.0 } else { 0.66 }), (before / total + part / 2.0).to_f32())
+            if part >= MIN_LABELED_SLICE { labels.push(DataLabel { text: compact_number(slices[i].value), x: at.x, y: at.y, ink: ink_on(slices[i].ink) }) }
+            before = before + slices[i].value
+        }
+    }
     v.row("plot", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
-        v.canvas_static("pie", ui.Size { w: pie_w, h }) { mut ctx =>
-            let done = 0.0
-            for i in 0..slices.len() {
-                let (from, size) = ((done / total).to_f32(), (slices[i].value / total).to_f32())
-                done = done + slices[i].value
-                let steps = std.num.max<f32>(std.f32.floor(size * PIE_STEPS + 0.999), 1.0)
-                for k in 0..steps.to_u64() {
-                    // A little into the next one, which leaves no pixel between them empty
-                    let end = from + size * (k + 1).to_f32() / steps + 0.0015
-                    let (a, b) = (pie_point(center, radius, from + size * k.to_f32() / steps), pie_point(center, radius, end))
-                    ctx.tri_solid(center, a, b, slices[i].ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        v.stack("area", ui.Box { w: .Fixed(pie_w), h: .Fixed(h) }) { mut v =>
+            v.canvas_static("pie", ui.Size { w: pie_w, h }) { mut ctx =>
+                let done = 0.0
+                for i in 0..slices.len() {
+                    let (from, size) = ((done / total).to_f32(), (slices[i].value / total).to_f32())
+                    done = done + slices[i].value
+                    let steps = std.num.max<f32>(std.f32.floor(size * PIE_STEPS + 0.999), 1.0)
+                    for k in 0..steps.to_u64() {
+                        // A little into the next one, which leaves no pixel between them empty
+                        let end = from + size * (k + 1).to_f32() / steps + 0.0015
+                        let (a, b) = (pie_point(center, radius, from + size * k.to_f32() / steps), pie_point(center, radius, end))
+                        ctx.tri_solid(center, a, b, slices[i].ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+                    }
                 }
+                if slices.len() >= 2 {
+                    done = 0.0
+                    for i in 0..slices.len() {
+                        ctx.line(center, pie_point(center, radius + 1.0, (done / total).to_f32()), ui.canvas.StrokeStyle { width: 1.5, ink: p.raised })
+                        done = done + slices[i].value
+                    }
+                }
+                if donut { fill_disc(mut ctx, center, radius * DONUT_HOLE, p.raised) }
             }
-            if slices.len() < 2 { return }
-            done = 0.0
-            for i in 0..slices.len() {
-                ctx.line(center, pie_point(center, radius + 1.0, (done / total).to_f32()), ui.canvas.StrokeStyle { width: 1.5, ink: p.raised })
-                done = done + slices[i].value
-            }
+            draw_data_labels(labels, pie_w, h, mut v)
         }
         if legend_w > 0.0 {
             v.col("legend", ui.Box { w: .Fixed(legend_w), h: .Fixed(h) }) { mut v =>
@@ -858,8 +1088,9 @@ priv fn draw_object_items(s: DesktopApp, mut v: ui.View<AppMsg>, l: PanelLooks) 
     let inside = table_index_at(s, row, col).is_some()
     draw_item(mut v, l, Item { key: "table_add", name: "Create Table", enabled: !inside }, .CreateTableFromSelection)
     draw_item(mut v, l, Item { key: "table_del", name: "Remove Table", enabled: inside }, .RemoveTableAtSelection)
-    let kinds: [(str, engine.ChartKind); 6] = [
-        ("chart_column", .Column), ("chart_bar", .Bar), ("chart_line", .Line), ("chart_area", .Area), ("chart_pie", .Pie), ("chart_scatter", .Scatter),
+    let kinds: [(str, engine.ChartKind); 9] = [
+        ("chart_column", .Column), ("chart_stacked_column", .StackedColumn), ("chart_bar", .Bar), ("chart_stacked_bar", .StackedBar),
+        ("chart_line", .Line), ("chart_area", .Area), ("chart_pie", .Pie), ("chart_donut", .Donut), ("chart_scatter", .Scatter),
     ]
     for (key, kind) in kinds { draw_item(mut v, l, Item { key: key.clone(), name: "${chart_kind_label(kind)} Chart" }, .InsertChartFromSelection { kind }) }
 }

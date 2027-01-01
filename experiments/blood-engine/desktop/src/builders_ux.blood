@@ -1,0 +1,1326 @@
+/// The dialogs of `builders.blood` at work: what opens them, what each control does, and the edits they
+/// lead to, in a document of this process or on the server. `builders_render.blood` draws them. Filling by
+/// the handle and inserting the date are here as well.
+namespace desktop
+
+/// Rows of a range that tell whether its first one is a header.
+const HEADER_SCAN_ROWS: u32 = 20
+/// Lines that the preview of splitting texts shows.
+const SPLIT_SAMPLE_ROWS: u32 = 5
+/// Points that a press on a button of the chart editor changes a side by.
+const CHART_SIZE_STEP: f64 = 20.0
+/// Whole numbers beyond this cannot be told apart as an f64.
+const MAX_EXACT_WHOLE: f64 = 9007199254740992.0
+/// Height of a plain row, to compare how far a drag goes down and across.
+const FILL_ROW_H: f32 = 28.0
+
+@derive(Copy, Eq)
+pub enum BuilderKind { Pivot, Chart, Names, CondFormat, Validation, Sort, Dedupe, Split, FillSeries }
+
+/// The text fields of all dialogs.
+@derive(Copy, Eq)
+pub enum BuilderField {
+    PivotName
+    PivotDest
+    ChartTitle
+    ChartX
+    ChartY
+    ChartCategories
+    ChartSeries
+    NameText
+    NameFormula
+    CfRange
+    CfVal1
+    CfVal2
+    CfFill
+    CfInk
+    DvRange
+    DvVal1
+    DvVal2
+    DvList
+    SplitCustom
+    FillStep
+}
+
+pub enum BuilderMsg {
+    Open { kind: BuilderKind }
+    OpenChart { chart_id: u32 }
+    Close
+    /// Carry out what the open dialog says.
+    Apply
+    SetText { field: BuilderField, text: str }
+    /// "My data has headers", for sorting and removing duplicates.
+    ToggleHeader
+
+    PivotRow { name: str }
+    PivotCol { name: str }
+    PivotValue { name: str }
+    PivotAgg { index: u64 }
+    PivotRowTotals
+    PivotColTotals
+    PivotNewSheet { on: bool }
+
+    ChartKind { kind: engine.ChartKind }
+    ChartNextKind
+    ChartLegend
+    ChartLabels
+    ChartResize { dw: f64, dh: f64 }
+
+    NameSelect { index: u64 }
+    NameScope
+    NameDelete { index: u64 }
+
+    CfKind { idx: u8 }
+    CfOp { idx: u8 }
+    CfBold
+    CfRemove { index: u64 }
+
+    DvKind { idx: u8 }
+    DvOp { idx: u8 }
+    DvStyle { idx: u8 }
+    DvBlank
+    DvRemove { index: u64 }
+
+    SortAdd
+    SortRemove { index: u64 }
+    SortDir { index: u64 }
+    SortCol { index: u64 }
+
+    DedupeCol { index: u64 }
+    DedupeAll { on: bool }
+
+    SplitPreset { preset: u8 }
+    SplitConsecutive
+    SplitTyped
+
+    FillDir { dir: engine.FillDirection }
+    FillKind { kind: engine.FillSeriesKind }
+}
+
+/// The dialogs, of which at most one is open.
+pub struct Builders {
+    pub pivot: PivotBuilderState
+    pub chart: ChartEditorState
+    pub names: NameManagerState
+    pub cf: CfEditorState
+    pub dv: DvEditorState
+    pub sort: SortDialogState
+    pub dedupe: DedupeDialogState
+    pub split: SplitTextDialogState
+    pub fill: FillSeriesDialogState
+}
+
+pub fn builders_closed() -> Builders {
+    Builders {
+        pivot: pivot_builder_closed(), chart: chart_editor_closed(), names: name_manager_closed(), cf: cf_editor_closed(), dv: dv_editor_closed(),
+        sort: sort_dialog_closed(), dedupe: dedupe_dialog_closed(), split: split_dialog_closed(), fill: fill_series_dialog_closed(),
+    }
+}
+
+pub fn app_open_builder(s: DesktopApp) -> Option<BuilderKind> {
+    if s.builders.pivot.open { return .Some(.Pivot) }
+    if s.builders.chart.open { return .Some(.Chart) }
+    if s.builders.names.open { return .Some(.Names) }
+    if s.builders.cf.open { return .Some(.CondFormat) }
+    if s.builders.dv.open { return .Some(.Validation) }
+    if s.builders.sort.open { return .Some(.Sort) }
+    if s.builders.dedupe.open { return .Some(.Dedupe) }
+    if s.builders.split.open { return .Some(.Split) }
+    if s.builders.fill.open { return .Some(.FillSeries) }
+    .None
+}
+
+/// Why the open dialog could not do what it was asked to.
+pub fn app_builder_error(s: DesktopApp) -> Option<str> {
+    match app_open_builder(s)? {
+        .Pivot => s.builders.pivot.error.clone()
+        .Chart => s.builders.chart.error.clone()
+        .Names => s.builders.names.error.clone()
+        .CondFormat => s.builders.cf.error.clone()
+        .Validation => s.builders.dv.error.clone()
+        .Sort => s.builders.sort.error.clone()
+        .Dedupe => s.builders.dedupe.error.clone()
+        .Split => s.builders.split.error.clone()
+        .FillSeries => s.builders.fill.error.clone()
+    }
+}
+
+priv fn set_builder_error(mut s: DesktopApp, error: Option<str>) {
+    let .Some(kind) = app_open_builder(s) else { return }
+    match kind {
+        .Pivot => { s.builders.pivot.error = error.clone() }
+        .Chart => { s.builders.chart.error = error.clone() }
+        .Names => { s.builders.names.error = error.clone() }
+        .CondFormat => { s.builders.cf.error = error.clone() }
+        .Validation => { s.builders.dv.error = error.clone() }
+        .Sort => { s.builders.sort.error = error.clone() }
+        .Dedupe => { s.builders.dedupe.error = error.clone() }
+        .Split => { s.builders.split.error = error.clone() }
+        .FillSeries => { s.builders.fill.error = error.clone() }
+    }
+}
+
+// ── Messages ────────────────────────────────────────────────────────────────
+
+priv fn app_builder_msg(mut s: DesktopApp, move msg: BuilderMsg) needs { protocol.Transport } {
+    match move msg {
+        .Open { kind } => {
+            s.builders = builders_closed()
+            if open_builder(mut s, kind) is .Err(reason) { s.status_msg = reason.clone() }
+            return
+        }
+        .OpenChart { chart_id } => {
+            s.builders = builders_closed()
+            match app_chart_spec(s, chart_id) {
+                .Some(spec) => { s.builders.chart = chart_editor_from_spec(spec) }
+                .None => { s.status_msg = "The chart is gone already" }
+            }
+            return
+        }
+        .Close => { s.builders = builders_closed() }
+        .Apply => {
+            let .Some(kind) = app_open_builder(s) else { return }
+            match apply_builder(mut s, kind) {
+                .Err(reason) => set_builder_error(mut s, .Some(reason.clone()))
+                .Ok(done) => {
+                    s.status_msg = done.clone()
+                    // The managers stay open for the next rule or name
+                    if !(kind is .Names | .CondFormat | .Validation) { s.builders = builders_closed() }
+                }
+            }
+            return
+        }
+        .NameDelete { index } => {
+            let result = delete_name(mut s, index)
+            return note_builder_edit(mut s, result)
+        }
+        .CfRemove { index } => {
+            let result = remove_cond_format(mut s, index)
+            return note_builder_edit(mut s, result)
+        }
+        .DvRemove { index } => {
+            let result = remove_validation(mut s, index)
+            return note_builder_edit(mut s, result)
+        }
+        .ToggleHeader => toggle_builder_header(mut s)
+        .SetText { field, text } => set_builder_text(mut s, field, move text)
+
+        .PivotRow { name } => { s.builders.pivot = pivot_builder_toggle_row_field(s.builders.pivot, name) }
+        .PivotCol { name } => { s.builders.pivot = pivot_builder_toggle_col_field(s.builders.pivot, name) }
+        .PivotValue { name } => { s.builders.pivot = pivot_builder_toggle_value_field(s.builders.pivot, name) }
+        .PivotAgg { index } => { s.builders.pivot = pivot_builder_cycle_value_agg(s.builders.pivot, index) }
+        .PivotRowTotals => { s.builders.pivot.show_row_totals = !s.builders.pivot.show_row_totals }
+        .PivotColTotals => { s.builders.pivot.show_col_totals = !s.builders.pivot.show_col_totals }
+        .PivotNewSheet { on } => { s.builders.pivot.dest_new_sheet = on }
+
+        .ChartKind { kind } => { s.builders.chart.kind = kind }
+        .ChartNextKind => { s.builders.chart.kind = chart_kind_cycle(s.builders.chart.kind) }
+        .ChartLegend => { s.builders.chart.show_legend = !s.builders.chart.show_legend }
+        .ChartLabels => { s.builders.chart.show_data_labels = !s.builders.chart.show_data_labels }
+        .ChartResize { dw, dh } => {
+            let (w, h) = clamp_chart_size(s.builders.chart.width_px + dw, s.builders.chart.height_px + dh)
+            // The other side may have a size that dragging would not allow
+            if dw != 0.0 { s.builders.chart.width_px = w }
+            if dh != 0.0 { s.builders.chart.height_px = h }
+        }
+
+        .NameSelect { index } => select_name(mut s, index)
+        .NameScope => { s.builders.names.sheet_scoped = !s.builders.names.sheet_scoped }
+
+        .CfKind { idx } => {
+            // What was typed for another kind makes no sense for this one
+            if idx != s.builders.cf.kind_idx { s.builders.cf.val1_input = if idx == CF_COMPARE { "0" } else { "" } }
+            s.builders.cf.kind_idx = idx
+        }
+        .CfOp { idx } => { s.builders.cf.op_idx = idx }
+        .CfBold => { s.builders.cf.bold = !s.builders.cf.bold }
+
+        .DvKind { idx } => {
+            if idx != s.builders.dv.kind_idx {
+                s.builders.dv.val1_input = ""
+                s.builders.dv.val2_input = ""
+            }
+            s.builders.dv.kind_idx = idx
+        }
+        .DvOp { idx } => { s.builders.dv.op_idx = idx }
+        .DvStyle { idx } => { s.builders.dv.style_idx = idx }
+        .DvBlank => { s.builders.dv.allow_blank = !s.builders.dv.allow_blank }
+
+        .SortAdd => { s.builders.sort = sort_dialog_add_level(s.builders.sort) }
+        .SortRemove { index } => { s.builders.sort = sort_dialog_remove_level(s.builders.sort, index) }
+        .SortDir { index } => { s.builders.sort = sort_dialog_toggle_dir(s.builders.sort, index) }
+        .SortCol { index } => { s.builders.sort = sort_dialog_cycle_col(s.builders.sort, index) }
+
+        .DedupeCol { index } => { s.builders.dedupe = dedupe_dialog_toggle_col(s.builders.dedupe, index) }
+        .DedupeAll { on } => {
+            for i in 0..s.builders.dedupe.col_selected.len() { s.builders.dedupe.col_selected[i] = on }
+        }
+
+        .SplitPreset { preset } => { s.builders.split.delimiter_preset = preset }
+        .SplitConsecutive => { s.builders.split.consecutive_as_one = !s.builders.split.consecutive_as_one }
+        .SplitTyped => { s.builders.split.parse_typed = !s.builders.split.parse_typed }
+
+        .FillDir { dir } => { s.builders.fill.direction = dir }
+        .FillKind { kind } => { s.builders.fill.kind = kind }
+    }
+    // It was about what the dialog said before
+    set_builder_error(mut s, .None)
+}
+
+priv fn note_builder_edit(mut s: DesktopApp, result: Result<str, str>) {
+    match result {
+        .Ok(done) => {
+            s.status_msg = done.clone()
+            set_builder_error(mut s, .None)
+        }
+        .Err(reason) => set_builder_error(mut s, .Some(reason.clone()))
+    }
+}
+
+priv fn set_builder_text(mut s: DesktopApp, field: BuilderField, move text: str) {
+    match field {
+        .PivotName => { s.builders.pivot.name_input = move text }
+        .PivotDest => { s.builders.pivot.dest_cell_input = move text }
+        .ChartTitle => { s.builders.chart.title_input = move text }
+        .ChartX => { s.builders.chart.x_axis_input = move text }
+        .ChartY => { s.builders.chart.y_axis_input = move text }
+        .ChartCategories => { s.builders.chart.categories_input = move text }
+        .ChartSeries => { s.builders.chart.series_spec_input = move text }
+        .NameText => { s.builders.names.name_input = move text }
+        .NameFormula => { s.builders.names.formula_input = move text }
+        .CfRange => { s.builders.cf.range_input = move text }
+        .CfVal1 => { s.builders.cf.val1_input = move text }
+        .CfVal2 => { s.builders.cf.val2_input = move text }
+        .CfFill => { s.builders.cf.fill_hex = move text }
+        .CfInk => { s.builders.cf.text_hex = move text }
+        .DvRange => { s.builders.dv.range_input = move text }
+        .DvVal1 => { s.builders.dv.val1_input = move text }
+        .DvVal2 => { s.builders.dv.val2_input = move text }
+        .DvList => { s.builders.dv.list_input = move text }
+        .SplitCustom => { s.builders.split.custom_delimiter = move text }
+        .FillStep => { s.builders.fill.step_input = move text }
+    }
+}
+
+/// What a field holds.
+priv fn builder_text(s: DesktopApp, field: BuilderField) -> str {
+    match field {
+        .PivotName => s.builders.pivot.name_input.clone()
+        .PivotDest => s.builders.pivot.dest_cell_input.clone()
+        .ChartTitle => s.builders.chart.title_input.clone()
+        .ChartX => s.builders.chart.x_axis_input.clone()
+        .ChartY => s.builders.chart.y_axis_input.clone()
+        .ChartCategories => s.builders.chart.categories_input.clone()
+        .ChartSeries => s.builders.chart.series_spec_input.clone()
+        .NameText => s.builders.names.name_input.clone()
+        .NameFormula => s.builders.names.formula_input.clone()
+        .CfRange => s.builders.cf.range_input.clone()
+        .CfVal1 => s.builders.cf.val1_input.clone()
+        .CfVal2 => s.builders.cf.val2_input.clone()
+        .CfFill => s.builders.cf.fill_hex.clone()
+        .CfInk => s.builders.cf.text_hex.clone()
+        .DvRange => s.builders.dv.range_input.clone()
+        .DvVal1 => s.builders.dv.val1_input.clone()
+        .DvVal2 => s.builders.dv.val2_input.clone()
+        .DvList => s.builders.dv.list_input.clone()
+        .SplitCustom => s.builders.split.custom_delimiter.clone()
+        .FillStep => s.builders.fill.step_input.clone()
+    }
+}
+
+/// After others changed the document: a dialog is about the sheet it was opened on.
+priv fn app_check_builders(mut s: DesktopApp, sheet_before: engine.SheetId) needs { protocol.Transport } {
+    if s.active_sheet != sheet_before { s.builders = builders_closed() }
+    if !s.builders.names.open { return }
+    if load_names(mut s) is .Err(reason) { s.builders.names.error = .Some(reason.clone()) }
+}
+
+// ── Opening ─────────────────────────────────────────────────────────────────
+
+priv fn open_builder(mut s: DesktopApp, kind: BuilderKind) -> Result<(), str> needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = app_selection(s)
+    match kind {
+        .Pivot => {
+            let (top, bottom, left, right) = app_records_range(s)?
+            if top == bottom { return .Err("A pivot table needs rows below a header") }
+            let titles = app_row_texts(s, top, left, right)?
+            s.builders.pivot = pivot_builder_open(s.active_sheet, top, left, bottom, right, titles, app_pivot_count(s) + 1)
+            // Beside the data, if it is not to get a sheet of its own
+            s.builders.pivot.dest_cell_input = cell_ref_label(top, std.num.min<u32>(right + 2, engine.MAX_REF_COLS.to_u32() - 1))
+        }
+        .Sort => {
+            let (top, bottom, left, right) = app_records_range(s)?
+            let header = app_has_header(s, top, bottom, left, right)?
+            let titles = header_titles(s, header, top, left, right)?
+            s.builders.sort = sort_dialog_open(top, left, bottom, right, header, titles)
+        }
+        .Dedupe => {
+            let (top, bottom, left, right) = app_records_range(s)?
+            let header = app_has_header(s, top, bottom, left, right)?
+            let titles = header_titles(s, header, top, left, right)?
+            s.builders.dedupe = dedupe_dialog_open(top, left, bottom, right, header, titles)
+        }
+        .Split => {
+            if c0 != c1 { return .Err("Select cells of one column to split") }
+            let found = app_last_filled(s, r0, r1, c0, c1)?
+            let .Some(last) = found else { return .Err("The selected cells have no text to split") }
+            let rows = app_texts(s, r0, std.num.min<u32>(last, r0 + SPLIT_SAMPLE_ROWS - 1), c0, c0)?
+            let lines: Vec<str> = Vec.new()
+            for i in 0..rows.len() { lines.push(if rows[i].is_empty() { "" } else { rows[i][0].clone() }) }
+            s.builders.split = split_dialog_open(r0, last, c0, lines)
+        }
+        .FillSeries => {
+            if r0 == r1 && c0 == c1 { return .Err("Select the first cells of the series and those to fill") }
+            s.builders.fill = fill_series_dialog_open(r0, c0, r1, c1)
+        }
+        .Names => {
+            s.builders.names = NameManagerState { open: true, ..name_manager_closed() }
+            let sheet = formula_quote_sheet_name(app_active_sheet_name(s))
+            let (first, last) = (absolute_label(r0, c0), absolute_label(r1, c1))
+            s.builders.names.formula_input = if first == last { "=$sheet!$first" } else { "=$sheet!$first:$last" }
+            if load_names(mut s) is .Err(reason) {
+                s.builders.names = name_manager_closed()
+                return .Err(reason.clone())
+            }
+        }
+        .CondFormat => { s.builders.cf = CfEditorState { open: true, range_input: app_selection_label(s), ..cf_editor_closed() } }
+        .Validation => { s.builders.dv = DvEditorState { open: true, range_input: app_selection_label(s), ..dv_editor_closed() } }
+        // `OpenChart` says which one
+        .Chart => return .Err("Choose a chart to edit")
+    }
+    .Ok(())
+}
+
+priv fn absolute_label(row: u32, col: u32) -> str {
+    let letters = engine.col_index_to_letters(col)
+    "$$$letters$$${row.to_u64() + 1}"
+}
+
+/// Rows of data around the selection, without the totals of a table: first row, last row, first column,
+/// last column.
+priv fn app_records_range(s: DesktopApp) -> Result<(u32, u32, u32, u32), str> needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = app_data_range(s)?
+    if app_table_at(s, r1, c0) is .Some(t) { if t.total_row && t.r1 == r1 && r1 > r0 + 1 { r1 = r1 - 1 } }
+    .Ok((r0, r1, c0, c1))
+}
+
+/// Whether the first row of a range only titles the others.
+priv fn app_has_header(s: DesktopApp, r0: u32, r1: u32, c0: u32, c1: u32) -> Result<bool, str> needs { protocol.Transport } {
+    if r0 == r1 { return .Ok(false) }
+    if r0 == 0 && s.freeze_rows > 0 { return .Ok(true) }
+    if app_table_at(s, r0, c0) is .Some(t) { return .Ok(t.header_row && t.r0 == r0) }
+    let sorts = app_cell_sorts(s, r0, std.num.min<u32>(r1, r0 + HEADER_SCAN_ROWS), c0, c1)?
+    let numbers = false
+    for k in 0..=(c1 - c0) {
+        if sort_at(sorts, 0, k) != .Text { return .Ok(false) }
+        for i in 1..sorts.len() { if sort_at(sorts, i, k) == .Number { numbers = true } }
+    }
+    .Ok(numbers)
+}
+
+/// What cells show, row by row. Ends early where the sheet does.
+priv fn app_texts(s: DesktopApp, r0: u32, r1: u32, c0: u32, c1: u32) -> Result<Vec<Vec<str>>, str> needs { protocol.Transport } {
+    let out: Vec<Vec<str>> = Vec.new()
+    if !s.remote.live {
+        for row in r0..=r1 { out.push([engine.workbook_format_value(s.wb, s.active_sheet, row, col) for col in c0..=c1]) }
+        return .Ok(move out)
+    }
+    let part = s.remote.client.read_range(s.remote.doc_id, protocol.ReadRangeReq {
+        sheet: .Some(remote_sheet_name(s, s.active_sheet)), range: .Some(range_ref_label(r0, c0, r1, c1)), max_rows: .Some(r1 - r0 + 1),
+    })?
+    for i in 0..part.rows.len() { out.push([part.rows[i][k].display.clone() for k in 0..part.rows[i].len()]) }
+    .Ok(move out)
+}
+
+priv fn app_row_texts(s: DesktopApp, row: u32, c0: u32, c1: u32) -> Result<Vec<str>, str> needs { protocol.Transport } {
+    let rows = app_texts(s, row, row, c0, c1)?
+    if rows.is_empty() { return .Ok(Vec.new()) }
+    .Ok(rows[0].clone())
+}
+
+/// Nothing without a header, where the columns are called by their letters.
+priv fn header_titles(s: DesktopApp, header: bool, row: u32, c0: u32, c1: u32) -> Result<Vec<str>, str> needs { protocol.Transport } {
+    if !header { return .Ok(Vec.new()) }
+    app_row_texts(s, row, c0, c1)
+}
+
+/// The last row of a block with content.
+priv fn app_last_filled(s: DesktopApp, r0: u32, r1: u32, c0: u32, c1: u32) -> Result<Option<u32>, str> needs { protocol.Transport } {
+    let seen = app_filled(s, r0, std.num.min<u32>(r1, std.num.max<u32>(s.total_rows, r0 + 1) - 1), c0, c1)?
+    let n = seen.len()
+    while n > 0 && !has_filled(seen[n - 1]) { n = n - 1 }
+    if n == 0 { return .Ok(.None) }
+    .Ok(.Some(r0 + n.to_u32() - 1))
+}
+
+/// Pivot tables of all sheets.
+priv fn app_pivot_count(s: DesktopApp) -> u32 {
+    let n: u64 = 0
+    if s.remote.live {
+        for i in 0..s.remote.sheets.len() { n = n + s.remote.sheets[i].pivots.len() }
+        return n.to_u32()
+    }
+    for i in 0..s.wb.sheets.len() { n = n + engine.workbook_get_pivots(s.wb, s.wb.sheets[i].id).len() }
+    n.to_u32()
+}
+
+/// The columns have titles only while there is a header.
+priv fn toggle_builder_header(mut s: DesktopApp) needs { protocol.Transport } {
+    if s.builders.sort.open {
+        let d = s.builders.sort.clone()
+        let on = !d.has_header
+        let titles = header_titles(s, on, d.r0, d.c0, d.c1).ok() ?? Vec.new()
+        s.builders.sort.has_header = on
+        s.builders.sort.col_labels = column_labels(d.c0, d.c1, titles)
+    }
+    if s.builders.dedupe.open {
+        let d = s.builders.dedupe.clone()
+        let on = !d.has_header
+        let titles = header_titles(s, on, d.r0, d.c0, d.c1).ok() ?? Vec.new()
+        s.builders.dedupe.has_header = on
+        s.builders.dedupe.col_labels = column_labels(d.c0, d.c1, titles)
+    }
+}
+
+// ── Applying ────────────────────────────────────────────────────────────────
+
+/// What the status bar is to say, or why nothing was done, which the dialog shows.
+priv fn apply_builder(mut s: DesktopApp, kind: BuilderKind) -> Result<str, str> needs { protocol.Transport } {
+    match kind {
+        .Pivot => apply_pivot(mut s)
+        .Chart => apply_chart(mut s)
+        .Names => apply_name(mut s)
+        .CondFormat => apply_cond_format(mut s)
+        .Validation => apply_validation(mut s)
+        .Sort => apply_sort(mut s)
+        .Dedupe => apply_dedupe(mut s)
+        .Split => apply_split(mut s)
+        .FillSeries => apply_fill_series(mut s)
+    }
+}
+
+/// Sends edits as one undo step. Gives whether anything changed, and how the server sums it up, which it
+/// does with numbers only if `summary` is `.None`.
+priv fn remote_try(mut s: DesktopApp, move ops: Vec<protocol.PatchOp>, summary: Option<str>) -> Result<(bool, str), str> needs { protocol.Transport } {
+    let req = protocol.PatchReq { actor: LIVE_ACTOR, summary: summary.clone(), enforce_validation: true, ops: move ops }
+    let answer = s.remote.client.patch(s.remote.doc_id, req)
+    let told: str = match answer {
+        .Ok(resp) => resp.summary.clone()
+        .Err(_) => ""
+    }
+    let before = s.status_msg.clone()
+    let out = remote_edited(mut s, move answer)
+    if out.ok { return .Ok((out.changed, move told)) }
+    // The dialog says it, not the status bar
+    let reason = s.status_msg.clone()
+    s.status_msg = move before
+    .Err(move reason)
+}
+
+/// `remote_try` for edits that `done` describes.
+priv fn remote_done(mut s: DesktopApp, move ops: Vec<protocol.PatchOp>, done: str, same: str) -> Result<str, str> needs { protocol.Transport } {
+    let (changed, _) = remote_try(mut s, move ops, .Some(done.clone()))?
+    .Ok(if changed { done.clone() } else { same.clone() })
+}
+
+/// The same for an edit of the workbook in this process, which had the revision `before`.
+priv fn local_done(s: DesktopApp, before: u64, result: Result<engine.ChangeSet, str>, done: str, same: str) -> Result<str, str> {
+    match result {
+        .Err(reason) => .Err(reason.clone())
+        .Ok(_) => .Ok(if s.wb.revision == before { same.clone() } else { done.clone() })
+    }
+}
+
+// ── Pivot Tables ────────────────────────────────────────────────────────────
+
+priv fn has_sheet_named(s: DesktopApp, name: str) -> bool {
+    if s.remote.live { remote_has_name(s, name) } else { engine.workbook_find_sheet_id(s.wb, name).is_some() }
+}
+
+priv fn free_pivot_sheet_name(s: DesktopApp) -> str {
+    let n: u64 = 1
+    while has_sheet_named(s, "Pivot$n") { n = n + 1 }
+    "Pivot$n"
+}
+
+priv fn apply_pivot(mut s: DesktopApp) -> Result<str, str> needs { protocol.Transport } {
+    let st = s.builders.pivot.clone()
+    let (row, col) = (0u32, 0u32)
+    if !st.dest_new_sheet {
+        let .Some(at) = parse_goto_address(st.dest_cell_input) else { return .Err("\"${st.dest_cell_input.trim()}\" is not a cell such as H1") }
+        row = at.0
+        col = at.1
+    }
+    let spec = pivot_builder_build_spec(st, row, col)?
+    let title = if st.dest_new_sheet { free_pivot_sheet_name(s) } else { "" }
+    let name = if spec.name.is_empty() { "the pivot table" } else { spec.name.clone() }
+    let done = if st.dest_new_sheet { "Created $name on $title" } else { "Created $name at ${cell_ref_label(row, col)}" }
+    if s.remote.live {
+        let _ = remote_try(mut s, remote_pivot_ops(s, spec, title), .Some(done.clone()))?
+        if !st.dest_new_sheet { return .Ok(done) }
+        for i in 0..s.remote.sheets.len() {
+            if s.remote.sheets[i].name != title { continue }
+            app_open_sheet(mut s, engine.SheetId { raw: s.remote.sheets[i].id })
+            break
+        }
+        return .Ok(done)
+    }
+    if !st.dest_new_sheet {
+        let _ = engine.workbook_create_pivot(mut s.wb, s.active_sheet, spec)?
+        return .Ok(done)
+    }
+    // Deleting the sheet again would forget what can be undone, so the history waits aside
+    let kept = std.mem.replace(mut s.wb.history, engine.history_log_new())
+    let sheet = engine.workbook_create_sheet(mut s.wb, title.clone(), NEW_SHEET_ROWS, NEW_SHEET_COLS)
+    let problem: Option<str> = match engine.workbook_create_pivot(mut s.wb, sheet, spec) {
+        .Ok(_) => .None
+        .Err(reason) => .Some(reason.clone())
+    }
+    if problem is .Some(reason) {
+        let _ = engine.workbook_delete_sheet(mut s.wb, sheet)
+        s.wb.history = move kept
+        return .Err(reason.clone())
+    }
+    let made = std.mem.replace(mut s.wb.history, move kept)
+    for entry in move made.undo_stack { engine.history_push(mut s.wb.history, move entry) }
+    app_note_change(mut s)
+    app_open_sheet(mut s, sheet)
+    .Ok(done)
+}
+
+/// On a new sheet called `title`, or on the active one if that is "".
+priv fn remote_pivot_ops(s: DesktopApp, spec: engine.PivotTableSpec, title: str) -> Vec<protocol.PatchOp> {
+    let ops: Vec<protocol.PatchOp> = Vec.new()
+    if !title.is_empty() { ops.push(.AddSheet { name: .Some(title.clone()) }) }
+    ops.push(.CreatePivot {
+        sheet: if title.is_empty() { .None } else { .Some(title.clone()) }, sheet_id: if title.is_empty() { remote_sheet_id(s) } else { .None },
+        pivot_name: if spec.name.is_empty() { .None } else { .Some(spec.name.clone()) },
+        source_sheet_id: .Some(spec.source_sheet.raw), source_range: .Some(range_ref_label(spec.source_r0, spec.source_c0, spec.source_r1, spec.source_c1)),
+        dest_r0: .Some(spec.dest_r0), dest_c0: .Some(remote_col(spec.dest_c0)), row_fields: spec.row_fields.clone(), col_fields: spec.col_fields.clone(),
+        value_fields: [protocol.PivotValueFieldDto {
+            col_name: spec.value_fields[i].col_name.clone(), agg: protocol.pivot_agg_name(spec.value_fields[i].agg), label: spec.value_fields[i].label.clone(),
+        } for i in 0..spec.value_fields.len()],
+        show_row_totals: .Some(spec.show_row_totals), show_col_totals: .Some(spec.show_col_totals),
+    })
+    ops
+}
+
+// ── Charts ──────────────────────────────────────────────────────────────────
+
+/// How a chart of the active sheet is made.
+priv fn app_chart_spec(s: DesktopApp, chart_id: u32) -> Option<engine.SheetChart> {
+    if s.remote.live {
+        let at = remote_sheet_at(s, s.active_sheet)?
+        for i in 0..s.remote.sheets[at].charts.len() {
+            if s.remote.sheets[at].charts[i].id == chart_id { return protocol.chart_from_dto(s.remote.sheets[at].charts[i]).ok() }
+        }
+        return .None
+    }
+    let there = engine.workbook_get_charts(s.wb, s.active_sheet)
+    for i in 0..there.len() { if there[i].id == chart_id { return .Some(there[i].clone()) } }
+    .None
+}
+
+/// Put a chart in place of the one with its `id`.
+priv fn app_put_chart(mut s: DesktopApp, chart: engine.SheetChart, done: str, same: str) -> Result<str, str> needs { protocol.Transport } {
+    if s.remote.live {
+        let d = protocol.chart_to_dto(chart)
+        let op = protocol.PatchOp.UpdateChart {
+            sheet_id: remote_sheet_id(s), chart_id: .Some(chart.id), chart_kind: .Some(d.kind.clone()), title: .Some(d.title.clone()),
+            categories_ref: .Some(d.categories_ref.clone()), series: d.series.clone(), anchor_col: .Some(remote_col(d.anchor_col)), anchor_row: .Some(d.anchor_row),
+            width_px: .Some(d.width_px), height_px: .Some(d.height_px), show_legend: .Some(d.show_legend),
+            x_axis_title: .Some(d.x_axis_title.clone()), y_axis_title: .Some(d.y_axis_title.clone()), show_data_labels: .Some(d.show_data_labels),
+        }
+        return remote_done(mut s, [move op], done, same)
+    }
+    let before = s.wb.revision
+    let result = engine.workbook_update_chart(mut s.wb, s.active_sheet, chart)
+    local_done(s, before, result, done, same)
+}
+
+priv fn apply_chart(mut s: DesktopApp) -> Result<str, str> needs { protocol.Transport } {
+    let st = s.builders.chart.clone()
+    let .Some(base) = app_chart_spec(s, st.chart_id) else { return .Err("The chart is gone already") }
+    let chart = chart_editor_apply_to_spec(st, base)?
+    app_put_chart(mut s, chart, "Updated the chart", "The chart is the same")
+}
+
+/// The corner of a chart is under the pointer; given are where the drag began and where it is now.
+priv fn app_drag_chart_corner(mut s: DesktopApp, chart_id: u32, from: (f32, f32), to: (f32, f32)) {
+    let held: Option<ChartResizeState> = .None
+    if s.chart_resize is .Some(st) { if st.id == chart_id { held = .Some(st) } }
+    if held.is_none() {
+        for i in 0..s.charts.len() {
+            if s.charts[i].id == chart_id { held = .Some(chart_resize_start(chart_id, from.0, from.1, s.charts[i].width_px, s.charts[i].height_px)) }
+        }
+    }
+    if held is .Some(st) { s.chart_resize = .Some(chart_resize_move(st, to.0, to.1, s.zoom_pct)) }
+}
+
+priv fn app_end_chart_resize(mut s: DesktopApp) needs { protocol.Transport } {
+    let .Some(st) = s.chart_resize else { return }
+    s.chart_resize = .None
+    let .Some(base) = app_chart_spec(s, st.id) else {
+        s.status_msg = "The chart is gone already"
+        return
+    }
+    let (width_px, height_px) = (std.f64.round(st.width_px), std.f64.round(st.height_px))
+    let done = "Resized the chart to ${format_stat_num(width_px)} × ${format_stat_num(height_px)}"
+    match app_put_chart(mut s, engine.SheetChart { width_px, height_px, ..base }, done, "The chart has that size already") {
+        .Ok(text) => { s.status_msg = text.clone() }
+        .Err(text) => { s.status_msg = text.clone() }
+    }
+}
+
+// ── Names ───────────────────────────────────────────────────────────────────
+
+priv fn remote_names(s: DesktopApp) -> Result<Vec<NameItem>, str> needs { protocol.Transport } {
+    let seen = s.remote.client.inspect(s.remote.doc_id)?
+    let out: Vec<NameItem> = Vec.new()
+    for i in 0..seen.defined_names.len() {
+        let d = seen.defined_names[i].clone()
+        let item = NameItem { name: d.name.clone(), formula: d.formula.clone(), scope_sheet: .None, scope_label: "Workbook" }
+        if d.scope is .Some(raw) {
+            item.scope_sheet = .Some(engine.SheetId { raw })
+            item.scope_label = remote_sheet_name(s, engine.SheetId { raw })
+        }
+        out.push(move item)
+    }
+    .Ok(move out)
+}
+
+priv fn load_names(mut s: DesktopApp) -> Result<(), str> needs { protocol.Transport } {
+    let items = if s.remote.live { remote_names(s)? } else { name_manager_load_local(s.wb) }
+    // The one chosen may be at another place now
+    let next: Option<u64> = .None
+    if s.builders.names.selected is .Some(at) {
+        if at < s.builders.names.items.len() {
+            let old = s.builders.names.items[at].clone()
+            for i in 0..items.len() { if same_text(items[i].name, old.name) && items[i].scope_sheet == old.scope_sheet { next = .Some(i) } }
+        }
+    }
+    s.builders.names.selected = next
+    s.builders.names.items = move items
+    .Ok(())
+}
+
+priv fn select_name(mut s: DesktopApp, index: u64) {
+    if index >= s.builders.names.items.len() { return }
+    let item = s.builders.names.items[index].clone()
+    s.builders.names.selected = .Some(index)
+    s.builders.names.name_input = item.name.clone()
+    s.builders.names.formula_input = item.formula.clone()
+    s.builders.names.sheet_scoped = item.scope_sheet.is_some()
+}
+
+/// The sheet that the name in the form is limited to: that of the chosen name while it is the same, as it
+/// can be another one than the active sheet.
+priv fn name_form_scope(s: DesktopApp) -> Option<engine.SheetId> {
+    if !s.builders.names.sheet_scoped { return .None }
+    if s.builders.names.selected is .Some(at) {
+        if at < s.builders.names.items.len() && same_text(s.builders.names.items[at].name, s.builders.names.name_input) {
+            if s.builders.names.items[at].scope_sheet is .Some(sheet) { return .Some(sheet) }
+        }
+    }
+    .Some(s.active_sheet)
+}
+
+priv fn remote_scope(scope: Option<engine.SheetId>) -> Option<u32> {
+    match scope {
+        .Some(sheet) => .Some(sheet.raw)
+        .None => .None
+    }
+}
+
+priv fn apply_name(mut s: DesktopApp) -> Result<str, str> needs { protocol.Transport } {
+    let (name, formula) = name_manager_validate_entry(s.builders.names.name_input, s.builders.names.formula_input)?
+    let scope = name_form_scope(s)
+    let (done, same) = ("Defined the name $name", "The name $name is the same")
+    let told: str = ""
+    if s.remote.live {
+        let op = protocol.PatchOp.SetDefinedName { name: name.clone(), formula: formula.clone(), sheet_id: remote_scope(scope) }
+        told = remote_done(mut s, [move op], done, same)?
+    } else {
+        let before = s.wb.revision
+        let result = engine.workbook_set_defined_name(mut s.wb, name, scope, formula)
+        told = local_done(s, before, result, done, same)?
+    }
+    s.builders.names.selected = .None
+    s.builders.names.name_input = ""
+    s.builders.names.error = .None
+    load_names(mut s)?
+    .Ok(move told)
+}
+
+priv fn delete_name(mut s: DesktopApp, index: u64) -> Result<str, str> needs { protocol.Transport } {
+    if index >= s.builders.names.items.len() { return .Err("The name is gone already") }
+    let item = s.builders.names.items[index].clone()
+    let (done, same) = ("Deleted the name ${item.name}", "The name ${item.name} is gone already")
+    let told: str = ""
+    if s.remote.live {
+        let op = protocol.PatchOp.DeleteDefinedName { name: item.name.clone(), sheet_id: remote_scope(item.scope_sheet) }
+        told = remote_done(mut s, [move op], done, same)?
+    } else {
+        let before = s.wb.revision
+        let cs = engine.workbook_delete_defined_name(mut s.wb, item.name, item.scope_sheet)
+        told = local_done(s, before, .Ok(move cs), done, same)?
+    }
+    load_names(mut s)?
+    .Ok(move told)
+}
+
+// ── Conditional Formats & Validations ───────────────────────────────────────
+
+/// The rules of the active sheet in words, in the order that they are removed by.
+priv fn app_cond_format_list(s: DesktopApp) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if s.remote.live {
+        let .Some(at) = remote_sheet_at(s, s.active_sheet) else { return out }
+        for i in 0..s.remote.sheets[at].cond_formats.len() {
+            out.push(match protocol.cond_format_from_dto(s.remote.sheets[at].cond_formats[i]) {
+                .Ok(rule) => cf_rule_summary(rule)
+                .Err(_) => "A rule of the kind ${s.remote.sheets[at].cond_formats[i].kind}"
+            })
+        }
+        return out
+    }
+    let rules = engine.workbook_get_cond_formats(s.wb, s.active_sheet)
+    for i in 0..rules.len() { out.push(cf_rule_summary(rules[i])) }
+    out
+}
+
+priv fn app_validation_list(s: DesktopApp) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if s.remote.live {
+        let .Some(at) = remote_sheet_at(s, s.active_sheet) else { return out }
+        for i in 0..s.remote.sheets[at].validations.len() {
+            out.push(match protocol.validation_from_dto(s.remote.sheets[at].validations[i]) {
+                .Ok(rule) => dv_rule_summary(rule)
+                .Err(_) => "A rule of the kind ${s.remote.sheets[at].validations[i].kind}"
+            })
+        }
+        return out
+    }
+    let rules = engine.workbook_get_validations(s.wb, s.active_sheet)
+    for i in 0..rules.len() { out.push(dv_rule_summary(rules[i])) }
+    out
+}
+
+/// The edit that adds a rule to the active sheet of a document on the server.
+priv fn remote_cond_format_op(s: DesktopApp, rule: engine.CondFormatRule) -> protocol.PatchOp {
+    let d = protocol.cond_format_to_dto(rule)
+    .AddCondFormat {
+        sheet_id: remote_sheet_id(s), r0: .Some(d.r0), c0: .Some(remote_col(d.c0)), r1: .Some(d.r1), c1: .Some(remote_col(d.c1)),
+        rule_kind: d.kind.clone(), rule_op: d.op.clone(), val1: remote_text(d.val1), val2: remote_text(d.val2),
+        text: d.text.clone(), negated: d.negated, formula: d.formula.clone(),
+        min_rgb: d.min_rgb.clone(), mid_rgb: d.mid_rgb.clone(), max_rgb: d.max_rgb.clone(), bar_rgb: d.bar_rgb.clone(),
+        fill_rgb: d.fill_rgb.clone(), text_rgb: d.text_rgb.clone(), bold: d.bold, italic: d.italic, stop_if_true: d.stop_if_true,
+    }
+}
+
+priv fn apply_cond_format(mut s: DesktopApp) -> Result<str, str> needs { protocol.Transport } {
+    let rule = cf_editor_build_rule(s.builders.cf)?
+    s.builders.cf.error = .None
+    let done = "Added the conditional format ${cf_rule_summary(rule)}"
+    if s.remote.live { return remote_done(mut s, [remote_cond_format_op(s, rule)], done, done) }
+    let before = s.wb.revision
+    let result = engine.workbook_add_cond_format(mut s.wb, s.active_sheet, rule)
+    local_done(s, before, result, done, done)
+}
+
+priv fn remove_cond_format(mut s: DesktopApp, index: u64) -> Result<str, str> needs { protocol.Transport } {
+    let (done, same) = ("Removed the conditional format", "The conditional format is gone already")
+    if s.remote.live { return remote_done(mut s, [.RemoveCondFormat { sheet_id: remote_sheet_id(s), index: .Some(index) }], done, same) }
+    let before = s.wb.revision
+    let cs = engine.workbook_remove_cond_format_at(mut s.wb, s.active_sheet, index)
+    local_done(s, before, .Ok(move cs), done, same)
+}
+
+priv fn apply_validation(mut s: DesktopApp) -> Result<str, str> needs { protocol.Transport } {
+    let rule = dv_editor_build_rule(s.builders.dv)?
+    s.builders.dv.error = .None
+    let (done, same) = ("Added the validation ${dv_rule_summary(rule)}", "These cells have that validation already")
+    if s.remote.live {
+        let d = protocol.validation_to_dto(rule)
+        let op = protocol.PatchOp.SetValidation {
+            sheet_id: remote_sheet_id(s), r0: .Some(d.r0), c0: .Some(remote_col(d.c0)), r1: .Some(d.r1), c1: .Some(remote_col(d.c1)),
+            validation_kind: d.kind.clone(), validation_op: d.op.clone(), val1: remote_text(d.val1), val2: remote_text(d.val2),
+            items: [protocol.CellText.new(item) for item in d.items], formula_range: d.formula_range.clone(), formula: d.formula.clone(),
+            allow_blank: d.allow_blank, show_dropdown: d.show_dropdown, error_style: d.error_style.clone(),
+        }
+        return remote_done(mut s, [move op], done, same)
+    }
+    let before = s.wb.revision
+    let result = engine.workbook_set_validation(mut s.wb, s.active_sheet, rule)
+    local_done(s, before, result, done, same)
+}
+
+priv fn remove_validation(mut s: DesktopApp, index: u64) -> Result<str, str> needs { protocol.Transport } {
+    let (done, same) = ("Removed the validation", "The validation is gone already")
+    if s.remote.live { return remote_done(mut s, [.RemoveValidation { sheet_id: remote_sheet_id(s), index }], done, same) }
+    let before = s.wb.revision
+    let cs = engine.workbook_remove_validation_at(mut s.wb, s.active_sheet, index)
+    local_done(s, before, .Ok(move cs), done, same)
+}
+
+// ── Sorting, Duplicates & Splitting ─────────────────────────────────────────
+
+priv fn apply_sort(mut s: DesktopApp) -> Result<str, str> needs { protocol.Transport } {
+    let d = s.builders.sort.clone()
+    let range = range_ref_label(d.r0, d.c0, d.r1, d.c1)
+    let names = [d.col_labels[(key.col - d.c0).to_u64()].clone() for key in d.levels]
+    let (done, same) = ("Sorted $range by ${std.text.join(names, ", ")}", "$range is in that order already")
+    if s.remote.live {
+        let keys = [protocol.SortKeyDto { col: remote_col(key.col), ascending: key.ascending, case_sensitive: key.case_sensitive } for key in d.levels]
+        let op = protocol.PatchOp.SortRange { sheet_id: remote_sheet_id(s), range: range.clone(), keys, has_header: .Some(d.has_header) }
+        return remote_done(mut s, [move op], done, same)
+    }
+    let before = s.wb.revision
+    let result = engine.workbook_sort_range(mut s.wb, s.active_sheet, d.r0, d.c0, d.r1, d.c1, d.levels, .Some(d.has_header))
+    local_done(s, before, result, done, same)
+}
+
+/// The first number in a text, as where the server says how many rows it removed.
+priv fn first_number(text: str) -> u64 {
+    let n: u64 = 0
+    let found = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 48 && b <= 57 {
+            n = n * 10 + (b - 48).to_u64()
+            found = true
+        } else if found { break }
+    }
+    n
+}
+
+priv fn apply_dedupe(mut s: DesktopApp) -> Result<str, str> needs { protocol.Transport } {
+    let d = s.builders.dedupe.clone()
+    let cols = dedupe_key_cols(d)?
+    let (removed, kept) = (0u64, 0u64)
+    if s.remote.live {
+        let first = if d.has_header { d.r0 + 1 } else { d.r0 }
+        if app_last_filled(s, d.r0, d.r1, d.c0, d.c1)? is .Some(last) { if last >= first { kept = (last - first + 1).to_u64() } }
+        let op = protocol.PatchOp.RemoveDuplicates {
+            sheet_id: remote_sheet_id(s), range: range_ref_label(d.r0, d.c0, d.r1, d.c1), key_cols: [remote_col(c) for c in cols], has_header: d.has_header,
+        }
+        let (_, told) = remote_try(mut s, [move op], .None)?
+        removed = first_number(told)
+        kept = std.u64.saturating_sub(kept, removed)
+    } else {
+        let done = engine.workbook_remove_duplicates(mut s.wb, s.active_sheet, d.r0, d.c0, d.r1, d.c1, cols, d.has_header)?
+        removed = done.removed_count.to_u64()
+        kept = done.kept_count.to_u64()
+    }
+    if removed == 0 { return .Ok("No duplicate rows found; $kept unique") }
+    .Ok("Removed ${app_count(removed, "duplicate row")}; $kept left")
+}
+
+priv fn apply_split(mut s: DesktopApp) -> Result<str, str> needs { protocol.Transport } {
+    let d = s.builders.split.clone()
+    let opts = split_dialog_options(d)
+    if opts.delimiter.is_empty() { return .Err("Give a delimiter to split by") }
+    let range = range_ref_label(d.r0, d.col, d.r1, d.col)
+    let (done, same) = ("Split $range into columns", "$range has nothing to split")
+    if s.remote.live {
+        let op = protocol.PatchOp.TextToColumns {
+            sheet_id: remote_sheet_id(s), range: range.clone(), delimiter: opts.delimiter.clone(),
+            consecutive_as_one: opts.consecutive_as_one, parse_typed: opts.parse_typed,
+        }
+        return remote_done(mut s, [move op], done, same)
+    }
+    let before = s.wb.revision
+    let _ = engine.workbook_text_to_columns(mut s.wb, s.active_sheet, d.r0, d.r1, d.col, opts)?
+    .Ok(if s.wb.revision == before { same } else { done })
+}
+
+// ── Filling ─────────────────────────────────────────────────────────────────
+
+/// As the server reads it.
+pub fn fill_direction_name(dir: engine.FillDirection) -> str {
+    match dir {
+        .Down => "down"
+        .Right => "right"
+        .Up => "up"
+        .Left => "left"
+    }
+}
+
+pub fn fill_series_kind_name(kind: engine.FillSeriesKind) -> str {
+    match kind {
+        .Auto => "auto"
+        .Copy => "copy"
+        .Linear => "linear"
+        .Growth => "growth"
+        .DateDay => "date_day"
+        .DateWeekday => "date_weekday"
+        .DateMonth => "date_month"
+        .DateYear => "date_year"
+    }
+}
+
+priv fn apply_fill_series(mut s: DesktopApp) -> Result<str, str> needs { protocol.Transport } {
+    let d = s.builders.fill.clone()
+    let step = fill_series_parse_step(d.step_input)?
+    let range = range_ref_label(d.r0, d.c0, d.r1, d.c1)
+    let (done, same) = ("Filled $range", "Nothing to fill: a series needs a first value, and blank cells after it")
+    if s.remote.live {
+        let op = protocol.PatchOp.FillSeries {
+            sheet_id: remote_sheet_id(s), range: range.clone(), direction: fill_direction_name(d.direction), kind: fill_series_kind_name(d.kind), step,
+        }
+        return remote_done(mut s, [move op], done, same)
+    }
+    let before = s.wb.revision
+    let result = engine.workbook_fill_series(mut s.wb, s.active_sheet, d.r0, d.c0, d.r1, d.c1, d.direction, d.kind, step)
+    local_done(s, before, result, done, same)
+}
+
+/// Copies the first selected column to the others.
+priv fn app_fill_right(mut s: DesktopApp) needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = app_selection(s)
+    if c0 == c1 {
+        s.status_msg = "Select at least two columns to fill right"
+        return
+    }
+    let range = range_ref_label(r0, c0, r1, c1)
+    let (done, same) = ("Filled $range", "$range is filled already")
+    if s.remote.live {
+        let _ = remote_edit(mut s, [.FillDirection { sheet_id: remote_sheet_id(s), range: range.clone(), direction: "right" }], done, same)
+        return
+    }
+    let before = s.wb.revision
+    let result = engine.workbook_fill_direction(mut s.wb, s.active_sheet, r0, c0, r1, c1, .Right)
+    let _ = app_note_edit(mut s, before, result, done, same)
+}
+
+/// Where a drag of the fill handle to a cell fills to: down or up, or sideways if it goes further that
+/// way. The last row and column of the selection while it stays inside.
+priv fn app_fill_preview(s: DesktopApp, row: u32, col: u32) -> (u32, u32) {
+    let (r0, r1, c0, c1) = app_selection(s)
+    let down = if row > r1 { row - r1 } else if row < r0 { r0 - row } else { 0u32 }
+    let across = if col > c1 { col - c1 } else if col < c0 { c0 - col } else { 0u32 }
+    if down == 0 && across == 0 { return (r1, c1) }
+    if across.to_f32() * s.default_col_w > down.to_f32() * FILL_ROW_H { (r1, col) } else { (row, c1) }
+}
+
+/// The cells of the selection go on up to another row or column. A line is a column when filling down or
+/// up, and a row when filling sideways.
+@derive(Copy)
+pub struct FillPlan {
+    r0: u32
+    r1: u32
+    c0: u32
+    c1: u32
+    across: bool
+    back: bool
+    /// Rows or columns that are written
+    first: u32
+    last: u32
+}
+
+priv fn fill_plan(s: DesktopApp, end_row: u32, end_col: u32) -> Option<FillPlan> {
+    let (r0, r1, c0, c1) = app_selection(s)
+    let plan = FillPlan { r0, r1, c0, c1, across: false, back: false, first: 0, last: 0 }
+    if end_row > r1 { return .Some(FillPlan { first: r1 + 1, last: end_row, ..plan }) }
+    if end_row < r0 { return .Some(FillPlan { back: true, first: end_row, last: r0 - 1, ..plan }) }
+    if end_col > c1 { return .Some(FillPlan { across: true, first: c1 + 1, last: end_col, ..plan }) }
+    if end_col < c0 { return .Some(FillPlan { across: true, back: true, first: end_col, last: c0 - 1, ..plan }) }
+    .None
+}
+
+pub fn FillPlan.direction(f: FillPlan) -> engine.FillDirection {
+    if f.across { if f.back { .Left } else { .Right } } else if f.back { .Up } else { .Down }
+}
+
+/// The cell at a place of a line.
+pub fn FillPlan.place(f: FillPlan, line: u32, i: u32) -> (u32, u32) { if f.across { (line, i) } else { (i, line) } }
+
+/// Lines from one to another, only what is written: first row, first column, last row, last column.
+pub fn FillPlan.target(f: FillPlan, from: u32, to: u32) -> (u32, u32, u32, u32) {
+    if f.across { (from, f.first, to, f.last) } else { (f.first, from, f.last, to) }
+}
+
+/// The same with the cells it continues.
+pub fn FillPlan.whole(f: FillPlan, from: u32, to: u32) -> (u32, u32, u32, u32) {
+    if f.across { return (from, std.num.min<u32>(f.c0, f.first), to, std.num.max<u32>(f.c1, f.last)) }
+    (std.num.min<u32>(f.r0, f.first), from, std.num.max<u32>(f.r1, f.last), to)
+}
+
+pub fn FillPlan.all(f: FillPlan) -> (u32, u32, u32, u32) { if f.across { f.whole(f.r0, f.r1) } else { f.whole(f.c0, f.c1) } }
+
+@derive(Copy)
+priv struct FillCell { blank: bool, formula: bool = false, number: Option<f64> = .None }
+
+/// Whether the engine can tell how a line goes on. Lines with gaps would end at the first one, uneven
+/// numbers have no step, and very large ones would lose digits: those are repeated.
+priv fn is_fill_series(line: Vec<FillCell>) -> bool {
+    let numbers: Vec<f64> = Vec.new()
+    for cell in line {
+        if cell.blank { return false }
+        if cell.number is .Some(x) {
+            if std.f64.abs(x) >= MAX_EXACT_WHOLE { return false }
+            if !cell.formula { numbers.push(x) }
+        }
+    }
+    if numbers.len() != line.len() || numbers.len() < 3 { return true }
+    let step = numbers[1] - numbers[0]
+    for i in 2..numbers.len() {
+        let size = std.num.max<f64>(std.f64.abs(numbers[i]), 1.0)
+        if std.f64.abs(numbers[i] - numbers[i - 1] - step) > SERIES_TOLERANCE * size { return false }
+    }
+    true
+}
+
+priv fn local_fill_cell(s: DesktopApp, row: u32, col: u32) -> FillCell {
+    let formula = engine.workbook_is_formula(s.wb, s.active_sheet, row, col)
+    match engine.workbook_get_value(s.wb, s.active_sheet, row, col) {
+        .Empty => FillCell { blank: !formula, formula }
+        .Int { val } => FillCell { blank: false, formula, number: .Some(val.to_f64()) }
+        .Float { val } => FillCell { blank: false, formula, number: .Some(val) }
+        _ => FillCell { blank: false, formula }
+    }
+}
+
+priv fn remote_fill_cell(c: protocol.ReadCellDto) -> FillCell {
+    let formula = c.formula.is_some()
+    let numeric = c.kind == "int" || c.kind == "float"
+    FillCell { blank: c.kind == "empty" && !formula, formula, number: if numeric { engine.criteria_parse_number(c.raw) } else { .None } }
+}
+
+/// The selected cells, line by line. Rows after the end of the sheet are left out.
+priv fn fill_lines(s: DesktopApp, f: FillPlan) -> Result<Vec<Vec<FillCell>>, str> needs { protocol.Transport } {
+    let rows: Vec<Vec<FillCell>> = Vec.new()
+    if s.remote.live {
+        let row = f.r0
+        while row <= f.r1 {
+            let part = s.remote.client.read_range(s.remote.doc_id, protocol.ReadRangeReq {
+                sheet: .Some(remote_sheet_name(s, s.active_sheet)), range: .Some(range_ref_label(row, f.c0, f.r1, f.c1)), max_rows: .Some(TABLE_CHUNK),
+            })?
+            if part.row_count == 0 { break }
+            for i in 0..part.rows.len() { rows.push([remote_fill_cell(part.rows[i][k]) for k in 0..part.rows[i].len()]) }
+            if !part.truncated { break }
+            row = row + part.row_count
+        }
+    } else {
+        let end = std.num.min<u32>(f.r1, std.num.max<u32>(engine.workbook_sheet_row_count(s.wb, s.active_sheet), 1) - 1)
+        for row in f.r0..=end { rows.push([local_fill_cell(s, row, col) for col in f.c0..=f.c1]) }
+    }
+    if f.across { return .Ok(move rows) }
+    let columns: Vec<Vec<FillCell>> = Vec.new()
+    for k in 0..(f.c1 - f.c0 + 1).to_u64() {
+        columns.push([if k < rows[i].len() { rows[i][k] } else { FillCell { blank: true } } for i in 0..rows.len()])
+    }
+    .Ok(move columns)
+}
+
+/// Neighboring lines that are series, by the first and last of their rows or columns.
+priv fn fill_series_runs(f: FillPlan, lines: Vec<Vec<FillCell>>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.new()
+    let base = if f.across { f.r0 } else { f.c0 }
+    for i in 0..lines.len() {
+        if !is_fill_series(lines[i]) { continue }
+        let at = base + i.to_u32()
+        let n = out.len()
+        if n > 0 && out[n - 1].1 + 1 == at { out[n - 1] = (out[n - 1].0, at) } else { out.push((at, at)) }
+    }
+    out
+}
+
+/// Continue the selection up to a row or column, over what is there, as one undo step, and select all of
+/// it.
+priv fn app_fill_to(mut s: DesktopApp, end_row: u32, end_col: u32) needs { protocol.Transport } {
+    let .Some(f) = fill_plan(s, end_row, end_col) else { return }
+    match fill_by_plan(mut s, f) {
+        .Err(reason) => { s.status_msg = reason.clone() }
+        .Ok(done) => {
+            s.status_msg = done.clone()
+            let (r0, c0, r1, c1) = f.all()
+            s.anchor_row = r0
+            s.anchor_col = c0
+            s.focus_row = r1
+            s.focus_col = c1
+        }
+    }
+}
+
+priv fn fill_by_plan(mut s: DesktopApp, f: FillPlan) -> Result<str, str> needs { protocol.Transport } {
+    let lines = fill_lines(s, f)?
+    if lines.is_empty() { return .Ok("Nothing to fill") }
+    let runs = fill_series_runs(f, lines)
+    if s.remote.live { remote_fill_to(mut s, f, runs, lines.len().to_u32()) } else { local_fill_to(mut s, f, runs, lines.len().to_u32()) }
+}
+
+priv fn remote_fill_to(mut s: DesktopApp, f: FillPlan, runs: Vec<(u32, u32)>, lines: u32) -> Result<str, str> needs { protocol.Transport } {
+    let sheet_id = remote_sheet_id(s)
+    let (r0, c0, r1, c1) = f.all()
+    let range = range_ref_label(r0, c0, r1, c1)
+    let ops: Vec<protocol.PatchOp> = Vec.new()
+    let covered: u32 = 0
+    for (from, to) in runs { covered = covered + to - from + 1 }
+    if covered < lines { ops.push(.FillRange { sheet_id, range: range.clone(), source: .Some(range_ref_label(f.r0, f.c0, f.r1, f.c1)) }) }
+    for (from, to) in runs {
+        let (top, left, bottom, right) = f.target(from, to)
+        // A series goes on from the first blank cell
+        ops.push(.ClearRange { sheet_id, range: range_ref_label(top, left, bottom, right) })
+        let (first_row, first_col, last_row, last_col) = f.whole(from, to)
+        ops.push(.FillSeries { sheet_id, range: range_ref_label(first_row, first_col, last_row, last_col), direction: fill_direction_name(f.direction()) })
+    }
+    remote_done(mut s, move ops, "Filled $range", "$range is filled already")
+}
+
+priv fn local_fill_to(mut s: DesktopApp, f: FillPlan, runs: Vec<(u32, u32)>, lines: u32) -> Result<str, str> {
+    let sheet = s.active_sheet
+    let base = if f.across { f.r0 } else { f.c0 }
+    let depth = s.wb.history.undo_stack.len()
+    let before = s.wb.revision
+    let filled: u64 = 0
+    let writes: Vec<engine.CellWriteOp> = Vec.new()
+    let edits: Vec<engine.CellFormatEdit> = Vec.new()
+    for line in base..base + lines {
+        let series = false
+        for (from, to) in runs { if line >= from && line <= to { series = true } }
+        if !series {
+            filled = filled + repeat_line(s, f, line, mut writes, mut edits)
+            continue
+        }
+        for i in f.first..=f.last {
+            let (row, col) = f.place(line, i)
+            if !app_is_blank(s, sheet, row, col) { writes.push(engine.CellWriteOp { sheet, row, col, input: .Empty }) }
+        }
+        filled = filled + (f.last - f.first + 1).to_u64()
+    }
+
+    engine.history_begin_group(mut s.wb.history)
+    let _ = engine.workbook_set_cells(mut s.wb, move writes)
+    let _ = engine.workbook_set_cell_formats(mut s.wb, sheet, move edits)
+    let problem: Option<str> = .None
+    for (from, to) in runs {
+        let (r0, c0, r1, c1) = f.whole(from, to)
+        if engine.workbook_fill_series(mut s.wb, sheet, r0, c0, r1, c1, f.direction(), .Auto, .None) is .Err(reason) { problem = .Some(reason.clone()) }
+    }
+    engine.history_end_group(mut s.wb.history)
+    if problem is .Some(reason) {
+        // Half of it is worth nothing
+        if s.wb.revision != before && s.wb.history.undo_stack.len() > depth {
+            let _ = engine.workbook_undo(mut s.wb)
+            s.wb.history.redo_stack.clear()
+        }
+        return .Err(reason.clone())
+    }
+    .Ok("Filled ${app_count(filled, "cell")}")
+}
+
+/// Repeat the cells of a line with references moved along; evenly spaced numbers go on. Gives how many
+/// cells are written.
+priv fn repeat_line(s: DesktopApp, f: FillPlan, line: u32, mut writes: Vec<engine.CellWriteOp>, mut edits: Vec<engine.CellFormatEdit>) -> u64 {
+    let sheet = s.active_sheet
+    let (first, last) = if f.across { (f.c0, f.c1) } else { (f.r0, f.r1) }
+    let values: Vec<engine.CellValue> = Vec.new()
+    let formulas: Vec<Option<str>> = Vec.new()
+    let has_formula = false
+    for i in first..=last {
+        let (row, col) = f.place(line, i)
+        values.push(engine.workbook_get_value(s.wb, sheet, row, col))
+        let source = engine.workbook_get_formula_text(s.wb, sheet, row, col)
+        if source.is_some() { has_formula = true }
+        formulas.push(move source)
+    }
+    let series: Option<ClipSeries> = if has_formula { .None } else { clip_series_of(values) }
+    let n: u64 = 0
+    for i in f.first..=f.last {
+        let from = autofill_source_row(first, last, i)
+        let at = (from - first).to_u64()
+        let (row, col) = f.place(line, i)
+        let (from_row, from_col) = f.place(line, from)
+        let input: engine.CellInput = if series is .Some(known) {
+            clip_literal_input(clip_series_value(known, i.to_i64() - first.to_i64()))
+        } else {
+            match formulas[at] {
+                .Some(source) => .Formula {
+                    source: engine.workbook_shift_formula_text(s.wb, source, row.to_i64() - from_row.to_i64(), col.to_i64() - from_col.to_i64())
+                }
+                .None => clip_literal_input(values[at])
+            }
+        }
+        app_push_format(s, mut edits, row, col, engine.workbook_get_cell_format(s.wb, sheet, from_row, from_col))
+        if input is .Empty && app_is_blank(s, sheet, row, col) { continue }
+        writes.push(engine.CellWriteOp { sheet, row, col, input: move input })
+        n = n + 1
+    }
+    n
+}
+
+/// Fill down as far as the column beside the selection has content without a gap.
+priv fn app_fill_beside(mut s: DesktopApp) needs { protocol.Transport } {
+    let (r0, r1, c0, c1) = app_selection(s)
+    let end: Option<u32> = .None
+    if s.remote.live {
+        match remote_end_beside(s, r1, c0, c1) {
+            .Ok(row) => { end = row }
+            .Err(reason) => {
+                s.status_msg = reason.clone()
+                return
+            }
+        }
+    } else { end = autofill_double_click_end_row_local(s.wb, s.active_sheet, r0, r1, c0, c1) }
+    match end {
+        .Some(row) => app_fill_to(mut s, row, c1)
+        .None => { s.status_msg = "No column beside the selection goes on further down" }
+    }
+}
+
+/// `autofill_double_click_end_row_local` for a document on the server.
+priv fn remote_end_beside(s: DesktopApp, r1: u32, c0: u32, c1: u32) -> Result<Option<u32>, str> needs { protocol.Transport } {
+    let col = c1 + 1
+    if c0 > 0 && app_is_table_cell(s, r1, c0 - 1)? { col = c0 - 1 } else if col.to_u64() >= engine.MAX_REF_COLS || !app_is_table_cell(s, r1, col)? { return .Ok(.None) }
+    let end = table_end(s, r1, col, col)?
+    if end > r1 { .Ok(.Some(end)) } else { .Ok(.None) }
+}
+
+// ── Today ───────────────────────────────────────────────────────────────────
+
+/// The date of the clock, which goes by UTC, as the value of the active cell. It shows as a date unless the
+/// cell has a number format of its own. While typing, its text goes in at the cursor.
+priv fn app_insert_today(mut s: DesktopApp) needs { protocol.Transport } {
+    let day = std.f64.floor(s.clock ?? s.wb.clock_serial)
+    if day < 1.0 {
+        s.status_msg = "The date is not known"
+        return
+    }
+    let value = engine.workbook_normalize_num(day)
+    let text = engine.workbook_format_cell_value(s.wb, value, engine.CellFormat { num_fmt: .DateIso, ..engine.cell_format_default() })
+    if s.editing {
+        let at = fa_clamp(s.formula_input, s.formula_caret)
+        let (next, caret) = fa_splice(s.formula_input, at, at, text)
+        app_type_formula(mut s, next, caret)
+        return
+    }
+    if app_input_problem(s, text) is .Some(reason) {
+        if active_error_style(s) == "stop" {
+            s.status_msg = reason.clone()
+            return
+        }
+    }
+    let (row, col) = app_active_cell(s)
+    let label = cell_ref_label(row, col)
+    let plain = has_num_fmt(active_format(s), .General)
+    let (done, same) = ("Set $label to $text", "$label is $text already")
+    if s.remote.live {
+        let ops: Vec<protocol.PatchOp> = [.SetCell {
+            sheet_id: remote_sheet_id(s), row: .Some(row), col: .Some(remote_col(col)), value: protocol.CellText.new(engine.cell_value_to_display(value)),
+        }]
+        if plain { ops.push(.SetFormat { sheet_id: remote_sheet_id(s), range: label.clone(), num_fmt: .Some(protocol.num_fmt_name(.DateIso)) }) }
+        let _ = remote_edit(mut s, move ops, done, same)
+        return
+    }
+    let before = s.wb.revision
+    engine.history_begin_group(mut s.wb.history)
+    let cs = engine.workbook_set_cells(mut s.wb, [engine.CellWriteOp { sheet: s.active_sheet, row, col, input: clip_literal_input(value) }])
+    if plain {
+        let edits: Vec<engine.CellFormatEdit> = Vec.new()
+        app_push_format(s, mut edits, row, col, engine.CellFormat { num_fmt: .DateIso, ..active_format(s) })
+        let _ = engine.workbook_set_cell_formats(mut s.wb, s.active_sheet, move edits)
+    }
+    engine.history_end_group(mut s.wb.history)
+    let _ = app_note_edit(mut s, before, .Ok(move cs), done, same)
+}

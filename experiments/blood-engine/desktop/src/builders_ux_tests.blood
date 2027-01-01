@@ -1,0 +1,922 @@
+/// The dialogs, the fill handle, the shortcuts and the newer charts at work: in a local document, and
+/// against the real server. The helpers are those of the other test files.
+namespace desktop
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+priv fn part(line: str, key: str) -> ui.Id { builder_body_id().child(line).child(key) }
+
+priv fn act(mut r: Rig, id: ui.Id) { input(mut r, .Activate { id }) }
+
+priv fn order(mut r: Rig, move msg: BuilderMsg) { send(mut r, .Builder { msg: move msg }) }
+
+priv fn type_in(mut r: Rig, field: BuilderField, text: str) { order(mut r, .SetText { field, text: text.clone() }) }
+
+/// Press the button of the open dialog.
+priv fn confirm(mut r: Rig) { act(mut r, builder_apply_id()) }
+
+priv fn open_kind(r: Rig) -> Option<BuilderKind> { app_open_builder(r.st.app) }
+
+/// What the open dialog complains about, and that it says so.
+priv fn complains(r: Rig, text: str) -> bool {
+    let .Some(reason) = app_builder_error(r.st.app) else { return false }
+    reason.contains(text) && is_drawn(r, builder_id().child("error"))
+}
+
+/// The whole card lies in the window, and its button in the card.
+priv fn fits(r: Rig) -> bool {
+    let (Option.Some(card), Option.Some(apply)) = (r.scene.rect_of(builder_id()), r.scene.rect_of(builder_apply_id())) else { return false }
+    card.x >= 0.0 && card.y >= 0.0 && card.x + card.w <= r.st.app.window_w && card.y + card.h <= full_window_h(r.st.app)
+        && apply.y + apply.h <= card.y + card.h && apply.x + apply.w <= card.x + card.w
+}
+
+/// Undo so many steps.
+priv fn takes_back(mut r: Rig, steps: u32) -> bool {
+    for _ in 0..steps {
+        if !r.st.app.can_undo { return false }
+        send(mut r, .Undo)
+    }
+    true
+}
+
+priv fn column_text(r: Rig, col: u32, from: u32, to: u32) -> str { std.text.join([value(r, row, col) for row in from..=to], ",") }
+priv fn row_text(r: Rig, row: u32, from: u32, to: u32) -> str { std.text.join([value(r, row, col) for col in from..=to], ",") }
+
+priv fn live_tell(mut r: Rig, move msg: BuilderMsg) needs { protocol.Transport } { live_send(mut r, .Builder { msg: move msg }) }
+
+priv fn live_type(mut r: Rig, field: BuilderField, text: str) needs { protocol.Transport } { live_tell(mut r, .SetText { field, text: text.clone() }) }
+
+priv fn live_column(r: Rig, col: u32, from: u32, to: u32) -> str needs { protocol.Transport } {
+    std.text.join([live_cell(r, row, col).text.clone() for row in from..=to], ",")
+}
+
+priv fn live_row(r: Rig, row: u32, from: u32, to: u32) -> str needs { protocol.Transport } {
+    std.text.join([live_cell(r, row, col).text.clone() for col in from..=to], ",")
+}
+
+/// Names and amounts with two rows that are the same, in A1:B6.
+const ORDERS: [str; 6] = ["Who|Amount", "Bo|3", "Al|5", "Bo|3", "Al|2", "Cy|9"]
+
+priv fn orders() -> Rig {
+    let r = blank()
+    fill(mut r, 0, 0, [line.clone() for line in ORDERS])
+    pick_cell(mut r, 2, 1)
+    r
+}
+
+priv fn line_ops(lines: Vec<str>) -> Vec<protocol.PatchOp> {
+    let ops: Vec<protocol.PatchOp> = Vec.new()
+    for i in 0..lines.len() {
+        let k: u32 = 0
+        for field in lines[i].split("|") {
+            if !field.is_empty() { ops.push(agent_sets(cell_ref_label(i.to_u32(), k), field)) }
+            k = k + 1
+        }
+    }
+    ops
+}
+
+// ── Dialogs in General ──────────────────────────────────────────────────────
+
+test "builders: every dialog opens from its menu, fits small windows, and closes with Escape" {
+    let items: [(str, str, BuilderKind); 8] = [
+        ("Insert", "pivot", .Pivot), ("Data", "sort_range", .Sort), ("Data", "dedupe", .Dedupe), ("Data", "split", .Split), ("Edit", "fill_series", .FillSeries),
+        ("Data", "names", .Names), ("Format", "cond_manage", .CondFormat), ("Data", "validation", .Validation),
+    ]
+    for (w, h) in [(APP_DEFAULT_W, APP_DEFAULT_H), (760.0f32, 460.0f32)] {
+        let r = revenue()
+        resize(mut r, w, h)
+        for (menu, key, kind) in items {
+            select(mut r, 1, 0, 2, if kind == .Split { 0 } else { 1 })
+            let before = r.st.app.revision
+            // A menu that scrolls may not show the entry
+            if h < 600.0 { order(mut r, .Open { kind }) } else { choose(mut r, menu, key) }
+            assert open_kind(r) == .Some(kind)
+            assert r.st.app.open_menu == .None
+            let (Option.Some(card), Option.Some(body)) = (r.scene.rect_of(builder_id()), r.scene.rect_of(builder_body_id())) else { assert false; return }
+            assert card.y >= 0.0 && body.h > 20.0
+            assert card.y + card.h <= h
+            assert fits(r)
+            // Keys stay in the dialog
+            press(mut r, .Down)
+            press_ctrl(mut r, .Char { ch: 'd' })
+            assert open_kind(r) == .Some(kind) && r.st.app.revision == before && label(r) == (if kind == .Split { "A2:A3" } else { "A2:B3" })
+            press(mut r, .Escape)
+            assert open_kind(r).is_none() && !is_drawn(r, builder_id()) && r.scene.focused() == grid_id() && r.st.app.revision == before
+        }
+    }
+}
+
+test "builders: menus are as high as what they list" {
+    let r = revenue()
+    for menu in [OpenMenu.Edit, .Insert, .Format, .Data] {
+        send(mut r, .ToggleMenu { menu })
+        let .Some(panel) = r.scene.rect_of(menu_panel_id()) else { assert false; return }
+        let want = match menu {
+            .Edit => panel_h(EDIT_ITEMS, EDIT_RULES)
+            .Insert => panel_h(INSERT_ITEMS + extra_meta_items(r.st.app), INSERT_RULES)
+            .Data => panel_h(DATA_ITEMS, DATA_RULES)
+            _ => std.num.min<f32>(panel_h(FORMAT_ITEMS, FORMAT_RULES), APP_DEFAULT_H - MENU_H - PANEL_PAD)
+        }
+        assert std.f32.abs(panel.h - want) < 2.5
+        send(mut r, .CloseOverlays)
+    }
+    resize(mut r, 760.0, 360.0)
+    for menu in [OpenMenu.Edit, .Insert, .Data] {
+        send(mut r, .ToggleMenu { menu })
+        let .Some(panel) = r.scene.rect_of(menu_panel_id()) else { assert false; return }
+        assert panel.y + panel.h <= 360.0
+        send(mut r, .CloseOverlays)
+    }
+}
+
+// ── Shortcuts ───────────────────────────────────────────────────────────────
+
+test "builders: Ctrl+R and the menu copy the first column to the right" {
+    let r = blank()
+    fill(mut r, 0, 0, ["1|||7", "2", "=A1+A2"])
+    select(mut r, 0, 0, 2, 2)
+    press_ctrl(mut r, .Char { ch: 'r' })
+    assert row_text(r, 0, 0, 3) == "1,1,1,7" && row_text(r, 1, 0, 2) == "2,2,2" && source(r, 2, 2) == "=C1+C2"
+    assert label(r) == "A1:C3" && r.st.app.unsaved
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert row_text(r, 0, 0, 3) == "1,,,7"
+    choose(mut r, "Edit", "fill_right")
+    assert row_text(r, 1, 0, 2) == "2,2,2"
+    pick_cell(mut r, 0, 0)
+    press_ctrl(mut r, .Char { ch: 'r' })
+    assert said(r).contains("two columns")
+    select(mut r, 0, 3, 1, 3)
+    choose(mut r, "Edit", "fill")
+    assert value(r, 1, 3) == "7"
+}
+
+test "builders: Ctrl+; puts in the date, and keeps a format that is there" {
+    let r = blank()
+    r.st.app.clock = .Some(46037.75)
+    press_ctrl(mut r, .Char { ch: ';' })
+    let day = shown(r, 0, 0)
+    assert value(r, 0, 0) == "46037" && day.len() == 10 && day.starts_with("2026-01-") && format_at(r, 0, 0).num_fmt == .DateIso
+    assert undo_count(mut r) == 1 && value(r, 0, 0) == "" && format_at(r, 0, 0).num_fmt == .General
+    pick_cell(mut r, 1, 1)
+    send(mut r, .ApplyNumFormat { fmt: .DateShort })
+    press_ctrl(mut r, .Char { ch: ';' })
+    assert value(r, 1, 1) == "46037" && format_at(r, 1, 1).num_fmt == .DateShort
+    // Into what is being typed
+    pick_cell(mut r, 2, 0)
+    write(mut r, "Due ")
+    press_ctrl(mut r, .Char { ch: ';' })
+    assert r.st.app.editing && typed(r) == "Due $day"
+    press(mut r, .Enter)
+    assert value(r, 2, 0) == "Due $day"
+    // Not where a rule stops it
+    put_validation(mut r, stop_list("stop"))
+    pick_cell(mut r, 4, 0)
+    press_ctrl(mut r, .Char { ch: ';' })
+    assert value(r, 4, 0) == ""
+}
+
+test "builders: Ctrl+Space and Shift+Space select the column and the row" {
+    let r = revenue()
+    pick_cell(mut r, 2, 1)
+    press_ctrl(mut r, .Space)
+    assert app_selection(r.st.app) == (0, r.st.app.total_rows - 1, 1, 1) && app_selects_whole_cols(r.st.app)
+    pick_cell(mut r, 2, 1)
+    press_shift(mut r, .Space)
+    let (r0, r1, c0, c1) = app_selection(r.st.app)
+    assert (r0, r1, c0) == (2, 2, 0) && c1 == r.st.app.display_col_count - 1 && app_selects_whole_rows(r.st.app) && !r.st.app.editing
+    // Without them, a space is typed
+    pick_cell(mut r, 8, 1)
+    press(mut r, .Space)
+    assert r.st.app.editing && typed(r) == " "
+}
+
+// ── Fill Handle ─────────────────────────────────────────────────────────────
+
+test "builders: a double click on the fill handle goes as far as the column beside" {
+    let r = blank()
+    fill(mut r, 0, 0, ["a|1", "b|2", "c", "d", "", "f"])
+    select(mut r, 0, 1, 1, 1)
+    let at = handle_point(r)
+    let .Some(grid) = r.scene.rect_of(grid_id()) else { assert false; return }
+    grid_send(mut r, .Down { button: .Left, clicks: 2 }, at.0 - grid.x, at.1 - grid.y, false)
+    assert column_text(r, 1, 0, 5) == "1,2,3,4,," && label(r) == "B1:B4"
+    assert takes_back(mut r, 1) && column_text(r, 1, 0, 3) == "1,2,,"
+    pick_cell(mut r, 0, 5)
+    send(mut r, .FillBeside)
+    assert said(r).contains("No column beside")
+}
+
+test "builders: the fill handle goes on to the right and to the left" {
+    let r = blank()
+    fill(mut r, 2, 3, ["1|2", "Q1|Q2", "Jan|Feb", "", "=D3*2|=E3*2"])
+    put(mut r, 5, 3, "2026-01-30")
+    put(mut r, 5, 4, "2026-01-31")
+    select(mut r, 2, 3, 6, 4)
+    let to = cell_point(r, 4, 7)
+    let from = handle_point(r)
+    input(mut r, .Down { x: from.0, y: from.1 })
+    input(mut r, .Move { x: to.0, y: to.1 })
+    assert (r.st.app.fill_preview_end_row, r.st.app.fill_preview_end_col) == (6, 7) && value(r, 2, 5) == ""
+    input(mut r, .Up { x: to.0, y: to.1 })
+    assert label(r) == "D3:H7" && !r.st.app.fill_drag_active
+    assert row_text(r, 2, 3, 7) == "1,2,3,4,5" && row_text(r, 3, 5, 7) == "Q3,Q4,Q5" && row_text(r, 4, 5, 7) == "Mar,Apr,May"
+    assert shown(r, 5, 7) == "2026-02-03" && source(r, 6, 7) == "=H3*2" && value(r, 6, 7) == "10"
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert row_text(r, 2, 3, 7) == "1,2,,," && row_text(r, 6, 3, 5) == "2,4,"
+
+    select(mut r, 2, 3, 2, 4)
+    drag(mut r, handle_point(r), cell_point(r, 2, 1))
+    assert row_text(r, 2, 1, 4) == "-1,0,1,2" && label(r) == "B3:E3"
+    // What goes further counts, and back inside nothing is filled
+    pick_cell(mut r, 2, 3)
+    drag(mut r, handle_point(r), cell_point(r, 9, 4))
+    assert label(r) == "D3:D10"
+    let before = r.st.app.revision
+    drag(mut r, handle_point(r), cell_point(r, 5, 3))
+    assert r.st.app.revision == before
+}
+
+test "builders: filling writes over what is there, and repeats what is no series" {
+    let r = blank()
+    fill(mut r, 0, 0, ["1|x", "2|", "9|y", "9|y"])
+    select(mut r, 0, 0, 1, 1)
+    drag(mut r, handle_point(r), cell_point(r, 5, 1))
+    assert column_text(r, 0, 0, 5) == "1,2,3,4,5,6" && column_text(r, 1, 0, 5) == "x,,x,,x,"
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert column_text(r, 0, 0, 5) == "1,2,9,9,," && column_text(r, 1, 0, 3) == "x,,y,y"
+}
+
+// ── Pivot Tables ────────────────────────────────────────────────────────────
+
+test "builders: a pivot table on a new sheet, put together with the pointer" {
+    let r = revenue()
+    pick_cell(mut r, 2, 2)
+    let first = r.st.app.active_sheet
+    choose(mut r, "Insert", "pivot")
+    let st = r.st.app.builders.pivot.clone()
+    assert (st.source_r0, st.source_c0, st.source_r1, st.source_c1) == (0, 0, 4, 4) && st.row_fields == ["Region"] && st.value_fields[0].col_name == "Q4"
+    assert r.scene.focused() == builder_field_id(.PivotName)
+    act(mut r, part("field_4", "agg"))
+    assert r.st.app.builders.pivot.value_fields[0].agg == .Count
+    for _ in 0..4u32 { act(mut r, part("field_4", "agg")) }
+    assert r.st.app.builders.pivot.value_fields[0].agg == .Sum
+    act(mut r, part("field_4", "as_value"))
+    confirm(mut r)
+    assert complains(r, "at least one value") && r.st.app.tabs.len() == 1
+    act(mut r, part("field_1", "as_value"))
+    assert app_builder_error(r.st.app).is_none()
+    act(mut r, part("field_1", "agg"))
+    act(mut r, part("field_1", "agg"))
+    confirm(mut r)
+    assert open_kind(r).is_none() && r.st.app.tabs.len() == 2 && r.st.app.active_sheet != first && r.st.app.tabs[1].name == "Pivot1"
+    assert r.st.app.pivots.len() == 1 && r.st.app.pivots[0].value_fields[0].agg == .Average && said(r).contains("Created PivotTable1 on Pivot1")
+    assert drawn(r, 1, 0).contains("East") && drawn(r, 1, 1).contains("12") && drawn(r, 5, 1).contains("8.5")
+    // The table goes with one undo, and what was typed before can still be undone
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert r.st.app.pivots.is_empty() && r.st.app.can_undo
+}
+
+test "builders: a pivot table on the same sheet, with columns and without totals" {
+    let r = orders()
+    choose(mut r, "Insert", "pivot")
+    act(mut r, part("field_0", "as_col"))
+    assert r.st.app.builders.pivot.row_fields.is_empty() && r.st.app.builders.pivot.col_fields == ["Who"]
+    act(mut r, builder_body_id().child("row_totals"))
+    act(mut r, builder_body_id().child("col_totals"))
+    assert !r.st.app.builders.pivot.show_row_totals && !r.st.app.builders.pivot.show_col_totals
+    act(mut r, part("dest_line_0", "dest_1"))
+    assert !r.st.app.builders.pivot.dest_new_sheet && is_drawn(r, builder_field_id(.PivotDest))
+    type_in(mut r, .PivotDest, "nowhere at all")
+    press(mut r, .Enter)
+    assert complains(r, "not a cell")
+    type_in(mut r, .PivotDest, "F2")
+    type_in(mut r, .PivotName, "By person")
+    press(mut r, .Enter)
+    assert open_kind(r).is_none() && r.st.app.tabs.len() == 1 && r.st.app.pivots[0].name == "By person" && (r.st.app.pivots[0].dest_r0, r.st.app.pivots[0].dest_c0) == (1, 5)
+    assert takes_back(mut r, 1) && r.st.app.pivots.is_empty() && value(r, 1, 0) == "Bo"
+    // Nothing to build from
+    pick_cell(mut r, 30, 3)
+    choose(mut r, "Insert", "pivot")
+    assert open_kind(r).is_none() && said(r).contains("Select")
+}
+
+// ── Charts ──────────────────────────────────────────────────────────────────
+
+/// A chart of `revenue` with its editor open.
+priv fn chart_rig(kind: engine.ChartKind) -> Rig {
+    let r = revenue()
+    send(mut r, .InsertChartFromSelection { kind })
+    let id = r.st.app.charts[0].id
+    act(mut r, card_part(id, "head").child("edit"))
+    r
+}
+
+test "builders: the chart editor changes all of a chart in one step" {
+    let r = chart_rig(.Column)
+    let id = r.st.app.charts[0].id
+    assert open_kind(r) == .Some(.Chart) && r.st.app.builders.chart.chart_id == id && fits(r) && r.scene.focused() == builder_field_id(.ChartTitle)
+    type_in(mut r, .ChartTitle, "Sales")
+    act(mut r, part("kind_line_0", "kind_1"))
+    assert r.st.app.builders.chart.kind == .StackedColumn
+    act(mut r, part("size", "next_kind"))
+    assert r.st.app.builders.chart.kind == .Bar
+    for _ in 0..8u32 { act(mut r, part("size", "next_kind")) }
+    assert r.st.app.builders.chart.kind == .StackedColumn
+    type_in(mut r, .ChartX, "Region")
+    type_in(mut r, .ChartY, "Units")
+    act(mut r, builder_body_id().child("labels"))
+    act(mut r, builder_body_id().child("legend"))
+    act(mut r, part("size", "w_more"))
+    act(mut r, part("size", "h_less"))
+    type_in(mut r, .ChartSeries, "First=B2:B5@#FF0000; C2:C5@nothing!")
+    confirm(mut r)
+    assert app_builder_error(r.st.app).is_some() && r.st.app.charts[0].kind == .Column
+    type_in(mut r, .ChartSeries, "First=B2:B5@#FF0000; C2:C5")
+    press(mut r, .Enter)
+    let c = r.st.app.charts[0].clone()
+    assert open_kind(r).is_none() && c.id == id && c.kind == .StackedColumn && c.title == "Sales" && c.x_axis_title == "Region" && c.y_axis_title == "Units"
+    assert c.show_data_labels && !c.show_legend && (c.width_px, c.height_px) == (500.0, 260.0) && c.series.len() == 2 && c.series[0].name == "First" && c.series[0].color_rgb == 0xFF0000
+    let body = card_part(id, "body")
+    assert r.scene.a11y.speak(body.child("title_bottom")).contains("Region") && is_drawn(r, body.child("title_left")) && is_drawn(r, body.child("plot").child("labels"))
+    press_ctrl(mut r, .Char { ch: 'z' })
+    let old = r.st.app.charts[0].clone()
+    assert old.kind == .Column && old.title != "Sales" && old.series.len() == 4 && old.width_px == 480.0
+    // Two presses on the head open it as well, and a chart that is gone cannot be edited
+    let .Some(head) = r.scene.rect_of(card_part(id, "head")) else { assert false; return }
+    click(mut r, (head.x + 60.0, head.y + 12.0))
+    click(mut r, (head.x + 60.0, head.y + 12.0))
+    assert open_kind(r) == .Some(.Chart) && (r.st.app.charts[0].anchor_row, r.st.app.charts[0].anchor_col) == (0, 5)
+    press(mut r, .Escape)
+    order(mut r, .OpenChart { chart_id: 99 })
+    assert open_kind(r).is_none() && said(r).contains("gone")
+}
+
+test "builders: a chart is resized by its corner" {
+    let r = revenue()
+    send(mut r, .InsertChartFromSelection { kind: .Line })
+    let id = r.st.app.charts[0].id
+    let .Some(card) = r.scene.rect_of(chart_card_id(id)) else { assert false; return }
+    let at = (card.x + card.w - 6.0, card.y + card.h - 6.0)
+    input(mut r, .Down { x: at.0, y: at.1 })
+    input(mut r, .Move { x: at.0 - 80.0, y: at.1 - 50.0 })
+    input(mut r, .Move { x: at.0 - 100.0, y: at.1 + 30.0 })
+    let .Some(now) = r.scene.rect_of(chart_card_id(id)) else { assert false; return }
+    assert (now.x, now.y, now.w, now.h) == (card.x, card.y, 380.0, 310.0) && r.st.app.charts[0].width_px == 480.0
+    input(mut r, .Up { x: at.0 - 100.0, y: at.1 + 30.0 })
+    assert (r.st.app.charts[0].width_px, r.st.app.charts[0].height_px) == (380.0, 310.0) && r.st.app.chart_resize.is_none() && said(r).contains("380 × 310")
+    assert (r.st.app.charts[0].anchor_row, r.st.app.charts[0].anchor_col) == (0, 5)
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert r.st.app.charts[0].width_px == 480.0
+    // Not below the smallest size
+    drag(mut r, at, (card.x + 5.0, card.y + 5.0))
+    assert (r.st.app.charts[0].width_px, r.st.app.charts[0].height_px) == (CHART_MIN_W, CHART_MIN_H)
+    // A press alone changes nothing, and another message ends a drag
+    let before = r.st.app.revision
+    let .Some(small) = r.scene.rect_of(chart_card_id(id)) else { assert false; return }
+    click(mut r, (small.x + small.w - 5.0, small.y + small.h - 5.0))
+    send(mut r, .DragChartCorner { chart_id: id, start_x: 0.0, start_y: 0.0, x: 40.0, y: 40.0 })
+    assert r.st.app.chart_resize.is_some()
+    send(mut r, .CloseOverlays)
+    assert r.st.app.chart_resize.is_none() && r.st.app.revision == before
+}
+
+priv fn two_series(kind: engine.ChartKind, a: Vec<Option<f64>>, b: Vec<Option<f64>>) -> engine.EvaluatedChart {
+    let c = chart_of(kind, a)
+    c.series.push(engine.EvaluatedSeries { name: "B", color_rgb: 0x10B981, values: b.clone() })
+    c
+}
+
+test "builders: stacked parts touch, and the axis reaches to the highest stack" {
+    let c = two_series(.StackedColumn, [.Some(30.0), .Some(-10.0), .None], [.Some(50.0), .Some(-25.0), .Some(5.0)])
+    let a = value_axis(c, 5.0) ?? Axis { lo: 0.0, hi: 0.0, step: 1.0 }
+    assert a.hi >= 80.0 && a.hi <= 100.0 && a.lo <= -35.0 && a.lo >= -60.0
+    let area = ui.Rect { x: 10.0, y: 10.0, w: 300.0, h: 200.0 }
+    let up = stacked_blocks(c, a, area, false)
+    assert up.len() == 5
+    // The second part stands on the first, and those below zero hang on each other
+    assert up[1].at.y + up[1].at.h == up[0].at.y && up[1].at.x == up[0].at.x && up[0].at.w == up[1].at.w
+    assert up[3].at.y == up[2].at.y + up[2].at.h && up[2].value == -10.0
+    assert up[0].at.y + up[0].at.h == up[2].at.y && up[4].at.y + up[4].at.h == up[2].at.y
+    let flat = stacked_blocks(c, a, area, true)
+    assert flat.len() == 5 && flat[1].at.x == flat[0].at.x + flat[0].at.w && flat[3].at.x + flat[3].at.w == flat[2].at.x
+    // Side by side, the same values need less
+    let plain = value_axis(two_series(.Column, [.Some(30.0)], [.Some(50.0)]), 5.0) ?? a
+    assert plain.hi < 80.0
+}
+
+test "builders: values are written on every kind of chart, and short" {
+    assert compact_number(950.0) == "950" && compact_number(12500.0) == "12.5K" && compact_number(3.21e6) == "3.2M" && compact_number(-2.5e9) == "-2.5B" && compact_number(0.256) == "0.26"
+    let long: Vec<Option<f64>> = [.Some(((i * 7919) % 1000).to_f64() - 500.0) for i in 0..3000]
+    for kind in CHART_KINDS {
+        let r = blank()
+        let few: Vec<Option<f64>> = [.Some(12500.0), .Some(4000.0), .Some(7000.0)]
+        for values in [few, long.clone()] {
+            let sizes: [(f64, f64); 4] = [(480.0, 280.0), (90.0, 90.0), (2.0, 2.0), (1200.0, 800.0)]
+            for (w, h) in sizes {
+                let c = two_series(kind, values, values)
+                r.st.app.charts = [engine.EvaluatedChart { width_px: w, height_px: h, show_data_labels: true, x_axis_title: "Month", y_axis_title: "Kilometers per hour", ..c }]
+                send(mut r, .CloseOverlays)
+                assert is_drawn(r, chart_card_id(1)) && strokes(r) <= 5000 && triangles(r) <= 2500
+                if w != 480.0 || values.len() != 3 { continue }
+                let body = card_part(1, "body")
+                let round = kind is .Pie | .Donut
+                let labels = if round { body.child("plot").child("area").child("labels") } else { body.child("plot").child("labels") }
+                assert is_drawn(r, labels) && is_drawn(r, body.child("title_bottom")) == !round
+                let bottom = if is_flat(kind) { "Kilometers" } else { "Month" }
+                if !round { assert r.scene.a11y.speak(body.child("title_bottom")).contains(bottom) }
+            }
+        }
+    }
+}
+
+// ── Sorting, Duplicates & Splitting ─────────────────────────────────────────
+
+test "builders: sorting by two columns" {
+    let r = orders()
+    choose(mut r, "Data", "sort_range")
+    let st = r.st.app.builders.sort.clone()
+    assert st.has_header && (st.r0, st.c0, st.r1, st.c1) == (0, 0, 5, 1) && st.col_labels == ["Who", "Amount"]
+    act(mut r, part("levels", "add"))
+    assert r.st.app.builders.sort.levels.len() == 2 && !is_drawn(r, part("levels", "add"))
+    act(mut r, part("level_1", "order"))
+    press(mut r, .Enter)
+    assert open_kind(r).is_none() && column_text(r, 0, 0, 5) == "Who,Al,Al,Bo,Bo,Cy" && column_text(r, 1, 0, 5) == "Amount,5,2,3,3,9"
+    assert said(r).contains("Who, Amount") && takes_back(mut r, 1) && column_text(r, 0, 1, 2) == "Bo,Al"
+    // One level, by the other column, and the header is sorted as well
+    choose(mut r, "Data", "sort_range")
+    act(mut r, part("level_0", "column"))
+    act(mut r, part("levels", "add"))
+    act(mut r, part("level_1", "remove"))
+    assert r.st.app.builders.sort.levels.len() == 1 && r.st.app.builders.sort.levels[0].col == 1
+    act(mut r, builder_body_id().child("header"))
+    assert !r.st.app.builders.sort.has_header && r.st.app.builders.sort.col_labels[0] == "Column A"
+    confirm(mut r)
+    assert column_text(r, 1, 0, 5) == "2,3,3,5,9,Amount"
+}
+
+test "builders: removing duplicates asks for a column and counts" {
+    let r = orders()
+    choose(mut r, "Data", "dedupe")
+    act(mut r, part("picks", "none"))
+    confirm(mut r)
+    assert complains(r, "at least one column") && value(r, 5, 0) == "Cy"
+    act(mut r, part("picks", "all"))
+    confirm(mut r)
+    assert open_kind(r).is_none() && said(r) == "Removed 1 duplicate row; 4 left" && column_text(r, 0, 0, 5) == "Who,Bo,Al,Al,Cy,"
+    choose(mut r, "Data", "dedupe")
+    act(mut r, builder_body_id().child("column_1"))
+    confirm(mut r)
+    assert said(r) == "Removed 1 duplicate row; 3 left" && column_text(r, 1, 0, 4) == "Amount,3,5,9,"
+    choose(mut r, "Data", "dedupe")
+    confirm(mut r)
+    assert said(r).contains("No duplicate rows")
+    assert takes_back(mut r, 2) && column_text(r, 0, 1, 5) == "Bo,Al,Bo,Al,Cy"
+}
+
+test "builders: text to columns shows what it will do" {
+    let r = blank()
+    fill(mut r, 0, 0, ["a,1,,x", "b,2,,y", "c;3"])
+    send(mut r, .SelectCol { col: 0, extend: false })
+    choose(mut r, "Data", "split")
+    let st = r.st.app.builders.split.clone()
+    assert (st.r0, st.r1, st.col) == (0, 2, 0) && st.sample_lines.len() == 3
+    assert spoken(r, part("preview_0", "cell_3").child("text")).contains("x") && is_drawn(r, builder_body_id().child("preview_2"))
+    act(mut r, builder_body_id().child("consecutive"))
+    assert !is_drawn(r, part("preview_0", "cell_3")) && spoken(r, part("preview_0", "cell_2").child("text")).contains("x")
+    act(mut r, part("by_line_1", "by_5"))
+    assert is_drawn(r, builder_field_id(.SplitCustom))
+    confirm(mut r)
+    assert complains(r, "delimiter")
+    type_in(mut r, .SplitCustom, ";")
+    assert spoken(r, part("preview_2", "cell_1").child("text")).contains("3")
+    act(mut r, part("by_line_0", "by_0"))
+    confirm(mut r)
+    assert open_kind(r).is_none() && row_text(r, 0, 0, 3) == "a,1,x," && row_text(r, 1, 0, 2) == "b,2,y" && value(r, 2, 0) == "c;3"
+    assert engine.workbook_get_value(r.st.app.wb, r.st.app.active_sheet, 0, 1) is .Int { .. }
+    assert takes_back(mut r, 1) && value(r, 0, 0) == "a,1,,x"
+    select(mut r, 0, 0, 1, 1)
+    choose(mut r, "Data", "split")
+    assert open_kind(r).is_none() && said(r).contains("one column")
+}
+
+test "builders: a series in every direction and by a step" {
+    let r = blank()
+    put(mut r, 0, 0, "1")
+    select(mut r, 0, 0, 4, 0)
+    choose(mut r, "Edit", "fill_series")
+    assert r.st.app.builders.fill.direction == .Down && r.scene.focused() == builder_field_id(.FillStep)
+    // Typing goes into the first field
+    write(mut r, "abc")
+    assert r.st.app.builders.fill.step_input == "abc"
+    act(mut r, part("kind_line_0", "kind_3"))
+    press(mut r, .Enter)
+    assert complains(r, "not a number")
+    type_in(mut r, .FillStep, "3")
+    press(mut r, .Enter)
+    assert open_kind(r).is_none() && column_text(r, 0, 0, 4) == "1,3,9,27,81"
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert column_text(r, 0, 0, 4) == "1,,,,"
+    put(mut r, 9, 4, "2026-01-31")
+    select(mut r, 9, 2, 9, 4)
+    choose(mut r, "Edit", "fill_series")
+    assert r.st.app.builders.fill.direction == .Right
+    act(mut r, part("dir_line_0", "dir_3"))
+    act(mut r, part("kind_line_1", "kind_6"))
+    confirm(mut r)
+    assert shown(r, 9, 3) == "2025-12-31" && shown(r, 9, 2) == "2025-11-30"
+    pick_cell(mut r, 0, 0)
+    choose(mut r, "Edit", "fill_series")
+    assert open_kind(r).is_none() && said(r).contains("Select")
+}
+
+// ── Names & Rules ───────────────────────────────────────────────────────────
+
+test "builders: names are added, changed and deleted" {
+    let r = revenue()
+    select(mut r, 1, 1, 4, 1)
+    choose(mut r, "Data", "names")
+    assert r.st.app.builders.names.formula_input == "=Sheet1!$$B$$2:$$B$$5" && r.scene.focused() == builder_field_id(.NameText)
+    write(mut r, "1x")
+    press(mut r, .Enter)
+    assert app_builder_error(r.st.app).is_some() && r.st.app.builders.names.items.is_empty()
+    type_in(mut r, .NameText, "First")
+    press(mut r, .Enter)
+    assert open_kind(r) == .Some(.Names) && r.st.app.builders.names.items.len() == 1 && said(r).contains("First") && r.st.app.builders.names.name_input == ""
+    type_in(mut r, .NameText, "Rate")
+    type_in(mut r, .NameFormula, "0.5")
+    act(mut r, builder_body_id().child("scope"))
+    confirm(mut r)
+    assert r.st.app.builders.names.items.len() == 2 && is_drawn(r, builder_body_id().child("name_1"))
+    // Choosing one puts it in the form
+    let at: u64 = if r.st.app.builders.names.items[0].name == "Rate" { 0 } else { 1 }
+    assert r.st.app.builders.names.items[at].scope_label == "Sheet1" && r.st.app.builders.names.items[1 - at].scope_label == "Workbook"
+    act(mut r, part("name_$at", "pick"))
+    assert r.st.app.builders.names.formula_input == "=0.5" && r.st.app.builders.names.sheet_scoped
+    type_in(mut r, .NameFormula, "=2")
+    confirm(mut r)
+    assert r.st.app.builders.names.items.len() == 2
+    press(mut r, .Escape)
+    put(mut r, 8, 0, "=Rate*SUM(First)")
+    assert value(r, 8, 0) == "68"
+    choose(mut r, "Data", "names")
+    act(mut r, part("name_0", "remove"))
+    act(mut r, part("name_0", "remove"))
+    assert r.st.app.builders.names.items.is_empty() && open_kind(r) == .Some(.Names) && is_drawn(r, builder_body_id().child("none"))
+    press(mut r, .Escape)
+    assert value(r, 8, 0) == "#NAME?"
+    press_ctrl(mut r, .Char { ch: 'z' })
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert value(r, 8, 0) == "68"
+}
+
+test "builders: conditional formats of every kind are added and removed" {
+    let r = revenue()
+    select(mut r, 1, 1, 4, 4)
+    choose(mut r, "Format", "cond_manage")
+    assert r.st.app.builders.cf.range_input == "B2:E5"
+    type_in(mut r, .CfFill, "blue-ish")
+    confirm(mut r)
+    assert complains(r, "not a color")
+    type_in(mut r, .CfFill, "#FFC7CE")
+    act(mut r, builder_body_id().child("bold"))
+    act(mut r, part("op_line_1", "op_6"))
+    type_in(mut r, .CfVal1, "10")
+    confirm(mut r)
+    assert complains(r, "second value")
+    type_in(mut r, .CfVal2, "12")
+    confirm(mut r)
+    assert r.st.app.cond_format_count == 1 && open_kind(r) == .Some(.CondFormat) && spoken(r, part("rule_0", "text")).contains("between 10 and 12")
+    for (kind, text) in [(CF_TEXT_CONTAINS, "x"), (CF_BLANK, ""), (CF_NOT_BLANK, ""), (CF_FORMULA, "B2>20"), (CF_COLOR_SCALE, ""), (CF_DATA_BAR, "")] {
+        act(mut r, part("kind_line_${kind / 4}", "kind_$kind"))
+        if !text.is_empty() { type_in(mut r, .CfVal1, text) }
+        confirm(mut r)
+        assert app_builder_error(r.st.app).is_none() && r.st.app.cond_format_count == kind.to_u64() + 1 && fits(r)
+    }
+    act(mut r, part("rule_0", "remove"))
+    assert r.st.app.cond_format_count == 6 && spoken(r, part("rule_0", "text")).contains("text contains")
+    for _ in 0..6u32 { act(mut r, part("rule_0", "remove")) }
+    assert r.st.app.cond_format_count == 0 && is_drawn(r, builder_body_id().child("none"))
+    press(mut r, .Escape)
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert r.st.app.cond_format_count == 1
+}
+
+test "builders: validations of every kind are added and removed" {
+    let r = blank()
+    select(mut r, 0, 0, 3, 0)
+    choose(mut r, "Data", "validation")
+    confirm(mut r)
+    assert complains(r, "options")
+    type_in(mut r, .DvList, "Open, Late")
+    act(mut r, part("style_line_0", "style_1"))
+    act(mut r, builder_body_id().child("blank"))
+    confirm(mut r)
+    assert open_kind(r) == .Some(.Validation) && spoken(r, part("rule_0", "text")).contains("Open, Late (warning)")
+    let rules = engine.workbook_get_validations(r.st.app.wb, r.st.app.active_sheet)
+    assert rules.len() == 1 && !rules[0].allow_blank && r.st.app.active_list_options == ["Open", "Late"]
+    for (kind, val) in [(DV_WHOLE, "5"), (DV_DECIMAL, "1.5"), (DV_DATE, "2026-01-31"), (DV_TEXT_LENGTH, "3"), (DV_CUSTOM, "LEN(C1)>2")] {
+        act(mut r, part("kind_line_${kind / 3}", "kind_$kind"))
+        type_in(mut r, .DvRange, "${engine.col_index_to_letters(kind.to_u32() + 2)}1:${engine.col_index_to_letters(kind.to_u32() + 2)}9")
+        type_in(mut r, .DvVal1, val)
+        confirm(mut r)
+        assert app_builder_error(r.st.app).is_none() && app_validation_list(r.st.app).len() == kind.to_u64() + 1
+    }
+    for n in 0..6u64 {
+        act(mut r, part("rule_0", "remove"))
+        assert app_validation_list(r.st.app).len() == 5 - n
+    }
+    press(mut r, .Escape)
+    assert r.st.app.active_list_options.is_empty()
+}
+
+// ── Filter ──────────────────────────────────────────────────────────────────
+
+test "builders: the filter finds values and filters by a condition" {
+    let r = sales_rig()
+    select(mut r, 0, 0, 5, 1)
+    send(mut r, .ToggleAutoFilter)
+    click(mut r, chip_point(r, 0, 0))
+    assert r.scene.focused() == filter_search_id()
+    write(mut r, "nor")
+    assert r.st.app.filter_query == "nor" && filter_found(r.st.app).len() == 1 && is_drawn(r, filter_panel_id().child("picks").child("found"))
+    let .Some(panel) = r.scene.rect_of(filter_panel_id()) else { assert false; return }
+    assert panel.h == filter_popup_h(r.st.app, 0).0
+    press(mut r, .Enter)
+    assert r.st.app.filter_popup_col.is_none() && r.st.app.filtered_rows.len() == 3
+    // None and All work on what was found
+    send(mut r, .OpenFilterPopup { col: 0 })
+    send(mut r, .FilterSelectAll)
+    send(mut r, .UpdateFilterSearch { text: "NORTH" })
+    send(mut r, .FilterSelectNone)
+    assert r.st.app.filter_popup_checked.len() == 3 && !r.st.app.filter_popup_checked.contains("North")
+    send(mut r, .ApplyFilterPopup)
+    assert r.st.app.filter_popup_col.is_some() && said(r).contains("at least one")
+    send(mut r, .UpdateFilterSearch { text: "" })
+    send(mut r, .ApplyFilterPopup)
+    assert r.st.app.filtered_rows.len() == 2
+    send(mut r, .ClearColFilter { col: 0 })
+
+    send(mut r, .OpenFilterPopup { col: 1 })
+    act(mut r, filter_panel_id().child("mode").child("by_condition"))
+    assert r.scene.focused() == filter_value_id()
+    act(mut r, filter_panel_id().child("ops_0").child("op_3"))
+    press(mut r, .Enter)
+    assert r.st.app.filter_error.is_some() && is_drawn(r, filter_panel_id().child("error"))
+    let .Some(box) = r.scene.rect_of(filter_panel_id()) else { assert false; return }
+    assert box.h == filter_popup_h(r.st.app, 1).0
+    write(mut r, "100")
+    press(mut r, .Enter)
+    assert r.st.app.filter_popup_col.is_none() && r.st.app.filtered_rows.len() == 2 && drawn(r, 0, 3).contains("750")
+    assert app_col_criteria(r.st.app, 1) is .Some(.Compare { op: .Ge, .. })
+    // It opens with that condition, which another one takes the place of
+    send(mut r, .OpenFilterPopup { col: 1 })
+    assert r.st.app.filter_op_idx == 3 && r.st.app.filter_value_input == "100"
+    send(mut r, .SetFilterMode { by_condition: true })
+    send(mut r, .SetFilterOp { op_idx: 8 })
+    send(mut r, .UpdateFilterValue { text: "1" })
+    send(mut r, .ApplyFilterPopup)
+    assert r.st.app.filtered_rows.len() == 4 && app_col_criteria(r.st.app, 1) is .Some(.TopN { count: 1, top: true })
+}
+
+// ── On the Server ───────────────────────────────────────────────────────────
+
+test "builders: live pivot tables, sorting, duplicates and splitting" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("bx-data")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        let _ = agent_does(who, doc, "Orders", line_ops([line.clone() for line in ORDERS]))
+        live_send(mut r, .CloseOverlays)
+        live_pick(mut r, 2, 1)
+
+        live_tell(mut r, .Open { kind: .Sort })
+        assert r.st.app.builders.sort.has_header && r.st.app.builders.sort.col_labels == ["Who", "Amount"]
+        live_tell(mut r, .SortAdd)
+        live_tell(mut r, .SortDir { index: 1 })
+        live_tell(mut r, .Apply)
+        assert open_kind(r).is_none() && live_column(r, 0, 0, 5) == "Who,Al,Al,Bo,Bo,Cy" && live_column(r, 1, 1, 3) == "5,2,3"
+        live_ctrl(mut r, 'z')
+        assert live_column(r, 0, 1, 3) == "Bo,Al,Bo"
+
+        live_tell(mut r, .Open { kind: .Dedupe })
+        live_tell(mut r, .DedupeAll { on: false })
+        live_tell(mut r, .Apply)
+        assert complains(r, "at least one column")
+        live_tell(mut r, .DedupeAll { on: true })
+        live_tell(mut r, .Apply)
+        assert said(r) == "Removed 1 duplicate row; 4 left" && live_column(r, 0, 0, 5) == "Who,Bo,Al,Al,Cy,"
+
+        live_tell(mut r, .Open { kind: .Pivot })
+        assert r.st.app.builders.pivot.headers == ["Who", "Amount"]
+        live_tell(mut r, .PivotValue { name: "Amount" })
+        live_tell(mut r, .Apply)
+        assert complains(r, "value field")
+        live_tell(mut r, .PivotValue { name: "Amount" })
+        live_tell(mut r, .Apply)
+        assert open_kind(r).is_none() && r.st.app.tabs.len() == 2 && app_active_sheet_name(r.st.app) == "Pivot1" && r.st.app.pivots.len() == 1
+        assert drawn(r, 1, 0).contains("Al") && drawn(r, 1, 1).contains("7") && drawn(r, 4, 1).contains("19")
+        if who.doc_state(doc) is .Ok(state) { assert state.sheets.len() == 2 && state.sheets[1].pivots.len() == 1 } else { assert false }
+        live_send(mut r, .SwitchSheet { sheet: r.st.app.tabs[0].id })
+        live_pick(mut r, 1, 0)
+        live_tell(mut r, .Open { kind: .Pivot })
+        live_tell(mut r, .PivotNewSheet { on: false })
+        live_type(mut r, .PivotDest, "A1")
+        live_tell(mut r, .Apply)
+        // The server refuses to write over the source, and the dialog says so
+        assert open_kind(r) == .Some(.Pivot) && app_builder_error(r.st.app).is_some()
+        live_type(mut r, .PivotDest, "F1")
+        live_tell(mut r, .Apply)
+        assert open_kind(r).is_none() && live_cell(r, 1, 5).text == "Al"
+
+        let _ = agent_does(who, doc, "Texts", [agent_sets("J1", "a|1"), agent_sets("J2", "b|2")])
+        live_select(mut r, 0, 9, 1, 9)
+        live_tell(mut r, .Open { kind: .Split })
+        live_tell(mut r, .SplitPreset { preset: SPLIT_PIPE })
+        assert spoken(r, part("preview_1", "cell_1").child("text")).contains("2")
+        live_tell(mut r, .Apply)
+        assert open_kind(r).is_none() && live_row(r, 0, 9, 10) == "a,1" && live_row(r, 1, 9, 10) == "b,2"
+        assert stop_server(move srv)
+    }
+}
+
+test "builders: live filling, dates and whole rows and columns" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("bx-fill")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        let _ = agent_does(who, doc, "Start", line_ops(["a|1|=B1*2", "b|2|=B2*2", "c", "d"]))
+        live_send(mut r, .CloseOverlays)
+
+        live_select(mut r, 0, 1, 1, 2)
+        live_send(mut r, .FillBeside)
+        assert live_column(r, 1, 0, 4) == "1,2,3,4," && live_cell(r, 3, 2).text == "=B4*2" && label(r) == "B1:C4"
+        live_ctrl(mut r, 'z')
+        assert live_column(r, 1, 0, 4) == "1,2,,,"
+
+        // Over what is there, and with a line that is no series
+        let _ = agent_does(who, doc, "More", line_ops(["", "", "", "", "", "", "Q1|Q2|z|z", "7||z|z", "2026-01-31"]))
+        live_select(mut r, 6, 0, 7, 1)
+        live_send(mut r, .StartFillDrag)
+        live_send(mut r, .UpdateFillDrag { row: 7, col: .Some(4) })
+        assert r.st.app.fill_preview_end_col == 4
+        live_send(mut r, .EndFillDrag)
+        assert live_row(r, 6, 0, 4) == "Q1,Q2,Q3,Q4,Q5" && live_row(r, 7, 0, 4) == "7,,7,,7" && label(r) == "A7:E8"
+        live_ctrl(mut r, 'z')
+        assert live_row(r, 6, 0, 4) == "Q1,Q2,z,z,"
+
+        live_select(mut r, 0, 2, 1, 4)
+        live_ctrl(mut r, 'r')
+        assert live_row(r, 1, 2, 4) == "=B2*2,=C2*2,=D2*2"
+
+        live_select(mut r, 8, 0, 8, 2)
+        live_tell(mut r, .Open { kind: .FillSeries })
+        assert r.st.app.builders.fill.direction == .Right
+        live_tell(mut r, .FillKind { kind: .DateMonth })
+        live_type(mut r, .FillStep, "x")
+        live_tell(mut r, .Apply)
+        assert complains(r, "not a number")
+        live_type(mut r, .FillStep, "")
+        live_tell(mut r, .Apply)
+        assert open_kind(r).is_none() && live_cell(r, 8, 1).display == "2026-02-28" && live_cell(r, 8, 2).display == "2026-03-31"
+
+        r.st.app.clock = .Some(46037.5)
+        live_pick(mut r, 12, 6)
+        live_ctrl(mut r, ';')
+        assert live_cell(r, 12, 6).display.starts_with("2026-01-") && live_cell(r, 12, 6).fmt.num_fmt == protocol.num_fmt_name(.DateIso)
+        live_ctrl(mut r, 'z')
+        assert live_cell(r, 12, 6).text == ""
+
+        live_input(mut r, .Key { key: .Space, mods: ui.Mods { cmd: true } })
+        assert app_selection(r.st.app) == (0, r.st.app.total_rows - 1, 6, 6)
+        live_pick(mut r, 12, 6)
+        live_input(mut r, .Key { key: .Space, mods: ui.Mods { shift: true } })
+        assert app_selects_whole_rows(r.st.app) && app_selection(r.st.app).0 == 12
+        assert stop_server(move srv)
+    }
+}
+
+test "builders: live charts are edited and resized" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("bx-charts")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        let _ = agent_does(who, doc, "Revenue", revenue_ops())
+        live_send(mut r, .CloseOverlays)
+        live_pick(mut r, 1, 1)
+        live_send(mut r, .InsertChartFromSelection { kind: .StackedColumn })
+        let id = r.st.app.charts[0].id
+        assert r.st.app.charts[0].kind == .StackedColumn && triangles(r) >= 64
+        live_tell(mut r, .OpenChart { chart_id: id })
+        live_tell(mut r, .ChartKind { kind: .Donut })
+        live_type(mut r, .ChartTitle, "Share")
+        live_type(mut r, .ChartX, "Region")
+        live_type(mut r, .ChartY, "Units")
+        live_tell(mut r, .ChartLabels)
+        live_tell(mut r, .ChartResize { dw: 20.0, dh: 0.0 })
+        live_type(mut r, .ChartSeries, "nothing here")
+        live_tell(mut r, .Apply)
+        assert open_kind(r) == .Some(.Chart) && app_builder_error(r.st.app).is_some()
+        live_type(mut r, .ChartSeries, "Last=E2:E5@#112233")
+        live_tell(mut r, .Apply)
+        let c = r.st.app.charts[0].clone()
+        assert open_kind(r).is_none() && c.kind == .Donut && c.title == "Share" && c.x_axis_title == "Region" && c.y_axis_title == "Units" && c.show_data_labels
+        assert c.width_px == 500.0 && c.series.len() == 1 && c.series[0].name == "Last" && is_drawn(r, plot_id(id).child("area").child("labels"))
+        // Blank titles are taken away
+        live_tell(mut r, .OpenChart { chart_id: id })
+        live_type(mut r, .ChartX, "")
+        live_tell(mut r, .Apply)
+        assert r.st.app.charts[0].x_axis_title == "" && r.st.app.charts[0].y_axis_title == "Units"
+        live_ctrl(mut r, 'z')
+        live_ctrl(mut r, 'z')
+        assert r.st.app.charts[0].kind == .StackedColumn && r.st.app.charts[0].series.len() == 4
+
+        let .Some(card) = r.scene.rect_of(chart_card_id(id)) else { assert false; return }
+        let at = (card.x + card.w - 5.0, card.y + card.h - 5.0)
+        live_input(mut r, .Down { x: at.0, y: at.1 })
+        live_input(mut r, .Move { x: at.0 - 60.0, y: at.1 + 40.0 })
+        live_input(mut r, .Up { x: at.0 - 60.0, y: at.1 + 40.0 })
+        assert (r.st.app.charts[0].width_px, r.st.app.charts[0].height_px) == (420.0, 320.0)
+        if who.doc_state(doc) is .Ok(state) { assert state.sheets[0].charts[0].width_px == 420.0 } else { assert false }
+        assert stop_server(move srv)
+    }
+}
+
+test "builders: live names, rules and filters" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("bx-rules")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        let _ = agent_does(who, doc, "Sales", sales_ops())
+        live_send(mut r, .CloseOverlays)
+        live_select(mut r, 1, 1, 5, 1)
+
+        live_tell(mut r, .Open { kind: .Names })
+        live_type(mut r, .NameText, "Amounts")
+        live_tell(mut r, .Apply)
+        live_type(mut r, .NameText, "Local")
+        live_type(mut r, .NameFormula, "3")
+        live_tell(mut r, .NameScope)
+        live_tell(mut r, .Apply)
+        assert r.st.app.builders.names.items.len() == 2 && app_builder_error(r.st.app).is_none()
+        // One of an agent shows up while the dialog is open
+        let _ = agent_does(who, doc, "Name", [.SetDefinedName { name: "Third", formula: "=3" }])
+        live_send(mut r, .ServerNews { events: Vec.new(), lost: .None })
+        assert open_kind(r) == .Some(.Names) && r.st.app.builders.names.items.len() == 3
+        for _ in 0..3u32 { live_tell(mut r, .NameDelete { index: 0 }) }
+        assert r.st.app.builders.names.items.is_empty()
+        if who.inspect(doc) is .Ok(seen) { assert seen.defined_names.is_empty() } else { assert false }
+
+        live_tell(mut r, .Open { kind: .CondFormat })
+        assert r.st.app.builders.cf.range_input == "B2:B6"
+        live_type(mut r, .CfVal1, "100")
+        live_tell(mut r, .CfBold)
+        live_tell(mut r, .Apply)
+        live_tell(mut r, .CfKind { idx: CF_DATA_BAR })
+        live_tell(mut r, .Apply)
+        assert app_builder_error(r.st.app).is_none() && r.st.app.cond_format_count == 2 && app_cond_format_list(r.st.app)[0].contains("greater than 100")
+        if who.doc_state(doc) is .Ok(state) { assert state.sheets[0].cond_formats[0].bold == .Some(true) } else { assert false }
+        live_tell(mut r, .CfRemove { index: 0 })
+        assert app_cond_format_list(r.st.app).len() == 1 && app_cond_format_list(r.st.app)[0].contains("data bar")
+
+        live_tell(mut r, .Open { kind: .Validation })
+        live_tell(mut r, .DvKind { idx: DV_WHOLE })
+        live_tell(mut r, .DvOp { idx: 6 })
+        live_type(mut r, .DvVal1, "9")
+        live_type(mut r, .DvVal2, "1")
+        live_tell(mut r, .Apply)
+        assert complains(r, "larger")
+        live_type(mut r, .DvVal2, "900")
+        live_tell(mut r, .DvStyle { idx: 2 })
+        live_tell(mut r, .Apply)
+        assert app_validation_list(r.st.app).len() == 1 && app_validation_list(r.st.app)[0].contains("between 9 and 900 (information)")
+        live_tell(mut r, .DvRemove { index: 0 })
+        assert app_validation_list(r.st.app).is_empty()
+        live_tell(mut r, .Close)
+
+        live_select(mut r, 0, 0, 5, 1)
+        live_send(mut r, .ToggleAutoFilter)
+        live_send(mut r, .OpenFilterPopup { col: 0 })
+        live_send(mut r, .UpdateFilterSearch { text: "north" })
+        live_send(mut r, .ApplyFilterPopup)
+        assert r.st.app.filtered_rows.len() == 3
+        live_send(mut r, .ClearColFilter { col: 0 })
+        live_send(mut r, .OpenFilterPopup { col: 1 })
+        live_send(mut r, .SetFilterMode { by_condition: true })
+        live_send(mut r, .SetFilterOp { op_idx: 3 })
+        live_send(mut r, .UpdateFilterValue { text: "100" })
+        live_send(mut r, .ApplyFilterPopup)
+        assert r.st.app.filtered_rows.len() == 2 && app_col_criteria(r.st.app, 1) is .Some(.Compare { op: .Ge, .. })
+        live_send(mut r, .OpenFilterPopup { col: 1 })
+        live_send(mut r, .SetFilterMode { by_condition: true })
+        live_send(mut r, .SetFilterOp { op_idx: 8 })
+        live_send(mut r, .UpdateFilterValue { text: "2" })
+        live_send(mut r, .ApplyFilterPopup)
+        assert r.st.app.filtered_rows.len() == 3 && app_col_criteria(r.st.app, 1) is .Some(.TopN { count: 2, top: true })
+        assert stop_server(move srv)
+    }
+}
