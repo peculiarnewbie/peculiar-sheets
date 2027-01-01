@@ -57,7 +57,7 @@ bun run --conditions=browser experiments/blood-engine/compare-bun.ts
 
 ### Building the Apps on Linux
 
-`scripts/build-linux.sh` builds `ps_server`, `ps_cli` and `ps_desktop` with Blood v0.0.28. The desktop app needs a Vulkan driver, [wgpu-native v29](https://github.com/gfx-rs/wgpu-native/releases) unpacked in `~/.local/wgpu-native` (or `$WGPU_NATIVE`), and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. When it runs, it uses `zenity` for file dialogs, `xdg-open` for links, and the DejaVu Sans and Noto Sans fonts for icons and italics.
+`scripts/build-linux.sh` builds `ps_server`, `ps_cli` and `ps_desktop` with Blood v0.0.28. The desktop app needs a Vulkan driver, [wgpu-native v29](https://github.com/gfx-rs/wgpu-native/releases) unpacked in `~/.local/wgpu-native` (or `$WGPU_NATIVE`), and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. When it runs, it uses `zenity` for file dialogs and `xdg-open` for links. Most icons are vectors that the app draws itself, so they need no icon font. Install Noto Sans for numbers and italics, and DejaVu Sans for the few symbols that are still text, such as check marks.
 
 ## Head-to-Head Comparison in Bun 1.4.4 (50,000 Rows)
 
