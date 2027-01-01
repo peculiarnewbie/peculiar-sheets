@@ -1,0 +1,812 @@
+/// The sheet tabs, the right end of the menu bar, the bottom bar, and the popups that these open. Also what
+/// is drawn over the grid about a change of an agent and about an error in the active cell.
+namespace desktop
+
+// ── Tabs: Layout ────────────────────────────────────────────────────────────
+//
+// Worked out from the state alone, without measuring text, so that an update can bring a tab into view and
+// drawing finds it there.
+
+const TAB_BUTTON_W: f32 = 26.0
+const TAB_STEP_W: f32 = 20.0
+const TAB_GAP: f32 = 2.0
+/// Room at each side of a name. At the right, it also has the button for the menu.
+const TAB_PAD: f32 = 12.0
+const TAB_MENU_W: f32 = 18.0
+const TAB_MIN_W: f32 = 56.0
+pub const TAB_MAX_W: f32 = 180.0
+/// A tab that is cut off at the end is drawn if this much of it fits.
+const TAB_CUT_W: f32 = 44.0
+const TAB_RENAME_W: f32 = 150.0
+/// What the tabs have for sure, and the most of the window that they take.
+pub const TABS_MIN_W: f32 = 200.0
+const TABS_SHARE: f32 = 0.55
+/// Wheel distance for one tab
+pub const TAB_WHEEL_STEP: f32 = 60.0
+const BOTTOM_GAP: f32 = 12.0
+const BOTTOM_PAD: f32 = 8.0
+const ZOOM_W: f32 = 104.0
+
+/// About how wide a character of bold Segoe UI is at the size of the tabs, rather more than less.
+priv fn tab_char_w(ch: u32) -> f32 {
+    if ch > 0x2000 { return UI_FONT_PT * 1.05 }
+    if ch == 'i' || ch == 'l' || ch == 'j' || ch == '.' || ch == ' ' || ch == 'I' { return UI_FONT_PT * 0.36 }
+    if ch == 'm' || ch == 'w' || ch == 'M' || ch == 'W' { return UI_FONT_PT * 0.98 }
+    if ch >= 'A' && ch <= 'Z' { UI_FONT_PT * 0.72 } else { UI_FONT_PT * 0.62 }
+}
+
+/// The same whether the tab is active or not, so that switching moves nothing.
+pub fn tab_width(name: str) -> f32 {
+    let w = TAB_PAD + TAB_MENU_W + 4.0
+    for ch in name.chars() {
+        let c: u32 = ch
+        w = w + tab_char_w(c)
+    }
+    std.f32.clamp(std.f32.ceil(w), TAB_MIN_W, TAB_MAX_W)
+}
+
+/// By place in `tabs`, those of sheets that are not hidden.
+pub fn shown_tabs(s: DesktopApp) -> Vec<u64> { [i for i in 0..s.tabs.len() if !s.tabs[i].hidden] }
+
+/// The buttons beside the tabs, with the gaps between them.
+priv fn tabs_controls_w() -> f32 { 2.0 * TAB_BUTTON_W + 2.0 * TAB_STEP_W + 4.0 * TAB_GAP }
+
+/// Width of the whole area: what it needs, but never so much that the rest of the bar has too little.
+pub fn tabs_area_w(s: DesktopApp) -> f32 {
+    let need = tabs_controls_w()
+    for i in shown_tabs(s) { need = need + tab_width(s.tabs[i].name) + TAB_GAP }
+    if s.rename_open { need = need + TAB_RENAME_W }
+    std.f32.clamp(need, TABS_MIN_W, std.num.max<f32>(s.window_w * TABS_SHARE, TABS_MIN_W))
+}
+
+/// For the tabs themselves.
+priv fn tabs_room(s: DesktopApp) -> f32 { tabs_area_w(s) - tabs_controls_w() }
+
+/// The tab from which on all the others fit. Scrolling further would only leave room unused.
+priv fn tab_last_first(s: DesktopApp, shown: Vec<u64>) -> u64 {
+    let used: f32 = 0.0
+    let at = shown.len()
+    while at > 0 {
+        used = used + tab_width(s.tabs[shown[at - 1]].name) + TAB_GAP
+        if used > tabs_room(s) { break }
+        at = at - 1
+    }
+    std.num.min<u64>(at, std.u64.saturating_sub(shown.len(), 1))
+}
+
+priv fn tab_first_drawn(s: DesktopApp, shown: Vec<u64>) -> u64 { std.num.min<u64>(s.tab_first, tab_last_first(s, shown)) }
+
+/// A drawn tab: its place in `tabs`, left edge in the window, and width.
+@derive(Copy)
+pub struct TabBox { pub index: u64, pub x: f32, pub w: f32, pub cut: bool }
+
+pub fn tab_boxes(s: DesktopApp) -> Vec<TabBox> {
+    let shown = shown_tabs(s)
+    let out: Vec<TabBox> = Vec.new()
+    let x: f32 = 0.0
+    let room = tabs_room(s)
+    let from = BOTTOM_PAD + 2.0 * TAB_BUTTON_W + TAB_STEP_W + 3.0 * TAB_GAP
+    for n in tab_first_drawn(s, shown)..shown.len() {
+        let i = shown[n]
+        let want = tab_width(s.tabs[i].name)
+        if s.rename_open && s.tabs[i].id == s.active_sheet { want = std.num.max<f32>(want, TAB_RENAME_W) }
+        let w = std.num.min<f32>(want, room - x)
+        // The first one is always there
+        if w < want && w < TAB_CUT_W && !out.is_empty() { break }
+        out.push(TabBox { index: i, x: from + x, w, cut: w < want })
+        x = x + w + TAB_GAP
+        if w < want { break }
+    }
+    move out
+}
+
+priv fn tab_is_drawn(s: DesktopApp, sheet: engine.SheetId) -> bool {
+    for b in tab_boxes(s) { if s.tabs[b.index].id == sheet { return true } }
+    false
+}
+
+/// Scroll the tabs no further than needed to show all of this one.
+priv fn tab_reveal(mut s: DesktopApp, sheet: engine.SheetId) {
+    let shown = shown_tabs(s)
+    for n in 0..shown.len() {
+        if s.tabs[shown[n]].id != sheet { continue }
+        let first = tab_first_drawn(s, shown)
+        if n < first {
+            s.tab_first = n
+            return
+        }
+        while first < n {
+            let used: f32 = 0.0
+            for k in first..=n { used = used + tab_width(s.tabs[shown[k]].name) + (if k < n { TAB_GAP } else { 0.0 }) }
+            if s.rename_open && s.tabs[shown[n]].id == s.active_sheet { used = used + std.num.max<f32>(TAB_RENAME_W - tab_width(s.tabs[shown[n]].name), 0.0) }
+            if used <= tabs_room(s) { break }
+            first = first + 1
+        }
+        s.tab_first = first
+        return
+    }
+}
+
+priv fn tab_scroll(mut s: DesktopApp, delta: i32) {
+    let shown = shown_tabs(s)
+    let to = tab_first_drawn(s, shown).to_i64() + delta.to_i64()
+    s.tab_first = std.num.clamp<i64>(to, 0, tab_last_first(s, shown).to_i64()).to_u64()
+}
+
+// ── Controls ────────────────────────────────────────────────────────────────
+
+/// Moves over the node just drawn show what it does.
+priv fn chrome_tip(s: DesktopApp, key: str, label: str, keys: str, mut v: ui.View<AppMsg>) {
+    let (id, label, keys) = ("chrome_$key", label.clone(), keys.clone())
+    v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move e => tip_reply(s, id, label, keys, e) }
+}
+
+/// A button with only an icon. Without `enabled` it is dimmed and does nothing.
+priv fn icon_button(s: DesktopApp, p: Palette, key: str, icon: Icon, label: str, w: f32, enabled: bool, move msg: AppMsg, mut v: ui.View<AppMsg>) {
+    let l = pill_looks(p)
+    let style = v.style(if enabled { l.plain } else { l.off })
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(22.0), style, align: .Center, justify: .Center }) { mut v =>
+        draw_icon_sized(mut v, "icon", icon, 14.0, if enabled { p.text } else { p.disabled })
+    }
+    if enabled { v.on_click(move msg) }
+    v.describe_label(label)
+    chrome_tip(s, key, label, "", mut v)
+}
+
+/// A button that opens a popup, which its `▾` says.
+priv struct DropButton { key: str, label: str, tip: str, open: bool, dot: Option<ui.Color> = .None, color: ui.Color, hollow: bool = false, arrow: bool = true, font: ui.Font }
+
+priv fn drop_button(s: DesktopApp, p: Palette, b: DropButton, max_text: f32, move msg: AppMsg, mut v: ui.View<AppMsg>) {
+    let l = pill_looks(p)
+    let style = v.style(ui.Style { pad: ui.Insets.xy(6.0, 0.0), bg: .Some(if b.open { p.pressed } else { ui.Color.clear() }), ..l.plain })
+    let words = ink(mut v, b.color, b.font)
+    let dot = b.dot ?? p.accent
+    let mark = v.style(if b.hollow { ui.Style { border: .Some(dot), border_w: 1.5, radius: 4.0 } } else { ui.Style { bg: .Some(dot), radius: 4.0 } })
+    v.row(b.key, ui.Box { w: .Hug, h: .Fixed(22.0), style, align: .Center, gap: 5.0 }) { mut v =>
+        if b.dot.is_some() { v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: mark }) }
+        v.text("label", fit_text(b.label, b.font, max_text, mut v), words)
+        if b.arrow { draw_icon_sized(mut v, "list", .ChevronDown, 10.0, p.muted) }
+    }
+    v.on_click(move msg)
+    v.describe_label(b.label)
+    chrome_tip(s, b.key, b.tip, "", mut v)
+}
+
+// ── Menu Bar: Right End ─────────────────────────────────────────────────────
+
+pub fn live_badge_text(s: DesktopApp) -> str { if !s.remote.live { "Local" } else if s.remote.lost.is_some() { "Offline" } else { "Live" } }
+
+priv fn document_name(s: DesktopApp) -> str {
+    match s.file_path {
+        .Some(path) => path_file_name(path)
+        .None => "Untitled"
+    }
+}
+
+const DOC_NAME_W: f32 = 190.0
+const SAVE_W: f32 = 52.0
+const THEME_W: f32 = 26.0
+const CHROME_GAP: f32 = 6.0
+
+priv fn live_color(s: DesktopApp, p: Palette) -> ui.Color { if !s.remote.live { p.muted } else if s.remote.lost.is_some() { p.error } else { p.positive } }
+
+priv fn draw_top_chrome(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let (bold, plain) = (font_semibold(UI_FONT_PT), font_text(UI_FONT_PT))
+    let lost = s.remote.live && s.remote.lost.is_some()
+    let tip = if lost { "The server cannot be reached" } else if s.remote.live { "Connection, recent changes and open documents" } else { "This document is only in this window" }
+    drop_button(s, p, DropButton {
+        key: "live", label: live_badge_text(s), tip, open: s.chrome_popup == .Live, dot: .Some(live_color(s, p)), hollow: !s.remote.live,
+        color: if lost { p.error } else { p.text }, font: bold,
+    }, 80.0, .ToggleChromePopup { popup: .Live }, mut v)
+    v.spacer("gap_live", .Fixed(CHROME_GAP), .Fixed(1.0))
+    let saved_file = s.file_path.is_some()
+    drop_button(s, p, DropButton {
+        key: "document", label: document_name(s), tip: if saved_file { "File and export" } else { "Save this workbook to a file" }, open: s.chrome_popup == .Document,
+        color: p.text, arrow: saved_file, font: plain,
+    }, DOC_NAME_W, if saved_file { .ToggleChromePopup { popup: .Document } } else { .TriggerSaveAs }, mut v)
+    v.spacer("gap_document", .Fixed(CHROME_GAP), .Fixed(1.0))
+    if s.unsaved {
+        let look = v.style(ui.Style { font: bold, radius: 4.0, text_trim: .Cap, ..primary_button(p, quiet_button(p, p.text)) })
+        v.button_box("save", "Save", .Fixed(SAVE_W), .Fixed(20.0), look, .TriggerSave)
+        v.describe_label("Save")
+        chrome_tip(s, "save", "Save", "Ctrl+S", mut v)
+    } else {
+        let quiet = v.style(ui.Style { color: .Some(p.muted), font: plain, text_align: .Some(.Center) })
+        v.text_box("saved", "Saved", .Fixed(SAVE_W), .Hug, quiet)
+    }
+    v.spacer("gap_theme", .Fixed(CHROME_GAP), .Fixed(1.0))
+    let dark = s.theme == .Dark
+    icon_button(s, p, "theme", if dark { .Sun } else { .Moon }, "Switch to ${if dark { "Light" } else { "Dark" }} theme", THEME_W, true, .ToggleTheme, mut v)
+}
+
+// ── Bottom Bar: Tabs ────────────────────────────────────────────────────────
+
+priv fn draw_tabs(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let shown = shown_tabs(s)
+    let boxes = tab_boxes(s)
+    let first = tab_first_drawn(s, shown)
+    let more = first < tab_last_first(s, shown)
+    let clip = v.style(ui.Style { clip_children: true, snap_children: true })
+    v.row("tabs", ui.Box { w: .Fixed(tabs_area_w(s)), h: .Fill, style: clip, gap: TAB_GAP, align: .Center }) { mut v =>
+        icon_button(s, p, "add", .Plus, "New Sheet", TAB_BUTTON_W, true, .AddSheet, mut v)
+        icon_button(s, p, "list", .SheetList, "All Sheets", TAB_BUTTON_W, true, .ToggleChromePopup { popup: .SheetList }, mut v)
+        icon_button(s, p, "prev", .ChevronLeft, "Earlier Sheets", TAB_STEP_W, first > 0, .ScrollTabs { delta: -1 }, mut v)
+        for b in boxes { draw_tab(s, p, b, mut v) }
+        icon_button(s, p, "next", .ChevronRight, "More Sheets", TAB_STEP_W, more, .ScrollTabs { delta: 1 }, mut v)
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel)) { move e =>
+        // Down and to the right both go on
+        if e.kind is .Wheel { dx, dy, .. } { .Send(.WheelTabs { distance: if dx != 0.0 { dx } else { dy } }) } else { .Pass }
+    }
+}
+
+priv fn draw_tab(s: DesktopApp, p: Palette, b: TabBox, mut v: ui.View<AppMsg>) {
+    let (id, name) = (s.tabs[b.index].id, s.tabs[b.index].name.clone())
+    let on = id == s.active_sheet
+    if on && s.rename_open {
+        let problem = app_rename_problem(s).is_some()
+        let spec = hinted_spec(mut v, p, .Fixed(b.w), if problem { p.error } else { p.accent }, s.rename_field.value)
+        v.text_field("rename_input", "Sheet name", s.rename_field, spec, { move change => AppMsg.EditRenameField { change: move change } })
+        v.describe_label("Sheet name")
+        v.on_key(.Enter, ui.Mods {}, .CommitRenameSheet)
+        v.on_key(.Escape, ui.Mods {}, .CancelRenameSheet)
+        v.on_input_masked(ui.InputMask.of(.Move).with(.Leave).with(.Blur)) { move e =>
+            if e.kind is .Blur { .Send(.RenameBlurred) } else { hover_reply(s, if e.kind is .Leave { .Default } else { .Text }) }
+        }
+        return
+    }
+    let font = if on { font_bold(UI_FONT_PT) } else { font_text(UI_FONT_PT) }
+    let base = ui.Style { radius: 0.0, text_trim: .Cap, font, ..quiet_button(p, if on { p.accent } else { p.muted }) }
+    let face = v.style(if on { ui.Style { hover_bg: .Some(p.canvas), pressed_bg: .Some(p.canvas), ..base } } else { base })
+    let back = v.style(if on { ui.Style { bg: .Some(p.canvas), clip_children: true } } else { ui.Style { clip_children: true } })
+    let arrow = v.style(quiet_button(p, p.accent))
+    let fitted = fit_text(name, font, b.w - TAB_MENU_W - 8.0, mut v)
+    let cut = fitted != name
+    let tip = "chrome_tab_${id.raw}"
+    v.row_at("tab", b.index, ui.Box { w: .Fixed(b.w), h: .Fill, style: back, align: .Center }) { mut v =>
+        if on { let _ = paint_block(mut v, 0.0, 0.0, b.w, 2.0, p.accent) }
+        // As much room before the name as the arrow takes after it, where there is enough
+        v.button_box("name", fitted, .Fill, .Fill, face, .SwitchSheet { sheet: id })
+        v.describe_label(if on { "$name, active sheet" } else { name.clone() })
+        // A left press reaches only the control under the pointer, not the tab around it
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Leave)) { move e =>
+            if e.kind is .Down { .. } { return tab_press(s, id, e) }
+            if cut { tip_reply(s, tip, name, "", e) } else { .Pass }
+        }
+        if on {
+            let open = s.context_menu is .Some(cm) && cm.target == .Sheet { id }
+            let y = full_window_h(s) - BOTTOM_H
+            v.row("menu", ui.Box { w: .Fixed(TAB_MENU_W), h: .Fixed(20.0), style: arrow, align: .Center, justify: .Center }) { mut v =>
+                draw_icon_sized(mut v, "icon", .ChevronDown, 10.0, p.accent)
+            }
+            v.on_click(if open { .CloseOverlays } else { .OpenContextMenu { x: b.x, y, row: s.anchor_row, col: s.anchor_col, target: .Sheet { id } } })
+            v.describe_label("Sheet menu")
+        }
+    }
+    // Also beside the name, on the arrow
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e => tab_press(s, id, e) }
+}
+
+// ── Bottom Bar: Status ──────────────────────────────────────────────────────
+
+/// The statistic that says most, for a narrow window.
+priv fn short_summary(s: DesktopApp) -> str {
+    let st = s.sel_stats
+    if st.num_count > 0 { "Sum: ${stat_text(st.sum, active_format(s).num_fmt)}" } else { "Count: ${format_stat_num(st.count.to_f64())}" }
+}
+
+const STATUS_PT: f32 = 11.5
+/// A message with less room than this is left out.
+const MESSAGE_MIN_W: f32 = 48.0
+/// The statistics give way until a message has this much.
+const MESSAGE_ROOM_W: f32 = 170.0
+/// Around the text of the statistics: `▾` and the room at both sides
+const STATS_EXTRA_W: f32 = 28.0
+
+priv fn draw_bottom(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let bar = bar_box(mut v, BOTTOM_H, p.chrome)
+    let (plain, bold) = (font_text(STATUS_PT), font_semibold(STATUS_PT))
+    let iter_w = if app_calc_settings(s).iterative { v.measure_text("Iterative calc", plain) + BOTTOM_GAP + 1.0 } else { 0.0 }
+    let room = s.window_w - 2.0 * BOTTOM_PAD - tabs_area_w(s) - ZOOM_W - 2.0 * BOTTOM_GAP
+    let rest = room - iter_w
+    let stats = selection_summary(s)
+    let stats_w: f32 = 0.0
+    if !stats.is_empty() {
+        let said_w = if s.status_msg.is_empty() { 0.0f32 } else { std.num.min<f32>(v.measure_text(s.status_msg, plain), MESSAGE_ROOM_W) + BOTTOM_GAP }
+        if v.measure_text(stats, bold) + STATS_EXTRA_W + said_w > rest { stats = short_summary(s) }
+        stats_w = v.measure_text(stats, bold) + STATS_EXTRA_W
+        if stats_w > rest {
+            stats = ""
+            stats_w = 0.0
+        }
+    }
+    let message_w = rest - (if stats_w > 0.0 { stats_w + BOTTOM_GAP } else { 0.0 })
+    v.row("bottom", ui.Box { gap: BOTTOM_GAP, ..bar }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: s.window_w, h: 1.0 }, fill: p.divider })
+        draw_tabs(s, p, mut v)
+        v.row("status", ui.Box { w: .Fill, gap: BOTTOM_GAP, align: .Center }) { mut v =>
+            v.space()
+            if !s.status_msg.is_empty() && message_w >= MESSAGE_MIN_W { draw_message(s, p, message_w, mut v) }
+            if iter_w > 0.0 {
+                let muted = ink(mut v, p.muted, plain)
+                v.text("iter", "Iterative calc", muted)
+            }
+            if stats_w > 0.0 {
+                let open = s.chrome_popup == .Stats
+                drop_button(s, p, DropButton { key: "stats", label: stats, tip: "All statistics of the selection", open, color: p.text, font: bold }, stats_w, .ToggleChromePopup { popup: .Stats }, mut v)
+            }
+        }
+        draw_zoom(s, p, mut v)
+    }
+    // An open menu leaves this bar free for the tabs
+    if app_menu_open(s) { v.on_click(.CloseOverlays) }
+}
+
+/// Someone else's change stands out until the next thing happens, and leads to the list of them.
+priv fn draw_message(s: DesktopApp, p: Palette, room: f32, mut v: ui.View<AppMsg>) {
+    let by_agent = s.status_msg == s.remote.agent_status
+    let font = if by_agent { font_semibold(STATUS_PT) } else { font_text(STATUS_PT) }
+    let line = fit_text(s.status_msg, font, room - (if by_agent { 8.0 } else { 0.0 }), mut v)
+    if by_agent {
+        let style = v.style(ui.Style { pad: ui.Insets.xy(4.0, 0.0), ..pill_looks(p).plain })
+        let words = ink(mut v, p.accent, font)
+        v.row("message", ui.Box { w: .Hug, h: .Fixed(20.0), style, align: .Center }) { mut v => v.text("text", line, words) }
+        v.on_click(.ToggleChromePopup { popup: .Live })
+    } else {
+        let words = ink(mut v, p.muted, font)
+        v.text("message", line, words)
+    }
+    v.describe_label(s.status_msg)
+    if line != s.status_msg { chrome_tip(s, "message", s.status_msg, "", mut v) }
+}
+
+priv fn draw_zoom(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    v.row("zoom", ui.Box { w: .Fixed(ZOOM_W), align: .Center, justify: .End }) { mut v =>
+        icon_button(s, p, "zoom_out", .Minus, "Zoom out", 22.0, s.zoom_pct > ZOOM_MIN_PCT, .StepZoom { zoom_in: false }, mut v)
+        drop_button(s, p, DropButton {
+            key: "zoom_reset", label: "${s.zoom_pct}%", tip: "Zoom", open: s.chrome_popup == .Zoom, color: p.text, font: font_text(UI_FONT_PT),
+        }, 40.0, .ToggleChromePopup { popup: .Zoom }, mut v)
+        icon_button(s, p, "zoom_in", .Plus, "Zoom in", 22.0, s.zoom_pct < ZOOM_MAX_PCT, .StepZoom { zoom_in: true }, mut v)
+    }
+}
+
+// ── Popups ──────────────────────────────────────────────────────────────────
+
+pub fn chrome_panel_id() -> ui.Id { app_id().child("chrome_popup").child("frame").child("panel") }
+
+/// Room between a popup and the edges of the window
+const POPUP_MARGIN: f32 = 8.0
+const LIVE_W: f32 = 360.0
+const DOCUMENT_W: f32 = 320.0
+const SHEETS_W: f32 = 240.0
+const STATS_W: f32 = 230.0
+const ZOOM_LIST_W: f32 = 120.0
+const ZOOM_PRESETS: [u16; 6] = [50, 75, 100, 125, 150, 200]
+/// Of a line of text, a row with a button, and a change with its two lines
+const POPUP_LINE_H: f32 = 18.0
+const POPUP_ROW_H: f32 = 26.0
+const POPUP_CHANGE_H: f32 = 38.0
+const POPUP_PAD: f32 = 6.0
+/// The border of the panel, which is part of its height
+const POPUP_EDGE: f32 = 2.0
+
+/// Below the menu bar, or with `up` above the bottom bar, as high as its rows or as the window allows.
+priv fn popup_frame(s: DesktopApp, right: f32, w: f32, rows_h: f32, up: bool) -> ui.Rect {
+    let full = full_window_h(s)
+    let most = full - (if up { BOTTOM_H } else { MENU_H }) - 2.0 * POPUP_MARGIN
+    let h = std.num.max<f32>(std.num.min<f32>(rows_h + 2.0 * PANEL_PAD + POPUP_EDGE, most), 0.0)
+    let x = std.f32.clamp(right - w, POPUP_MARGIN, std.num.max<f32>(s.window_w - w - POPUP_MARGIN, POPUP_MARGIN))
+    ui.Rect { x, y: if up { full - BOTTOM_H - 4.0 - h } else { MENU_H + 2.0 }, w, h }
+}
+
+priv fn draw_chrome_popup(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    match s.chrome_popup {
+        .None => {}
+        .SheetList => draw_sheet_list(s, p, mut v)
+        .Live => draw_live_popup(s, p, mut v)
+        .Document => draw_document_popup(s, p, mut v)
+        .Zoom => draw_zoom_list(s, p, mut v)
+        .Stats => draw_stats_popup(s, p, mut v)
+    }
+}
+
+priv fn draw_popup(mut v: ui.View<AppMsg>, p: Palette, at: ui.Rect, name: str, body: |mut ui.View<AppMsg>, PanelLooks| -> ()) {
+    draw_panel(mut v, p, "chrome_popup", at.x, at.y, at.w, .Some(at.h), body)
+    v.describe_label(name)
+}
+
+priv fn draw_sheet_list(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let at = popup_frame(s, BOTTOM_PAD + TAB_BUTTON_W + TAB_GAP + SHEETS_W, SHEETS_W, s.tabs.len().to_f32() * PANEL_ROW_H, true)
+    draw_popup(mut v, p, at, "All sheets") { mut v, l =>
+        for t in s.tabs {
+            let b = ui.Box { h: .Fixed(PANEL_ROW_H), style: l.row, align: .Center }
+            v.row("sheet_${t.id.raw}", b) { mut v =>
+                v.text_box("check", if t.id == s.active_sheet { ICON_CHECK } else { "" }, .Fixed(20.0), .Hug, l.check)
+                let room = SHEETS_W - 2.0 * (PANEL_PAD + POPUP_PAD) - 20.0 - (if t.hidden { 52.0 } else { 4.0 })
+                v.text_box("name", fit_text(t.name, font_text(UI_FONT_PT), room, mut v), .Fill, .Hug, if t.hidden { l.off } else { l.name })
+                if t.hidden { v.text("hidden", "Hidden", l.hint) }
+            }
+            v.on_click(.PickSheet { sheet: t.id })
+            v.describe_label("${t.name}${if t.hidden { ", hidden" } else if t.id == s.active_sheet { ", active" } else { "" }}")
+        }
+    }
+}
+
+priv fn draw_zoom_list(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let at = popup_frame(s, s.window_w - BOTTOM_PAD, ZOOM_LIST_W, ZOOM_PRESETS.len().to_f32() * PANEL_ROW_H, true)
+    draw_popup(mut v, p, at, "Zoom") { mut v, l =>
+        for pct in ZOOM_PRESETS { draw_item(mut v, l, Item { key: "zoom_$pct", name: "$pct%", checked: s.zoom_pct == pct }, .SetZoom { pct }) }
+    }
+}
+
+/// A number as it is, without a format and without grouping.
+pub fn raw_stat(n: f64) -> str { engine.cell_value_to_display(engine.workbook_normalize_num(n)) }
+
+priv fn draw_stats_popup(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let st = s.sel_stats
+    let fmt = active_format(s).num_fmt
+    let rows: [(str, str, str, f64, bool); 6] = [
+        ("sum", "Sum", stat_text(st.sum, fmt), st.sum, true), ("average", "Average", stat_text(st.avg, fmt), st.avg, true),
+        ("min", "Min", stat_text(st.min, fmt), st.min, true), ("max", "Max", stat_text(st.max, fmt), st.max, true),
+        ("count", "Count", format_stat_num(st.count.to_f64()), st.count.to_f64(), false),
+        ("num_count", "Numerical Count", format_stat_num(st.num_count.to_f64()), st.num_count.to_f64(), false),
+    ]
+    let h = 6.0 * PANEL_ROW_H + (if st.capped { POPUP_LINE_H + PANEL_RULE_H } else { 0.0 })
+    let at = popup_frame(s, s.window_w - BOTTOM_PAD - ZOOM_W - BOTTOM_GAP, STATS_W, h, true)
+    draw_popup(mut v, p, at, "Statistics of the selection") { mut v, l =>
+        for (key, name, shown, val, numbers) in rows {
+            let known = !numbers || st.num_count > 0
+            v.row(key, ui.Box { h: .Fixed(PANEL_ROW_H), style: if known { l.row } else { l.off_row }, align: .Center }) { mut v =>
+                v.text_box("name", name, .Fill, .Hug, l.hint)
+                v.text("value", if known { shown.clone() } else { "–" }, if known { l.name } else { l.off })
+            }
+            if known { v.on_click(.CopyText { text: raw_stat(val), what: "" }) }
+            v.describe_label(if known { "$name $shown, copy" } else { "$name, no numbers" })
+        }
+        if st.capped {
+            draw_rule(mut v, l, "rule_capped")
+            let note = "Only the first ${format_stat_num(STATS_CELL_CAP.to_f64())} cells"
+            v.row("capped", ui.Box { h: .Fixed(POPUP_LINE_H), style: l.off_row, align: .Center }) { mut v => v.text("text", note, l.hint) }
+            v.describe_label(note)
+        }
+    }
+}
+
+priv fn draw_document_popup(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let path: str = s.file_path.clone() ?? return
+    let font = font_text(11.5)
+    let lines = wrap_lines(path, font, DOCUMENT_W - 2.0 * (PANEL_PAD + POPUP_PAD) - 2.0, 4, mut v)
+    let h = lines.len().to_f32() * POPUP_LINE_H + 6.0 + 3.0 * PANEL_ROW_H + PANEL_RULE_H
+    let at = popup_frame(s, s.window_w - BOTTOM_PAD - THEME_W - SAVE_W - 2.0 * CHROME_GAP, DOCUMENT_W, h, false)
+    draw_popup(mut v, p, at, "Document") { mut v, l =>
+        let words = ink(mut v, p.muted, font)
+        v.col("path", ui.Box { h: .Fixed(lines.len().to_f32() * POPUP_LINE_H + 6.0), pad: ui.Insets.xy(POPUP_PAD, 3.0) }) { mut v =>
+            for i in 0..lines.len() { v.text_box("line_$i", lines[i], .Fill, .Fixed(POPUP_LINE_H), words) }
+        }
+        v.describe_label(path)
+        draw_rule(mut v, l, "rule")
+        draw_item(mut v, l, Item { key: "copy_path", name: "Copy Path" }, .CopyText { text: path.clone(), what: "the path" })
+        draw_item(mut v, l, Item { key: "save_as", name: "Save As…", hint: "Ctrl+Shift+S" }, .TriggerSaveAs)
+        draw_item(mut v, l, Item { key: "export_pdf", name: "Export PDF…", hint: "Ctrl+P" }, .TriggerExportPdf)
+    }
+}
+
+// ── Popup: The Server ───────────────────────────────────────────────────────
+
+/// The command that gives an agent the tools for the documents of the server.
+pub fn mcp_command(s: DesktopApp) -> str {
+    let program = if s.cli_path.is_empty() { "ps_cli" } else if s.cli_path.contains(" ") { "\"${s.cli_path}\"" } else { s.cli_path.clone() }
+    "claude mcp add sheets -- $program mcp"
+}
+
+/// A row of the popup. It is laid out from the heights of these, as it may be higher than the window.
+priv enum LiveRow {
+    Head
+    Line { key: str, text: str, warns: bool }
+    Connect
+    CopyRow { key: str, text: str, what: str }
+    Title { key: str, text: str, note: str }
+    Change { index: u64 }
+    Doc { index: u64 }
+    Rule { key: str }
+}
+
+priv fn live_row_h(r: LiveRow) -> f32 {
+    match r {
+        .Head => 30.0
+        .Line { .. } => POPUP_LINE_H
+        .Connect => 34.0
+        .CopyRow { .. } => POPUP_ROW_H
+        .Title { .. } => 24.0
+        .Change { .. } => POPUP_CHANGE_H
+        .Doc { .. } => PANEL_ROW_H + 2.0
+        .Rule { .. } => PANEL_RULE_H + 4.0
+    }
+}
+
+const LIVE_INNER_W: f32 = 360.0 - 2.0 * (4.0 + 6.0) - 2.0
+
+priv fn push_lines(mut rows: Vec<LiveRow>, key: str, text: str, warns: bool, mut v: ui.View<AppMsg>) {
+    let lines = wrap_lines(text, font_text(11.5), LIVE_INNER_W, 4, mut v)
+    for i in 0..lines.len() { rows.push(.Line { key: "${key}_$i", text: lines[i].clone(), warns }) }
+}
+
+priv fn live_rows(s: DesktopApp, mut v: ui.View<AppMsg>) -> Vec<LiveRow> {
+    let rows: Vec<LiveRow> = [LiveRow.Head]
+    if !s.remote.live {
+        push_lines(mut rows, "about", "You are editing directly in this window's memory. No server is attached, so agents and other windows cannot see this document.", false, mut v)
+        if s.server_known { rows.push(.Connect) }
+        return move rows
+    }
+    let lost = s.remote.lost.is_some()
+    if s.remote.lost is .Some(reason) {
+        push_lines(mut rows, "reason", reason, false, mut v)
+        if s.unsaved { push_lines(mut rows, "risk", "There are unsaved changes. If the server has lost the document, reading its file again does not bring them back.", true, mut v) }
+        rows.push(.Connect)
+    } else {
+        rows.push(.CopyRow { key: "doc_id", text: s.remote.doc_id.clone(), what: "the document id" })
+        rows.push(.CopyRow { key: "inspect", text: "ps_cli inspect ${s.remote.doc_id}", what: "the command" })
+        rows.push(.CopyRow { key: "mcp", text: mcp_command(s), what: "the command" })
+    }
+    rows.push(.Rule { key: "rule_changes" })
+    rows.push(.Title { key: "changes", text: "RECENT CHANGES", note: "since this window opened" })
+    if s.remote.changes.is_empty() { rows.push(.Line { key: "no_changes", text: "None yet", warns: false }) }
+    for i in 0..s.remote.changes.len() { rows.push(.Change { index: i }) }
+    if lost { return move rows }
+    rows.push(.Rule { key: "rule_docs" })
+    rows.push(.Title { key: "docs", text: "OPEN DOCUMENTS", note: "" })
+    if s.open_docs_error is .Some(reason) { push_lines(mut rows, "docs_error", reason, true, mut v) }
+    for i in 0..s.open_docs.len() { rows.push(.Doc { index: i }) }
+    rows.push(.Rule { key: "rule_foot" })
+    rows.push(.Line { key: "last_op", text: "Last operation: ${op_millis(s.last_op_us)} ms", warns: false })
+    move rows
+}
+
+/// Microseconds as milliseconds with one decimal.
+pub fn op_millis(us: u64) -> str {
+    let tenths = (us + 50) / 100
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn draw_live_popup(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    let rows = live_rows(s, mut v)
+    let h: f32 = 0.0
+    for r in rows { h = h + live_row_h(r) }
+    let at = popup_frame(s, s.window_w - POPUP_MARGIN, LIVE_W, h, false)
+    draw_popup(mut v, p, at, "Connection") { mut v, l => for r in rows { draw_live_row(s, p, l, r, mut v) } }
+}
+
+/// A small button at the end of a row.
+priv fn row_button(mut v: ui.View<AppMsg>, p: Palette, key: str, label: str, name: str, move msg: AppMsg) {
+    let look = v.style(ui.Style { border: .Some(p.outline), border_w: 1.0, font: font_text(11.0), ..quiet_button(p, p.text) })
+    v.button_box(key, label, .Fixed(44.0), .Fixed(20.0), look, move msg)
+    v.describe_label(name)
+}
+
+priv fn draw_live_row(s: DesktopApp, p: Palette, l: PanelLooks, r: LiveRow, mut v: ui.View<AppMsg>) {
+    let box = ui.Box { h: .Fixed(live_row_h(r)), style: l.off_row, align: .Center, gap: 6.0 }
+    let small = font_text(11.5)
+    match r {
+        .Head => {
+            let lost = s.remote.lost.is_some()
+            let color = live_color(s, p)
+            let dot = v.style(ui.Style { bg: .Some(color), radius: 4.0 })
+            let title = ink(mut v, p.text, font_semibold(13.0))
+            v.row("head", box) { mut v =>
+                v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot })
+                v.text_box("state", if !s.remote.live { "Local Mode" } else if lost { "Offline" } else { "Connected" }, .Fill, .Hug, title)
+                if s.remote.live { v.text("revision", "Revision ${s.revision}", l.hint) }
+            }
+            v.describe_label(if !s.remote.live { "Local Mode" } else { "${if lost { "Offline" } else { "Connected" }}, Revision ${s.revision}" })
+        }
+        .Line { key, text, warns } => {
+            let words = ink(mut v, if warns { p.unsaved } else { p.muted }, small)
+            v.row(key, box) { mut v => v.text("text", text, words) }
+            v.describe_label(text)
+        }
+        .Connect => {
+            let look = ui.Style { border: .Some(p.outline), border_w: 1.0, radius: 5.0, ..quiet_button(p, p.text) }
+            let button = v.style(ui.Style { font: font_semibold(UI_FONT_PT), ..primary_button(p, look) })
+            v.row("connect", box) { mut v => v.button_box("reconnect", "Reconnect", .Fixed(96.0), .Fixed(24.0), button, .Reconnect) }
+        }
+        .CopyRow { key, text, what } => v.row(key, box) { mut v =>
+            v.text_box("text", fit_text(text, small, LIVE_INNER_W - 52.0, mut v), .Fill, .Hug, l.name)
+            v.describe_label(text)
+            row_button(mut v, p, "copy", "Copy", "Copy $what", .CopyText { text: text.clone(), what: what.clone() })
+        }
+        .Title { key, text, note } => {
+            let title = ink(mut v, p.muted, font_semibold(10.5))
+            v.row("title_$key", box) { mut v =>
+                v.text("text", text, title)
+                if !note.is_empty() { v.text("note", note, l.hint) }
+            }
+        }
+        .Change { index } => draw_change(s, p, l, index, box, mut v)
+        .Doc { index } => {
+            let d = s.open_docs[index].clone()
+            let current = d.doc_id == s.remote.doc_id
+            v.row("doc_${d.doc_id}", ui.Box { style: l.row, ..box }) { mut v =>
+                v.text_box("check", if current { ICON_CHECK } else { "" }, .Fixed(16.0), .Hug, l.check)
+                let name = fit_text(d.title, font_text(UI_FONT_PT), LIVE_INNER_W - 90.0, mut v)
+                v.text_box("name", "$name${if d.unsaved { " · unsaved" } else { "" }}", .Fill, .Hug, l.name)
+            }
+            v.on_click(if current { .CloseOverlays } else { .OpenServerDocument { doc_id: d.doc_id.clone() } })
+            v.describe_label("${d.title}${if current { ", shown here" } else { "" }}${if d.unsaved { " · unsaved" } else { "" }}")
+        }
+        .Rule { key } => v.col(key, ui.Box { h: .Fixed(live_row_h(r)), justify: .Center }) { mut v => v.rect("line", ui.Box { h: .Fixed(1.0), style: l.rule }) }
+    }
+}
+
+priv fn change_label(s: DesktopApp, at: ChangedCells) -> str {
+    let place = range_ref_label(at.r0, at.c0, at.r1, at.c1)
+    let name = remote_sheet_name(s, at.sheet)
+    if name.is_empty() { place } else { "$name!$place" }
+}
+
+priv fn draw_change(s: DesktopApp, p: Palette, l: PanelLooks, i: u64, box: ui.Box, mut v: ui.View<AppMsg>) {
+    let (revision, who, summary, at) = (s.remote.changes[i].revision, s.remote.changes[i].who.clone(), s.remote.changes[i].summary.clone(), s.remote.changes[i].at)
+    let undo = remote_can_undo_change(s, i)
+    let room = LIVE_INNER_W - 2.0 - (if at.is_some() { 50.0 } else { 0.0 }) - (if undo { 50.0 } else { 0.0 })
+    let (font, small) = (font_text(UI_FONT_PT), font_text(11.0))
+    let place = if at is .Some(cells) { " · ${change_label(s, cells)}" } else { "" }
+    v.row("change_$revision", box) { mut v =>
+        v.col("text", ui.Box { w: .Fill }) { mut v =>
+            v.text("summary", fit_text("$who: $summary", font, room, mut v), l.name)
+            v.text("place", fit_text("Revision $revision$place", small, room, mut v), l.hint)
+        }
+        v.describe_label("$who: $summary")
+        if at.is_some() { row_button(mut v, p, "show", "Show", "Show this change", .ShowChange { revision }) }
+        if undo { row_button(mut v, p, "undo", "Undo", "Undo this change", .UndoChange { revision }) }
+    }
+}
+
+// ── Confirmation ────────────────────────────────────────────────────────────
+
+/// In place of `draw_confirm`, whose look and place it has.
+priv fn draw_confirm_action(s: DesktopApp, p: Palette, action: ConfirmAction, mut v: ui.View<AppMsg>) {
+    let (title, note, yes) = match action {
+        .DeleteSheet { name, .. } => ("Delete '$name'?", "This cannot be undone, and clears the undo history.", "Delete Sheet")
+        .Reopen { path: .Some(path) } => ("Read ${path_file_name(path)} again?", "The server was restarted and no longer has this document. Changes since the last save will be lost.", "Open File")
+        .Reopen { .. } => ("Start a new workbook?", "The server was restarted and no longer has this document, which was never saved to a file.", "New Workbook")
+    }
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.scrim), snap_children: true })
+    let card = v.style(ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(p.raised), border: .Some(p.outline), border_w: 1.0, radius: 10.0,
+        pad: ui.Insets.all(20.0), shadow_blur: 32.0, shadow_dy: 12.0, shadow_alpha: 0.45,
+    })
+    let heading = ink(mut v, p.text, font_semibold(15.0))
+    let words = ink(mut v, p.muted, font_text(12.5))
+    let plain_look = ui.Style { bg: .Some(p.raised), border: .Some(p.outline), border_w: 1.0, radius: 5.0, text_trim: .Cap, ..quiet_button(p, p.text) }
+    let plain = v.style(plain_look)
+    let danger = v.style(ui.Style { color: .Some(p.error), border: .Some(p.error), font: font_semibold(UI_FONT_PT), ..plain_look })
+    let lines = wrap_lines(note, font_text(12.5), 378.0, 4, mut v)
+    v.stack("confirm", ui.Box { h: .Fill, style: scrim }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CancelConfirm)
+        v.col("center", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+            v.row("middle", ui.Box { justify: .Center }) { mut v =>
+                v.col("card", ui.Box { w: .Fixed(420.0), style: card, gap: 10.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.text("title", fit_text(title, font_semibold(15.0), 378.0, mut v), heading)
+                    v.col("note", ui.Box {}) { mut v => for i in 0..lines.len() { v.text_box("line_$i", lines[i], .Fill, .Hug, words) } }
+                    v.describe_label(note)
+                    v.spacer("gap", .Fill, .Fixed(6.0))
+                    v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.space()
+                        v.button_box("cancel", "Cancel", .Fixed(84.0), .Fixed(30.0), plain, .CancelConfirm)
+                        v.button_box("yes", yes, .Fixed(112.0), .Fixed(30.0), danger, .ConfirmPendingAction)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What giving up the unsaved changes would also take away.
+pub fn agent_edits_warning(s: DesktopApp) -> str {
+    let n = s.agent_edits_since_save
+    if n == 0 { return "" }
+    "Warning: an agent made $n unsaved ${if n == 1 { "edit" } else { "edits" }} to this document. Discarding will lose them."
+}
+
+// ── An Agent's Change ───────────────────────────────────────────────────────
+
+/// Over the cells that an agent has just changed: a tint, and a line around all of them.
+priv fn paint_agent(s: DesktopApp, p: Palette, at: CellSpan, w: f32, h: f32, mut v: ui.View<AppMsg>) {
+    if s.agent_highlight_sheet != .Some(s.active_sheet) { return }
+    let (r0, r1, c0, c1) = (s.agent_highlight_r0, s.agent_highlight_r1, s.agent_highlight_c0, s.agent_highlight_c1)
+    if !span_overlaps(at, r0, r1, c0, c1) { return }
+    // Colors are mixed in linear light, where the same share shows much more on a dark ground
+    let _ = paint_block(mut v, 0.0, 0.0, w, h, p.accent.with_alpha(if p.mode == .Dark { 0.07 } else { 0.16 }))
+    paint_sides(mut v, w, h, 2.0, p.accent, span_sides(at, r0, r1, c0, c1))
+}
+
+const AGENT_TAG_H: f32 = 15.0
+
+/// Who it was, on the upper right corner of those cells. Left out where it would hide a header or is not
+/// in view.
+priv fn draw_agent_tag(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
+    if s.agent_highlight_sheet != .Some(s.active_sheet) { return }
+    let .Some(cell) = cell_frame(s, s.agent_highlight_r0, s.agent_highlight_c1) else { return }
+    let font = font_semibold(9.5)
+    let name = fit_text(if s.agent_highlight_actor.is_empty() { "agent" } else { s.agent_highlight_actor.clone() }, font, 90.0, mut v)
+    let w = v.measure_text(name, font) + 10.0
+    let (x, y) = (cell.x + cell.w - w, cell.y - AGENT_TAG_H)
+    if x < APP_GUTTER_W || cell.x + cell.w > grid_w(s) || y < COL_HEADER_H || cell.y > grid_h(s) { return }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, snap_children: true })
+    let tag = v.style(ui.Style { bg: .Some(p.accent_fill), radius: 3.0, blocks_input: false })
+    let words = ink(mut v, p.on_accent, font)
+    v.col("agent_layer", ui.Box { h: .Fill, style: layer, pad: ui.Insets { left: x, top: y + grid_top(s) } }) { mut v =>
+        v.row("tag", ui.Box { w: .Fixed(w), h: .Fixed(AGENT_TAG_H), style: tag, align: .Center, justify: .Center }) { mut v => v.text("name", name, words) }
+    }
+    v.decorative()
+}
+
+// ── Errors Explained ────────────────────────────────────────────────────────
+
+/// What an error value is called, and what to do about it.
+pub fn error_explanation(code: str) -> (str, str) {
+    match code {
+        "#DIV/0!" => ("Division by zero", "The formula divides by zero or by an empty cell. Check the divisor, or wrap the formula in IFERROR.")
+        "#VALUE!" => ("Wrong kind of value", "The formula got text where it needs a number, or the other way round. Check the cells it refers to.")
+        "#REF!" => ("Missing reference", "The formula refers to cells or a sheet that were deleted. Undo that, or enter the reference again.")
+        "#NAME?" => ("Unknown name", "The formula has a function or name that does not exist. Check the spelling, and put text in quotes.")
+        "#N/A" => ("Nothing found", "A lookup found no match. Check the value it looks for and the range it looks in.")
+        "#NUM!" => ("Impossible number", "The result is too large, or a function got a number that it cannot use.")
+        "#SPILL!" => ("No room for the results", "The formula gives several results, and cells in their way are not empty. Clear the blocking cells.")
+        "#CYCLE!" => ("Circular reference", "The formula depends on its own result. Change it, or allow this with Data → Iterative Calculation.")
+        "#NULL!" => ("Ranges do not meet", "The two ranges of the formula have no cells in common. Put a comma or a colon between them.")
+        "#PARSE!" => ("Formula not understood", "The formula is incomplete or has a mistake in it. Check its brackets, commas and quotes.")
+        "#CALC!" => ("No result", "The formula gives an empty result, as FILTER does when nothing matches. Give it a value for that case.")
+        _ => ("Error", "The formula has no result. Check the cells it refers to.")
+    }
+}
+
+/// The error in the active cell, if that is in view.
+priv fn active_error(s: DesktopApp) -> Option<str> {
+    let (row, col) = app_active_cell(s)
+    let m = app_merge_at(s, row, col) ?? engine.CellMerge { r0: row, c0: col, r1: row, c1: col }
+    if s.merge_tops.lookup(remote_cell_key(m.r0, m.c0)) is .Some(top) && top.value is .Err { err } { return .Some(engine.cell_error_code(err)) }
+    if error_at(s.rows, m.r0, m.c0) is .Some(code) { return .Some(code) }
+    if error_at(s.frozen_rows, m.r0, m.c0) is .Some(code) { return .Some(code) }
+    if error_at(s.frozen_cols_rows, m.r0, m.c0) is .Some(code) { return .Some(code) }
+    error_at(s.frozen_corner_rows, m.r0, m.c0)
+}
+
+priv fn error_at(rows: Vec<engine.ViewportRow>, row: u32, col: u32) -> Option<str> {
+    for r in rows {
+        if r.row != row { continue }
+        for c in r.cells { if c.col == col && c.value is .Err { err } { return .Some(engine.cell_error_code(err)) } }
+    }
+    .None
+}
+
+const ERROR_CARD_W: f32 = 270.0
+
+/// Below the active cell, or above it at the end of the grid. Presses and keys go through it.
+priv fn draw_error_card(s: DesktopApp, p: Palette, code: str, mut v: ui.View<AppMsg>) {
+    let (row, col) = app_active_cell(s)
+    let .Some(cell) = cell_frame(s, row, col) else { return }
+    let (title, about) = error_explanation(code)
+    let font = font_text(11.5)
+    let lines = wrap_lines(about, font, ERROR_CARD_W - 22.0, 4, mut v)
+    let h = (lines.len().to_f32() + 1.0) * 17.0 + 16.0
+    let (top, end) = (grid_top(s) + COL_HEADER_H, grid_top(s) + grid_h(s))
+    let below = cell.y + grid_top(s) + cell.h + 6.0
+    let above = cell.y + grid_top(s) - h - 6.0
+    let y = if below + h <= end || above < top { std.num.max<f32>(std.num.min<f32>(below, end - h), top) } else { above }
+    let x = std.num.max<f32>(std.num.min<f32>(cell.x, grid_w(s) - ERROR_CARD_W - 4.0), 0.0)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false, snap_children: true })
+    let card = v.style(ui.Style {
+        overlay: true, blocks_input: false, bg: .Some(p.raised), border: .Some(p.error), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(10.0, 7.0),
+        shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: if p.mode == .Dark { 0.45 } else { 0.16 }, snap_children: true, clip_children: true,
+    })
+    let heading = ink(mut v, p.text, font_semibold(UI_FONT_PT))
+    let words = ink(mut v, p.muted, font)
+    v.col("error_layer", ui.Box { h: .Fill, style: layer, pad: ui.Insets { left: x, top: y } }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(ERROR_CARD_W), h: .Fixed(h), style: card }) { mut v =>
+            v.text_box("title", "$code  $title", .Fill, .Fixed(17.0), heading)
+            for i in 0..lines.len() { v.text_box("line_$i", lines[i], .Fill, .Fixed(17.0), words) }
+        }
+        v.describe_label("$code $title. $about")
+    }
+}

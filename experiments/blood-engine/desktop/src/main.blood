@@ -61,6 +61,8 @@ const PANEL_PAD: f32 = 4.0
 pub const UI_NODE_CAPACITY: u64 = 8192
 
 const COL_WIDTH_STEP: f32 = 24.0
+/// How long the cells that an agent has changed stay marked.
+const AGENT_HIGHLIGHT_MS: i64 = 2500
 /// Longest piece of a cell that is drawn. No column is wide enough for more.
 const CELL_DRAW_CHARS: u64 = 256
 const CELL_PAD: f32 = 6.0
@@ -72,8 +74,6 @@ const LINE_EM: f32 = 1.33
 const DESCENT_EM: f32 = 0.25
 /// Longest text that is broken into lines, in bytes.
 const WRAP_BYTES: u64 = 2048
-/// Sheet tabs drawn before the active one, so that it stays on screen.
-const TABS_BEFORE_ACTIVE: u64 = 4
 
 /// Of `FACE_ICONS`.
 const ICON_UNDERLINE: str = "\u{E8DC}"
@@ -169,7 +169,8 @@ priv fn focus_target_for(msg: AppMsg) -> FocusTarget {
             | .HoverGrid { .. } | .FieldFocused { .. } | .FocusControl { .. } | .CaretSeen { .. } | .TogglePasteTranspose
             | .EditFindField { .. } | .FindPrev | .ReplaceOne
             | .UpdateReplaceInput { .. } | .ToggleReplaceOption { .. } | .ReplaceAll | .UpdateColorHex { .. } | .PdfExported { .. }
-            | .UpdateFormulaInput { .. } | .UpdateFindInput { .. } | .UpdateRenameInput { .. } | .RunFindOrGoto
+            | .UpdateFormulaInput { .. } | .UpdateFindInput { .. } | .UpdateRenameInput { .. } | .EditRenameField { .. } | .RenameBlurred | .RunFindOrGoto
+            | .ScrollTabs { .. } | .WheelTabs { .. } | .CopyText { .. } | .Reconnect | .DocumentLost
             | .UpdateNoteInput { .. } | .UpdateLinkInput { .. }
             | .UpdateFilterSearch { .. } | .UpdateFilterValue { .. }
             | .DragChart { .. } | .DragChartCorner { .. } | .UpdateNameBox { .. } | .ApplyPaste { .. } | .FileSaved { .. } | .FileError { .. } | .ServerNews { .. } => .Keep
@@ -181,7 +182,7 @@ priv fn focus_target_for(msg: AppMsg) -> FocusTarget {
         .OpenColorPicker { .. } | .ApplyColorHex => .Color
         .OpenNoteEditor | .CommitNote => .Note
         .OpenLinkEditor | .CommitLink => .Link
-        .OpenRenameSheet | .CommitRenameSheet => .Rename
+        .OpenRenameSheet | .RenameSheet { .. } | .CommitRenameSheet => .Rename
         .OpenFilterPopup { .. } | .ToggleFilterValue { .. } | .FilterSelectAll | .FilterSelectNone | .SetFilterMode { .. } | .SetFilterOp { .. }
             | .ApplyFilterPopup | .ToggleValidationDropdown => .Filter
         // The button that was pressed is gone after these
@@ -242,6 +243,10 @@ pub fn app_update_live(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<Ap
     let had_editor = s.editing && active_cell_drawn(s)
     let had_dialog = app_open_builder(s).is_some()
     let had_menu = app_menu_open(s)
+    // What took the focus from the field of a name keeps it
+    let had_confirm = s.confirm_action.is_some()
+    let opens_popup = msg is .ToggleChromePopup { .. }
+    let had_popup = s.chrome_popup != .None
 
     // The bars take room from the rows, so the state sees a window that much shorter
     let bars_h = extra_bars_h(s)
@@ -253,7 +258,8 @@ pub fn app_update_live(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<Ap
         if extra_bars_h(s) != bars_h {
             let _ = app_apply(mut s, .Resized { w: s.window_w, h: s.window_h + bars_h - extra_bars_h(s) })
         }
-        s.last_op_us = std.u64.saturating_sub(std.perf.now_ns(), start) / 1000
+        // The popup shows how long the operation before it took
+        if !opens_popup { s.last_op_us = std.u64.saturating_sub(std.perf.now_ns(), start) / 1000 }
     }
 
     if s.auto_scroll is .Some(a) && a.due {
@@ -261,6 +267,16 @@ pub fn app_update_live(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<Ap
         cmds.after(std.time.millis(AUTO_SCROLL_MS), .AutoScrollTick { gen: a.gen })
     }
 
+    if s.agent_highlight_due {
+        s.agent_highlight_due = false
+        cmds.after(std.time.millis(AGENT_HIGHLIGHT_MS), .ClearAgentHighlight { gen: s.agent_highlight_gen })
+    }
+
+    if s.confirm_action.is_some() {
+        // Enter alone should not delete anything
+        cmds.focus(dialog_id().child("buttons").child("cancel"))
+        return effect
+    }
     if s.pending_confirm.is_some() {
         cmds.focus(dialog_id().child("buttons").child("save"))
         return effect
@@ -277,7 +293,8 @@ pub fn app_update_live(mut s: DesktopApp, move msg: AppMsg, mut cmds: ui.Cmds<Ap
         .Keep => {
             if had_editor && s.editing && !active_cell_drawn(s) { cmds.focus(formula_field_id()) }
             if had_dialog && app_open_builder(s).is_none() { cmds.focus(grid_id()) }
-            if had_menu { cmds.focus(home) }
+            // The button that was pressed may have gone with its popup
+            if had_menu || had_confirm || (had_popup && s.chrome_popup == .None) { cmds.focus(home) }
         }
         .Filter => cmds.focus(if s.filter_popup_col.is_none() { home } else if s.filter_by_condition { filter_value_id() } else { filter_search_id() })
         .Dialog => cmds.focus(builder_focus_id(s) ?? home)
@@ -1081,9 +1098,6 @@ priv fn field_spec(mut v: ui.View<AppMsg>, p: Palette, w: ui.Sizing, border: ui.
 
 // ── Draw: Lists ─────────────────────────────────────────────────────────────
 
-/// Which document of the server the window shows, by the id that `ps_cli` and agents use for it.
-pub fn live_badge_text(s: DesktopApp) -> str { "${if s.remote.lost.is_some() { "Offline" } else { "Live" }} · ${s.remote.doc_id}" }
-
 /// Styles shared by the rows of one open menu.
 @derive(Copy)
 priv struct PanelLooks { row: ui.StyleId, off_row: ui.StyleId, name: ui.StyleId, off: ui.StyleId, hint: ui.StyleId, check: ui.StyleId, rule: ui.StyleId }
@@ -1156,6 +1170,7 @@ priv fn confirm_reason(action: PendingDiscardAction) -> str {
         .NewBlank => "before starting a new workbook"
         .OpenFile => "before opening another file"
         .LoadSample50k => "before opening the sample"
+        .Reconnect => "before going on with the server"
     }
 }
 
@@ -1170,7 +1185,10 @@ priv fn draw_confirm(s: DesktopApp, p: Palette, action: PendingDiscardAction, mu
     let plain_look = ui.Style { bg: .Some(p.raised), border: .Some(p.outline), border_w: 1.0, radius: 5.0, text_trim: .Cap, ..quiet_button(p, p.text) }
     let plain = v.style(plain_look)
     let primary = v.style(ui.Style { font: font_semibold(UI_FONT_PT), ..primary_button(p, plain_look) })
-    let name = match s.file_path { .Some(path) => path_file_name(path), .None => "Untitled" }
+    let name = document_name(s)
+    let warning = agent_edits_warning(s)
+    let lines = wrap_lines(warning, font_semibold(12.0), 378.0, 3, mut v)
+    let alarm = ink(mut v, p.unsaved, font_semibold(12.0))
     v.stack("confirm", ui.Box { h: .Fill, style: scrim }) { mut v =>
         v.key(.Escape, ui.Mods {}, .CancelConfirm)
         v.col("center", ui.Box { h: .Fill, justify: .Center }) { mut v =>
@@ -1179,6 +1197,10 @@ priv fn draw_confirm(s: DesktopApp, p: Palette, action: PendingDiscardAction, mu
                     v.describe_dialog()
                     v.text("title", "Save changes to $name?", title)
                     v.text_box("note", "Save your work ${confirm_reason(action)}, or it will be lost.", .Fill, .Hug, note)
+                    if !warning.is_empty() {
+                        v.col("agent_edits", ui.Box {}) { mut v => for i in 0..lines.len() { v.text_box("line_$i", lines[i], .Fill, .Hug, alarm) } }
+                        v.describe_label(warning)
+                    }
                     v.spacer("gap", .Fill, .Fixed(6.0))
                     v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                         v.button_box("cancel", "Cancel", .Fixed(84.0), .Fixed(30.0), plain, .CancelConfirm)
@@ -1625,6 +1647,7 @@ priv fn draw_cell(s: DesktopApp, p: Palette, l: GridLooks, rows: Vec<engine.View
         paint_cell(s, p, l, span, w, h, c, look.tint, mut v)
         paint_table_lines(s, p, span, w, h, mut v)
         paint_borders(mut v, ui.Rect { x: 0.0, y: 0.0, w, h }, drawn_borders(rows, r, at), plain_ink(p, c.fmt))
+        paint_agent(s, p, span, w, h, mut v)
         paint_outline(s, p, l, span, w, h, mut v)
         paint_copied(s, p, span, w, h, mut v)
         if c.has_comment { paint_note_mark(p, w, mut v) }
@@ -1692,6 +1715,7 @@ priv fn draw_merge(
         paint_cell(s, p, looks, span, w, h, top, look.tint, mut v)
         paint_table_lines(s, p, span, w, h, mut v)
         paint_merge_borders(s, p, rows, part, w, h, plain_ink(p, top.fmt), mut v)
+        paint_agent(s, p, span, w, h, mut v)
         paint_outline(s, p, looks, span, w, h, mut v)
         paint_copied(s, p, span, w, h, mut v)
         if in_corner && top.has_comment { paint_note_mark(p, w, mut v) }
@@ -2019,7 +2043,7 @@ priv fn draw_grid(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
     }
 }
 
-// ── Draw: Tabs & Status ─────────────────────────────────────────────────────
+// ── Statistics ─────────────────────────────────────────────────────
 
 /// A sum or average in the format of the active cell, as other spreadsheets show it.
 priv fn stat_text(n: f64, fmt: engine.NumberFormat) -> str {
@@ -2036,79 +2060,6 @@ pub fn selection_summary(s: DesktopApp) -> str {
     let fmt = active_format(s).num_fmt
     let numbers = if st.num_count > 0 { "  Sum: ${stat_text(st.sum, fmt)}  Avg: ${stat_text(st.avg, fmt)}" } else { "" }
     "Count: ${format_stat_num(st.count.to_f64())}$numbers${if st.capped { "  (first ${format_stat_num(STATS_CELL_CAP.to_f64())} cells)" } else { "" }}"
-}
-
-priv fn draw_tabs(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
-    // Trimmed text stays centered in a box this tall
-    let base = ui.Style { pad: ui.Insets.xy(12.0, 0.0), radius: 0.0, text_trim: .Cap, ..quiet_button(p, p.muted) }
-    let tab = v.style(base)
-    let tab_on = v.style(ui.Style {
-        bg: .Some(p.canvas), hover_bg: .Some(p.canvas), pressed_bg: .Some(p.canvas), color: .Some(p.accent), font: font_bold(UI_FONT_PT), ..base
-    })
-    let line = v.style(ui.Style { bg: .Some(p.accent) })
-    let line_off = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
-    let l = pill_looks(p)
-    let icon = ui.Font.sized(11.0, FACE_ICONS)
-    let clip = v.style(ui.Style { clip_children: true, snap_children: true })
-    let shown: Vec<u64> = Vec.new()
-    let active: u64 = 0
-    for i in 0..s.tabs.len() {
-        if s.tabs[i].hidden { continue }
-        if s.tabs[i].id == s.active_sheet { active = shown.len() }
-        shown.push(i)
-    }
-
-    v.row("tabs", ui.Box { h: .Fill, style: clip, gap: 2.0, align: .Center }) { mut v =>
-        draw_pill(mut v, "add", ICON_ADD, "Add sheet", 26.0, l.plain, icon, .AddSheet)
-        for n in std.u64.saturating_sub(active, TABS_BEFORE_ACTIVE)..shown.len() {
-            let i = shown[n]
-            let on = n == active
-            if on && s.rename_open {
-                let spec = hinted_spec(mut v, p, .Fixed(150.0), p.accent, s.rename_input)
-                v.field("rename_input", "Sheet name", s.rename_input, spec) { move text => .UpdateRenameInput { text: move text } }
-                v.on_key(.Enter, ui.Mods {}, .CommitRenameSheet)
-                v.on_key(.Escape, ui.Mods {}, .CancelRenameSheet)
-                hover_text(s, mut v)
-                continue
-            }
-            v.col_at("tab", i, ui.Box { w: .Hug, h: .Fill }) { mut v =>
-                v.rect("line", ui.Box { h: .Fixed(2.0), style: if on { line } else { line_off } })
-                let msg: AppMsg = if on && !s.editing { .OpenRenameSheet } else { .SwitchSheet { sheet: s.tabs[i].id } }
-                v.button_box("name", s.tabs[i].name, .Hug, .Fill, if on { tab_on } else { tab }, move msg)
-            }
-            let id = s.tabs[i].id
-            v.on_input_masked(ui.InputMask.of(.Down)) { move e => tab_press(s, id, e) }
-            if on {
-                draw_pill(mut v, "rename", "Rename", "Rename sheet", 56.0, ui.Style { color: .Some(p.muted), ..l.plain }, font_text(11.0), .OpenRenameSheet)
-                if shown.len() > 1 { draw_pill(mut v, "delete", ICON_CLOSE, "Delete sheet", 24.0, l.plain, icon, .DeleteActiveSheet) }
-            }
-        }
-    }
-}
-
-priv fn draw_bottom(s: DesktopApp, p: Palette, mut v: ui.View<AppMsg>) {
-    let bar = bar_box(mut v, BOTTOM_H, p.chrome)
-    let muted = ink(mut v, p.muted, font_text(11.5))
-    let bright = ink(mut v, p.text, font_semibold(11.5))
-    // Someone else's change stands out until the next thing happens
-    let agent = ink(mut v, p.accent, font_semibold(11.5))
-    let by_agent = !s.status_msg.is_empty() && s.status_msg == s.remote.agent_status
-    let stats = selection_summary(s)
-    let (first, last) = if s.rows.is_empty() { (s.scroll_row, s.scroll_row) } else { (s.rows[0].row, s.rows[s.rows.len() - 1].row) }
-    v.row("bottom", ui.Box { gap: 16.0, ..bar }) { mut v =>
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: s.window_w, h: 1.0 }, fill: p.divider })
-        draw_tabs(s, p, mut v)
-        v.row("status", ui.Box { w: .Hug, gap: 16.0, align: .Center }) { mut v =>
-            v.text("message", s.status_msg, if by_agent { agent } else { muted })
-            if app_calc_settings(s).iterative { v.text("iter", "Iter", muted) }
-            if !stats.is_empty() { v.text("stats", stats, bright) }
-            v.text("rows", "rows ${format_stat_num(first.to_f64() + 1.0)}–${format_stat_num(last.to_f64() + 1.0)} of ${format_stat_num(s.total_rows.to_f64())}", muted)
-            v.text("rev", "rev ${s.revision} · ${s.last_op_us} µs", muted)
-        }
-        draw_zoom_control(s, p, mut v)
-    }
-    // An open menu leaves this bar free for the tabs
-    if app_menu_open(s) { v.on_click(.CloseOverlays) }
 }
 
 // ── Draw: Shortcuts ─────────────────────────────────────────────────────────
@@ -2241,12 +2192,17 @@ pub fn draw(s: DesktopApp, mut v: ui.View<AppMsg>) {
         draw_spills(s, p, mut v)
         if !s.charts.is_empty() { draw_charts(s, p, mut v) }
         if s.thumb_hold is .Some(held) && held.vertical { draw_thumb_badge(s, p, mut v) }
-        if s.pending_confirm is .Some(action) {
+        draw_agent_tag(s, p, mut v)
+        if s.confirm_action is .Some(action) {
+            draw_confirm_action(s, p, action, mut v)
+        } else if s.pending_confirm is .Some(action) {
             draw_confirm(s, p, action, mut v)
         } else if app_open_builder(s) is .Some(kind) {
             draw_builder(s, p, kind, mut v)
         } else if app_menu_open(s) {
             draw_open_menu(s, p, mut v)
+        } else if s.chrome_popup != .None {
+            draw_chrome_popup(s, p, mut v)
         } else if s.filter_popup_col is .Some(col) {
             draw_filter_popup(s, p, col, mut v)
         } else if s.validation_dropdown_open {
@@ -2257,6 +2213,8 @@ pub fn draw(s: DesktopApp, mut v: ui.View<AppMsg>) {
             draw_color_picker(s, p, mut v)
         } else if s.comment_popup_open && !s.editing {
             draw_note_card(s, p, mut v)
+        } else if !s.editing && !s.fill_drag_active && active_error(s) is .Some(code) {
+            draw_error_card(s, p, code, mut v)
         } else {
             draw_formula_assist(s, p, mut v)
         }
@@ -2444,6 +2402,24 @@ pub fn boot_live(client: protocol.Client, args: [str]) -> Result<DesktopApp, str
     }
 }
 
+/// Where `ps_cli.exe` is: beside this program, or where a build of the workspace puts it. `""` if nowhere.
+priv fn find_cli() -> str needs { std.sys.Fs, std.sys.Process } {
+    let own: str = std.sys.Process.self_path() ?? return ""
+    let folder = host_parent(own)
+    for place in [folder.clone(), std.path.join(host_parent(folder), "cli/out"), std.path.join(host_parent(host_parent(folder)), "cli/out")] {
+        let path = std.path.join(place, "ps_cli.exe")
+        if std.sys.Fs.exists(path) ?? false { return path }
+    }
+    ""
+}
+
+/// Whether there is an address of a server, which may not answer.
+priv fn knows_server() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if protocol.server_info_from_env().is_some() { return true }
+    let .Some(dir) = protocol.state_dir() else { return false }
+    protocol.read_server_info(dir).is_some()
+}
+
 priv fn boot_opened(client: protocol.Client, answer: Result<protocol.OpenDocResp, str>, created: bool) -> Result<DesktopApp, str>
     needs { protocol.Transport } {
     match answer {
@@ -2507,6 +2483,7 @@ priv fn pump_window(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, mut host: Ap
         initial_size: ui.Size { w: APP_DEFAULT_W, h: APP_DEFAULT_H }, min: .Some(ui.Size { w: 760.0, h: 460.0 }), close: .Ask,
     }
     let doc_id = host.app.remote.doc_id.clone()
+    let (url, token) = (host.app.remote.client.base_url.clone(), host.app.remote.client.token.clone())
     let started = runner.is_open(ui.app.MAIN)
     let cursor: Option<ui.PointerCursor> = .None
     while runner.next(
@@ -2549,6 +2526,10 @@ priv fn pump_window(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, mut host: Ap
                         if !copied { reply = .Some(.FileError { msg: "The Windows clipboard is busy: copied only inside this window" }) }
                     }
                     .OpenUrl { url } => { reply = run_link_effect(url) }
+                    .Reconnect => {
+                        let found: Result<protocol.Client, str> = if host.app.remote.live && host.app.remote.client.ping().is_ok() { .Ok(host.app.remote.client.clone()) } else { connect_server() }
+                        reply = .Some(remote_reconnect(host.app, found))
+                    }
                     .RequestPasteFromOsClipboard => {
                         let text: Option<str> = .None
                         let _ = runner.with_window(ui.app.MAIN) { mut w => text = w.clipboard_read() }
@@ -2559,7 +2540,8 @@ priv fn pump_window(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, mut host: Ap
                 if move reply is .Some(msg) { tell(mut runner, mut host, move msg) }
             }
         }
-        if host.app.remote.doc_id != doc_id { return .Switched }
+        // The same document on a server with another address needs a new watcher as well
+        if host.app.remote.doc_id != doc_id || host.app.remote.client.base_url != url || host.app.remote.client.token != token { return .Switched }
     }
     .Quit { status: if runner.open_error_count() > 0 { 2 } else { 0 } }
 }
@@ -2582,7 +2564,7 @@ priv fn tell(mut runner: ui.app.Runner<ui.app.Main, AppMsg>, mut host: AppHost, 
 /// The server to open a document on: the current one, or a new one if that is gone.
 priv fn reachable_client(s: DesktopApp, effect: AppEffect) -> protocol.Client
     needs { protocol.Transport, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if !(effect is .OpenServerDoc { .. } | .RequestOpenDialog) || s.remote.client.ping().is_ok() { return s.remote.client.clone() }
+    if !(effect is .OpenServerDoc { .. } | .ReopenServerDoc { .. } | .RequestOpenDialog) || s.remote.client.ping().is_ok() { return s.remote.client.clone() }
     // If that fails as well, opening with the old address reports it
     connect_server().ok() ?? s.remote.client.clone()
 }
@@ -2606,9 +2588,11 @@ pub fn main() -> u8 {
                 app_start_clock(mut alone)
                 app_refresh(mut alone)
                 alone.status_msg = "Not live, agents cannot see this document: $reason"
+                alone.server_known = knows_server()
                 move alone
             }
         }
+        app.cli_path = find_cli()
         run_window(move app)
     }
 }

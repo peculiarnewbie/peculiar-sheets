@@ -1,0 +1,546 @@
+/// The sheet tabs, the popups of the bars, what an agent's changes show, and the errors explained.
+namespace desktop
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+priv fn tab_id(i: u64) -> ui.Id { tabs_id().child("tab").index(i) }
+priv fn status_id(key: str) -> ui.Id { main_id().child("bottom").child("status").child(key) }
+priv fn popup_row(key: str) -> ui.Id { chrome_panel_id().child(key) }
+priv fn activate(mut r: Rig, id: ui.Id) { input(mut r, .Activate { id }) }
+priv fn dialog_button(key: str) -> ui.Id { dialog_id().child("buttons").child(key) }
+priv fn sheet_name(r: Rig) -> str { app_active_sheet_name(r.st.app) }
+
+/// So many sheets, the first of them active.
+priv fn sheets_rig(n: u64) -> Rig {
+    let r = blank()
+    for _ in 1..n { send(mut r, .AddSheet) }
+    send(mut r, .SwitchSheet { sheet: r.st.app.tabs[0].id })
+    r
+}
+
+/// Two clicks on the middle of a tab.
+priv fn double_click_tab(mut r: Rig, i: u64) {
+    // At the same place, though the name gives way to the arrow after the first
+    let .Some(b) = r.scene.rect_of(tab_id(i)) else { assert false; return }
+    for _ in 0..2u32 { click(mut r, (b.x + 20.0, b.y + b.h / 2.0)) }
+}
+
+priv fn rename_to(mut r: Rig, name: str) {
+    send(mut r, .OpenRenameSheet)
+    write(mut r, name)
+}
+
+priv fn edit_event(r: Rig, revision: u64, actor: str, summary: str) -> protocol.DocEvent {
+    protocol.DocEvent {
+        doc_id: r.st.app.remote.doc_id.clone(), revision, structural_changed: false, dirty_count: 1, actor: actor.clone(), summary: summary.clone(),
+        unsaved: true, path: .None, closed: false,
+    }
+}
+
+/// Another author's patch, and the news of it.
+priv fn agent_edits(mut r: Rig, client: protocol.Client, summary: str, move ops: Vec<protocol.PatchOp>) -> u64 needs { protocol.Transport } {
+    let at = agent_does(client, r.st.app.remote.doc_id, summary, move ops)
+    live_send(mut r, .ServerNews { events: [edit_event(r, at, "agent", summary)], lost: .None })
+    at
+}
+
+// ── Tabs ────────────────────────────────────────────────────────────────────
+
+test "ux3b: the tabs have no buttons to rename or delete, and a click on the active one does nothing" {
+    let r = sheets_rig(2)
+    assert !is_drawn(r, tabs_id().child("rename")) && !is_drawn(r, tabs_id().child("delete"))
+    press_node(mut r, tab_id(0).child("name"))
+    assert !r.st.app.rename_open && sheet_name(r) == "Sheet1" && r.st.app.tabs.len() == 2
+    press_node(mut r, tab_id(1).child("name"))
+    assert !r.st.app.rename_open && sheet_name(r) == "Sheet2"
+    for key in ["add", "list", "prev", "next"] { assert is_drawn(r, tabs_id().child(key)) }
+}
+
+test "ux3b: a double click renames with all of the name selected" {
+    let r = sheets_rig(2)
+    double_click_tab(mut r, 1)
+    assert sheet_name(r) == "Sheet2" && r.st.app.rename_open && r.scene.focused() == rename_field_id()
+    assert r.st.app.rename_field.selection.start() == 0 && r.st.app.rename_field.selection.end() == "Sheet2".len()
+    write(mut r, "Plan")
+    assert r.st.app.rename_field.value == "Plan"
+    press(mut r, .Enter)
+    assert !r.st.app.rename_open && sheet_name(r) == "Plan" && r.scene.focused() == grid_id()
+    double_click_tab(mut r, 1)
+    write(mut r, "zzz")
+    press(mut r, .Escape)
+    assert !r.st.app.rename_open && sheet_name(r) == "Plan"
+}
+
+test "ux3b: a double click while pointing a formula at cells renames nothing" {
+    let r = sheets_rig(2)
+    write(mut r, "=")
+    double_click_tab(mut r, 1)
+    assert r.st.app.editing && !r.st.app.rename_open && sheet_name(r) == "Sheet2"
+    press(mut r, .Escape)
+    assert sheet_name(r) == "Sheet1"
+}
+
+test "ux3b: going on to something else enters the name" {
+    let r = sheets_rig(2)
+    rename_to(mut r, "Grid")
+    click(mut r, cell_point(r, 3, 2))
+    assert !r.st.app.rename_open && sheet_name(r) == "Grid" && label(r) == "C4" && r.st.app.unsaved
+    rename_to(mut r, "Tab")
+    press_node(mut r, tab_id(1).child("name"))
+    assert r.st.app.tabs[0].name == "Tab" && sheet_name(r) == "Sheet2"
+    rename_to(mut r, "Menu")
+    press_node(mut r, menu_bar_id().child("File"))
+    assert sheet_name(r) == "Menu" && r.st.app.open_menu == .File
+    send(mut r, .CloseOverlays)
+    // What the user did not do leaves the field open
+    rename_to(mut r, "Kept")
+    for msg in [AppMsg.Resized { w: 1100.0, h: 700.0 }, .FlushWheel, .SetZoom { pct: 110 }, .ScrollRows { delta: 2 }, .ServerNews { events: [], lost: .None }, .FileError { msg: "x" }] {
+        send(mut r, msg.clone())
+        assert r.st.app.rename_open && r.st.app.rename_field.value == "Kept" && r.scene.focused() == rename_field_id()
+    }
+}
+
+test "ux3b: a name that cannot be used" {
+    let r = sheets_rig(2)
+    rename_to(mut r, "sheet2")
+    press(mut r, .Enter)
+    assert r.st.app.rename_open && said(r) == "Another sheet is already called sheet2"
+    click(mut r, cell_point(r, 2, 1))
+    assert !r.st.app.rename_open && sheet_name(r) == "Sheet1" && said(r).contains("already called sheet2") && said(r).contains("still called Sheet1")
+    send(mut r, .OpenRenameSheet)
+    press(mut r, .Backspace)
+    press(mut r, .Enter)
+    assert r.st.app.rename_open && said(r) == "A sheet needs a name"
+    press(mut r, .Escape)
+    assert sheet_name(r) == "Sheet1"
+    // Only another case of its own name is fine
+    rename_to(mut r, "SHEET1")
+    press(mut r, .Enter)
+    assert sheet_name(r) == "SHEET1"
+    rename_to(mut r, "a/b")
+    press(mut r, .Enter)
+    assert sheet_name(r) == "a/b" && said(r).contains("Excel does not allow /")
+    assert excel_name_warning("0123456789012345678901234567890").is_none() && excel_name_warning("01234567890123456789012345678901").is_some()
+    for mark in ["\\", "/", "?", "*", "[", "]", ":"] { assert excel_name_warning("a${mark}b").is_some() }
+}
+
+test "ux3b: both ways to the menu of a sheet open it above the tab" {
+    let r = sheets_rig(2)
+    right_tab(mut r, 1)
+    assert sheet_name(r) == "Sheet2" && r.st.app.context_menu is .Some(_) && !is_drawn(r, tab_id(0).child("menu"))
+    let .Some(by_press) = r.scene.rect_of(context_panel_id()) else { assert false; return }
+    send(mut r, .CloseOverlays)
+    press_node(mut r, tab_id(1).child("menu"))
+    assert r.st.app.context_menu is .Some(cm) && cm.target == .Sheet { id: r.st.app.active_sheet }
+    let (.Some(by_button), .Some(tab)) = (r.scene.rect_of(context_panel_id()), r.scene.rect_of(tab_id(1))) else { assert false; return }
+    assert by_button == by_press && by_button.y + by_button.h == tab.y && by_button.x == tab.x
+    press_node(mut r, tab_id(1).child("menu"))
+    assert r.st.app.context_menu.is_none()
+}
+
+test "ux3b: deleting a sheet of this process asks first" {
+    let r = sheets_rig(2)
+    right_tab(mut r, 0)
+    choose_context(mut r, "delete")
+    assert r.st.app.tabs.len() == 2 && is_drawn(r, dialog_id()) && r.scene.focused() == dialog_button("cancel")
+    press(mut r, .Enter)
+    assert r.st.app.tabs.len() == 2 && !is_drawn(r, dialog_id())
+    send(mut r, .DeleteActiveSheet)
+    press(mut r, .Escape)
+    assert r.st.app.tabs.len() == 2 && r.st.app.confirm_action.is_none() && r.scene.focused() == grid_id()
+    send(mut r, .DeleteActiveSheet)
+    press_node(mut r, dialog_button("yes"))
+    assert r.st.app.tabs.len() == 1 && sheet_name(r) == "Sheet2" && said(r) == "Deleted 'Sheet1'" && r.st.app.unsaved
+}
+
+test "ux3b: the last sheet in view can be neither deleted nor hidden" {
+    let r = sheets_rig(2)
+    send(mut r, .HideActiveSheet)
+    assert r.st.app.tabs.len() == 2
+    for e in sheet_entries(r.st.app) { if e.key == "delete" || e.key == "hide_sheet" { assert !e.enabled } }
+    send(mut r, .DeleteActiveSheet)
+    assert r.st.app.confirm_action.is_none() && r.st.app.tabs.len() == 2
+}
+
+test "ux3b: 25 sheets in the smallest window" {
+    let r = sheets_rig(25)
+    send(mut r, .HideActiveSheet)
+    resize(mut r, 760.0, 460.0)
+    let .Some(area) = r.scene.rect_of(tabs_id()) else { assert false; return }
+    assert area.w >= TABS_MIN_W && inside_window(r, tabs_id()) && inside_window(r, tabs_id().child("next")) && inside_window(r, main_id().child("bottom").child("zoom"))
+
+    // All of them are in the list, also the hidden one, which comes back when it is chosen
+    activate(mut r, tabs_id().child("list"))
+    for t in r.st.app.tabs { assert is_drawn(r, popup_row("sheet_${t.id.raw}")) }
+    let hidden = r.st.app.tabs[0].id
+    assert spoken(r, popup_row("sheet_${hidden.raw}")).contains("hidden") && inside_window(r, chrome_panel_id())
+    let last = r.st.app.tabs[24].id
+    let .Some(list) = r.scene.rect_of(chrome_panel_id()) else { assert false; return }
+    input(mut r, .Wheel { x: list.x + 30.0, y: list.y + 30.0, dx: 0.0, dy: 2000.0 })
+    assert r.st.app.chrome_popup == .SheetList && inside_window(r, popup_row("sheet_${last.raw}"))
+    press_node(mut r, popup_row("sheet_${last.raw}"))
+    assert r.st.app.active_sheet == last && r.st.app.chrome_popup == .None && is_drawn(r, tab_id(24)) && r.st.app.tab_first > 10
+    activate(mut r, tabs_id().child("list"))
+    input(mut r, .Wheel { x: list.x + 30.0, y: list.y + 30.0, dx: 0.0, dy: -2000.0 })
+    press_node(mut r, popup_row("sheet_${hidden.raw}"))
+    assert r.st.app.active_sheet == hidden && !r.st.app.tabs[0].hidden && r.st.app.tab_first == 0
+
+    // Clicks move nothing, wherever the tabs are
+    for _ in 0..4 { activate(mut r, tabs_id().child("next")) }
+    assert r.st.app.tab_first == 4 && !is_drawn(r, tab_id(0)) && is_drawn(r, tab_id(4))
+    for b in tab_boxes(r.st.app) {
+        let before = r.scene.rect_of(tab_id(b.index))
+        press_node(mut r, tab_id(b.index).child("name"))
+        assert r.st.app.active_sheet == r.st.app.tabs[b.index].id && r.st.app.tab_first == 4 && r.scene.rect_of(tab_id(b.index)) == before
+    }
+    activate(mut r, tabs_id().child("prev"))
+    assert r.st.app.tab_first == 3
+
+    // The wheel, and the keys
+    let .Some(tab) = r.scene.rect_of(tab_id(4)) else { assert false; return }
+    input(mut r, .Wheel { x: tab.x + 5.0, y: tab.y + 10.0, dx: 0.0, dy: 2.0 * TAB_WHEEL_STEP })
+    assert r.st.app.tab_first == 5 && r.st.app.scroll_row == 0
+    for _ in 0..40 { send(mut r, .ScrollTabs { delta: 1 }) }
+    let end = r.st.app.tab_first
+    assert is_drawn(r, tab_id(24)) && !tab_boxes(r.st.app)[tab_boxes(r.st.app).len() - 1].cut
+    send(mut r, .ScrollTabs { delta: -1 })
+    assert r.st.app.tab_first == end - 1
+    send(mut r, .SwitchSheet { sheet: last })
+    press_ctrl(mut r, .PageDown)
+    assert r.st.app.active_sheet == hidden && r.st.app.tab_first == 0
+    press_ctrl(mut r, .PageUp)
+    assert r.st.app.active_sheet == last && is_drawn(r, tab_id(24))
+    send(mut r, .AddSheet)
+    assert is_drawn(r, tab_id(25)) && tab_boxes(r.st.app)[tab_boxes(r.st.app).len() - 1].index == 25
+}
+
+test "ux3b: long names are cut, and the tabs are where the layout says" {
+    let r = sheets_rig(3)
+    rename_to(mut r, "A very long name for a sheet that nobody wants to read twice")
+    press(mut r, .Enter)
+    let .Some(wide) = r.scene.rect_of(tab_id(0)) else { assert false; return }
+    assert wide.w == TAB_MAX_W
+    for b in tab_boxes(r.st.app) {
+        let .Some(at) = r.scene.rect_of(tab_id(b.index)) else { assert false; return }
+        assert at.x == b.x && at.w == b.w
+    }
+}
+
+// ── Menu Bar ────────────────────────────────────────────────────────────────
+
+test "ux3b: what the right end of the menu bar does" {
+    let r = blank()
+    let bar = menu_bar_id()
+    assert spoken(r, bar.child("live")).contains("Local") && spoken(r, bar.child("document")).contains("Untitled")
+    assert is_drawn(r, bar.child("saved")) && !is_drawn(r, bar.child("save"))
+    // Without a file, its name leads to where it is saved
+    activate(mut r, bar.child("document"))
+    assert r.st.last_effect == .RequestSaveDialog && r.st.app.chrome_popup == .None
+    enter(mut r, "1")
+    assert is_drawn(r, bar.child("save")) && !is_drawn(r, bar.child("saved"))
+    activate(mut r, bar.child("save"))
+    assert r.st.last_effect == .RequestSaveDialog
+    send(mut r, .FileSaved { path: "C:/plans/budget.xlsx", msg: "Saved" })
+    assert is_drawn(r, bar.child("saved")) && spoken(r, bar.child("document")).contains("budget.xlsx")
+    activate(mut r, bar.child("document"))
+    assert r.st.app.chrome_popup == .Document
+    activate(mut r, popup_row("copy_path"))
+    assert r.st.clipboard == "C:/plans/budget.xlsx"
+    activate(mut r, popup_row("save_as"))
+    assert r.st.last_effect == .RequestSaveDialog && r.st.app.chrome_popup == .None
+    activate(mut r, bar.child("document"))
+    activate(mut r, popup_row("export_pdf"))
+    assert r.st.last_effect == .RequestExportPdfDialog
+
+    assert spoken(r, bar.child("theme")).contains("Switch to Light theme")
+    activate(mut r, bar.child("theme"))
+    assert r.st.app.theme == .Light && spoken(r, bar.child("theme")).contains("Switch to Dark theme")
+}
+
+test "ux3b: the popup of a window without a server" {
+    let r = blank()
+    activate(mut r, menu_bar_id().child("live"))
+    assert spoken(r, popup_row("head")).contains("Local Mode") && !is_drawn(r, popup_row("connect")) && !is_drawn(r, popup_row("doc_id"))
+    press(mut r, .Escape)
+    assert r.st.app.chrome_popup == .None
+    r.st.app.server_known = true
+    activate(mut r, menu_bar_id().child("live"))
+    activate(mut r, popup_row("connect").child("reconnect"))
+    assert r.st.last_effect == .Reconnect && r.st.app.chrome_popup == .None && r.scene.focused() == grid_id()
+    // Changes that are only here are not left behind without asking
+    enter(mut r, "1")
+    send(mut r, .Reconnect)
+    assert r.st.last_effect == .None && r.st.app.pending_confirm == .Some(.Reconnect)
+    send(mut r, .ConfirmDiscardAndContinue)
+    assert r.st.last_effect == .Reconnect
+}
+
+test "ux3b: every popup fits into the smallest window" {
+    let r = sheets_rig(40)
+    fill(mut r, 0, 0, ["1", "2", "3"])
+    send(mut r, .FileSaved { path: "C:/a folder/with/a/rather/long/path/that/goes/on/and/on/and/on/until/it/has/to/be/broken/budget.xlsx", msg: "Saved" })
+    pick_range(mut r, 0, 0, 2, 0)
+    resize(mut r, 760.0, 460.0)
+    for popup in [ChromePopup.Live, .Document, .SheetList, .Stats, .Zoom] {
+        send(mut r, .ToggleChromePopup { popup })
+        assert r.st.app.chrome_popup == popup && inside_window(r, chrome_panel_id())
+        // It can stay open while the window changes, and another press closes it
+        resize(mut r, 900.0, 600.0)
+        assert r.st.app.chrome_popup == popup && inside_window(r, chrome_panel_id())
+        resize(mut r, 760.0, 460.0)
+        send(mut r, .ToggleChromePopup { popup })
+        assert r.st.app.chrome_popup == .None && !is_drawn(r, chrome_panel_id())
+    }
+    for key in ["live", "document", "saved", "theme"] { assert inside_window(r, menu_bar_id().child(key)) }
+    send(mut r, .ToggleChromePopup { popup: .Zoom })
+    click(mut r, (5.0, 200.0))
+    assert r.st.app.chrome_popup == .None
+}
+
+// ── Bottom Bar ──────────────────────────────────────────────────────────────
+
+test "ux3b: statistics copy the plain number" {
+    let r = blank()
+    fill(mut r, 0, 0, ["1000.5", "2000", "word"])
+    pick_range(mut r, 0, 0, 2, 0)
+    assert !is_drawn(r, status_id("rows")) && !is_drawn(r, status_id("rev"))
+    activate(mut r, status_id("stats"))
+    assert r.st.app.chrome_popup == .Stats && spoken(r, popup_row("sum")).contains("3,000.50") && !is_drawn(r, popup_row("capped"))
+    for (key, val) in [("sum", "3000.5"), ("average", "1500.25"), ("min", "1000.5"), ("max", "2000"), ("count", "3"), ("num_count", "2")] {
+        activate(mut r, popup_row(key))
+        assert r.st.clipboard == val && said(r) == "Copied $val"
+    }
+    let big = rig(desktop_app_new_sample_50k())
+    pick_range(mut big, 0, 0, 49999, 3)
+    send(mut big, .ToggleChromePopup { popup: .Stats })
+    assert big.st.app.sel_stats.capped && spoken(big, popup_row("capped")).contains("50,000") && inside_window(big, chrome_panel_id())
+}
+
+test "ux3b: the message gives way before the statistics" {
+    let r = sheets_rig(20)
+    fill(mut r, 0, 0, ["30", "30", "30"])
+    pick_range(mut r, 0, 0, 2, 0)
+    send(mut r, .FileError { msg: "A rather long message about something that did not work out as it should have" })
+    assert is_drawn(r, status_id("message")) && is_drawn(r, status_id("stats"))
+    resize(mut r, 760.0, 460.0)
+    assert is_drawn(r, status_id("stats")) && spoken(r, status_id("stats")).contains("Sum: 90")
+    let (.Some(tabs), .Some(stats)) = (r.scene.rect_of(tabs_id()), r.scene.rect_of(status_id("stats"))) else { assert false; return }
+    assert tabs.w >= TABS_MIN_W && stats.x >= tabs.x + tabs.w && inside_window(r, status_id("stats"))
+}
+
+test "ux3b: the zoom list" {
+    let r = blank()
+    let zoom = main_id().child("bottom").child("zoom")
+    activate(mut r, zoom.child("zoom_reset"))
+    for pct in ZOOM_PRESETS { assert is_drawn(r, popup_row("zoom_$pct")) }
+    activate(mut r, popup_row("zoom_150"))
+    assert r.st.app.zoom_pct == 150 && r.st.app.chrome_popup == .None && spoken(r, zoom.child("zoom_reset")).contains("150%")
+    activate(mut r, zoom.child("zoom_in"))
+    assert r.st.app.zoom_pct > 150
+    press_ctrl(mut r, .Char { ch: '0' })
+    assert r.st.app.zoom_pct == 100
+}
+
+// ── The Server ──────────────────────────────────────────────────────────────
+
+test "ux3b: an agent's change is marked, listed, and taken back only while it is the last" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("w3b-changes")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        r.st.app.cli_path = "C:/Blood Sheets/ps_cli.exe"
+        let at = agent_edits(mut r, who, "set_cell ×2", [agent_sets("B2", "5"), agent_sets("C4", "6")])
+        let s = r.st.app
+        assert s.agent_highlight_sheet == .Some(s.active_sheet) && (s.agent_highlight_r0, s.agent_highlight_c0, s.agent_highlight_r1, s.agent_highlight_c1) == (1, 1, 3, 2)
+        assert is_drawn(r, app_id().child("agent_layer").child("tag")) && s.agent_edits_since_save == 1 && s.last_edit_actor == "agent" && !s.agent_highlight_due
+        // Only the timer of this mark ends it, and it closes nothing
+        let gen = s.agent_highlight_gen
+        live_input(mut r, .Activate { id: menu_bar_id().child("live") })
+        live_send(mut r, .ClearAgentHighlight { gen: gen - 1 })
+        assert r.st.app.agent_highlight_sheet.is_some()
+        live_send(mut r, .ClearAgentHighlight { gen })
+        assert r.st.app.agent_highlight_sheet.is_none() && r.st.app.chrome_popup == .Live && !is_drawn(r, app_id().child("agent_layer"))
+
+        assert spoken(r, popup_row("head")).contains("Connected") && spoken(r, popup_row("head")).contains("Revision $at")
+        live_input(mut r, .Activate { id: popup_row("doc_id").child("copy") })
+        assert r.st.clipboard == doc
+        live_input(mut r, .Activate { id: popup_row("inspect").child("copy") })
+        assert r.st.clipboard == "ps_cli inspect $doc"
+        live_input(mut r, .Activate { id: popup_row("mcp").child("copy") })
+        assert r.st.clipboard == "claude mcp add sheets -- \"C:/Blood Sheets/ps_cli.exe\" mcp" && r.st.app.chrome_popup == .Live
+        assert is_drawn(r, popup_row("doc_$doc")) && is_drawn(r, popup_row("last_op"))
+        resize_live(mut r, 760.0, 460.0)
+        assert inside_window(r, chrome_panel_id())
+        resize_live(mut r, APP_DEFAULT_W, APP_DEFAULT_H)
+        live_input(mut r, .Activate { id: popup_row("change_$at").child("show") })
+        assert label(r) == "B2:C4" && r.st.app.chrome_popup == .None
+
+        // The window has not heard of this one, so the button is still there, but the server knows better
+        let newer = agent_does(who, doc, "Set D1", [agent_sets("D1", "7")])
+        live_send(mut r, .UndoChange { revision: at })
+        assert said(r).contains("newer changes") && agent_sees(who, doc, 0, 3).text == "7" && agent_sees(who, doc, 1, 1).text == "5"
+        live_send(mut r, .ServerNews { events: [edit_event(r, newer, "agent", "Set D1")], lost: .None })
+        live_input(mut r, .Activate { id: menu_bar_id().child("live") })
+        assert !is_drawn(r, popup_row("change_$at").child("undo")) && is_drawn(r, popup_row("change_$newer").child("undo"))
+        live_input(mut r, .Activate { id: popup_row("change_$newer").child("undo") })
+        assert said(r) == "Undid agent's edit · Ctrl+Y to redo" && agent_sees(who, doc, 0, 3).text == "" && agent_sees(who, doc, 1, 1).text == "5"
+        assert !is_drawn(r, popup_row("change_$newer").child("undo")) && r.st.app.agent_edits_since_save == 1
+        assert stop_server(move srv)
+    }
+}
+
+/// `resize` for a window on the server.
+priv fn resize_live(mut r: Rig, w: f32, h: f32) needs { protocol.Transport } {
+    live_input(mut r, .Resize { width: w, height: h })
+    live_send(mut r, .Resized { w, h })
+}
+
+test "ux3b: undo says whose edit it took back, and giving up changes warns of the agent's" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("w3b-undo")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        let _ = agent_edits(mut r, who, "Set A1", [agent_sets("A1", "1")])
+        live_ctrl(mut r, 'z')
+        assert said(r) == "Undid agent's edit · Ctrl+Y to redo" && agent_sees(who, doc, 0, 0).text == "" && r.st.app.agent_edits_since_save == 0
+        live_pick(mut r, 4, 0)
+        live_enter(mut r, "mine")
+        assert r.st.app.last_edit_actor == "you"
+        live_ctrl(mut r, 'z')
+        assert said(r) == "Undone"
+
+        for text in ["1", "2"] { let _ = agent_edits(mut r, who, "Set A1", [agent_sets("A1", text)]) }
+        live_send(mut r, .RequestCloseWindow)
+        assert agent_edits_warning(r.st.app) == "Warning: an agent made 2 unsaved edits to this document. Discarding will lose them."
+        assert is_drawn(r, dialog_id().child("agent_edits")) && is_drawn(r, dialog_button("discard"))
+        live_send(mut r, .CancelConfirm)
+        // Someone else saved it
+        let saved = edit_event(r, r.st.app.revision, "agent", "Saved")
+        saved.unsaved = false
+        live_send(mut r, .ServerNews { events: [move saved], lost: .None })
+        assert r.st.app.agent_edits_since_save == 0
+        live_send(mut r, .RequestCloseWindow)
+        assert is_drawn(r, dialog_id()) && !is_drawn(r, dialog_id().child("agent_edits"))
+        assert stop_server(move srv)
+    }
+}
+
+test "ux3b: live sheets are deleted at once, and renamed by going on" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("w3b-sheets")?
+        let r = live_rig(new_doc(srv.client, "blank"))
+        live_send(mut r, .AddSheet)
+        live_send(mut r, .OpenRenameSheet)
+        live_input(mut r, .Commit { text: "Plan" })
+        live_pick(mut r, 2, 2)
+        assert sheet_name(r) == "Plan" && !r.st.app.rename_open
+        live_send(mut r, .OpenRenameSheet)
+        live_input(mut r, .Commit { text: r.st.app.tabs[0].name.clone() })
+        live_pick(mut r, 3, 2)
+        assert sheet_name(r) == "Plan" && said(r).contains("already called")
+        live_send(mut r, .DeleteActiveSheet)
+        assert r.st.app.tabs.len() == 1 && r.st.app.confirm_action.is_none() && said(r) == "Deleted 'Plan' · Ctrl+Z to undo"
+        live_ctrl(mut r, 'z')
+        assert r.st.app.tabs.len() == 2
+        assert stop_server(move srv)
+    }
+}
+
+test "ux3b: other documents of the server, and finding it again" {
+    provide { std.sys.Host, protocol.Transport.Live, FileDialogHost.Memory } {
+        let srv = start_server("w3b-docs")?
+        let client = srv.client.clone()
+        let other = new_doc(client, "blank").remote.doc_id.clone()
+        let _ = agent_does(client, other, "Set A1", [agent_sets("A1", "other")])
+        let r = live_rig(new_doc(client, "blank"))
+        let doc = r.st.app.remote.doc_id.clone()
+        live_input(mut r, .Commit { text: "typed" })
+        live_input(mut r, .Key { key: .Enter })
+        live_input(mut r, .Commit { text: "pending" })
+        live_send(mut r, .ToggleChromePopup { popup: .Live })
+        assert spoken(r, popup_row("doc_$other")).contains("unsaved") && spoken(r, popup_row("doc_$doc")).contains("shown here")
+        live_input(mut r, .Activate { id: popup_row("doc_$other") })
+        assert r.st.app.remote.doc_id == other && drawn(r, 0, 0).contains("other") && agent_sees(client, doc, 1, 0).text == "pending"
+
+        // Offline, the popup says why and offers to try again
+        live_send(mut r, .ServerNews { events: [], lost: .Some("connection refused") })
+        assert spoken(r, menu_bar_id().child("live")).contains("Offline")
+        live_send(mut r, .ToggleChromePopup { popup: .Live })
+        assert spoken(r, popup_row("reason_0")).contains("connection refused")
+        assert is_drawn(r, popup_row("risk_0")) && !is_drawn(r, popup_row("doc_id"))
+        live_input(mut r, .Activate { id: popup_row("connect").child("reconnect") })
+        assert r.st.last_effect == .Reconnect
+        live_send(mut r, remote_reconnect(r.st.app, .Err("nothing there")))
+        assert said(r) == "Cannot reconnect: nothing there" && r.st.app.remote.lost.is_some()
+        live_send(mut r, remote_reconnect(r.st.app, .Ok(client.clone())))
+        assert r.st.app.remote.lost.is_none() && r.st.app.remote.doc_id == other && said(r) == "Connected again"
+
+        // A server that no longer has it
+        assert client.close_doc(other, "agent").is_ok()
+        live_send(mut r, remote_reconnect(r.st.app, .Ok(client.clone())))
+        assert r.st.app.confirm_action is .Some(.Reopen { path: .None }) && is_drawn(r, dialog_id())
+        live_send(mut r, .ConfirmPendingAction)
+        live_effect(mut r)
+        assert r.st.app.remote.doc_id != other && r.st.app.remote.live && drawn(r, 0, 0) == ""
+
+        // From this process to the server
+        let alone = blank()
+        live_send(mut alone, remote_reconnect(alone.st.app, .Ok(client)))
+        assert alone.st.app.remote.live
+        assert stop_server(move srv)
+    }
+}
+
+test "ux3b: where a summary says that cells were changed" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("w3b-places")?
+        let r = live_rig(new_doc(srv.client, "blank"))
+        live_send(mut r, .AddSheet)
+        let s = r.st.app
+        let (one, two) = (s.tabs[0].id, s.tabs[1].id)
+        assert summary_cells(s, "Filled ${s.tabs[1].name}!B2:B500.") == .Some(ChangedCells { sheet: two, r0: 1, c0: 1, r1: 499, c1: 1 })
+        assert summary_cells(s, "Set C4") == .Some(ChangedCells { sheet: s.remote.server_sheet, r0: 3, c0: 2, r1: 3, c1: 2 })
+        for text in ["Updated Q1 forecast", "Set the title", "Renamed it", "Set Nowhere!A1", ""] { assert summary_cells(s, text).is_none() }
+
+        // On another sheet than the one in view, it leads there
+        let name = s.tabs[0].name.clone()
+        live_send(mut r, .SwitchSheet { sheet: two })
+        let at = agent_edits(mut r, srv.client, "Set $name!B3", [.SetCell { sheet: .Some(name.clone()), cell: .Some("B3"), value: protocol.CellText.new("x") }])
+        assert r.st.app.agent_highlight_sheet == .Some(one) && !is_drawn(r, app_id().child("agent_layer"))
+        live_send(mut r, .ShowChange { revision: at })
+        assert r.st.app.active_sheet == one && label(r) == "B3" && is_drawn(r, app_id().child("agent_layer"))
+        assert stop_server(move srv)
+    }
+}
+
+// ── Errors ──────────────────────────────────────────────────────────────────
+
+test "ux3b: an error in the active cell is explained beside it" {
+    let r = blank()
+    let card = app_id().child("error_layer").child("card")
+    fill(mut r, 0, 1, ["x"])
+    fill(mut r, 2, 0, ["=1/0", "=SEQUENCE(3)", "block", "=A6", "=#REF!+1"])
+    for (row, code, word) in [(2u32, "#DIV/0!", "divides by zero"), (3, "#SPILL!", "blocking"), (5, "#CYCLE!", "Iterative Calculation"), (6, "#REF!", "deleted")] {
+        pick_cell(mut r, row, 0)
+        assert value(r, row, 0) == code && is_drawn(r, card) && inside_window(r, card)
+        let words = spoken(r, card)
+        assert words.contains(code) && words.contains(word)
+    }
+    // It is in nobody's way
+    pick_cell(mut r, 2, 0)
+    let .Some(at) = r.scene.rect_of(card) else { assert false; return }
+    click(mut r, (at.x + 200.0, at.y + at.h - 6.0))
+    assert label(r) != "A3" && !is_drawn(r, card)
+    pick_cell(mut r, 2, 0)
+    press(mut r, .Down)
+    assert label(r) == "A4"
+    write(mut r, "5")
+    assert r.st.app.editing && !is_drawn(r, card)
+    press(mut r, .Enter)
+    for code in ["#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#N/A", "#NUM!", "#SPILL!", "#CYCLE!", "#NULL!"] {
+        let (title, about) = error_explanation(code)
+        assert title != "Error" && !about.is_empty()
+    }
+}

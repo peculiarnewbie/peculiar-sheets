@@ -98,7 +98,25 @@ pub struct ContextMenuState {
 
 /// What was asked for while there were unsaved changes.
 @derive(Copy, Eq)
-pub enum PendingDiscardAction { CloseWindow, NewBlank, OpenFile, LoadSample50k }
+pub enum PendingDiscardAction {
+    CloseWindow
+    NewBlank
+    OpenFile
+    LoadSample50k
+    /// Give up a document of this process for one on the server.
+    Reconnect
+}
+
+/// What waits for a yes, as nothing brings back what it takes away.
+pub enum ConfirmAction {
+    DeleteSheet { id: engine.SheetId, name: str }
+    /// The server has lost the document: read its file again, or start over if it has none.
+    Reopen { path: Option<str> }
+}
+
+/// The popups of the menu bar's right end and of the bottom bar. At most one is open, and no menu with it.
+@derive(Copy, Eq)
+pub enum ChromePopup { None, SheetList, Live, Document, Zoom, Stats }
 
 pub struct SheetTabInfo {
     pub id: engine.SheetId
@@ -126,10 +144,14 @@ pub enum AppEffect {
     /// Open a new document on the server, then send `AppMsg.ServerDocOpened` or `AppMsg.FileError`.
     /// `mode` is `"blank"` or `"sample_50k"`; `note` is for the status bar.
     OpenServerDoc { mode: str, note: str }
+    /// The same for the file of a document that a former server had, or a blank one without a path.
+    ReopenServerDoc { path: Option<str>, note: str }
     /// Same as `RequestSaveDialog`, for a PDF of the active sheet; then send `AppMsg.PdfExported`.
     RequestExportPdfDialog
     /// Open a web address in the browser, if `UrlOpener` takes it.
     OpenUrl { url: str }
+    /// Look for the server again, then send what `remote_reconnect` gives.
+    Reconnect
     /// Close the window; unsaved changes were saved or given up.
     QuitApp
 }
@@ -193,8 +215,22 @@ pub struct DesktopApp {
     pub replace_whole_cell: bool
     pub replace_in_formulas: bool
     pub replace_all_sheets: bool
+    /// The tab of the active sheet is a field for its name.
     pub rename_open: bool
-    pub rename_input: str
+    pub rename_field: ui.TextField = ui.TextField {}
+    /// The first drawn tab, counted among those of sheets that are not hidden.
+    pub tab_first: u64 = 0
+    /// Wheel distance over the tabs not yet worth a tab
+    pub tab_wheel_rest: f32 = 0.0
+
+    pub chrome_popup: ChromePopup = .None
+    /// The documents of the server when the popup about it was opened, or why they are not known.
+    pub open_docs: Vec<protocol.DocSummary> = []
+    pub open_docs_error: Option<str> = .None
+    /// Where `ps_cli` is, if the window code has found it
+    pub cli_path: str = ""
+    /// Without a server: there is the address of one, so that it is worth trying again.
+    pub server_known: bool = false
 
     /// Shows `app_selection_label` except while it is being edited.
     pub name_box_input: str
@@ -214,6 +250,8 @@ pub struct DesktopApp {
     pub pending_confirm: Option<PendingDiscardAction>
     /// Goes ahead once the save now under way succeeds.
     pub after_save_action: Option<PendingDiscardAction>
+    /// The other prompt, which has nothing to save.
+    pub confirm_action: Option<ConfirmAction> = .None
 
     /// While the fill handle is dragged, the last row to fill: below the selection, above it, or the
     /// selection's own last row for no fill.
@@ -403,6 +441,20 @@ pub struct DesktopApp {
     pub grid_tip: Option<(u32, u32)> = .None
     /// A text field other than that of the formula has the focus.
     pub field_focused: bool = false
+
+    /// The cells that an agent has just changed, marked until the `ClearAgentHighlight` of this `gen`.
+    pub agent_highlight_sheet: Option<engine.SheetId> = .None
+    pub agent_highlight_r0: u32 = 0
+    pub agent_highlight_c0: u32 = 0
+    pub agent_highlight_r1: u32 = 0
+    pub agent_highlight_c1: u32 = 0
+    pub agent_highlight_actor: str = ""
+    pub agent_highlight_gen: u64 = 0
+    /// `app_update_live` has to start the timer that ends it
+    pub agent_highlight_due: bool = false
+    /// Who made the change that Undo would take back: `"you"`, someone else, or `""` if that is not known.
+    pub last_edit_actor: str = ""
+    pub agent_edits_since_save: u32 = 0
 }
 
 /// A selected range with the active cell somewhere in it. It counts only as long as that is where the
@@ -706,17 +758,45 @@ pub enum AppMsg {
     OpenContextMenu { x: f32, y: f32, row: u32, col: u32, target: ContextTarget = .Cell }
     CloseOverlays
 
+    // Popups of the bars, which close like menus
+    /// Opens the popup, or closes it if it is open.
+    ToggleChromePopup { popup: ChromePopup }
+    /// `what` is how the status bar calls it, or `""` to show the text itself.
+    CopyText { text: str, what: str }
+    /// Go to the cells of a change that is listed in the popup about the server.
+    ShowChange { revision: u64 }
+    /// Take it back, unless the document has changed since.
+    UndoChange { revision: u64 }
+    OpenServerDocument { doc_id: str }
+    Reconnect
+    /// The server is there, but does not have the document any more.
+    DocumentLost
+    ClearAgentHighlight { gen: u64 }
+
     // Sheets
     /// While a formula is being edited to point at cells, this only shows the sheet.
     SwitchSheet { sheet: engine.SheetId }
     /// To the next or previous tab, going around.
     StepSheet { forward: bool }
     AddSheet
+    /// From the list of all sheets: shows the sheet again if it is hidden, and brings its tab into view.
+    PickSheet { sheet: engine.SheetId }
+    /// By so many tabs.
+    ScrollTabs { delta: i32 }
+    WheelTabs { distance: f32 }
     OpenRenameSheet
+    /// A tab was clicked twice.
+    RenameSheet { sheet: engine.SheetId }
     UpdateRenameInput { text: str }
+    EditRenameField { change: ui.FieldChange }
     CommitRenameSheet
     CancelRenameSheet
+    /// The field has lost the focus. Like any message that is not about the name, it enters the name.
+    RenameBlurred
+    /// Asks first if the document is in this process, where nothing brings the sheet back.
     DeleteActiveSheet
+    /// Go ahead with `confirm_action`. `CancelConfirm` gives it up.
+    ConfirmPendingAction
 
     // Find and replace. Only `CloseFind` closes the bars
     /// Shows the find bar alone, or if it is there already, goes back to it with its text selected.
@@ -821,7 +901,6 @@ priv fn app_with(move wb: engine.Workbook, first: engine.SheetId, file_path: Opt
         replace_in_formulas: false,
         replace_all_sheets: false,
         rename_open: false,
-        rename_input: "",
         name_box_input: "",
         name_box_editing: false,
         open_menu: .None,
@@ -2430,37 +2509,157 @@ priv fn app_add_sheet(mut s: DesktopApp) needs { protocol.Transport } {
     s.status_msg = "Added Sheet$n"
 }
 
-priv fn app_commit_rename(mut s: DesktopApp) needs { protocol.Transport } {
-    if !s.rename_open { return }
-    let name = s.rename_input.trim()
-    if name.is_empty() {
-        s.status_msg = "A sheet needs a name"
-        return
+/// Turn the active tab into a field with all of the name selected.
+priv fn app_open_rename(mut s: DesktopApp) {
+    s.rename_open = true
+    s.rename_field.set(app_active_sheet_name(s))
+    s.rename_field.select_all()
+    tab_reveal(mut s, s.active_sheet)
+}
+
+/// Why the name in the field cannot be that of the active sheet.
+priv fn app_rename_problem(s: DesktopApp) -> Option<str> {
+    let name = s.rename_field.value.trim()
+    if name.is_empty() { return .Some("A sheet needs a name") }
+    for t in s.tabs {
+        if t.id != s.active_sheet && std.text.eq_ignore_ascii_case(t.name, name) { return .Some("Another sheet is already called $name") }
     }
-    if s.remote.live {
-        if name != app_active_sheet_name(s) && !remote_rename_sheet(mut s, name) { return }
-    } else if name != app_active_sheet_name(s) {
-        if !engine.workbook_rename_sheet(mut s.wb, s.active_sheet, name.clone()) {
-            s.status_msg = "Another sheet is already called $name"
-            return
+    .None
+}
+
+/// Most characters that Excel takes in the name of a sheet.
+const EXCEL_NAME_CHARS: u64 = 31
+
+/// What Excel would not accept about the name of a sheet. Here it is fine.
+pub fn excel_name_warning(name: str) -> Option<str> {
+    let n: u64 = 0
+    for _ in name.chars() { n = n + 1 }
+    if n > EXCEL_NAME_CHARS { return .Some("Excel allows only $EXCEL_NAME_CHARS characters in a sheet name") }
+    for mark in ["\\", "/", "?", "*", "[", "]", ":"] { if name.contains(mark) { return .Some("Excel does not allow $mark in a sheet name") } }
+    .None
+}
+
+/// False when the name was refused, with the reason in the status bar. The field is then still open.
+priv fn app_commit_rename(mut s: DesktopApp) -> bool needs { protocol.Transport } {
+    if !s.rename_open { return true }
+    if app_rename_problem(s) is .Some(reason) {
+        s.status_msg = reason.clone()
+        return false
+    }
+    let name = s.rename_field.value.trim().clone()
+    if name != app_active_sheet_name(s) {
+        if s.remote.live {
+            if !remote_rename_sheet(mut s, name) { return false }
+        } else {
+            if !engine.workbook_rename_sheet(mut s.wb, s.active_sheet, name.clone()) {
+                s.status_msg = "Another sheet is already called $name"
+                return false
+            }
+            app_note_change(mut s)
+            s.status_msg = "Renamed sheet to $name"
         }
-        s.status_msg = "Renamed sheet to $name"
+        if excel_name_warning(name) is .Some(warning) { s.status_msg = "Warning: $warning. Renamed sheet to $name" }
     }
     s.rename_open = false
+    true
+}
+
+/// The user went on to something else: take the name, or leave the sheet its old one and say why.
+priv fn app_finish_rename(mut s: DesktopApp) needs { protocol.Transport } {
+    if !app_commit_rename(mut s) { s.status_msg = "${s.status_msg}. The sheet is still called ${app_active_sheet_name(s)}" }
+    s.rename_open = false
+    app_refresh_all(mut s)
+}
+
+/// Whether the name of a sheet can go on being typed after this message.
+priv fn app_keeps_rename(s: DesktopApp, msg: AppMsg) -> bool {
+    match msg {
+        // The release of the click that opened the field
+        .SwitchSheet { sheet } | .RenameSheet { sheet } => sheet == s.active_sheet
+        .OpenRenameSheet | .UpdateRenameInput { .. } | .EditRenameField { .. } | .CommitRenameSheet | .CancelRenameSheet
+            | .Resized { .. } | .Wheel { .. } | .FlushWheel | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. } | .ScrollTabs { .. } | .WheelTabs { .. }
+            | .StepZoom { .. } | .SetZoom { .. } | .FileSaved { .. } | .FileError { .. } | .PdfExported { .. } | .DocumentLost => true
+        _ => false
+    }
+}
+
+priv fn app_shown_sheets(s: DesktopApp) -> u64 {
+    let n: u64 = 0
+    for t in s.tabs { if !t.hidden { n = n + 1 } }
+    n
 }
 
 priv fn app_delete_active_sheet(mut s: DesktopApp) needs { protocol.Transport } {
-    if s.tabs.len() < 2 {
-        s.status_msg = "A workbook keeps at least one sheet"
+    if app_shown_sheets(s) < 2 {
+        s.status_msg = "A workbook keeps at least one visible sheet"
         return
     }
     if s.remote.live { return remote_delete_sheet(mut s) }
-    let name = app_active_sheet_name(s)
-    let at = s.wb.sheet_index_by_id.lookup(s.active_sheet) ?? 0
-    let _ = engine.workbook_delete_sheet(mut s.wb, s.active_sheet)
+    s.confirm_action = .Some(.DeleteSheet { id: s.active_sheet, name: app_active_sheet_name(s) })
+}
+
+/// Of a document in this process.
+priv fn app_delete_sheet(mut s: DesktopApp, id: engine.SheetId, name: str) needs { protocol.Transport } {
+    if app_shown_sheets(s) < 2 { return }
+    let .Some(at) = s.wb.sheet_index_by_id.lookup(id) else { return }
+    let _ = engine.workbook_delete_sheet(mut s.wb, id)
     let next = s.wb.sheets[shown_sheet_near(local_sheets_hidden(s), at)].id
     app_open_sheet(mut s, next)
-    s.status_msg = "Deleted $name"
+    s.status_msg = "Deleted '$name'"
+}
+
+priv fn app_confirm_action(mut s: DesktopApp) -> AppEffect needs { protocol.Transport } {
+    let asked = std.mem.replace(mut s.confirm_action, .None)
+    match move asked {
+        .Some(.DeleteSheet { id, name }) => app_delete_sheet(mut s, id, name)
+        .Some(.Reopen { path }) => {
+            return .ReopenServerDoc { path, note: if path.is_some() { "Opened the file again" } else { "Started a new workbook" } }
+        }
+        .None => {}
+    }
+    .None
+}
+
+/// From the list of all sheets. While a formula is being edited, a hidden sheet has to stay hidden.
+priv fn app_pick_sheet(mut s: DesktopApp, target: engine.SheetId) needs { protocol.Transport } {
+    let hidden = false
+    let known = false
+    for t in s.tabs {
+        if t.id != target { continue }
+        known = true
+        hidden = t.hidden
+    }
+    if !known { return }
+    if hidden { app_unhide_sheet(mut s, target) } else if target != s.active_sheet { app_switch_sheet(mut s, target) }
+}
+
+priv fn app_sheet_hidden(s: DesktopApp, sheet: engine.SheetId) -> bool {
+    for t in s.tabs { if t.id == sheet { return t.hidden } }
+    false
+}
+
+// ── Popups of the Bars ──────────────────────────────────────────────────────
+
+priv fn app_toggle_popup(mut s: DesktopApp, popup: ChromePopup) needs { protocol.Transport } {
+    s.chrome_popup = if s.chrome_popup == popup { .None } else { popup }
+    if s.chrome_popup == .Live { remote_list_docs(mut s) }
+}
+
+/// A document that is not on the server would be left behind.
+priv fn app_reconnect(mut s: DesktopApp) -> AppEffect needs { protocol.Transport } {
+    if s.remote.live { .Reconnect } else { app_leave_document(mut s, .Reconnect) }
+}
+
+/// Mark cells for a while. Whatever was marked before is not any more.
+priv fn app_mark_agent(mut s: DesktopApp, actor: str, at: ChangedCells) {
+    s.agent_highlight_sheet = .Some(at.sheet)
+    s.agent_highlight_r0 = at.r0
+    s.agent_highlight_c0 = at.c0
+    s.agent_highlight_r1 = at.r1
+    s.agent_highlight_c1 = at.c1
+    s.agent_highlight_actor = actor.clone()
+    s.agent_highlight_gen += 1
+    s.agent_highlight_due = true
 }
 
 // ── Find & Replace ──────────────────────────────────────────────────────────
@@ -2698,6 +2897,8 @@ priv fn app_replace(mut s: DesktopApp, move next: DesktopApp) needs { protocol.T
     next.theme = s.theme
     next.zoom_pct = s.zoom_pct
     next.clock = s.clock
+    next.cli_path = s.cli_path.clone()
+    next.server_known = s.server_known
     // Pasting from the previous document still works, as plain text
     s = move next
     app_start_clock(mut s)
@@ -2734,6 +2935,7 @@ priv fn app_run_action(mut s: DesktopApp, action: PendingDiscardAction) -> AppEf
         .OpenFile => { return .RequestOpenDialog }
         .NewBlank if s.remote.live => { return .OpenServerDoc { mode: "blank", note: "" } }
         .LoadSample50k if s.remote.live => { return .OpenServerDoc { mode: "sample_50k", note: "" } }
+        .Reconnect => { return .Reconnect }
         .NewBlank => app_replace(mut s, desktop_app_new_blank())
         .LoadSample50k => app_replace(mut s, desktop_app_new_sample_50k())
     }
@@ -2992,10 +3194,11 @@ priv enum AppMsgKind {
 priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
     match msg {
         .SwitchSheet { .. } | .StepSheet { .. } if app_picks_refs(s) || (s.editing && s.edit_home.is_some()) => .KeepsEdit
+        .PickSheet { sheet } if (app_picks_refs(s) || (s.editing && s.edit_home.is_some())) && !app_sheet_hidden(s, sheet) => .KeepsEdit
         // The date goes into what is being typed
         .InsertToday if s.editing => .KeepsEdit
         // A menu may be opened only to look at it
-        .ToggleMenu { .. } if s.editing => .KeepsEdit
+        .ToggleMenu { .. } | .ToggleChromePopup { .. } if s.editing => .KeepsEdit
         .Builder { msg: .Open { .. } | .OpenChart { .. } } => .CommitsEdit
         .Builder { .. } => .KeepsEdit
         .Resized { .. } | .Wheel { .. } | .FlushWheel | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
@@ -3008,7 +3211,8 @@ priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
             | .TogglePasteTranspose | .UpdateColorHex { .. }
             | .ToggleReplace | .UpdateReplaceInput { .. } | .ToggleReplaceOption { .. } | .PdfExported { .. } => .KeepsEdit
         .StartEdit | .StartEditWithChar { .. } | .UpdateFormulaInput { .. } | .CancelEdit | .Undo | .Redo
-            | .UpdateRenameInput { .. } | .CancelRenameSheet
+            | .UpdateRenameInput { .. } | .EditRenameField { .. } | .CancelRenameSheet | .RenameBlurred | .ScrollTabs { .. } | .WheelTabs { .. }
+            | .CopyText { .. } | .Reconnect | .DocumentLost
             | .ToggleFind | .UpdateFindInput { .. } | .CloseFind
             | .ToggleTheme | .ToggleFreezeRow | .SetFreeze { .. } | .FreezeToActiveCell | .CancelNameBox | .CloseOverlays
             | .ToggleFilterValue { .. } | .FilterSelectAll | .FilterSelectNone
@@ -3042,7 +3246,8 @@ priv fn app_spares_clip(msg: AppMsg) -> bool {
         .ToggleTheme | .StepZoom { .. } | .SetZoom { .. } | .ToggleMenu { .. } | .OpenContextMenu { .. } | .CloseOverlays
             | .HoverMenu { .. } | .MenuHighlight { .. } | .OpenSubmenu { .. } | .CloseSubmenu | .ScrollMenu { .. }
             | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. }
-            | .SwitchSheet { .. } | .StepSheet { .. } | .OpenRenameSheet | .UpdateRenameInput { .. } | .CancelRenameSheet
+            | .SwitchSheet { .. } | .StepSheet { .. } | .ScrollTabs { .. } | .WheelTabs { .. } | .ToggleChromePopup { .. } | .CopyText { .. }
+            | .OpenRenameSheet | .RenameSheet { .. } | .UpdateRenameInput { .. } | .EditRenameField { .. } | .CancelRenameSheet | .RenameBlurred
             | .ToggleFind | .UpdateFindInput { .. } | .EditFindField { .. } | .RunFindOrGoto | .FindPrev | .CloseFind
             | .ToggleReplace | .UpdateReplaceInput { .. } | .ToggleReplaceOption { .. } => true
         .TriggerSave | .TriggerSaveAs | .TriggerSaveSnapshot | .TriggerExportCsv | .TriggerExportPdf
@@ -3056,6 +3261,8 @@ priv fn app_spares_clip(msg: AppMsg) -> bool {
 priv fn app_end_transients(mut s: DesktopApp, msg: AppMsg, view_only: bool) {
     // `app_note` sees to hovering and to the keys within a menu, so those never get here
     if !(msg is .ToggleMenu { .. } | .OpenContextMenu { .. } | .Resized { .. }) { app_close_menus(mut s) }
+    // Several things can be copied, and a change can be taken back, without opening it again
+    if !(msg is .ToggleChromePopup { .. } | .CopyText { .. } | .UndoChange { .. } | .Resized { .. }) { s.chrome_popup = .None }
     // `ApplyFilterPopup` needs what is checked, and closes the popup itself
     if !(msg is .Resized { .. } | .OpenFilterPopup { .. } | .ToggleFilterValue { .. } | .FilterSelectAll | .FilterSelectNone
         | .UpdateFilterSearch { .. } | .SetFilterMode { .. } | .SetFilterOp { .. } | .UpdateFilterValue { .. } | .ApplyFilterPopup) { close_filter_popup(mut s) }
@@ -3113,7 +3320,7 @@ priv fn app_moves_in_menu(msg: AppMsg) -> bool {
 /// Whether a message only notes something down, which the sheet does not show.
 priv fn app_only_notes(msg: AppMsg) -> bool {
     msg is .WheelQueued { .. } | .ZoomQueued { .. } | .HoverCursor { .. } | .HoverGrid { .. } | .FieldFocused { .. } | .FocusControl { .. }
-        | .GrabThumb { .. } | .DropThumb | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. }
+        | .GrabThumb { .. } | .DropThumb | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. } | .ClearAgentHighlight { .. }
         || app_moves_in_menu(msg)
 }
 
@@ -3132,6 +3339,8 @@ priv fn app_note(mut s: DesktopApp, msg: AppMsg) {
         .FieldFocused { on } => { s.field_focused = on }
         .GrabThumb { vertical, hold } => { s.thumb_hold = .Some(ThumbHold { vertical, offset: hold }) }
         .DropThumb => { s.thumb_hold = .None }
+        // Of a mark that another one has replaced otherwise
+        .ClearAgentHighlight { gen } => { if gen == s.agent_highlight_gen { s.agent_highlight_sheet = .None } }
         .TipHover { id, label, shortcut, x, y, w, h } => {
             // A tooltip would be in the way of a menu
             if app_menu_open(s) { return }
@@ -3190,7 +3399,12 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
     // Not something the user did, so it ends nothing that the user is doing
     if msg is .ServerNews { events, lost } {
         let was_cut = s.clip_is_cut
+        let sheet_before = s.active_sheet
         let effect = app_server_news(mut s, events, lost)
+        if s.active_sheet != sheet_before {
+            s.rename_open = false
+            tab_reveal(mut s, s.active_sheet)
+        }
         if was_cut && !s.clip_is_cut { s.clip_shown = .None }
         app_refresh_hits(mut s)
         return move effect
@@ -3200,6 +3414,8 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
         app_see_caret(mut s, anchor, caret, in_bar)
         return .None
     }
+    // Comes after what took the focus, and must not close what that has opened
+    if msg is .RenameBlurred && !s.rename_open { return .None }
     if app_only_notes(msg) {
         app_note(mut s, msg)
         return .None
@@ -3211,6 +3427,8 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
     if msg is .FlushWheel && !app_wheel_pending(s) { return .None }
     s.tooltip = tooltip_hide(s.tooltip)
     s.grid_tip = .None
+    let sheet_before = s.active_sheet
+    if s.rename_open && !app_keeps_rename(s, msg) { app_finish_rename(mut s) }
     let kind = app_msg_kind(s, msg)
     s.remote.reuse_view = kind is .View || app_moves_cursor(msg)
     s.col_room = if s.remote.reuse_view && !(msg is .Resized { .. } | .StepZoom { .. } | .SetZoom { .. }) { s.scroll_col } else { 0 }
@@ -3234,6 +3452,8 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
     let clips = msg is .Copy | .Cut
     let pastes = msg is .ApplyPaste { .. }
     let moved = pastes && s.clip_is_cut
+    let by_tab = msg is .SwitchSheet { .. } | .OpenContextMenu { .. } | .RenameSheet { .. }
+    let to_tab = msg is .PickSheet { .. }
     let effect = app_dispatch(mut s, move msg)
     match kind {
         .Document => app_refresh_all(mut s)
@@ -3251,6 +3471,11 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
         }
     }
     if !(kind is .View) { app_refresh_hits(mut s) }
+    if !s.unsaved { s.agent_edits_since_save = 0 }
+    if s.active_sheet != sheet_before || to_tab {
+        // A tab that was clicked stays where it is
+        if !by_tab || !tab_is_drawn(s, s.active_sheet) { tab_reveal(mut s, s.active_sheet) }
+    }
     effect
 }
 
@@ -3288,7 +3513,7 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         // Like any message, it has ended that already
         .StopAutoScroll => {}
         .WheelQueued { .. } | .ZoomQueued { .. } | .HoverCursor { .. } | .HoverGrid { .. } | .FieldFocused { .. } | .FocusControl { .. } | .GrabThumb { .. } | .DropThumb | .AutoScrollTick { .. } => {}
-        .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. } | .HoverMenu { .. } | .MenuHighlight { .. } | .OpenSubmenu { .. } | .CloseSubmenu | .ScrollMenu { .. } => {}
+        .ClearAgentHighlight { .. } | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. } | .HoverMenu { .. } | .MenuHighlight { .. } | .OpenSubmenu { .. } | .CloseSubmenu | .ScrollMenu { .. } => {}
         .MoveCursor { drow, dcol, extend } => app_move_cursor(mut s, drow.to_i64(), dcol.to_i64(), extend)
         .Home { ctrl } => {
             let (first_row, first_col) = app_first_cell(s)
@@ -3673,14 +3898,39 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             if next_visible_sheet_tab(s.tabs, sheet, forward) is .Some(target) { app_switch_sheet(mut s, target) }
         }
         .AddSheet => app_add_sheet(mut s)
-        .OpenRenameSheet => {
-            s.rename_open = true
-            s.rename_input = app_active_sheet_name(s)
+        .PickSheet { sheet: target } => app_pick_sheet(mut s, target)
+        .ScrollTabs { delta } => tab_scroll(mut s, delta)
+        .WheelTabs { distance } => {
+            let (tabs, rest) = app_wheel_steps(s.tab_wheel_rest + distance, TAB_WHEEL_STEP)
+            s.tab_wheel_rest = rest
+            tab_scroll(mut s, tabs.to_i32())
         }
-        .UpdateRenameInput { text } => { s.rename_input = move text }
-        .CommitRenameSheet => app_commit_rename(mut s)
+        .OpenRenameSheet => app_open_rename(mut s)
+        .RenameSheet { sheet: target } => {
+            if target != sheet && !app_sheet_hidden(s, target) { app_switch_sheet(mut s, target) }
+            if s.active_sheet == target && !s.rename_open { app_open_rename(mut s) }
+        }
+        .UpdateRenameInput { text } => { s.rename_field.set(text) }
+        .EditRenameField { change } => { let _ = s.rename_field.apply_change(change) }
+        .CommitRenameSheet => { let _ = app_commit_rename(mut s) }
         .CancelRenameSheet => { s.rename_open = false }
+        // Any message that is not about the name has entered it
+        .RenameBlurred => {}
         .DeleteActiveSheet => app_delete_active_sheet(mut s)
+        .ConfirmPendingAction => { return app_confirm_action(mut s) }
+
+        .ToggleChromePopup { popup } => app_toggle_popup(mut s, popup)
+        .CopyText { text, what } => {
+            s.status_msg = "Copied ${if what.is_empty() { text.clone() } else { move what }}"
+            return .CopyToOsClipboard { text: move text }
+        }
+        .ShowChange { revision } => remote_show_change(mut s, revision)
+        .UndoChange { revision } => remote_undo_change(mut s, revision)
+        .OpenServerDocument { doc_id } => {
+            if doc_id != s.remote.doc_id { app_replace_with_server_doc(mut s, s.remote.client.clone(), doc_id, false, "") }
+        }
+        .Reconnect => { return app_reconnect(mut s) }
+        .DocumentLost => { s.confirm_action = .Some(.Reopen { path: s.file_path.clone() }) }
 
         .ToggleFind => {
             s.find_open = true
@@ -3723,7 +3973,10 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
         .RequestCloseWindow => { return app_leave_document(mut s, .CloseWindow) }
         .ConfirmSaveAndContinue => { return app_confirm_save(mut s) }
         .ConfirmDiscardAndContinue => { return app_confirm_discard(mut s) }
-        .CancelConfirm => { s.pending_confirm = .None }
+        .CancelConfirm => {
+            s.pending_confirm = .None
+            s.confirm_action = .None
+        }
         .TriggerSave => { return app_save(mut s) }
         .TriggerSaveAs => { return .RequestSaveDialog }
         .TriggerSaveSnapshot => { return .RequestSaveSnapshotDialog }

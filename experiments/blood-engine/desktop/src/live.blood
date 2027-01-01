@@ -28,6 +28,8 @@ const VIEW_TRIES: u32 = 3
 const MAX_FIND: u32 = 5000
 /// Rows asked for at once when copying. The server sends fewer of wide ranges.
 const COPY_ROWS: u32 = 20000
+/// Changes that the popup about the server lists.
+const MAX_CHANGES: u64 = 20
 /// Longest part of someone's summary that the status bar shows.
 const NOTE_BYTES: u64 = 96
 
@@ -40,6 +42,22 @@ priv struct Overscan {
     col: u32
     cols: u32
     view: protocol.ViewportResp
+}
+
+/// Cells that a change was about.
+@derive(Copy, Eq)
+pub struct ChangedCells { pub sheet: engine.SheetId, pub r0: u32, pub c0: u32, pub r1: u32, pub c1: u32 }
+
+/// A change that the server has reported. Several that came at once count as the last one.
+pub struct LiveChange {
+    pub revision: u64
+    pub actor: str
+    /// The same as shown: `You` for this window
+    pub who: str
+    pub summary: str
+    /// Undo would take it back: not a save, or an undo itself
+    pub edit: bool
+    pub at: Option<ChangedCells>
 }
 
 /// The open document as this window last read it. The rest is in the caches of `DesktopApp`.
@@ -78,6 +96,8 @@ pub struct RemoteDoc {
     pub row_heights: Map<u32, f32>
     pub heights_sheet: engine.SheetId
     pub calc: protocol.CalcSettingsDto = protocol.CalcSettingsDto {}
+    /// Since this window has shown the document, the newest first.
+    pub changes: Vec<LiveChange> = []
 }
 
 pub fn RemoteDoc.none() -> RemoteDoc {
@@ -536,12 +556,103 @@ priv fn live_note_text(text: str) -> str {
 }
 
 priv fn live_event_text(ev: protocol.DocEvent) -> str {
-    let who = match ev.actor {
+    live_note_text("${live_actor_name(ev.actor)}: ${ev.summary}")
+}
+
+priv fn live_actor_name(actor: str) -> str {
+    match actor {
         "agent" | "" => "Agent"
         "desktop" => "Another window"
         other => other.clone()
     }
-    live_note_text("$who: ${ev.summary}")
+}
+
+/// Saving, undoing and recalculating are changes as well, but not ones to take back. The server names them
+/// only by their summaries.
+priv fn event_is_edit(ev: protocol.DocEvent) -> bool {
+    if !ev.unsaved || ev.closed { return false }
+    for start in ["Undid the last change", "Redid the last undone change", "Recalculated"] { if ev.summary == start { return false } }
+    true
+}
+
+// ── What Has Changed ────────────────────────────────────────────────────────
+
+/// The drawn cells of the active sheet, to see later which of them have changed.
+priv struct SeenCells {
+    sheet: engine.SheetId
+    scroll: (u32, u32)
+    cells: Map<u64, engine.ViewportCell>
+}
+
+priv fn seen_cells(s: DesktopApp) -> SeenCells {
+    let cells: Map<u64, engine.ViewportCell> = Map.new()
+    for row in s.rows { for c in row.cells { cells.insert(remote_cell_key(row.row, c.col), c.clone()) } }
+    for row in s.frozen_rows { for c in row.cells { cells.insert(remote_cell_key(row.row, c.col), c.clone()) } }
+    for row in s.frozen_cols_rows { for c in row.cells { cells.insert(remote_cell_key(row.row, c.col), c.clone()) } }
+    for row in s.frozen_corner_rows { for c in row.cells { cells.insert(remote_cell_key(row.row, c.col), c.clone()) } }
+    SeenCells { sheet: s.active_sheet, scroll: (s.scroll_row, s.scroll_col), cells: move cells }
+}
+
+/// Bounds of the cells that are different from `before`. Formulas that only follow from others do not
+/// count, unless nothing else has changed in view.
+priv fn changed_cells(s: DesktopApp, before: SeenCells) -> Option<ChangedCells> {
+    if before.sheet != s.active_sheet || before.scroll != (s.scroll_row, s.scroll_col) { return .None }
+    let now = seen_cells(s)
+    let direct: Option<ChangedCells> = .None
+    let any: Option<ChangedCells> = .None
+    for key in now.cells.keys_view() {
+        let (.Some(new), .Some(old)) = (now.cells.lookup(key), before.cells.lookup(key)) else { continue }
+        let same = engine.cell_value_to_display(new.value) == engine.cell_value_to_display(old.value)
+        if same && new.fmt == old.fmt && new.is_formula == old.is_formula { continue }
+        let (row, col) = ((key / 0x100000000).to_u32(), (key % 0x100000000).to_u32())
+        any = .Some(with_cell(any, s.active_sheet, row, col))
+        let follows = new.is_formula && old.is_formula && new.fmt == old.fmt
+        if !follows { direct = .Some(with_cell(direct, s.active_sheet, row, col)) }
+    }
+    if direct.is_some() { direct } else { any }
+}
+
+priv fn with_cell(at: Option<ChangedCells>, sheet: engine.SheetId, row: u32, col: u32) -> ChangedCells {
+    let .Some(a) = at else { return ChangedCells { sheet, r0: row, c0: col, r1: row, c1: col } }
+    ChangedCells {
+        sheet, r0: std.num.min<u32>(a.r0, row), c0: std.num.min<u32>(a.c0, col), r1: std.num.max<u32>(a.r1, row), c1: std.num.max<u32>(a.c1, col),
+    }
+}
+
+/// The cells that a summary names, as in `Filled B2:B500` or `Set Data!C4`. A word like `Q1` may only look
+/// like a cell, so one without a sheet needs a fitting word before it. Without a sheet it is the one that
+/// is active for the server, where an agent's edits go that do not say.
+pub fn summary_cells(s: DesktopApp, summary: str) -> Option<ChangedCells> {
+    let before: str = ""
+    for word in summary.replace("\n", " ").split(" ") {
+        let text = word.clone()
+        for mark in [",", ";", "(", ")", "\"", "."] { text = text.replace(mark, "") }
+        while text.ends_with(":") { text = text[0..text.len() - 1].clone() }
+        let last = std.mem.replace(mut before, std.text.ascii_lower_str(text))
+        let parts = text.split("!")
+        if parts.len() == 2 {
+            let name = parts[0].replace("'", "")
+            for i in 0..s.remote.sheets.len() {
+                if !std.text.eq_ignore_ascii_case(s.remote.sheets[i].name, name) { continue }
+                if parse_goto_range(parts[1]) is .Some((r0, c0, r1, c1)) {
+                    return .Some(ChangedCells { sheet: engine.SheetId { raw: s.remote.sheets[i].id }, r0, c0, r1, c1 })
+                }
+            }
+            continue
+        }
+        let says_cell = last == "set" || last == "cell" || last == "cleared" || last == "filled" || last == "formatted" || last == "at" || last == "range"
+        if text != std.text.ascii_upper_str(text) || !(says_cell || text.contains(":")) { continue }
+        if parse_goto_range(text) is .Some((r0, c0, r1, c1)) { return .Some(ChangedCells { sheet: s.remote.server_sheet, r0, c0, r1, c1 }) }
+    }
+    .None
+}
+
+/// What the summary names, if it covers what has changed in view, which may be only part of it.
+priv fn change_place(s: DesktopApp, summary: str, seen: Option<ChangedCells>) -> Option<ChangedCells> {
+    let named = summary_cells(s, summary)
+    let .Some(a) = seen else { return named }
+    if named is .Some(n) && n.sheet == a.sheet && n.r0 <= a.r0 && n.c0 <= a.c0 && n.r1 >= a.r1 && n.c1 >= a.c1 { return named }
+    seen
 }
 
 /// Show what others did to the document. The cursor, the scroll position, a half-typed edit, open
@@ -554,12 +665,22 @@ priv fn app_server_news(mut s: DesktopApp, events: Vec<protocol.DocEvent>, lost:
     }
     let was_lost = s.remote.lost.is_some()
     let note: str = ""
+    let (by_agent, structural) = (false, false)
+    let heard: Vec<LiveChange> = Vec.new()
     for ev in events {
         if ev.doc_id != s.remote.doc_id { continue }
         if ev.closed { return .OpenServerDoc { mode: "blank", note: live_event_text(ev) } }
         // An edit made here has been read already by the time its event comes
         let own = ev.revision == s.remote.own_save || (ev.actor == LIVE_ACTOR && ev.revision <= s.revision)
         if !own { note = live_event_text(ev) }
+        let edit = event_is_edit(ev)
+        // The window may have gone on from this one already
+        if ev.revision >= s.revision { s.last_edit_actor = if !edit { "" } else if own { "you" } else { ev.actor.clone() } }
+        by_agent = edit && ev.actor != LIVE_ACTOR
+        if by_agent { s.agent_edits_since_save += 1 }
+        if !ev.unsaved { s.agent_edits_since_save = 0 }
+        if ev.structural_changed { structural = true }
+        heard.push(LiveChange { revision: ev.revision, actor: ev.actor.clone(), who: if own { "You" } else { live_actor_name(ev.actor) }, summary: live_note_text(ev.summary), edit, at: .None })
     }
     if !note.is_empty() {
         // The cells to be moved may be elsewhere by now
@@ -567,6 +688,7 @@ priv fn app_server_news(mut s: DesktopApp, events: Vec<protocol.DocEvent>, lost:
         s.clip_cut_bounds = .None
     }
     let sheet_before = s.active_sheet
+    let seen = seen_cells(s)
     s.remote.reuse_view = false
     if remote_pull(mut s) {
         if !note.is_empty() {
@@ -575,8 +697,103 @@ priv fn app_server_news(mut s: DesktopApp, events: Vec<protocol.DocEvent>, lost:
         } else if was_lost { s.status_msg = "Connected again" }
         app_refresh_all(mut s)
         app_check_builders(mut s, sheet_before)
+        if !s.unsaved { s.agent_edits_since_save = 0 }
+        // Cells that were moved look changed everywhere
+        let changed: Option<ChangedCells> = if structural { .None } else { changed_cells(s, seen) }
+        for i in 0..heard.len() {
+            if heard[i].who == "You" { continue }
+            let last = i + 1 == heard.len()
+            heard[i].at = change_place(s, heard[i].summary, if last { changed } else { .None })
+            if last && by_agent && heard[i].at is .Some(at) { app_mark_agent(mut s, heard[i].actor.clone(), at) }
+        }
     }
+    let changes: Vec<LiveChange> = Vec.new()
+    while move (try heard.pop()) is .Ok(change) { changes.push(move change) }
+    for change in move std.mem.replace(mut s.remote.changes, Vec.new()) { if changes.len() < MAX_CHANGES { changes.push(move change) } }
+    s.remote.changes = move changes
     .None
+}
+
+// ── Changes & Documents ─────────────────────────────────────────────────────
+
+/// For the popup about the server.
+priv fn remote_list_docs(mut s: DesktopApp) needs { protocol.Transport } {
+    s.open_docs = []
+    s.open_docs_error = .None
+    if !s.remote.live || s.remote.lost.is_some() { return }
+    match s.remote.client.list_docs() {
+        .Ok(got) => { s.open_docs = got.docs.clone() }
+        .Err(reason) => { s.open_docs_error = .Some(reason.clone()) }
+    }
+}
+
+priv fn remote_change(s: DesktopApp, revision: u64) -> Option<u64> {
+    for i in 0..s.remote.changes.len() { if s.remote.changes[i].revision == revision { return .Some(i) } }
+    .None
+}
+
+priv fn remote_show_change(mut s: DesktopApp, revision: u64) needs { protocol.Transport } {
+    let i = remote_change(s, revision) ?? return
+    let .Some(at) = s.remote.changes[i].at else { return }
+    if remote_sheet_at(s, at.sheet).is_none() {
+        s.status_msg = "The sheet of that change is gone"
+        return
+    }
+    if app_sheet_hidden(s, at.sheet) {
+        s.status_msg = "${remote_sheet_name(s, at.sheet)} is hidden"
+        return
+    }
+    if at.sheet != s.active_sheet { app_open_sheet(mut s, at.sheet) }
+    let place = range_ref_label(at.r0, at.c0, at.r1, at.c1)
+    s.status_msg = if app_goto(mut s, place) { "Went to $place" } else { "$place is no longer in this sheet" }
+}
+
+/// Whether Undo would take back exactly this change.
+pub fn remote_can_undo_change(s: DesktopApp, i: u64) -> bool {
+    i == 0 && s.remote.lost.is_none() && s.remote.changes[0].edit && s.remote.changes[0].revision == s.revision
+}
+
+/// The server refuses it if anyone has changed the document since, and says so.
+priv fn remote_undo_change(mut s: DesktopApp, revision: u64) needs { protocol.Transport } {
+    let i = remote_change(s, revision) ?? return
+    let (own, actor) = (s.remote.changes[i].who == "You", s.remote.changes[i].actor.clone())
+    let out = remote_edited(mut s, s.remote.client.undo(s.remote.doc_id, LIVE_ACTOR, .Some(revision)))
+    if !out.ok { return }
+    remote_note_undone(mut s, actor)
+    s.status_msg = if own { "Undone" } else { undone_text(actor) }
+}
+
+priv fn undone_text(actor: str) -> str { "Undid $actor's edit · Ctrl+Y to redo" }
+
+/// After an undo of a change by `actor`. Who made the one before is not known.
+priv fn remote_note_undone(mut s: DesktopApp, actor: str) {
+    if actor != LIVE_ACTOR { s.agent_edits_since_save = std.u32.saturating_sub(s.agent_edits_since_save, 1) }
+    s.last_edit_actor = ""
+}
+
+/// Look for the document on `found`, the server that answers now.
+pub fn remote_reconnect(s: DesktopApp, found: Result<protocol.Client, str>) -> AppMsg needs { protocol.Transport } {
+    let client = match found {
+        .Ok(client) => client.clone()
+        .Err(reason) => return .FileError { msg: "Cannot reconnect: $reason" }
+    }
+    if !s.remote.live {
+        let req = match s.file_path {
+            .Some(path) => protocol.OpenDocReq { mode: "file", path: .Some(path.clone()), reuse_existing: true }
+            .None => protocol.OpenDocReq { mode: "blank" }
+        }
+        return remote_open(s, client, req, "Connected")
+    }
+    if client.doc_state(s.remote.doc_id).is_ok() {
+        return .ServerDocOpened { client, doc_id: s.remote.doc_id.clone(), created: s.remote.created_here, note: "Connected again" }
+    }
+    // Another server than before, which may have the same file open by now
+    if s.file_path.is_some() && client.list_docs() is .Ok(got) {
+        for d in got.docs {
+            if d.path == s.file_path { return .ServerDocOpened { client, doc_id: d.doc_id.clone(), created: false, note: "Connected again" } }
+        }
+    }
+    .DocumentLost
 }
 
 // ── Editing ─────────────────────────────────────────────────────────────────
@@ -605,6 +822,7 @@ priv fn remote_edited(mut s: DesktopApp, move answer: Result<protocol.PatchResp,
                 s.clip_is_cut = false
                 s.clip_cut_bounds = .None
                 // What follows an edit relies on the new size of the sheet
+                s.last_edit_actor = "you"
                 if remote_pull(mut s) { app_sync_sheet(mut s) }
             }
             EditOutcome { ok: true, changed, cells: resp.dirty_count, replaced: resp.replaced_count ?? 0 }
@@ -798,10 +1016,15 @@ priv fn remote_freeze(mut s: DesktopApp, rows: u32, cols: u32, move done: str) n
 
 /// `undo` reverts the last change of the document, also one that an agent made.
 priv fn remote_undo_redo(mut s: DesktopApp, undo: bool) needs { protocol.Transport } {
+    let (who, before) = (s.last_edit_actor.clone(), s.revision)
     let answer = if undo { s.remote.client.undo(s.remote.doc_id, LIVE_ACTOR) } else { s.remote.client.redo(s.remote.doc_id, LIVE_ACTOR) }
     let out = remote_edited(mut s, move answer)
     if !out.ok { return }
+    // With more than one step, it was a change that this window had not heard of
+    let theirs = undo && out.changed && s.revision == before + 1 && !who.is_empty() && who != "you" && who != LIVE_ACTOR
+    if out.changed { remote_note_undone(mut s, if theirs { who } else { LIVE_ACTOR }) }
     s.status_msg = match (undo, out.changed) {
+        (true, true) if theirs => undone_text(who)
         (true, true) => "Undone"
         (true, false) => "Nothing to undo"
         (false, true) => "Redone"
@@ -847,7 +1070,7 @@ priv fn remote_delete_sheet(mut s: DesktopApp) needs { protocol.Transport } {
     if !out.ok || s.remote.sheets.is_empty() { return }
     let next = s.remote.sheets[shown_sheet_near(remote_sheets_hidden(s), at)].id
     app_open_sheet(mut s, engine.SheetId { raw: next })
-    s.status_msg = "Deleted $name"
+    s.status_msg = "Deleted '$name' · Ctrl+Z to undo"
 }
 
 /// Like `find_next_cell`, among the first `MAX_FIND` matches of the sheet.
@@ -921,6 +1144,9 @@ pub fn run_server_effect(s: DesktopApp, effect: AppEffect, client: protocol.Clie
     needs { FileDialogHost, std.sys.Fs, protocol.Transport } {
     if effect is .OpenServerDoc { mode, note } {
         return .Some(remote_open(s, client, protocol.OpenDocReq { mode: mode.clone() }, note))
+    }
+    if effect is .ReopenServerDoc { path, note } {
+        return .Some(remote_open(s, client, protocol.OpenDocReq { mode: if path.is_some() { "file" } else { "blank" }, path: path.clone(), reuse_existing: true }, note))
     }
     match pick_file_job(s, effect) {
         .None => .None
