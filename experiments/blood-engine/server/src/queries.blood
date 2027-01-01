@@ -3,7 +3,11 @@ namespace server
 
 /// More than a screen shows; a larger request gets its first part.
 const MAX_VIEW_ROWS: u32 = 500
-const MAX_VIEW_COLS: u32 = 200
+const MAX_VIEW_COLS: u32 = 512
+/// Cells of one pane. A window with many columns gets fewer rows.
+const MAX_VIEW_CELLS: u32 = 100000
+/// With `MAX_VIEW_ROWS`, no more than `MAX_VIEW_CELLS`
+const MAX_FROZEN_COLS: u32 = 200
 const PREVIEW_ROWS: u32 = 5
 const PREVIEW_COLS: u32 = 26
 /// Columns described by `inspect`, and rows looked at to tell the type of each
@@ -122,13 +126,24 @@ pub fn doc_viewport(mut d: DocSession, req: protocol.ViewportReq) -> protocol.Vi
     viewport_resp(d, windows, slices)
 }
 
-/// `doc_viewport` for whoever only reads the document. `.None` for a sheet with conditional formats:
-/// the engine changes its caches to draw them.
+/// `doc_viewport` for whoever only reads the document. `.None` if a conditional format touches a
+/// window: `engine.workbook_read_viewport`, which alone draws them for many cells, fills its caches on
+/// the way and so needs the workbook for itself, even if they are full already.
 pub fn doc_view(d: DocSession, req: protocol.ViewportReq) -> Option<protocol.ViewportResp> fails { ApiError } {
     let windows = view_windows(d, req)?
     let at = d.wb.sheet_index_by_id.lookup(windows[0].sheet) ?? fail no_sheet(windows[0].sheet)
-    if !d.wb.sheets[at].cond_formats.is_empty() { return .None }
+    for w in windows { if has_cond_formats(d.wb.sheets[at], w) { return .None } }
     .Some(viewport_resp(d, windows, [read_plain_view(d.wb, d.wb.sheets[at], w) for w in windows]))
+}
+
+/// Whether a rule covers any cell of a window. The engine leaves out all others.
+priv fn has_cond_formats(s: engine.Sheet, w: ViewWindow) -> bool {
+    for i in 0..s.cond_formats.len() {
+        let (r0, r1) = (s.cond_formats[i].r0, s.cond_formats[i].r1)
+        let (c0, c1) = (s.cond_formats[i].c0, s.cond_formats[i].c1)
+        if r0 < w.row + w.rows && w.row <= r1 && c0 < w.col + w.cols && w.col <= c1 { return true }
+    }
+    false
 }
 
 /// Which pane of a viewport a window is for.
@@ -151,10 +166,11 @@ priv fn view_windows(d: DocSession, req: protocol.ViewportReq) -> Vec<ViewWindow
     let start_col = std.num.min<u32>(req.start_col, MAX_COLS)
     let cols = std.num.min<u32>(std.num.min<u32>(req.col_count, MAX_VIEW_COLS), MAX_COLS - start_col)
     let start_row = std.num.min<u32>(req.start_row, MAX_ROWS)
-    let rows = std.num.min<u32>(req.row_count, MAX_VIEW_ROWS)
+    let max_rows = std.num.min<u32>(MAX_VIEW_ROWS, MAX_VIEW_CELLS / std.num.max<u32>(cols, 1))
+    let rows = std.num.min<u32>(req.row_count, max_rows)
     let (freeze_rows, freeze_cols) = engine.workbook_get_freeze(d.wb, sheet)
-    let top = std.num.min<u32>(freeze_rows, MAX_VIEW_ROWS)
-    let left = std.num.min<u32>(freeze_cols, MAX_VIEW_COLS)
+    let top = std.num.min<u32>(freeze_rows, max_rows)
+    let left = std.num.min<u32>(freeze_cols, MAX_FROZEN_COLS)
     let panes = req.include_frozen_panes
     let out = [ViewWindow { pane: .Main, sheet, row: start_row, rows, col: start_col, cols }]
     if top > 0 && (panes || req.include_frozen_row) { out.push(ViewWindow { pane: .Top, sheet, row: 0, rows: top, col: start_col, cols }) }
@@ -204,7 +220,7 @@ pub fn refresh_row_metrics(mut wb: engine.Workbook) {
     }
 }
 
-/// What `engine.workbook_read_viewport` gives for a sheet without conditional formats. That one needs
+/// What `engine.workbook_read_viewport` gives for a window without conditional formats. That one needs
 /// the workbook for itself.
 priv fn read_plain_view(wb: engine.Workbook, s: engine.Sheet, w: ViewWindow) -> engine.ViewportSlice {
     let total_rows = engine.sheet_row_count(s)

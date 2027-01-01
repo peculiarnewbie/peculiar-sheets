@@ -157,6 +157,90 @@ test "store: a patch is one undo step that everyone shares" {
     }
 }
 
+/// Status, answer and the code of a refusal.
+priv fn undo_raw(base: str, id: str, body: str) -> (u16, str, str) needs { protocol.Transport } {
+    let (status, text) = raw_request(base, true, "/v1/docs/$id/undo", TEST_TOKEN, .Some(body.clone()))
+    let refused: Option<protocol.ErrorResp> = (try std.json.decode<protocol.ErrorResp>(text)).ok()
+    let code: str = if refused is .Some(e) { e.error.code.clone() } else { "" }
+    (status, text, code)
+}
+
+/// Undo with and without the revision that the client has seen.
+priv fn undo_client(base: str) -> Result<(), str> needs { protocol.Transport } {
+    let client = protocol.Client.new(base, TEST_TOKEN)
+    let doc = client.open_doc(protocol.OpenDocReq { mode: "blank" })?.doc
+    let (id, sheet) = (doc.doc_id.clone(), doc.active_sheet)
+    let first = edit(client, id, "{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"one\"}")?.revision
+    let second = edit(client, id, "{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":\"two\"}")?.revision
+
+    // Someone has changed the document since
+    let before = std.json.encode(client.doc_state(id)?)
+    let (status, text, code) = undo_raw(base, id, "{\"actor\":\"desktop\",\"expected_revision\":$first}")
+    assert status == 409 && code == "revision_mismatch"
+    assert text.contains("Cannot undo: document has newer changes (revision $second vs expected $first)")
+    let .Err(reason) = client.undo(id, "desktop", .Some(first)) else { return .Err("a stale undo was taken") }
+    assert reason.contains("newer changes")
+    assert std.json.encode(client.doc_state(id)?) == before && cell_of(client, id, sheet, 0, 0)? == "two"
+    assert protocol.wait_event(client, id, second, 0)?.is_none()
+
+    let done = client.undo(id, "desktop", .Some(second))?
+    assert done.revision == second + 1 && done.can_undo && done.can_redo && cell_of(client, id, sheet, 0, 0)? == "one"
+    // An undo is a change too, so the same request does not undo twice
+    assert client.undo(id, "desktop", .Some(second)).is_err() && cell_of(client, id, sheet, 0, 0)? == "one"
+
+    // Whoever expects nothing gets what there is
+    let _ = client.redo(id, "a")?
+    for body in ["{\"actor\":\"a\"}", "{\"expected_revision\":null}"] { assert undo_raw(base, id, body).0 == 200 }
+    assert cell_of(client, id, sheet, 0, 0)? == ""
+    let _ = client.redo(id, "a")?
+    assert client.undo(id, "a")?.summary == "Undid the last change" && undo_raw(base, id, "").0 == 200
+    .Ok(())
+}
+
+test "http: an undo can name the revision it is meant for" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(0)?
+        defer handle.release()
+        let base = "http://127.0.0.1:${srv.port()}"
+        let state = HttpState.new(TEST_TOKEN, "t", 42)
+        let (ran, outcome) = scope {
+            let clients = fork {
+                let outcome = undo_client(base)
+                let _ = protocol.Client.new(base, TEST_TOKEN).shutdown()
+                outcome
+            }
+            let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
+            (ran, std.tasks.Task.join<Result<(), str>, std.tasks.NoError>(move clients).ok() ?? .Err("the client crashed"))
+        }
+        release_state(move state)
+        assert outcome == .Ok(())
+        assert ran
+    }
+}
+
+test "store: a stale undo leaves the document, its history and its events alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = ServerStore.new("t")
+        defer st.release()
+        let _ = blank(st)?
+        let _ = patch(st, "[{\"op\":\"set_cell\",\"cell\":\"A1\",\"value\":1}]")?
+        // A new sheet is undone by a copy of the workbook, not by the engine
+        let _ = patch(st, "[{\"op\":\"add_sheet\",\"name\":\"New\"}]")?
+        let d = peek(st, 0)?
+        let (bytes, events) = (engine.workbook_save_snapshot(d.wb), d.events.len())
+        for expected in [0u64, 2, 4] {
+            let tried: Result<protocol.PatchResp, ApiError> = try doc_undo(mut d, protocol.UndoReq { expected_revision: .Some(expected) })
+            let .Err(e) = tried else { assert false; return }
+            assert e.status == 409 && e.code == "revision_mismatch"
+            assert e.message == "Cannot undo: document has newer changes (revision 3 vs expected $expected)"
+            assert d.revision == 3 && d.events.len() == events && doc_can_undo(d) && !doc_can_redo(d)
+            assert engine.workbook_save_snapshot(d.wb) == bytes
+        }
+        assert doc_undo(mut d, protocol.UndoReq { expected_revision: .Some(3) })?.revision == 4 && d.wb.sheets.len() == 1
+        assert doc_undo(mut d, protocol.UndoReq {})?.revision == 5 && !doc_can_undo(d)
+    }
+}
+
 test "store: a refused patch leaves nothing behind" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
         let st = ServerStore.new("t")
