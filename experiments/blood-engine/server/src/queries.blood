@@ -313,20 +313,14 @@ pub fn used_size(wb: engine.Workbook, sheet: engine.SheetId) -> (u32, u32) {
     let .Some(at) = wb.sheet_index_by_id.lookup(sheet) else { return (0, 0) }
     let rows: u32 = 0
     let cols: u32 = 0
-    for row in 0..engine.sheet_row_count(wb.sheets[at]) {
-        let slot = wb.sheets[at].phys_to_slot[row.to_u64()].to_u64()
-        let width = engine.row_cells_len(wb.sheets[at].row_slots[slot])
-        while width > 0 && engine.row_cells_get(wb.sheets[at].row_slots[slot], width - 1) is .Empty { width = width - 1 }
-        if width > 0 { rows = row + 1 }
-        cols = std.num.max<u32>(cols, width)
+    let widths = engine.workbook_row_widths(wb, at)
+    for i in 0..widths.len() {
+        if widths[i] > 0 { rows = i.to_u32() + 1 }
+        cols = std.num.max<u32>(cols, widths[i])
     }
-    for key in wb.formulas.keys_view() {
-        if key.sheet != sheet { continue }
-        let .Some(row) = engine.workbook_get_physical_row(wb, sheet, key.row_id) else { continue }
-        if engine.workbook_get_spill_area(wb, sheet, row, key.col) is .Some(a) {
-            rows = std.num.max<u32>(rows, a.row + a.rows)
-            cols = std.num.max<u32>(cols, a.col + a.cols)
-        }
+    for a in engine.workbook_list_spill_areas(wb, sheet) {
+        rows = std.num.max<u32>(rows, a.row + a.rows)
+        cols = std.num.max<u32>(cols, a.col + a.cols)
     }
     (rows, cols)
 }
@@ -347,14 +341,15 @@ priv fn inspect_sheet(d: DocSession, sheet: engine.SheetId) -> protocol.InspectS
     let first: Vec<u32> = Vec.filled(shown.to_u64(), std.u32.MAX)
     let formulas: u64 = 0
     let errors: u64 = 0
-    for key in d.wb.formulas.keys_view() {
-        if key.sheet != sheet { continue }
-        formulas = formulas + 1
-        if d.wb.formulas.get_view(key) is .Some(rec) { if rec.cached is .Err { .. } { errors = errors + 1 } }
-        if key.col >= shown { continue }
-        let c = key.col.to_u64()
-        counts[c] = counts[c] + 1
-        if engine.workbook_get_physical_row(d.wb, sheet, key.row_id) is .Some(row) { first[c] = std.num.min<u32>(first[c], row) }
+    if d.wb.sheet_index_by_id.lookup(sheet) is .Some(at) {
+        for col in 0..d.wb.sheets[at].col_count {
+            let of_col = engine.workbook_column_formulas(d.wb, at, col)
+            formulas = formulas + of_col.count
+            errors = errors + of_col.errors
+            if col >= shown { continue }
+            counts[col.to_u64()] = of_col.count
+            first[col.to_u64()] = of_col.first_row
+        }
     }
 
     let columns: Vec<protocol.InspectColSummary> = Vec.new()
@@ -457,16 +452,17 @@ pub fn sort_audit(mut items: Vec<protocol.AuditItemDto>) {
 /// Every cell that shows an error, in the cells of arrays too.
 pub fn doc_audit(d: DocSession) -> protocol.AuditResp {
     let items: Vec<protocol.AuditItemDto> = Vec.new()
-    for key in d.wb.formulas.keys_view() {
-        let .Some(row) = engine.workbook_get_physical_row(d.wb, key.sheet, key.row_id) else { continue }
-        if d.wb.formulas.get_view(key) is .Some(rec) {
-            if rec.cached is .Err { .. } { items.push(audit_item(d.wb, key.sheet, row, key.col)) }
-        }
-        let .Some(a) = engine.workbook_get_spill_area(d.wb, key.sheet, row, key.col) else { continue }
-        for r in a.row..a.row + a.rows {
-            for c in a.col..a.col + a.cols {
-                if r == row && c == key.col { continue }
-                if engine.workbook_get_value(d.wb, key.sheet, r, c) is .Err { .. } { items.push(audit_item(d.wb, key.sheet, r, c)) }
+    for (key, _) in engine.workbook_collect_formula_errors(d.wb) {
+        if engine.workbook_get_physical_row(d.wb, key.sheet, key.row_id) is .Some(row) { items.push(audit_item(d.wb, key.sheet, row, key.col)) }
+    }
+    for i in 0..d.wb.sheets.len() {
+        let sheet = d.wb.sheets[i].id
+        for a in engine.workbook_list_spill_areas(d.wb, sheet) {
+            for r in a.row..a.row + a.rows {
+                for c in a.col..a.col + a.cols {
+                    if r == a.row && c == a.col { continue }
+                    if engine.workbook_get_value(d.wb, sheet, r, c) is .Err { .. } { items.push(audit_item(d.wb, sheet, r, c)) }
+                }
             }
         }
     }

@@ -55,7 +55,7 @@ priv struct RangeEdge {
 @derive(Copy)
 priv struct DepOwner {
     key: StableCellKey
-    /// Where its record was in `Workbook.formulas` when it was entered; it may have moved since
+    /// See `formula_tiles.blood`
     place: u32
     points: u32
     ranges: u32
@@ -386,11 +386,11 @@ priv fn compact_points(mut g: DepGraph) {
     g.dead_points = 0
 }
 
-/// Make an entry for a formula, whose record is at this place of `Workbook.formulas`.
-priv fn dep_graph_new_owner(mut g: DepGraph, key: StableCellKey, place: u64) -> u32 {
+/// Make an entry for the formula at a place.
+priv fn dep_graph_new_owner(mut g: DepGraph, key: StableCellKey, place: u32) -> u32 {
     let fresh = DepOwner {
         key,
-        place: place.to_u32(),
+        place,
         points: NO_LINK,
         ranges: NO_LINK,
         sheets: NO_LINK,
@@ -537,10 +537,8 @@ priv fn owner_refers_to(g: DepGraph, o: DepOwner, sheet: SheetId) -> bool {
 
 /// Whether a formula refers to a sheet.
 priv fn dep_graph_refers_to(wb: Workbook, key: StableCellKey, sheet: SheetId) -> bool {
-    let owner = match wb.formulas.get_view(key) {
-        .Some(rec) => rec.owner_id,
-        .None => return false,
-    }
+    let .Some(place) = formula_place(wb, key) else { return false }
+    let owner = place_owner(wb, place)
     if owner != OWNER_NONE { return owner_refers_to(wb.deps, wb.deps.owners[owner.to_u64()], sheet) }
     match rule_of(wb, key) {
         .Some(r) => vec_contains_sheet(wb.deps.rules.items[r.to_u64()].sheets.view_of(), sheet),
@@ -603,10 +601,8 @@ priv fn dep_graph_open_range_readers(wb: Workbook, sheet: SheetId, mut out: Vec<
 priv fn dep_graph_reads_open(wb: Workbook, key: StableCellKey, sheet: SheetId) -> (bool, bool) {
     let rows = false
     let cols = false
-    let owner = match wb.formulas.get_view(key) {
-        .Some(rec) => rec.owner_id,
-        .None => return (false, false),
-    }
+    let .Some(place) = formula_place(wb, key) else { return (false, false) }
+    let owner = place_owner(wb, place)
     if owner == OWNER_NONE {
         let .Some(rule) = rule_of(wb, key) else { return (false, false) }
         let refs = wb.deps.rules.items[rule.to_u64()].refs.view_of()
@@ -630,21 +626,10 @@ priv fn dep_graph_reads_open(wb: Workbook, key: StableCellKey, sheet: SheetId) -
     (rows, cols)
 }
 
-/// Position in `Workbook.formulas` of the formula with an entry.
-priv fn push_owner(wb: Workbook, o: u32, mut out: Vec<u32>) {
-    let owner = wb.deps.owners[o.to_u64()]
-    let keys = wb.formulas.keys_view()
-    if owner.place.to_u64() < keys.len() && keys[owner.place.to_u64()] == owner.key {
-        out.push(owner.place)
-    } else if wb.formulas.index_of_opt(owner.key) is .Some(at) {
-        out.push(at.to_u32())
-    }
-}
-
 priv fn push_group_readers(wb: Workbook, id: u32, mut out: Vec<u32>) {
     let e = wb.deps.groups[id.to_u64()].readers
     while e != NO_LINK {
-        push_owner(wb, wb.deps.range_edges[e.to_u64()].owner, mut out)
+        out.push(wb.deps.owners[wb.deps.range_edges[e.to_u64()].owner.to_u64()].place)
         e = wb.deps.range_edges[e.to_u64()].next_reader
     }
 }
@@ -652,13 +637,12 @@ priv fn push_group_readers(wb: Workbook, id: u32, mut out: Vec<u32>) {
 priv fn push_point_readers(wb: Workbook, head: u32, mut out: Vec<u32>) {
     let e = head
     while e != NO_LINK {
-        push_owner(wb, wb.deps.point_edges[e.to_u64()].owner, mut out)
+        out.push(wb.deps.owners[wb.deps.point_edges[e.to_u64()].owner.to_u64()].place)
         e = wb.deps.point_edges[e.to_u64()].next_reader
     }
 }
 
-/// Collect the formulas reading a cell, as positions in `Workbook.formulas`; some may appear more than
-/// once.
+/// Collect the formulas reading a cell, as places; some may appear more than once.
 priv fn cell_readers(wb: Workbook, addr: CellAddr, mut out: Vec<u32>) {
     rule_cell_readers(wb, addr, true, true, mut out)
     own_point_readers(wb, addr, mut out)
@@ -695,7 +679,7 @@ priv fn own_range_readers(wb: Workbook, addr: CellAddr, mut out: Vec<u32>) {
 }
 
 priv fn push_keys(wb: Workbook, found: [u32], mut out: Vec<StableCellKey>) {
-    for i in 0..found.len() { out.push(wb.formulas.keys_view()[found[i].to_u64()]) }
+    for i in 0..found.len() { out.push(place_key(wb, found[i])) }
 }
 
 /// Collect all direct formula dependents of a physical cell address.
@@ -765,7 +749,7 @@ pub struct RecalcPlan {
     pub steps: Vec<RecalcStep>
 }
 
-/// Formulas reachable from a change, as positions in `Workbook.formulas`. The dependents of node `u` are
+/// Formulas reachable from a change, as places. The dependents of node `u` are
 /// `edges[edge_start[u]..edge_start[u + 1]]`, without duplicates; a formula reading its own cell
 /// is flagged in `reads_self` instead.
 priv struct AffectedGraph {
@@ -773,20 +757,20 @@ priv struct AffectedGraph {
     edge_start: Vec<u32>
     edges: Vec<u32>
     reads_self: Vec<bool>
-    /// Node by position: a map for few nodes, and for many a list with one more than the node, or 0
+    /// Node by place: a map for few nodes, and for many a list with one more than the node, or 0
     few: Map<u32, u32>
     many: Vec<u32>
 }
 
-/// Index of a formula in the graph, adding it when it is new.
-priv fn affected_node(mut graph: AffectedGraph, place: u32, formulas: u64) -> u32 {
+/// Index of a formula in the graph, adding it when it is new. All places are below `limit`.
+priv fn affected_node(mut graph: AffectedGraph, place: u32, limit: u64) -> u32 {
     let i = graph.nodes.len().to_u32()
     if graph.many.is_empty() {
         let at = graph.few.ensure(place, i)
         let known = graph.few.values_view()[at]
         if known != i { return known }
-        if graph.few.len() > 256 && graph.few.len() * 16 > formulas {
-            graph.many = Vec.filled(formulas, 0)
+        if graph.few.len() > 256 && graph.few.len() * 16 > limit {
+            graph.many = Vec.filled(limit, 0)
             for k in 0..graph.nodes.len() { graph.many[graph.nodes[k].to_u64()] = k.to_u32() + 1 }
             graph.many[place.to_u64()] = i + 1
             graph.few = Map.new()
@@ -815,9 +799,9 @@ priv fn affected_graph(
         few: Map.new(),
         many: Vec.new(),
     }
-    let count = wb.formulas.len()
+    let count = place_limit(wb)
     for i in 0..dirty_formulas.len() {
-        if wb.formulas.index_of_opt(dirty_formulas[i]) is .Some(at) { let _ = affected_node(mut graph, at.to_u32(), count) }
+        if formula_place(wb, dirty_formulas[i]) is .Some(at) { let _ = affected_node(mut graph, at, count) }
     }
     let dependents: Vec<u32> = Vec.new()
     for i in 0..dirty_addrs.len() {
@@ -828,17 +812,17 @@ priv fn affected_graph(
 
     // `nodes` doubles as the breadth-first queue
     let last_reader_of: Vec<u32> = Vec.new() // node + 1 whose edge to this one was added last
+    let arrays = !wb.spills.active.is_empty() || !wb.spills.blocked.is_empty()
+    let no_key = StableCellKey { sheet: SheetId { raw: 0 }, col: 0, row_id: RowId { raw: 0 } }
     let u: u64 = 0
     while u < graph.nodes.len() {
         graph.edge_start.push(graph.edges.len().to_u32())
-        let key = wb.formulas.keys_view()[graph.nodes[u].to_u64()]
         dependents.clear()
-        if wb.sheet_index_by_id.lookup(key.sheet) is .Some(sidx) {
-            if sheet_get_physical_row(wb.sheets[sidx], key.row_id) is .Some(row) {
-                cell_readers(wb, CellAddr { sheet: key.sheet, row, col: key.col }, mut dependents)
-            }
-        }
-        if wb.spills.active.get_view(key) is .Some(s) {
+        cell_readers(wb, place_cell(wb, graph.nodes[u]), mut dependents)
+        let key = if arrays { place_key(wb, graph.nodes[u]) } else { no_key }
+        if !arrays {
+            // Nothing else can depend on it
+        } else if wb.spills.active.get_view(key) is .Some(s) {
             area_readers(wb, s.area, mut dependents)
         } else if wb.spills.blocked.get_view(key) is .Some(b) {
             if b.cyclic && pass.cyclic.contains(key) {
@@ -889,7 +873,7 @@ pub fn dep_plan_recalc(
 
 /// A `RecalcPlan` in a form that stays small for hundreds of thousands of formulas.
 priv struct RecalcOrder {
-    /// Positions in `Workbook.formulas`, in evaluation order
+    /// Places of the formulas, in evaluation order
     places: Vec<u32>
     /// Number of the cycle each belongs to from 1, or 0. Empty when there are no cycles.
     cycles: Vec<u32>
@@ -897,7 +881,7 @@ priv struct RecalcOrder {
 
 priv fn order_step(wb: Workbook, order: RecalcOrder, i: u64) -> RecalcStep {
     let cycle = if order.cycles.is_empty() { 0u32 } else { order.cycles[i] }
-    RecalcStep { key: wb.formulas.keys_view()[order.places[i].to_u64()], is_cyclic: cycle != 0, component: cycle.to_u64() }
+    RecalcStep { key: place_key(wb, order.places[i]), is_cyclic: cycle != 0, component: cycle.to_u64() }
 }
 
 /// `dep_plan_recalc` with the cells arrays spill into: whoever reads one depends on the array.

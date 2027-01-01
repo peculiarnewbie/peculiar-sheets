@@ -1,0 +1,528 @@
+namespace engine
+
+// Cells by column in chunks, texts in a pool, and formulas in tiles.
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+priv fn cs_kind(c: ColChunk) -> str {
+    match c {
+        ColChunk.Empty => "empty",
+        ColChunk.StrIds { .. } => "texts",
+        ColChunk.Tagged { .. } => "tagged",
+        ColChunk.Sparse { .. } => "sparse",
+    }
+}
+
+priv fn cs_chunk(wb: Workbook, col: u32, k: u64) -> str {
+    let at = sheet_column(wb.sheets[0], col)
+    if at == NO_COLUMN { return "none" }
+    if k >= wb.sheets[0].columns[at.to_u64()].chunks.len() { return "none" }
+    cs_kind(wb.sheets[0].columns[at.to_u64()].chunks[k])
+}
+
+priv fn cs_tile_kind(t: FormulaTile) -> str {
+    match t {
+        FormulaTile.Empty => "empty",
+        FormulaTile.Uniform { .. } => "uniform",
+        FormulaTile.Sparse { .. } => "sparse",
+        FormulaTile.Dense { .. } => "dense",
+    }
+}
+
+/// Form of the tile with the formulas of some slots of the first sheet.
+priv fn cs_tile(wb: Workbook, col: u32, k: u64) -> str {
+    let at = sheet_column(wb.sheets[0], col)
+    if at == NO_COLUMN { return "none" }
+    if k >= wb.sheets[0].columns[at.to_u64()].tiles.len() { return "none" }
+    let id = wb.sheets[0].columns[at.to_u64()].tiles[k]
+    if id == NO_TILE { "none" } else { cs_tile_kind(wb.formula_tiles.blocks[id.to_u64()].tile) }
+}
+
+priv fn cs_int(n: u64) -> PackedCell { packed_int(n.to_i64()) }
+priv fn cs_text(n: u64) -> PackedCell { packed_text(StrId { raw: n.to_u32() }) }
+
+/// Whether a tile, a sheet's columns and the counters agree with each other.
+priv fn cs_check(wb: Workbook) -> str {
+    let places = formula_places(wb)
+    if places.len() != wb.formula_count { return "${places.len()} formulas listed, ${wb.formula_count} counted" }
+    for p in places.view_of() {
+        let key = place_key(wb, p)
+        if formula_place(wb, key) != .Some(p) { return "a place is not where its key leads" }
+    }
+    for place in wb.arena_owners.keys_view() { if place.to_u64() >= place_limit(wb) { return "an owner of no formula" } }
+    for i in 0..wb.sheets.len() {
+        let listed: Vec<bool> = Vec.filled(wb.sheets[i].columns.len(), false)
+        for at in wb.sheets[i].cols.view_of() {
+            if at == NO_COLUMN { continue }
+            if listed[at.to_u64()] { return "a column is listed twice" }
+            listed[at.to_u64()] = true
+        }
+        for at in wb.sheets[i].free_columns.view_of() {
+            if listed[at.to_u64()] { return "a column in use is free" }
+            listed[at.to_u64()] = true
+            if !wb.sheets[i].columns[at.to_u64()].chunks.is_empty() { return "a free column has cells" }
+        }
+        for known in listed.view_of() { if !known { return "a column is lost" } }
+        // Slots that no row has must be empty
+        let used: Vec<bool> = Vec.filled(wb.sheets[i].slot_count.to_u64(), false)
+        for slot in wb.sheets[i].phys_to_slot.view_of() { used[slot.to_u64()] = true }
+        for c in 0..wb.sheets[i].columns.len() {
+            for slot in 0..used.len() {
+                if !used[slot] && !column_cell(wb.sheets[i].columns[c], slot).is_empty() { return "a free slot has a cell" }
+            }
+        }
+    }
+    ""
+}
+
+// ── Chunks ──────────────────────────────────────────────────────────────────
+
+test "chunks_take_the_form_that_suits_their_cells" {
+    let c = ColChunk.Empty
+    assert chunk_set(mut c, 5, packed_empty(), CHUNK_SLOTS).is_empty() && cs_kind(c) == "empty"
+    // A single cell far down is listed
+    assert chunk_set(mut c, 1000, cs_text(7), CHUNK_SLOTS).is_empty()
+    assert cs_kind(c) == "sparse" && chunk_get(c, 1000) == cs_text(7) && chunk_get(c, 999).is_empty()
+    assert chunk_set(mut c, 1000, packed_empty(), CHUNK_SLOTS) == cs_text(7)
+    assert cs_kind(c) == "empty"
+
+    // Texts only, then a number among them
+    for i in 0u64..100 { assert chunk_set(mut c, i, cs_text(i + 1), CHUNK_SLOTS).is_empty() }
+    assert cs_kind(c) == "texts" && chunk_count(c) == 100 && chunk_end(c) == 100
+    assert chunk_set(mut c, 3, packed_text(StrId { raw: 0 }), CHUNK_SLOTS) == cs_text(4)
+    // The empty text is not the same as no cell
+    assert chunk_get(c, 3).tag == TAG_TEXT && !chunk_get(c, 3).is_empty() && chunk_count(c) == 100
+    assert chunk_set(mut c, 50, cs_int(5), CHUNK_SLOTS) == cs_text(51)
+    assert cs_kind(c) == "tagged" && chunk_get(c, 50) == cs_int(5) && chunk_get(c, 51) == cs_text(52)
+    assert chunk_get(c, 3).tag == TAG_TEXT && chunk_get(c, 3).bits == 0
+
+    // Clearing thins it out to a list, and then to nothing
+    for i in 1u64..100 { let _ = chunk_set(mut c, 100 - i, packed_empty(), CHUNK_SLOTS) }
+    assert chunk_count(c) == 1 && chunk_end(c) == 1 && chunk_get(c, 0) == cs_text(1)
+    assert chunk_set(mut c, 0, packed_empty(), CHUNK_SLOTS) == cs_text(1)
+    assert cs_kind(c) == "empty"
+
+    // A list that fills up becomes dense: of texts, and of anything
+    for i in 0u64..256 { let _ = chunk_set(mut c, (i * 4 + 515) % 1024, cs_text(i + 1), CHUNK_SLOTS) }
+    assert cs_kind(c) == "texts" && chunk_count(c) == 256
+    let d = ColChunk.Empty
+    for i in 0u64..256 { let _ = chunk_set(mut d, (i * 4 + 515) % 1024, cs_int(i), CHUNK_SLOTS) }
+    assert cs_kind(d) == "tagged" && chunk_count(d) == 256
+    // and one far below the end of a short dense one goes back
+    let e = ColChunk.Empty
+    for i in 0u64..8 { let _ = chunk_set(mut e, i, cs_int(i), CHUNK_SLOTS) }
+    assert cs_kind(e) == "tagged"
+    let _ = chunk_set(mut e, 900, cs_int(9), CHUNK_SLOTS)
+    assert cs_kind(e) == "sparse" && chunk_count(e) == 9 && chunk_get(e, 7) == cs_int(7) && chunk_get(e, 900) == cs_int(9)
+}
+
+/// Whatever is written in whatever order, a chunk has what a plain list has.
+test "fuzz_chunks_equal_plain_lists" (seed: u64, mut random: std.Tape) {
+    let c = ColChunk.Empty
+    let want: Vec<PackedCell> = Vec.filled(CHUNK_SLOTS, packed_empty())
+    for _ in 0..40 {
+        let from = random.pick(CHUNK_SLOTS)
+        let step = [1u64, 1, 3, 9, 40][random.pick(5)]
+        let kind = random.pick(5)
+        for i in 0..1 + random.pick(300) {
+            let at = (from + i * step) % CHUNK_SLOTS
+            let cell = match kind {
+                0 | 1 => packed_empty(),
+                2 => cs_text(random.pick(4)),
+                3 => cs_int(i),
+                _ => if random.pick(2) == 0 { packed_error(CellError.Na) } else { cs_text(i) },
+            }
+            assert chunk_set(mut c, at, cell, CHUNK_SLOTS) == want[at]
+            want[at] = cell
+        }
+        let n: u64 = 0
+        let end: u64 = 0
+        for i in 0..CHUNK_SLOTS {
+            assert chunk_get(c, i) == want[i]
+            if !want[i].is_empty() {
+                n = n + 1
+                end = i + 1
+            }
+        }
+        assert chunk_count(c) == n && chunk_end(c) == end
+        assert (n == 0) == (c is ColChunk.Empty)
+        // Never far more than the cells need
+        assert chunk_heap_bytes(c) <= 9 * 2 * CHUNK_SLOTS
+    }
+}
+
+test "a_cell_in_the_last_column_takes_little" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "S", 20000, 16384)
+    let before = sheet_cell_bytes(wb.sheets[0])
+    let _ = workbook_set_cell(mut wb, PX, 15000, 16383, CellInput.Int { val: 7 })
+    let _ = workbook_set_cell(mut wb, PX, 15001, 16383, CellInput.Text { val: "far" })
+    assert cs_chunk(wb, 16383, 14) == "sparse" && cs_chunk(wb, 16383, 0) == "empty" && cs_chunk(wb, 16382, 0) == "none"
+    assert cell_value_eq(workbook_get_value(wb, PX, 15000, 16383), CellValue.Int { val: 7 })
+    assert workbook_row_width(wb, 0, 15000) == 16384 && workbook_row_width(wb, 0, 14999) == 0
+    // The list of columns, and hardly more
+    assert sheet_cell_bytes(wb.sheets[0]) - before < 2 * 16384 * 4 + 4096
+    let _ = workbook_delete_cols(mut wb, PX, 0, 16383)
+    assert cell_value_to_display(workbook_get_value(wb, PX, 15001, 0)) == "far"
+    assert workbook_undo(mut wb).is_some()
+    assert cell_value_to_display(workbook_get_value(wb, PX, 15001, 16383)) == "far"
+    assert cs_check(wb) == ""
+}
+
+// ── Rows and Columns ────────────────────────────────────────────────────────
+
+test "sheet_rows_come_and_go_without_moving_cells" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "Data", 3, 2)
+    let _ = sheet_set_raw(mut wb, 0, 0, 0, RawCell.Int { val: 10 })
+    let _ = sheet_set_raw(mut wb, 0, 0, 1, RawCell.Int { val: 20 })
+    let _ = sheet_set_raw(mut wb, 0, 1, 0, RawCell.Text { val: "hello" })
+    let _ = sheet_set_raw(mut wb, 0, 2, 0, RawCell.Int { val: 30 })
+    let r0 = sheet_get_row_id(wb.sheets[0], 0) ?? RowId { raw: 0 }
+    let r1 = sheet_get_row_id(wb.sheets[0], 1) ?? RowId { raw: 0 }
+    let r2 = sheet_get_row_id(wb.sheets[0], 2) ?? RowId { raw: 0 }
+
+    assert sheet_insert_rows(mut wb.sheets[0], 1, 2, .None).len() == 2
+    assert sheet_row_count(wb.sheets[0]) == 5
+    assert sheet_get_physical_row(wb.sheets[0], r1) == .Some(3) && sheet_get_physical_row(wb.sheets[0], r2) == .Some(4)
+    assert px_get(wb, PX, "A4") == "hello" && px_get(wb, PX, "A2") == ""
+    // Cells stay in their slots
+    assert slot_cell(wb.sheets[0], 1, 0).tag == TAG_TEXT
+
+    let texts = string_pool_new()
+    assert sheet_delete_rows(mut wb.sheets[0], mut wb.strings, 1, 2, mut texts).len() == 2
+    assert sheet_row_count(wb.sheets[0]) == 3 && sheet_get_physical_row(wb.sheets[0], r1) == .Some(1)
+    let order: Vec<RowId> = [r2, r0, r1]
+    assert sheet_reorder_rows(mut wb.sheets[0], order.view_of()).is_some()
+    assert sheet_get_physical_row(wb.sheets[0], r2) == .Some(0) && sheet_get_physical_row(wb.sheets[0], r1) == .Some(2)
+    assert px_get(wb, PX, "A1") == "30" && px_get(wb, PX, "A3") == "hello" && px_get(wb, PX, "B2") == "20"
+    assert cs_check(wb) == ""
+}
+
+test "a_new_row_has_nothing_of_the_deleted_one_whose_slot_it_gets" {
+    let wb = px_new(6, 4)
+    px_fill(mut wb, PX, 0, ["1", "2", "'three", "4", "5", "6"])
+    px_fill(mut wb, PX, 1, ["=A1*2", "=A2*2", "=A3&\"!\"", "=A4*2", "=A5*2", "=A6*2"])
+    px_fill(mut wb, PX, 2, ["'a", "'b", "'c", "TRUE", "1.5", "'f"])
+    let before = px_cells(wb, true)
+    let slots = wb.sheets[0].slot_count
+    let _ = workbook_delete_rows(mut wb, PX, 2, 2)
+    assert cs_check(wb) == ""
+    let _ = workbook_insert_rows(mut wb, PX, 1, 2)
+    assert wb.sheets[0].slot_count == slots
+    for at in ["A2", "B2", "C2", "A3", "B3", "C3"] { assert px_get(wb, PX, at) == "" && px_text(wb, PX, at) == "none" }
+    assert cs_check(wb) == ""
+    let _ = px_put(mut wb, PX, "A2", "'new")
+    let _ = px_put(mut wb, PX, "B2", "=A2&A2")
+    assert px_get(wb, PX, "B2") == "newnew"
+    for _ in 0..4 {
+        assert workbook_undo(mut wb).is_some()
+        assert cs_check(wb) == ""
+    }
+    assert fz_diff(before, px_cells(wb, true)) == ""
+    assert px_get(wb, PX, "B3") == "three!"
+    while workbook_redo(mut wb).is_some() { assert cs_check(wb) == "" }
+    assert px_get(wb, PX, "B2") == "newnew" && px_get(wb, PX, "A5") == "5"
+}
+
+test "columns_come_and_go_without_moving_cells" {
+    let wb = px_new(4, 5)
+    for c in 0u32..5 { px_fill(mut wb, PX, c, ["${c}", "'t${c}", "${c}.5", "=${fz_a1(c, 0, 0)}+10"]) }
+    let before = px_cells(wb, true)
+    let moved = sheet_column(wb.sheets[0], 3)
+    let _ = workbook_insert_cols(mut wb, PX, 1, 2)
+    assert sheet_column(wb.sheets[0], 5) == moved && sheet_column(wb.sheets[0], 1) == NO_COLUMN
+    assert px_get(wb, PX, "F2") == "t3" && px_text(wb, PX, "F4") == "=F1+10" && px_get(wb, PX, "B2") == ""
+    let _ = workbook_delete_cols(mut wb, PX, 0, 4)
+    assert sheet_column(wb.sheets[0], 1) == moved
+    assert px_get(wb, PX, "A2") == "t2" && px_get(wb, PX, "B4") == "13"
+    assert cs_check(wb) == ""
+    // A new column takes the place of a deleted one, which is empty
+    let columns = wb.sheets[0].columns.len()
+    let _ = px_put(mut wb, PX, "D1", "9")
+    assert wb.sheets[0].columns.len() == columns && px_get(wb, PX, "D2") == ""
+    for _ in 0..3 {
+        assert workbook_undo(mut wb).is_some()
+        assert cs_check(wb) == ""
+    }
+    assert fz_diff(before, px_cells(wb, true)) == ""
+    for _ in 0..3 {
+        assert workbook_redo(mut wb).is_some()
+        assert cs_check(wb) == ""
+    }
+    assert px_get(wb, PX, "B2") == "t3" && px_get(wb, PX, "D1") == "9"
+}
+
+/// Adding floats in another order can change the last digits, so sums go row by row over several columns.
+test "sums_over_several_columns_add_row_by_row" {
+    let wb = px_new(40, 4)
+    let want = 0.0
+    let by_column = [0.0f64, 0.0, 0.0]
+    for r in 0u32..40 {
+        for c in 0u32..3 {
+            let v = (1.0 + r.to_f64() * 7.3) * [1.0e9f64, 0.1, -1.0e9][c.to_u64()] / 3.0
+            let _ = workbook_set_cell(mut wb, PX, r, c, CellInput.Float { val: v })
+            want = want + v
+            by_column[c.to_u64()] = by_column[c.to_u64()] + v
+        }
+    }
+    assert by_column[0] + by_column[1] + by_column[2] != want
+    let _ = px_put(mut wb, PX, "D1", "=SUM(A1:C40)")
+    assert cell_value_exact_eq(workbook_get_value(wb, PX, 0, 3), CellValue.Float { val: want })
+}
+
+// ── Texts ───────────────────────────────────────────────────────────────────
+
+test "texts_fill_segments_that_never_move" {
+    let p = string_pool_new()
+    assert string_pool_get(p, StrId { raw: 0 }) == ""
+    assert string_pool_intern(mut p, "").raw == 0 && string_pool_len(p) == 0
+    let long = xt_repeat("x", 1000)
+    for i in 0..1000 { assert string_pool_append(mut p, "${i}${long}").raw == i.to_u32() + 1 }
+    assert string_pool_segments(p) == 4 && string_pool_len(p) == 1000
+    // Longer than a segment
+    let huge = string_pool_append(mut p, xt_repeat("yz", 200000))
+    let after = string_pool_append(mut p, "after")
+    assert string_pool_text_len(p, huge) == 400000 && string_pool_get(p, after) == "after"
+    for i in 0..1000 { assert string_pool_get(p, StrId { raw: i.to_u32() + 1 }) == "${i}${long}" }
+
+    // The latest texts are found again
+    let a = string_pool_intern(mut p, "repeated")
+    assert string_pool_intern(mut p, "repeated") == a
+    let n = string_pool_len(p)
+    for i in 0..100 { let _ = string_pool_intern(mut p, if i % 2 == 0 { "repeated" } else { "other" }) }
+    assert string_pool_len(p) == n + 1
+
+    let live: Vec<bool> = Vec.filled(string_pool_len(p) + 1, false)
+    for i in 0u64..1000 { if i % 10 == 3 { live[i + 1] = true } }
+    live[huge.raw.to_u64()] = true
+    let moved = string_pool_keep(mut p, live)
+    assert string_pool_len(p) == 101 && moved[1] == 0 && moved[4] == 1
+    assert string_pool_get(p, StrId { raw: moved[994] }) == "993${long}"
+    assert string_pool_text_len(p, StrId { raw: moved[huge.raw.to_u64()] }) == 400000
+}
+
+test "forgetting_dead_texts_changes_nothing_else" {
+    let wb = px_new(10, 5)
+    px_fill(mut wb, PX, 0, ["'one", "'two", "'three", "4", "'five", "", "'seven"])
+    let _ = workbook_set_cell(mut wb, PX, 7, 0, CellInput.Text { val: "" })
+    px_fill(mut wb, PX, 1, ["=A1&\"-x\"", "=A2&A3", "=UPPER(A5)", "=NA()", "=A6", "=COUNTIF(A1:A9,\"t*\")"])
+    let _ = px_put(mut wb, PX, "D1", "={\"p\";\"q\"}")
+    let _ = workbook_delete_rows(mut wb, PX, 2, 1)
+    let _ = workbook_delete_cols(mut wb, PX, 2, 1)
+    let _ = px_put(mut wb, PX, "A1", "'uno")
+    let states: Vec<Vec<str>> = [px_cells(wb, true)]
+    let count = string_pool_len(wb.strings)
+    workbook_compact_strings(mut wb)
+    assert string_pool_len(wb.strings) < count
+    assert fz_diff(states[0], px_cells(wb, true)) == "" && px_check(wb) == "" && cs_check(wb) == ""
+    // Undo and redo with texts forgotten at each step, among them those of deleted rows and columns
+    while workbook_undo(mut wb).is_some() {
+        states.push(px_cells(wb, true))
+        workbook_compact_strings(mut wb)
+        assert fz_diff(states[states.len() - 1], px_cells(wb, true)) == "" && cs_check(wb) == ""
+    }
+    assert string_pool_len(wb.strings) == 0
+    let k = states.len() - 1
+    while workbook_redo(mut wb).is_some() {
+        k = k - 1
+        workbook_compact_strings(mut wb)
+        assert fz_diff(states[k], px_cells(wb, true)) == ""
+    }
+    assert k == 0
+    assert px_get(wb, PX, "B1") == "uno-x" && px_get(wb, PX, "C2") == "q"
+    assert workbook_get_value(wb, PX, 6, 0) is CellValue.Text { .. }
+}
+
+test "dead_texts_are_forgotten_when_there_are_many" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "S", 2000, 2)
+    let filler = xt_repeat("abcdefgh", 100)
+    for round in 0..8 {
+        let writes: Vec<CellWriteOp> = Vec.new()
+        for row in 0u32..2000 { writes.push(CellWriteOp { sheet: PX, row, col: 0, input: CellInput.Text { val: "${round}.${row} ${filler}" } }) }
+        let _ = workbook_set_cells(mut wb, move writes)
+    }
+    // 13 MB were written, of which 1.6 MB are left
+    assert string_pool_bytes(wb.strings) < 9000000
+    assert px_get(wb, PX, "A2000") == "7.1999 ${filler}"
+    assert workbook_undo(mut wb).is_some() && workbook_undo(mut wb).is_some()
+    assert px_get(wb, PX, "A1") == "5.0 ${filler}"
+    assert workbook_redo(mut wb).is_some()
+    assert px_get(wb, PX, "A77") == "6.76 ${filler}"
+}
+
+test "xlsx_shared_strings_go_straight_into_the_pool" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "S", 3000, 2)
+    for row in 0u32..3000 {
+        let _ = sheet_set_raw(mut wb, 0, row, 0, RawCell.Text { val: "customer ${row % 7}" })
+        let _ = sheet_set_raw(mut wb, 0, row, 1, RawCell.Text { val: "order ${row}" })
+    }
+    let back = xt_load(xt_save(wb, []).view_of()).wb
+    assert string_pool_len(back.strings) == 3007
+    assert cs_chunk(back, 0, 0) == "texts" && cs_chunk(back, 1, 2) == "texts"
+    assert xt_same_cells(wb, back, XT_A, 3000, 2)
+}
+
+// ── Formulas ────────────────────────────────────────────────────────────────
+
+test "tiles_take_the_form_that_suits_their_formulas" {
+    let t = FormulaTile.Empty
+    for i in 0u64..256 { if i % 3 != 1 { tile_put(mut t, i, 5) } }
+    assert cs_tile_kind(t) == "uniform" && tile_get(t, 1).is_none() && tile_get(t, 255) == .Some(5)
+    tile_take(mut t, 0, 169)
+    assert cs_tile_kind(t) == "uniform" && tile_get(t, 0).is_none() && tile_get(t, 2) == .Some(5)
+    // One that differs among many, and the same again
+    tile_put(mut t, 1, 0)
+    assert cs_tile_kind(t) == "dense" && tile_get(t, 1) == .Some(0) && tile_get(t, 4).is_none() && tile_get(t, 255) == .Some(5)
+    tile_put(mut t, 1, 5)
+    assert cs_tile_kind(t) == "uniform"
+    let few = FormulaTile.Empty
+    tile_put(mut few, 200, 1)
+    tile_put(mut few, 3, 2)
+    assert cs_tile_kind(few) == "sparse" && tile_get(few, 200) == .Some(1) && tile_get(few, 3) == .Some(2)
+    tile_take(mut few, 3, 1)
+    assert cs_tile_kind(few) == "uniform"
+    tile_take(mut few, 200, 0)
+    assert cs_tile_kind(few) == "empty"
+}
+
+test "fuzz_tiles_equal_plain_lists" (seed: u64, mut random: std.Tape) {
+    let t = FormulaTile.Empty
+    let want: Vec<u32> = Vec.filled(TILE_SLOTS, 0)
+    let n: u64 = 0
+    for _ in 0..30 {
+        let from = random.pick(TILE_SLOTS)
+        let kind = random.pick(4)
+        for i in 0..1 + random.pick(200) {
+            let at = (from + i) % TILE_SLOTS
+            if kind == 0 {
+                if want[at] == 0 { continue }
+                n = n - 1
+                want[at] = 0
+                tile_take(mut t, at, n)
+                continue
+            }
+            let template = if kind == 1 { random.pick(3).to_u32() } else { kind.to_u32() }
+            if want[at] == 0 { n = n + 1 }
+            want[at] = template + 1
+            tile_put(mut t, at, template)
+        }
+        for i in 0..TILE_SLOTS { assert (tile_get(t, i) ?? std.u32.MAX) == (if want[i] == 0 { std.u32.MAX } else { want[i] - 1 }) }
+        assert (n == 0) == (t is FormulaTile.Empty)
+    }
+}
+
+test "formulas_keep_their_tiles_through_edits" {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "S", 600, 4)
+    let writes: Vec<CellWriteOp> = Vec.new()
+    for row in 0u32..600 {
+        writes.push(CellWriteOp { sheet: PX, row, col: 0, input: CellInput.Int { val: (row * 7 % 600).to_i64() } })
+        writes.push(CellWriteOp { sheet: PX, row, col: 1, input: CellInput.Formula { source: "=A${row + 1}*2" } })
+    }
+    let _ = workbook_set_cells(mut wb, move writes)
+    assert workbook_formula_count(wb) == 600 && wb.formula_tiles.blocks.len() == 3
+    for k in 0u64..3 { assert cs_tile(wb, 1, k) == "uniform" }
+    // Formulas covered by rules are in no other list, and values are in the column
+    assert wb.arena_owners.is_empty() && wb.spills.stamps.is_empty()
+    assert cs_chunk(wb, 1, 0) == "tagged"
+    let states: Vec<Vec<str>> = [px_cells(wb, true)]
+
+    let _ = px_put(mut wb, PX, "B10", "")
+    let _ = px_put(mut wb, PX, "B20", "'text")
+    assert cs_tile(wb, 1, 0) == "uniform" && workbook_formula_count(wb) == 598
+    assert !workbook_is_formula(wb, PX, 9, 1) && px_get(wb, PX, "B10") == "" && px_get(wb, PX, "B20") == "text"
+    let _ = px_put(mut wb, PX, "B10", "=SUM(A1:A9)")
+    assert cs_tile(wb, 1, 0) == "dense" && cs_tile(wb, 1, 1) == "uniform"
+    let _ = px_put(mut wb, PX, "C300", "=B300&\"!\"")
+    assert cs_check(wb) == ""
+    states.push(px_cells(wb, true))
+
+    let _ = workbook_insert_rows(mut wb, PX, 5, 300)
+    assert px_text(wb, PX, "B306") == "=A306*2" && cs_check(wb) == ""
+    states.push(px_cells(wb, true))
+    let _ = workbook_delete_rows(mut wb, PX, 2, 400)
+    assert cs_check(wb) == "" && px_check_templates(wb) == ""
+    states.push(px_cells(wb, true))
+    let _ = workbook_insert_cols(mut wb, PX, 1, 1)
+    assert px_text(wb, PX, "C2") == "=A2*2" && cs_check(wb) == ""
+    states.push(px_cells(wb, true))
+    let order: Vec<RowId> = Vec.new()
+    for id in wb.sheets[0].row_ids.view_of() { order.push(id) }
+    for i in 0..order.len() / 2 { order.swap(i, order.len() - 1 - i) }
+    let _ = workbook_reorder_rows(mut wb, PX, move order)
+    assert cs_check(wb) == "" && px_check_templates(wb) == ""
+    states.push(px_cells(wb, true))
+
+    let k = states.len() - 1
+    while k > 0 {
+        k = k - 1
+        // The second state is four steps from the first
+        for _ in 0..if k == 0 { 4u64 } else { 1u64 } { assert workbook_undo(mut wb).is_some() }
+        assert cs_check(wb) == ""
+        assert fz_diff(states[k], px_cells(wb, true)) == ""
+    }
+    while workbook_redo(mut wb).is_some() { assert cs_check(wb) == "" }
+    assert fz_diff(states[states.len() - 1], px_cells(wb, true)) == ""
+}
+
+test "results_of_any_kind_are_in_the_column_and_in_files" {
+    let wb = px_new(8, 4)
+    px_fill(mut wb, PX, 0, ["3", "'b", "1.5", "TRUE"])
+    px_fill(mut wb, PX, 1, ["=A1+1", "=A2&\"x\"", "=A3*3", "=NOT(A4)", "=1/0", "=\"\"", "=B8", "=B7"])
+    let _ = px_put(mut wb, PX, "D1", "={1;\"two\";3}")
+    assert slot_cell(wb.sheets[0], 4, 1) == packed_error(CellError.DivZero)
+    assert slot_cell(wb.sheets[0], 5, 1).tag == TAG_TEXT
+    assert slot_cell(wb.sheets[0], 6, 1) == packed_error(CellError.Cycle)
+    // Only the formula of an array has a cell
+    assert slot_cell(wb.sheets[0], 1, 3).is_empty() && px_get(wb, PX, "D2") == "two"
+    let errors = workbook_collect_formula_errors(wb)
+    assert errors.len() == 3 && errors[0].1 == CellError.DivZero && errors[0].0.col == 1
+    assert workbook_list_spill_areas(wb, PX).len() == 1
+    let column = workbook_column_formulas(wb, 0, 1)
+    assert column.count == 8 && column.errors == 3 && column.first_row == 0
+    let want = px_cells(wb, true)
+    let .Ok(a) = workbook_load_snapshot(workbook_save_snapshot(wb).view_of()) else {
+        assert false
+        return
+    }
+    assert fz_diff(want, px_cells(a, true)) == "" && cs_check(a) == ""
+    let b = xt_load(xt_save(wb, []).view_of()).wb
+    for r in 0u32..8 {
+        for c in 0u32..4 { assert cell_value_to_display(workbook_get_value(b, PX, r, c)) == cell_value_to_display(workbook_get_value(wb, PX, r, c)) }
+    }
+    assert workbook_formula_count(b) == workbook_formula_count(wb) && cs_check(b) == ""
+    // Take the cycle out again
+    let _ = px_put(mut wb, PX, "B8", "1")
+    assert px_get(wb, PX, "B7") == "1" && workbook_collect_formula_errors(wb).len() == 1
+    assert workbook_undo(mut wb).is_some()
+    assert fz_diff(want, px_cells(wb, true)) == ""
+}
+
+/// Anything done to a workbook leaves columns, slots and tiles in order, also when dead texts are
+/// forgotten at any time.
+test "fuzz_columns_stay_in_order" (seed: u64, mut random: std.Tape) {
+    let wb = fz_two_sheets(5)
+    let states: Vec<Vec<str>> = [fz_snapshot(wb)]
+    for _ in 0..12 + random.pick(12) {
+        fz_random_op(mut random, mut wb)
+        assert cs_check(wb) == ""
+        let now = fz_snapshot(wb)
+        if random.pick(3) == 0 {
+            workbook_compact_strings(mut wb)
+            assert fz_diff(now, fz_snapshot(wb)) == ""
+        }
+        states.push(move now)
+    }
+    while workbook_undo(mut wb).is_some() {
+        if random.pick(3) == 0 { workbook_compact_strings(mut wb) }
+        assert cs_check(wb) == ""
+    }
+    while workbook_redo(mut wb).is_some() {
+        if random.pick(3) == 0 { workbook_compact_strings(mut wb) }
+        assert cs_check(wb) == ""
+    }
+    assert px_check_templates(wb) == ""
+}

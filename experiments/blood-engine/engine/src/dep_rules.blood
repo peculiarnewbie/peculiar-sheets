@@ -8,13 +8,13 @@ namespace engine
 // whose column has no rule have entries of their own in the dependency graph (`depgraph.blood`).
 //
 // A rule knows the first and the last row with such a formula. Cells in between can hold anything: a
-// formula only counts as a reader once its record shows the template. So these bounds may be too wide,
+// formula only counts as a reader if its cell has the template (`formula_tiles.blood`). So these bounds may be too wide,
 // but never too narrow.
 //
 // A column gets a rule with its `RULE_MIN_USES`th copy, and loses it when fewer than half as many are
 // left, or when they are few for the rows they are spread over.
 
-/// `FormulaRecord.owner_id` of a formula that a rule covers.
+/// Instead of an entry in `DepGraph.owners`, for a formula that a rule covers
 priv const OWNER_NONE: u32 = 0xFFFFFFFF
 
 priv const RULE_MIN_USES: u32 = 16
@@ -53,11 +53,6 @@ priv struct DepRule {
     column: TemplateColumnKey
     min_row: u32
     max_row: u32
-    /// Where to look first for the record of a formula: that of the one in `hint_row` was at `hint_place`,
-    /// and those of the rows below follow every `hint_step` records
-    hint_row: u32
-    hint_place: u64
-    hint_step: u64
     /// Positions in `DepRules.refs`
     refs: Vec<u32>
     /// Sheets the formulas refer to
@@ -116,14 +111,11 @@ priv fn dep_rules_new() -> DepRules {
 
 // ── Formulas Coming & Going ─────────────────────────────────────────────────
 
-/// Enter what a formula reads, going by its record at this position of `Workbook.formulas`. With names,
-/// these have to be expanded already. A formula that only got another template keeps its own entries.
-priv fn track_formula(mut wb: Workbook, at: u64) {
-    let key = wb.formulas.keys_view()[at]
-    let template = wb.formulas.values_view()[at].template_id
-    let owner = wb.formulas.values_view()[at].owner_id
-    let (row, _) = formula_cell(wb, key)
-    let column = TemplateColumnKey { template, sheet: key.sheet, col: key.col }
+/// Enter what the formula at a place reads. With names, these have to be expanded already. A formula that only got another template keeps its own entries.
+priv fn track_formula(mut wb: Workbook, place: u32) {
+    let CellAddr { sheet, row, col } = place_cell(wb, place)
+    let owner = place_owner(wb, place)
+    let column = TemplateColumnKey { template: place_template(wb, place), sheet, col }
     let fresh = TemplateColumn { live: 0, min_row: row, max_row: row, rule: NO_LINK }
     let slot = wb.deps.rules.columns.ensure(column, fresh)
     let c = wb.deps.rules.columns.values_view()[slot]
@@ -136,7 +128,7 @@ priv fn track_formula(mut wb: Workbook, at: u64) {
         let r = c.rule.to_u64()
         wb.deps.rules.items[r].min_row = std.num.min(wb.deps.rules.items[r].min_row, row)
         wb.deps.rules.items[r].max_row = std.num.max(wb.deps.rules.items[r].max_row, row)
-        forget_owner(mut wb, at)
+        forget_owner(mut wb, place)
         return
     }
     let wanted = c.live >= wb.deps.rules.min_uses && rule_allowed(wb, column) && column_is_dense(mut wb, slot)
@@ -145,34 +137,40 @@ priv fn track_formula(mut wb: Workbook, at: u64) {
     if wanted && reads.same_shape {
         make_rule(mut wb, slot, reads, row)
     } else if owner == OWNER_NONE {
-        enter_owner(mut wb, at, reads)
+        enter_owner(mut wb, place, reads)
     }
 }
 
-/// Forget what a formula reads, before its record goes or gets another template.
-priv fn untrack_formula(mut wb: Workbook, key: StableCellKey) {
-    let .Some(at) = wb.formulas.index_of_opt(key) else { return }
-    forget_owner(mut wb, at)
-    leave_column(mut wb.deps, TemplateColumnKey { template: wb.formulas.values_view()[at].template_id, sheet: key.sheet, col: key.col })
+/// Forget what the formula at a place reads, before it goes or gets another template.
+priv fn untrack_formula(mut wb: Workbook, place: u32) {
+    forget_owner(mut wb, place)
+    let b = (place / 256).to_u64()
+    let column = TemplateColumnKey { template: place_template(wb, place), sheet: wb.formula_tiles.blocks[b].sheet, col: wb.formula_tiles.blocks[b].col }
+    leave_column(mut wb.deps, column)
+}
+
+/// Entry of the formula at a place in the dependency graph, or `OWNER_NONE`.
+@inline
+priv fn place_owner(wb: Workbook, place: u32) -> u32 {
+    if wb.arena_owners.is_empty() { OWNER_NONE } else { wb.arena_owners.lookup(place) ?? OWNER_NONE }
 }
 
 /// Drop the formula's own entries, if it has any.
-priv fn forget_owner(mut wb: Workbook, at: u64) {
-    let owner = wb.formulas.values_view()[at].owner_id
-    if owner == OWNER_NONE { return }
+priv fn forget_owner(mut wb: Workbook, place: u32) {
+    if wb.arena_owners.is_empty() { return }
+    let .Some(owner) = wb.arena_owners.remove(place) else { return }
     dep_graph_unregister(mut wb.deps, owner)
-    wb.formulas.with_value_mut(at) { mut rec => rec.owner_id = OWNER_NONE }
 }
 
-priv fn enter_owner(mut wb: Workbook, at: u64, reads: FormulaDeps) {
-    let key = wb.formulas.keys_view()[at]
-    let t = wb.formulas.values_view()[at].template_id
-    let owner = dep_graph_new_owner(mut wb.deps, key, at)
+priv fn enter_owner(mut wb: Workbook, place: u32, reads: FormulaDeps) {
+    let key = place_key(wb, place)
+    let t = place_template(wb, place)
+    let owner = dep_graph_new_owner(mut wb.deps, key, place)
     if named_program_at(wb.templates, t, key.sheet) is .Some(k) {
         dep_graph_register_names(mut wb.deps, key, wb.templates.items[t.to_u64()].programs[k].names.clone())
     }
     dep_graph_register(mut wb.deps, owner, reads)
-    wb.formulas.with_value_mut(at) { mut rec => rec.owner_id = owner }
+    wb.arena_owners.insert(place, owner)
 }
 
 /// Count a formula less in its column. The rest of it can wait for `settle_rules`.
@@ -228,7 +226,7 @@ priv fn rows_of_users(wb: Workbook, users: Vec<u32>) -> (u32, u32) {
     let first = std.u32.MAX
     let last: u32 = 0
     for i in 0..users.len() {
-        let (row, _) = formula_cell(wb, wb.formulas.keys_view()[users[i].to_u64()])
+        let row = place_cell(wb, users[i]).row
         first = std.num.min(first, row)
         last = std.num.max(last, row)
     }
@@ -260,7 +258,7 @@ priv fn make_rule(mut wb: Workbook, slot: u64, reads: FormulaDeps, row: u32) {
     for i in 0..reads.ranges.len() { add_rule_sheet(mut sheets, reads.ranges[i].sheet) }
     for i in 0..sheets.len() { count_sheet_reader(mut wb.deps, sheets[i], true) }
 
-    let rule = DepRule { column, min_row: c.min_row, max_row: c.max_row, hint_row: 0, hint_place: 0, hint_step: 0, refs: Vec.new(), sheets: move sheets, names: move names }
+    let rule = DepRule { column, min_row: c.min_row, max_row: c.max_row, refs: Vec.new(), sheets: move sheets, names: move names }
     let id = match try wb.deps.rules.free_items.pop() {
         .Ok(free) => {
             wb.deps.rules.items[free.to_u64()] = move rule
@@ -307,17 +305,7 @@ priv fn make_rule(mut wb: Workbook, slot: u64, reads: FormulaDeps, row: u32) {
     wb.deps.rules.columns.with_value_mut(slot) { mut v => v.rule = id }
     let users: Vec<u32> = Vec.new()
     push_column_users(wb, column, c.min_row.to_i64(), c.max_row.to_i64(), mut users)
-    for i in 0..users.len() { forget_owner(mut wb, users[i].to_u64()) }
-    if users.len() < 2 { return }
-    let a = users[users.len() - 2].to_u64()
-    let b = users[users.len() - 1].to_u64()
-    let (above, _) = formula_cell(wb, wb.formulas.keys_view()[a])
-    let (below, _) = formula_cell(wb, wb.formulas.keys_view()[b])
-    if a < b && above + 1 == below {
-        wb.deps.rules.items[id.to_u64()].hint_row = above
-        wb.deps.rules.items[id.to_u64()].hint_place = a
-        wb.deps.rules.items[id.to_u64()].hint_step = b - a
-    }
+    for i in 0..users.len() { forget_owner(mut wb, users[i]) }
 }
 
 priv fn rule_row(row: u32, locked: bool, base: u32) -> i64 { if locked { row.to_i64() } else { row.to_i64() - base.to_i64() } }
@@ -414,9 +402,8 @@ priv fn settle_rules(mut wb: Workbook) {
         if c.live >= wb.deps.rules.min_uses / 2 && (last - first) / RULE_MAX_SPREAD < c.live { continue }
         retire_rule(mut wb.deps, slot)
         for i in 0..users.len() {
-            let at = users[i].to_u64()
-            let (row, _) = formula_cell(wb, wb.formulas.keys_view()[at])
-            enter_owner(mut wb, at, template_deps(mut wb, column, row))
+            let reads = template_deps(mut wb, column, place_cell(wb, users[i]).row)
+            enter_owner(mut wb, users[i], reads)
         }
     }
 }
@@ -500,38 +487,35 @@ priv fn edit_column_rows(mut x: DepRules, sheet: SheetId, f: |u32, u32, bool| ->
 
 // ── Asking ──────────────────────────────────────────────────────────────────
 
-/// Collect the formulas of a column between two rows, as positions in `Workbook.formulas`.
+/// Collect the formulas of a column between two rows, as places.
 priv fn push_column_users(wb: Workbook, column: TemplateColumnKey, first: i64, last: i64, mut out: Vec<u32>) {
     if last < first || last < 0 { return }
-    let .Some(sidx) = wb.sheet_index_by_id.lookup(column.sheet) else { return }
+    let .Some(sidx) = sheet_at(wb, column.sheet) else { return }
     let start = std.num.max(first, 0).to_u64()
-    let end = std.num.min(last.to_u64() + 1, wb.sheets[sidx].row_ids.len())
-    if start >= end { return }
-    let keys = wb.formulas.keys_view()
-    let records = wb.formulas.values_view()
-    let count = keys.len()
-    if end - start > count {
-        for i in 0..count {
-            if keys[i].col != column.col || keys[i].sheet != column.sheet || records[i].template_id != column.template { continue }
-            let .Some(row) = sheet_get_physical_row(wb.sheets[sidx], keys[i].row_id) else { continue }
-            if row.to_u64() >= start && row.to_u64() < end { out.push(i.to_u32()) }
+    let end = std.num.min(last.to_u64() + 1, wb.sheets[sidx].phys_to_slot.len())
+    let c = sheet_column(wb.sheets[sidx], column.col)
+    if start >= end || c == NO_COLUMN { return }
+    let tiles = wb.sheets[sidx].columns[c.to_u64()].tiles.view_of()
+    if !wb.sheets[sidx].in_slot_order {
+        for row in start..end {
+            let slot = wb.sheets[sidx].phys_to_slot[row].to_u64()
+            let k = slot / TILE_SLOTS
+            if k >= tiles.len() || tiles[k] == NO_TILE { continue }
+            push_if_user(wb, column.template, tiles[k], slot % TILE_SLOTS, mut out)
         }
         return
     }
-    // Formulas are mostly entered row by row, which makes the next one easy to find
-    let guess = count
-    let found = count
-    for row in start..end {
-        let key = StableCellKey { sheet: column.sheet, col: column.col, row_id: wb.sheets[sidx].row_ids[row] }
-        let at = guess
-        if guess >= count || keys[guess] != key {
-            let .Some(known) = wb.formulas.index_of_opt(key) else { continue }
-            at = known
-        }
-        guess = if found < at { at + (at - found) } else { at + 1 }
-        found = at
-        if records[at].template_id == column.template { out.push(at.to_u32()) }
+    for k in start / TILE_SLOTS..std.num.min((end - 1) / TILE_SLOTS + 1, tiles.len()) {
+        if tiles[k] == NO_TILE { continue }
+        let base = k * TILE_SLOTS
+        let from = if start > base { start - base } else { 0u64 }
+        for at in from..std.num.min(end - base, TILE_SLOTS) { push_if_user(wb, column.template, tiles[k], at, mut out) }
     }
+}
+
+@inline
+priv fn push_if_user(wb: Workbook, template: u32, tile: u32, at: u64, mut out: Vec<u32>) {
+    if tile_get(wb.formula_tiles.blocks[tile.to_u64()].tile, at) == .Some(template) { out.push(tile * 256 + at.to_u32()) }
 }
 
 /// Collect the formulas of a rule whose reference has a cell in these rows.
@@ -553,20 +537,7 @@ priv fn push_ref_readers(wb: Workbook, r: RuleRef, first: u32, last: u32, mut ou
         if fixed < top { lo = std.num.max(lo, top - distance) }
         if fixed > bottom { hi = std.num.min(hi, bottom - distance) }
     }
-    let column = wb.deps.rules.items[rule].column
-    let step = wb.deps.rules.items[rule].hint_step
-    let from = wb.deps.rules.items[rule].hint_row.to_i64()
-    if lo == hi && step > 0 && lo >= from {
-        let at = wb.deps.rules.items[rule].hint_place + (lo - from).to_u64() * step
-        let keys = wb.formulas.keys_view()
-        if at < keys.len() && keys[at].col == column.col && keys[at].sheet == column.sheet {
-            if workbook_get_row_id(wb, column.sheet, lo.to_u32()) == .Some(keys[at].row_id) {
-                if wb.formulas.values_view()[at].template_id == column.template { out.push(at.to_u32()) }
-                return
-            }
-        }
-    }
-    push_column_users(wb, column, lo, hi, mut out)
+    push_column_users(wb, wb.deps.rules.items[rule].column, lo, hi, mut out)
 }
 
 /// Collect the formulas with a rule that read a cell, by itself (`points`) or in a range (`ranges`).
@@ -599,23 +570,19 @@ priv fn rule_area_readers(wb: Workbook, area: SpillArea, mut out: Vec<u32>) {
 
 /// Rule of a formula that has one.
 priv fn rule_of(wb: Workbook, key: StableCellKey) -> Option<u32> {
-    let template = match wb.formulas.get_view(key) {
-        .Some(rec) => rec.template_id,
-        .None => return .None,
-    }
+    let template = workbook_get_formula_template_id(wb, key)?
     let c = wb.deps.rules.columns.lookup(TemplateColumnKey { template, sheet: key.sheet, col: key.col })?
     if c.rule == NO_LINK { .None } else { .Some(c.rule) }
 }
 
 /// Collect all formulas of some rules. This also works while rows are on the move.
 priv fn push_users_of_rules(wb: Workbook, columns: Set<TemplateColumnKey>, mut out: Vec<StableCellKey>) {
-    if columns.is_empty() { return }
-    let keys = wb.formulas.keys_view()
-    let records = wb.formulas.values_view()
-    for i in 0..keys.len() {
-        if records[i].owner_id != OWNER_NONE { continue }
-        if columns.contains(TemplateColumnKey { template: records[i].template_id, sheet: keys[i].sheet, col: keys[i].col }) {
-            out.push(keys[i])
+    for column in columns.items_view() {
+        let .Some(sidx) = sheet_at(wb, column.sheet) else { continue }
+        let places: Vec<u32> = Vec.new()
+        push_column_places(wb, sidx, column.col, mut places)
+        for i in 0..places.len() {
+            if place_template(wb, places[i]) == column.template && place_owner(wb, places[i]) == OWNER_NONE { out.push(place_key(wb, places[i])) }
         }
     }
 }

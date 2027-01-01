@@ -8,7 +8,10 @@ Prototype unified headless spreadsheet **core engine** and **formula engine** wr
   - `engine/` (`caps: []`, zero FFI, zero `unsafe`) — Pure headless spreadsheet engine:
     - `src/types.blood` — `SheetId`, `RowId`, `CellAddr`, `StableCellKey`, `CellValue`, `RawCell`, `CellInput`, `ChangeSet`, `ViewportSlice`, `Command`
     - `src/metrics.blood` — Sparse `RowMetrics` (`O(1)` uniform, `O(log overrides)` binary search with prefix deltas, mirroring `packages/spreadsheets/src/grid/rowMetrics.ts`)
-    - `src/storage.blood` — Compact `RowCells` (`Empty` / `PackedI64` / `Mixed`) + `Sheet` with `RowSlot` indirection and `O(1)` `RowId <-> physical row` map
+    - `src/storage.blood` — `Sheet` with row slots that keep their place when rows are inserted, deleted or reordered, and `O(1)` `RowId <-> physical row` map
+    - `src/col_store.blood` — Cells by column in chunks of 1,024 row slots (`Empty` / `StrIds` / `Tagged` / `Sparse`), formula results included; inserting and deleting columns moves no cells
+    - `src/string_pool.blood` — Append-only pool of all cell texts in 256 KB segments (`StrId`), compacted when most of it is dead. Undo history has its own texts, so it can move between workbooks
+    - `src/formula_tiles.blood` — Which cells have a formula, and its template, in tiles of 256 row slots per column (`Empty` / `Uniform` / `Sparse` / `Dense`)
     - `src/ast.blood` — Arena-indexed `ExprArena` AST, A1 conversion, canonical AST-to-string formatter, AST structural reference shifting (`insert`, `delete`, `reorder`, `copy_delta`), and dependency extraction
     - `src/parser.blood` — Formula lexer + recursive-descent parser (cell/range refs, `$` absolute refs, cross-sheet refs including `'Quoted Sheet'!A1:B5`, operators, precedence, function calls, error literals)
     - `src/depgraph.blood` — Two-tier dependency DAG (O(1) point deps + per-sheet bounding-box range deps so `=SUM(A1:A50000)` is 1 edge, not 50,000), sheet-level referencer index, Kahn's topological sort, and cycle detection (`#CYCLE!`)

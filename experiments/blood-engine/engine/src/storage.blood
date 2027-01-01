@@ -1,132 +1,17 @@
 namespace engine
 
-/// Compact per-row raw cell storage:
-/// - Empty: zero heap allocation for blank rows
-/// - PackedI64: 8 bytes/cell dense integer vector (auto-promotes to Mixed on non-i64 write)
-/// - Mixed: general typed RawCell vector (trailing Empty cells omitted)
-pub enum RowCells {
-    Empty
-    PackedI64 { values: Vec<i64> }
-    Mixed { values: Vec<RawCell> }
-}
-
-pub fn row_cells_clone(r: RowCells) -> RowCells {
-    match r {
-        RowCells.Empty => RowCells.Empty,
-        RowCells.PackedI64 { values } => {
-            let out: Vec<i64> = Vec.with_capacity(values.len())
-            for i in 0..values.len() {
-                out.push(values[i])
-            }
-            RowCells.PackedI64 { values: move out }
-        },
-        RowCells.Mixed { values } => {
-            let out: Vec<RawCell> = Vec.with_capacity(values.len())
-            for i in 0..values.len() {
-                out.push(raw_cell_clone(values[i]))
-            }
-            RowCells.Mixed { values: move out }
-        },
-    }
-}
-
-pub fn row_cells_get(r: RowCells, col: u32) -> RawCell {
-    let idx = col.to_u64()
-    match r {
-        RowCells.Empty => RawCell.Empty,
-        RowCells.PackedI64 { values } => {
-            if idx < values.len() {
-                RawCell.Int { val: values[idx] }
-            } else {
-                RawCell.Empty
-            }
-        },
-        RowCells.Mixed { values } => {
-            if idx < values.len() {
-                raw_cell_clone(values[idx])
-            } else {
-                RawCell.Empty
-            }
-        },
-    }
-}
-
-pub fn row_cells_len(r: RowCells) -> u32 {
-    match r {
-        RowCells.Empty => 0,
-        RowCells.PackedI64 { values } => values.len().to_u32(),
-        RowCells.Mixed { values } => values.len().to_u32(),
-    }
-}
-
-/// Whether the cell has a formula. Cheaper than a look at its content, which copies texts.
-priv fn row_cells_is_formula(r: RowCells, col: u32) -> bool {
-    match r {
-        RowCells.Mixed { values } => col.to_u64() < values.len() && values[col.to_u64()] is RawCell.Formula,
-        _ => false,
-    }
-}
-
-/// Write a cell and give back what was there.
-pub fn row_cells_set(mut r: RowCells, col: u32, move cell: RawCell) -> RawCell {
-    row_cells_put(mut r, col, move cell, 0)
-}
-
-/// Like `row_cells_set`, with a guess how many cells the row will have if it is empty now.
-priv fn row_cells_put(mut r: RowCells, col: u32, move cell: RawCell, width: u64) -> RawCell {
-    let idx = col.to_u64()
-    let values: Vec<RawCell> = match move std.mem.replace(mut r, RowCells.Empty) {
-        RowCells.Empty => {
-            if cell is RawCell.Empty { return RawCell.Empty }
-            if idx == 0 && cell is RawCell.Int { val } {
-                let ints: Vec<i64> = Vec.with_capacity(if width == 0 { 8 } else { width })
-                ints.push(val)
-                r = RowCells.PackedI64 { values: move ints }
-                return RawCell.Empty
-            }
-            Vec.with_capacity(std.num.max(idx + 1, width))
-        },
-        RowCells.PackedI64 { values: ints } => {
-            if idx <= ints.len() && cell is RawCell.Int { val } {
-                let prev = if idx < ints.len() { RawCell.Int { val: ints[idx] } } else { RawCell.Empty }
-                if idx < ints.len() { ints[idx] = val } else { ints.push(val) }
-                r = RowCells.PackedI64 { values: move ints }
-                return prev
-            }
-            let mixed: Vec<RawCell> = Vec.with_capacity(std.num.max(ints.len(), idx + 1))
-            for i in 0..ints.len() { mixed.push(RawCell.Int { val: ints[i] }) }
-            move mixed
-        },
-        RowCells.Mixed { values: existing } => move existing,
-    }
-
-    while values.len() <= idx { values.push(RawCell.Empty) }
-    let prev = std.mem.replace(mut values[idx], move cell)
-    // Trailing empty cells are left out
-    let len = values.len()
-    while len > 0 && values[len - 1] is RawCell.Empty { len = len - 1 }
-    values.truncate(len)
-    if len > 0 { r = RowCells.Mixed { values: move values } }
-    prev
-}
-
-/// About what the cells of a row take.
-priv fn row_cells_bytes(r: RowCells) -> u64 {
-    match r {
-        RowCells.Empty => 0,
-        RowCells.PackedI64 { values } => values.len() * 8,
-        RowCells.Mixed { values } => {
-            let sum = values.len() * std.mem.size_of<RawCell>()
-            for i in 0..values.len() { if values[i] is RawCell.Text { val } { sum = sum + val.len() } }
-            sum
-        },
-    }
+/// A cell of a deleted row or column, whose text is in the pool kept beside it.
+@derive(Copy)
+pub struct KeptCell {
+    pub col: u32
+    tag: u8
+    bits: u64
 }
 
 /// Snapshot of a single deleted row (used for compact structural undo).
 pub struct DeletedRowData {
     pub row_id: RowId
-    pub cells: RowCells
+    pub cells: Vec<KeptCell>
     pub height_override: Option<f64>
     /// The row of `Sheet.row_styles` and `Sheet.row_styles_high`
     pub styles: Vec<u16>
@@ -140,11 +25,13 @@ pub struct DeletedRowData {
     pub comments: Vec<(u32, CellComment)>
 }
 
-/// A non-empty cell of a deleted column block.
+/// A non-empty cell of a deleted column block, whose text is in the pool kept beside it.
+@derive(Copy)
 pub struct DeletedColCell {
     pub row_id: RowId
     pub col_offset: u32
-    pub cell: RawCell
+    tag: u8
+    bits: u64
 }
 
 @derive(Copy)
@@ -183,107 +70,6 @@ pub struct DeletedColsData {
     pub comments: Vec<(RowId, u32, CellComment)>
 }
 
-/// Trim trailing blanks and go back to the packed form when only integers are left.
-priv fn row_cells_from_mixed(move values: Vec<RawCell>) -> RowCells {
-    let len = values.len()
-    while len > 0 && values[len - 1] is RawCell.Empty {
-        len = len - 1
-    }
-    values.truncate(len)
-    if len == 0 {
-        return RowCells.Empty
-    }
-    for i in 0..len {
-        if !(values[i] is RawCell.Int { .. }) {
-            return RowCells.Mixed { values: move values }
-        }
-    }
-    let ints: Vec<i64> = Vec.with_capacity(len)
-    for i in 0..len {
-        if values[i] is RawCell.Int { val } {
-            ints.push(val)
-        }
-    }
-    RowCells.PackedI64 { values: move ints }
-}
-
-/// Open a gap of `count` empty cells at `at`. Rows that end before `at` stay as they are.
-priv fn row_cells_insert_gap(mut r: RowCells, at: u64, count: u64) {
-    if at >= row_cells_len(r).to_u64() {
-        return
-    }
-    let out: Vec<RawCell> = Vec.with_capacity(row_cells_len(r).to_u64() + count)
-    let i: u64 = 0
-    match move std.mem.replace(mut r, RowCells.Empty) {
-        RowCells.Empty => {},
-        RowCells.PackedI64 { values } => {
-            for val in values {
-                if i == at { push_blanks(mut out, count) }
-                out.push(RawCell.Int { val })
-                i = i + 1
-            }
-        },
-        RowCells.Mixed { values } => {
-            for cell in move values {
-                if i == at { push_blanks(mut out, count) }
-                out.push(move cell)
-                i = i + 1
-            }
-        },
-    }
-    r = RowCells.Mixed { values: move out }
-}
-
-priv fn push_blanks(mut out: Vec<RawCell>, count: u64) {
-    for _ in 0..count {
-        out.push(RawCell.Empty)
-    }
-}
-
-/// Remove `count` cells at `at`, handing the non-empty ones to `removed`.
-priv fn row_cells_remove_span(
-    mut r: RowCells,
-    at: u64,
-    count: u64,
-    row_id: RowId,
-    mut removed: Vec<DeletedColCell>,
-) {
-    if at >= row_cells_len(r).to_u64() {
-        return
-    }
-    let end = at + count
-    let i: u64 = 0
-    match move std.mem.replace(mut r, RowCells.Empty) {
-        RowCells.Empty => {},
-        RowCells.PackedI64 { values } => {
-            let kept: Vec<i64> = Vec.with_capacity(values.len())
-            for val in values {
-                if i >= at && i < end {
-                    removed.push(DeletedColCell { row_id, col_offset: (i - at).to_u32(), cell: RawCell.Int { val } })
-                } else {
-                    kept.push(val)
-                }
-                i = i + 1
-            }
-            if !kept.is_empty() {
-                r = RowCells.PackedI64 { values: move kept }
-            }
-        },
-        RowCells.Mixed { values } => {
-            let kept: Vec<RawCell> = Vec.with_capacity(values.len())
-            for cell in move values {
-                if i < at || i >= end {
-                    kept.push(move cell)
-                } else if !(cell is RawCell.Empty) {
-                    removed.push(DeletedColCell { row_id, col_offset: (i - at).to_u32(), cell: move cell })
-                }
-                i = i + 1
-            }
-            r = row_cells_from_mixed(move kept)
-        },
-    }
-}
-
 /// Key of a link or note. Rows go by id, so row moves leave these alone.
 @derive(Copy, Eq, Hash)
 pub struct CellFmtKey {
@@ -292,7 +78,7 @@ pub struct CellFmtKey {
 }
 
 /// A single sheet in the unified workbook.
-/// Uses RowSlot indirection so row insert/delete/reorder NEVER copy existing row buffers.
+/// Rows keep their slot, so inserting, deleting or reordering rows moves no cells.
 pub struct Sheet {
     pub id: SheetId
     pub name: str
@@ -300,8 +86,18 @@ pub struct Sheet {
     pub row_ids: Vec<RowId>
     pub row_index_by_id: RowIndex
     pub phys_to_slot: Vec<u32>
-    pub row_slots: Vec<RowCells>
+    /// Slots there are, those in `free_slots` among them
+    pub slot_count: u32
+    /// Slots without a row. They have no cells.
     pub free_slots: Vec<u32>
+    /// Each row is in the slot with its number
+    pub in_slot_order: bool
+    /// If not `in_slot_order`: the row in each slot, or `NO_ROW_AT`
+    priv slot_rows: Vec<u32>
+    /// Where each column is in `columns`, or `NO_COLUMN`: see `col_store.blood`
+    priv cols: Vec<u32>
+    priv columns: Vec<Column>
+    priv free_columns: Vec<u32>
     pub metrics: RowMetrics
     pub col_widths: Map<u32, f64>
     pub default_col_width: f64
@@ -349,14 +145,12 @@ pub fn sheet_new(id: SheetId, move name: str, initial_rows: u32, initial_cols: u
     let row_ids: Vec<RowId> = Vec.with_capacity(initial_rows.to_u64())
     let row_index_by_id = row_index_new(initial_rows.to_u64())
     let phys_to_slot: Vec<u32> = Vec.with_capacity(initial_rows.to_u64())
-    let row_slots: Vec<RowCells> = Vec.with_capacity(initial_rows.to_u64())
 
     for i in 0..initial_rows.to_u64() {
         let rid = RowId { raw: i.to_u32() + 1 }
         row_ids.push(rid)
         row_index_by_id.insert(rid, i.to_u32())
         phys_to_slot.push(i.to_u32())
-        row_slots.push(RowCells.Empty)
     }
 
     Sheet {
@@ -366,8 +160,13 @@ pub fn sheet_new(id: SheetId, move name: str, initial_rows: u32, initial_cols: u
         row_ids: move row_ids,
         row_index_by_id: move row_index_by_id,
         phys_to_slot: move phys_to_slot,
-        row_slots: move row_slots,
+        slot_count: initial_rows,
         free_slots: Vec.new(),
+        in_slot_order: true,
+        slot_rows: Vec.new(),
+        cols: Vec.new(),
+        columns: Vec.new(),
+        free_columns: Vec.new(),
         metrics: row_metrics_new(DEFAULT_ROW_HEIGHT),
         col_widths: Map.new(),
         default_col_width: DEFAULT_COL_WIDTH,
@@ -403,7 +202,7 @@ pub fn sheet_get_physical_row(s: Sheet, row_id: RowId) -> Option<u32> {
     s.row_index_by_id.lookup(row_id)
 }
 
-/// Where the content of a row is: in `row_slots`, and in all that goes by slot.
+/// Slot of a row, by which its cells and all that goes by slot are found.
 priv fn sheet_row_slot(s: Sheet, row_id: RowId) -> Option<u32> {
     .Some(s.phys_to_slot[s.row_index_by_id.lookup(row_id)?.to_u64()])
 }
@@ -413,43 +212,43 @@ priv fn sheet_can_add_rows(s: Sheet, count: u64) -> bool {
     count <= MAX_ROW_ID.to_u64() + 1 - s.next_row_id
 }
 
-pub fn sheet_get_raw(s: Sheet, phys_row: u32, col: u32) -> RawCell {
-    let r = phys_row.to_u64()
-    if r >= s.phys_to_slot.len() {
-        return RawCell.Empty
+/// Row in a slot that has one.
+@inline
+priv fn slot_row(s: Sheet, slot: u32) -> u32 { if s.in_slot_order { slot } else { s.slot_rows[slot.to_u64()] } }
+
+/// Find out whether rows and slots go together, after rows changed places.
+priv fn sheet_settle_slots(mut s: Sheet) {
+    let same = true
+    for row in 0..s.phys_to_slot.len() {
+        if s.phys_to_slot[row].to_u64() != row {
+            same = false
+            break
+        }
     }
-    let slot = s.phys_to_slot[r].to_u64()
-    row_cells_get(s.row_slots[slot], col)
+    s.in_slot_order = same
+    if same {
+        s.slot_rows = Vec.new()
+        return
+    }
+    s.slot_rows.truncate(0)
+    for _ in 0..s.slot_count { s.slot_rows.push(NO_ROW_AT) }
+    for row in 0..s.phys_to_slot.len() { s.slot_rows[s.phys_to_slot[row].to_u64()] = row.to_u32() }
 }
 
-priv fn sheet_is_formula(s: Sheet, phys_row: u32, col: u32) -> bool {
-    let r = phys_row.to_u64()
-    r < s.phys_to_slot.len() && row_cells_is_formula(s.row_slots[s.phys_to_slot[r].to_u64()], col)
+/// What a cell holds, which for a formula is its result. Empty outside the sheet.
+@inline
+priv fn sheet_cell(s: Sheet, phys_row: u32, col: u32) -> PackedCell {
+    if phys_row.to_u64() >= s.phys_to_slot.len() { return packed_empty() }
+    slot_cell(s, s.phys_to_slot[phys_row.to_u64()].to_u64(), col)
 }
 
-pub fn sheet_set_raw(mut s: Sheet, phys_row: u32, col: u32, move cell: RawCell) -> RawCell {
-    let r = phys_row.to_u64()
-    while s.row_ids.len() <= r {
-        let _ = sheet_append_empty_row(mut s)
-    }
-    if col + 1 > s.col_count {
-        s.col_count = col + 1
-    }
-    let slot = s.phys_to_slot[r].to_u64()
-    row_cells_set(mut s.row_slots[slot], col, move cell)
-}
-
+/// Write integers into the first columns of a row that has no formulas. The cells behind them are cleared.
 pub fn sheet_set_packed_i64_row(mut s: Sheet, phys_row: u32, move values: Vec<i64>) {
-    let r = phys_row.to_u64()
-    while s.row_ids.len() <= r {
-        let _ = sheet_append_empty_row(mut s)
-    }
-    let width = values.len().to_u32()
-    if width > s.col_count {
-        s.col_count = width
-    }
-    let slot = s.phys_to_slot[r].to_u64()
-    s.row_slots[slot] = RowCells.PackedI64 { values: move values }
+    while s.row_ids.len() <= phys_row.to_u64() { let _ = sheet_append_empty_row(mut s) }
+    s.col_count = std.num.max(s.col_count, values.len().to_u32())
+    let slot = s.phys_to_slot[phys_row.to_u64()].to_u64()
+    for i in 0..values.len() { let _ = slot_put(mut s, slot, i.to_u32(), packed_int(values[i])) }
+    for col in values.len()..s.cols.len() { let _ = slot_put(mut s, slot, col.to_u32(), packed_empty()) }
 }
 
 // ── Formats ─────────────────────────────────────────────────────────────────
@@ -585,17 +384,13 @@ priv fn shift_col_state_delete(mut s: Sheet, mut removed: DeletedColsData) {
 
 // ── Row & Column Structure ──────────────────────────────────────────────────
 
-priv fn sheet_alloc_slot(mut s: Sheet, move cells: RowCells) -> u32 {
-    let popped = try s.free_slots.pop()
-    match popped {
-        .Ok(slot) => {
-            s.row_slots[slot.to_u64()] = move cells
-            slot
-        },
+/// A slot for a new row, the last one that became free if there is one.
+priv fn sheet_alloc_slot(mut s: Sheet) -> u32 {
+    match try s.free_slots.pop() {
+        .Ok(slot) => slot,
         .Err(_) => {
-            let slot = s.row_slots.len().to_u32()
-            s.row_slots.push(move cells)
-            slot
+            s.slot_count = s.slot_count + 1
+            s.slot_count - 1
         },
     }
 }
@@ -604,9 +399,15 @@ pub fn sheet_append_empty_row(mut s: Sheet) -> RowId {
     let rid = RowId { raw: s.next_row_id.to_u32() }
     s.next_row_id = s.next_row_id + 1
     let phys = s.row_ids.len().to_u32()
-    let slot = sheet_alloc_slot(mut s, RowCells.Empty)
+    let slot = sheet_alloc_slot(mut s)
     s.row_ids.push(rid)
     s.phys_to_slot.push(slot)
+    if !s.in_slot_order {
+        while s.slot_rows.len() <= slot.to_u64() { s.slot_rows.push(NO_ROW_AT) }
+        s.slot_rows[slot.to_u64()] = phys
+    } else if slot != phys {
+        sheet_settle_slots(mut s)
+    }
     s.row_index_by_id.insert(rid, phys)
     rid
 }
@@ -637,12 +438,12 @@ pub fn sheet_insert_rows(
                 next
             },
         }
-        let slot = sheet_alloc_slot(mut s, RowCells.Empty)
+        let slot = sheet_alloc_slot(mut s)
         inserted_ids.push(rid)
         inserted_slots.push(slot)
     }
 
-    // Build updated row_ids and phys_to_slot without cloning any RowCells
+    // Build updated row_ids and phys_to_slot; no cell moves
     let new_len = old_len.to_u64() + count.to_u64()
     let next_ids: Vec<RowId> = Vec.with_capacity(new_len)
     let next_slots: Vec<u32> = Vec.with_capacity(new_len)
@@ -670,12 +471,13 @@ pub fn sheet_insert_rows(
         s.row_index_by_id.insert(rid, i.to_u32())
     }
 
+    sheet_settle_slots(mut s)
     row_metrics_mark_dirty(mut s.metrics)
     inserted_ids
 }
 
-/// Insert rows with pre-populated DeletedRowData (used by undo of DeleteRows).
-pub fn sheet_restore_deleted_rows(mut s: Sheet, at_row: u32, rows_data: [DeletedRowData]) {
+/// Insert rows with pre-populated DeletedRowData (used by undo of DeleteRows), whose texts are in `texts`.
+pub fn sheet_restore_deleted_rows(mut s: Sheet, mut strings: StringPool, at_row: u32, rows_data: [DeletedRowData], texts: StringPool) {
     let count = rows_data.len().to_u32()
     if count == 0 {
         return
@@ -688,7 +490,10 @@ pub fn sheet_restore_deleted_rows(mut s: Sheet, at_row: u32, rows_data: [Deleted
     for i in 0..rows_data.len() {
         let phys = at_row.to_u64() + i
         let slot = s.phys_to_slot[phys].to_u64()
-        s.row_slots[slot] = row_cells_clone(rows_data[i].cells)
+        for k in 0..rows_data[i].cells.len() {
+            let c = rows_data[i].cells[k]
+            let _ = slot_put(mut s, slot, c.col, repack(texts, mut strings, PackedCell { tag: c.tag, bits: c.bits }))
+        }
         if rows_data[i].height_override is .Some(h) {
             let _ = row_metrics_set_height(mut s.metrics, rows_data[i].row_id, .Some(h))
         }
@@ -707,8 +512,23 @@ pub fn sheet_restore_deleted_rows(mut s: Sheet, at_row: u32, rows_data: [Deleted
     row_metrics_mark_dirty(mut s.metrics)
 }
 
-/// Delete `count` rows starting at `at_row`. Returns compact DeletedRowData for undo.
-pub fn sheet_delete_rows(mut s: Sheet, at_row: u32, count: u32) -> Vec<DeletedRowData> {
+/// Empty a slot and give what was in it, with the texts in `texts`.
+priv fn take_slot_cells(mut s: Sheet, mut strings: StringPool, slot: u64, mut texts: StringPool) -> Vec<KeptCell> {
+    let out: Vec<KeptCell> = Vec.new()
+    for col in 0..s.cols.len().to_u32() {
+        if slot_cell(s, slot, col).is_empty() { continue }
+        let cell = slot_put(mut s, slot, col, packed_empty())
+        let kept = repack(strings, mut texts, cell)
+        if cell.tag == TAG_TEXT { string_pool_drop_use(mut strings, packed_text_id(cell)) }
+        if out.is_empty() { out.reserve(std.num.min(s.cols.len() - col.to_u64(), 64)) }
+        out.push(KeptCell { col, tag: kept.tag, bits: kept.bits })
+    }
+    out
+}
+
+/// Delete `count` rows starting at `at_row`, whose formulas have to be taken out before. Returns compact
+/// DeletedRowData for undo, with the texts in `texts`.
+pub fn sheet_delete_rows(mut s: Sheet, mut strings: StringPool, at_row: u32, count: u32, mut texts: StringPool) -> Vec<DeletedRowData> {
     let old_len = s.row_ids.len().to_u32()
     if count == 0 || at_row >= old_len {
         return Vec.new()
@@ -721,8 +541,7 @@ pub fn sheet_delete_rows(mut s: Sheet, at_row: u32, count: u32) -> Vec<DeletedRo
     for i in start..end {
         let rid = s.row_ids[i]
         let slot = s.phys_to_slot[i]
-        let cells = std.mem.replace(mut s.row_slots[slot.to_u64()], RowCells.Empty)
-        s.free_slots.push(slot)
+        let cells = take_slot_cells(mut s, mut strings, slot.to_u64(), mut texts)
         let _ = s.row_index_by_id.remove(rid)
         let height_ov = s.metrics.overrides_by_id.remove(rid)
         deleted.push(DeletedRowData {
@@ -738,6 +557,8 @@ pub fn sheet_delete_rows(mut s: Sheet, at_row: u32, count: u32) -> Vec<DeletedRo
             comments: Vec.new(),
         })
     }
+    // Given out from the last one on, so that the rows get theirs back when this is undone
+    for i in 0..actual.to_u64() { s.free_slots.push(s.phys_to_slot[end - 1 - i]) }
     take_deleted_row_links(mut s, mut deleted)
 
     let new_len = old_len.to_u64() - actual.to_u64()
@@ -759,17 +580,23 @@ pub fn sheet_delete_rows(mut s: Sheet, at_row: u32, count: u32) -> Vec<DeletedRo
         s.row_index_by_id.insert(rid, i.to_u32())
     }
 
+    sheet_settle_slots(mut s)
     row_metrics_mark_dirty(mut s.metrics)
     deleted
 }
 
-/// Insert `count` empty columns at `at_col`, moving cells, column widths and formats to the right.
+/// Insert `count` empty columns at `at_col`, moving cells, column widths and formats to the right. Formulas
+/// from there on have to be taken out before.
 pub fn sheet_insert_cols(mut s: Sheet, at_col: u32, count: u32) {
     if count == 0 {
         return
     }
-    for i in 0..s.row_slots.len() {
-        row_cells_insert_gap(mut s.row_slots[i], at_col.to_u64(), count.to_u64())
+    let at = at_col.to_u64()
+    let listed = s.cols.len()
+    if at < listed {
+        for _ in 0..count { s.cols.push(NO_COLUMN) }
+        s.cols.copy_within(at + count.to_u64(), at, listed - at)
+        for i in at..at + count.to_u64() { s.cols[i] = NO_COLUMN }
     }
     let widths: Map<u32, f64> = Map.new()
     for col in s.col_widths.keys_view() {
@@ -784,17 +611,35 @@ pub fn sheet_insert_cols(mut s: Sheet, at_col: u32, count: u32) {
     s.col_count = std.num.max(s.col_count, at_col) + count
 }
 
-/// Delete up to `count` columns starting at `at_col`. Returns the non-empty cells, column widths
-/// and formats that were removed.
-pub fn sheet_delete_cols(mut s: Sheet, at_col: u32, count: u32) -> DeletedColsData {
+/// Take the cells of some columns out, with the texts in `texts`, and the columns as well.
+priv fn take_cols(mut s: Sheet, mut strings: StringPool, at_col: u64, count: u64, mut texts: StringPool) -> Vec<DeletedColCell> {
+    let out: Vec<DeletedColCell> = Vec.new()
+    let end = std.num.min(at_col + count, s.cols.len())
+    if at_col >= end { return out }
+    for c in at_col..end {
+        each_cell_in_column(s, c.to_u32(), 0, std.u64.MAX) { row, cell =>
+            let kept = repack(strings, mut texts, cell)
+            if cell.tag == TAG_TEXT { string_pool_drop_use(mut strings, packed_text_id(cell)) }
+            out.push(DeletedColCell { row_id: s.row_ids[row], col_offset: (c - at_col).to_u32(), tag: kept.tag, bits: kept.bits })
+        }
+        let at = s.cols[c]
+        if at == NO_COLUMN { continue }
+        s.columns[at.to_u64()] = column_new()
+        s.free_columns.push(at)
+    }
+    s.cols.copy_within(at_col, end, s.cols.len() - end)
+    s.cols.truncate(s.cols.len() - (end - at_col))
+    out
+}
+
+/// Delete up to `count` columns starting at `at_col`. Formulas from there on have to be taken out before.
+/// Returns the non-empty cells, with their texts in `texts`, column widths and formats that were removed.
+pub fn sheet_delete_cols(mut s: Sheet, mut strings: StringPool, at_col: u32, count: u32, mut texts: StringPool) -> DeletedColsData {
     let actual = if at_col >= s.col_count { 0 } else { std.num.min(count, s.col_count - at_col) }
     let cells: Vec<DeletedColCell> = Vec.new()
     let widths: Vec<DeletedColWidth> = Vec.new()
     if actual > 0 {
-        for i in 0..s.row_ids.len() {
-            let slot = s.phys_to_slot[i].to_u64()
-            row_cells_remove_span(mut s.row_slots[slot], at_col.to_u64(), actual.to_u64(), s.row_ids[i], mut cells)
-        }
+        cells = take_cols(mut s, mut strings, at_col.to_u64(), actual.to_u64(), mut texts)
         let kept: Map<u32, f64> = Map.new()
         for col in s.col_widths.keys_view() {
             let .Some(width) = s.col_widths.lookup(col) else { continue }
@@ -830,13 +675,13 @@ pub fn sheet_delete_cols(mut s: Sheet, at_col: u32, count: u32) -> DeletedColsDa
 }
 
 /// Inverse of `sheet_delete_cols`.
-pub fn sheet_restore_deleted_cols(mut s: Sheet, data: DeletedColsData) {
+pub fn sheet_restore_deleted_cols(mut s: Sheet, mut strings: StringPool, data: DeletedColsData, texts: StringPool) {
     sheet_insert_cols(mut s, data.at_col, data.count)
     for i in 0..data.cells.len() {
         let .Some(row) = s.row_index_by_id.lookup(data.cells[i].row_id) else { continue }
         let slot = s.phys_to_slot[row.to_u64()].to_u64()
-        let col = data.at_col + data.cells[i].col_offset
-        let _ = row_cells_set(mut s.row_slots[slot], col, raw_cell_clone(data.cells[i].cell))
+        let c = data.cells[i]
+        let _ = slot_put(mut s, slot, data.at_col + c.col_offset, repack(texts, mut strings, PackedCell { tag: c.tag, bits: c.bits }))
     }
     for i in 0..data.widths.len() {
         s.col_widths.insert(data.at_col + data.widths[i].col_offset, data.widths[i].width)
@@ -861,15 +706,6 @@ pub fn sheet_restore_deleted_cols(mut s: Sheet, data: DeletedColsData) {
     for i in 0..data.comments.len() {
         let key = CellFmtKey { row_id: data.comments[i].0, col: data.at_col + data.comments[i].1 }
         s.comments.insert(key, data.comments[i].2.clone())
-    }
-    // Opening the gap unpacked integer rows; pack those that are complete again
-    for i in 0..s.row_slots.len() {
-        if s.row_slots[i] is RowCells.Mixed { .. } {
-            match move std.mem.replace(mut s.row_slots[i], RowCells.Empty) {
-                RowCells.Mixed { values } => { s.row_slots[i] = row_cells_from_mixed(move values) },
-                other => { s.row_slots[i] = move other },
-            }
-        }
     }
 }
 
@@ -907,44 +743,7 @@ pub fn sheet_reorder_rows(mut s: Sheet, new_order: [RowId]) -> Option<Vec<u32>> 
         let rid = s.row_ids[new_idx]
         s.row_index_by_id.insert(rid, new_idx.to_u32())
     }
+    sheet_settle_slots(mut s)
     row_metrics_mark_dirty(mut s.metrics)
     .Some(move old_to_new)
-}
-
-test "storage_packed_and_structural_ops" {
-    let s = sheet_new(SheetId { raw: 0 }, "Data", 3, 2)
-    let _ = sheet_set_raw(mut s, 0, 0, RawCell.Int { val: 10 })
-    let _ = sheet_set_raw(mut s, 0, 1, RawCell.Int { val: 20 })
-    let _ = sheet_set_raw(mut s, 1, 0, RawCell.Text { val: "hello" })
-    let _ = sheet_set_raw(mut s, 2, 0, RawCell.Int { val: 30 })
-
-    // Verify RowId O(1) lookup
-    let r0 = sheet_get_row_id(s, 0) ?? RowId { raw: 0 }
-    let r1 = sheet_get_row_id(s, 1) ?? RowId { raw: 0 }
-    let r2 = sheet_get_row_id(s, 2) ?? RowId { raw: 0 }
-    assert (sheet_get_physical_row(s, r1) ?? 99) == 1
-
-    // Insert 2 rows at index 1
-    let inserted = sheet_insert_rows(mut s, 1, 2, .None)
-    assert inserted.len() == 2
-    assert sheet_row_count(s) == 5
-    assert (sheet_get_physical_row(s, r1) ?? 99) == 3
-    assert (sheet_get_physical_row(s, r2) ?? 99) == 4
-    assert cell_value_eq(raw_cell_to_value(sheet_get_raw(s, 3, 0)), CellValue.Text { val: "hello" })
-
-    // Delete the 2 inserted rows
-    let deleted = sheet_delete_rows(mut s, 1, 2)
-    assert deleted.len() == 2
-    assert sheet_row_count(s) == 3
-    assert (sheet_get_physical_row(s, r1) ?? 99) == 1
-
-    // Reorder: [r2, r0, r1]
-    let order: Vec<RowId> = [r2, r0, r1]
-    let perm_opt = sheet_reorder_rows(mut s, order.view_of())
-    assert perm_opt.is_some()
-    assert (sheet_get_physical_row(s, r2) ?? 99) == 0
-    assert (sheet_get_physical_row(s, r0) ?? 99) == 1
-    assert (sheet_get_physical_row(s, r1) ?? 99) == 2
-    assert cell_value_eq(raw_cell_to_value(sheet_get_raw(s, 0, 0)), CellValue.Int { val: 30 })
-    assert cell_value_eq(raw_cell_to_value(sheet_get_raw(s, 2, 0)), CellValue.Text { val: "hello" })
 }

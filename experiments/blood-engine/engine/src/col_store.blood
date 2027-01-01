@@ -1,0 +1,623 @@
+namespace engine
+
+// Cells by column.
+//
+// A column is cut into chunks of 1024 row slots, and a chunk takes the form that suits what is in it:
+// texts alone need 4 bytes each, anything else 9, and a few cells far apart are listed one by one. Rows
+// that are inserted, deleted or sorted keep their slots, so none of it moves. Columns that are inserted
+// or deleted only move the numbers in `Sheet.cols`.
+//
+// The value of a formula is in its cell like any other. That it is a formula, and which one, is in
+// `formula_tiles.blood`.
+
+pub const CHUNK_SLOTS: u64 = 1024
+
+/// A list grows to what the sheet can fill once it has this many cells.
+priv const CHUNK_FULL_FROM: u64 = 32
+
+/// In `ColChunk.StrIds`, where 0 stands for no cell: the empty text
+priv const EMPTY_TEXT: u32 = 0xFFFFFFFF
+
+// ── One Cell ────────────────────────────────────────────────────────────────
+
+pub const TAG_EMPTY: u8 = 0
+pub const TAG_INT: u8 = 1
+pub const TAG_FLOAT: u8 = 2
+pub const TAG_BOOL: u8 = 3
+/// `bits` is a `StrId` of the pool that belongs to the cell, and 0 for every empty text
+pub const TAG_TEXT: u8 = 4
+pub const TAG_ERR: u8 = 5
+
+@derive(Copy, Eq)
+pub struct PackedCell {
+    pub tag: u8
+    pub bits: u64
+}
+
+@inline
+priv fn packed_empty() -> PackedCell { PackedCell { tag: TAG_EMPTY, bits: 0 } }
+@inline
+priv fn packed_int(val: i64) -> PackedCell { PackedCell { tag: TAG_INT, bits: val.to_u64() } }
+priv fn packed_float(val: f64) -> PackedCell { PackedCell { tag: TAG_FLOAT, bits: std.f64.to_bits(val) } }
+priv fn packed_bool(val: bool) -> PackedCell { PackedCell { tag: TAG_BOOL, bits: if val { 1 } else { 0 } } }
+priv fn packed_text(id: StrId) -> PackedCell { PackedCell { tag: TAG_TEXT, bits: id.raw.to_u64() } }
+priv fn packed_error(err: CellError) -> PackedCell { PackedCell { tag: TAG_ERR, bits: error_bits(err) } }
+
+priv fn error_bits(err: CellError) -> u64 {
+    match err {
+        CellError.Ref => 0,
+        CellError.Cycle => 1,
+        CellError.DivZero => 2,
+        CellError.Value => 3,
+        CellError.Name => 4,
+        CellError.Na => 5,
+        CellError.Parse => 6,
+        CellError.Num => 7,
+        CellError.Spill => 8,
+        CellError.Calc => 9,
+    }
+}
+
+priv fn error_from_bits(bits: u64) -> CellError {
+    match bits {
+        0 => CellError.Ref,
+        1 => CellError.Cycle,
+        2 => CellError.DivZero,
+        3 => CellError.Value,
+        4 => CellError.Name,
+        5 => CellError.Na,
+        6 => CellError.Parse,
+        7 => CellError.Num,
+        8 => CellError.Spill,
+        _ => CellError.Calc,
+    }
+}
+
+@inline
+pub fn PackedCell.is_empty(c: PackedCell) -> bool { c.tag == TAG_EMPTY }
+
+@inline
+priv fn packed_text_id(c: PackedCell) -> StrId { StrId { raw: c.bits.to_u32() } }
+
+/// The number in a cell that has one.
+@inline
+pub fn PackedCell.number(c: PackedCell) -> Option<f64> {
+    if c.tag == TAG_INT { return .Some(c.bits.to_i64().to_f64()) }
+    if c.tag == TAG_FLOAT { .Some(std.f64.from_bits(c.bits)) } else { .None }
+}
+
+pub fn packed_value(p: StringPool, c: PackedCell) -> CellValue {
+    match c.tag {
+        TAG_EMPTY => CellValue.Empty,
+        TAG_INT => CellValue.Int { val: c.bits.to_i64() },
+        TAG_FLOAT => CellValue.Float { val: std.f64.from_bits(c.bits) },
+        TAG_BOOL => CellValue.Bool { val: c.bits != 0 },
+        TAG_TEXT => CellValue.Text { val: string_pool_get(p, packed_text_id(c)).to_owned() },
+        _ => CellValue.Err { err: error_from_bits(c.bits) },
+    }
+}
+
+/// Pack a value, entering its text in the pool.
+priv fn pack_value(mut p: StringPool, v: CellValue) -> PackedCell {
+    match v {
+        CellValue.Empty => packed_empty(),
+        CellValue.Int { val } => packed_int(val),
+        CellValue.Float { val } => packed_float(val),
+        CellValue.Bool { val } => packed_bool(val),
+        CellValue.Text { val } => packed_text(string_pool_intern(mut p, val)),
+        CellValue.Err { err } => packed_error(err),
+    }
+}
+
+/// Whether a packed cell has exactly this value, as in `cell_value_exact_eq`.
+priv fn packed_is(p: StringPool, c: PackedCell, v: CellValue) -> bool {
+    match v {
+        CellValue.Empty => c.tag == TAG_EMPTY,
+        CellValue.Int { val } => c.tag == TAG_INT && c.bits == val.to_u64(),
+        CellValue.Float { val } => c.tag == TAG_FLOAT && std.f64.from_bits(c.bits) == val,
+        CellValue.Bool { val } => c.tag == TAG_BOOL && (c.bits != 0) == val,
+        CellValue.Text { val } => c.tag == TAG_TEXT && string_pool_get(p, packed_text_id(c)) == val,
+        CellValue.Err { err } => c.tag == TAG_ERR && c.bits == error_bits(err),
+    }
+}
+
+/// Pack a literal. Formulas are no content of a cell but of its column's tiles.
+priv fn pack_raw(mut p: StringPool, raw: RawCell) -> PackedCell {
+    match raw {
+        RawCell.Empty | RawCell.Formula => packed_empty(),
+        RawCell.Int { val } => packed_int(val),
+        RawCell.Float { val } => packed_float(val),
+        RawCell.Bool { val } => packed_bool(val),
+        RawCell.Text { val } => packed_text(string_pool_intern(mut p, val)),
+    }
+}
+
+/// The literal in a cell without a formula.
+priv fn packed_raw(p: StringPool, c: PackedCell) -> RawCell {
+    match c.tag {
+        TAG_EMPTY => RawCell.Empty,
+        TAG_INT => RawCell.Int { val: c.bits.to_i64() },
+        TAG_FLOAT => RawCell.Float { val: std.f64.from_bits(c.bits) },
+        TAG_BOOL => RawCell.Bool { val: c.bits != 0 },
+        TAG_TEXT => RawCell.Text { val: string_pool_get(p, packed_text_id(c)).to_owned() },
+        // Only formulas have errors
+        _ => RawCell.Empty,
+    }
+}
+
+/// The same cell for another pool.
+priv fn repack(from: StringPool, mut to: StringPool, c: PackedCell) -> PackedCell {
+    if c.tag == TAG_TEXT { packed_text(string_pool_intern(mut to, string_pool_get(from, packed_text_id(c)))) } else { c }
+}
+
+// ── Chunks ──────────────────────────────────────────────────────────────────
+
+/// Cells in `CHUNK_SLOTS` slots of a column. Lists end with the last cell there is.
+pub enum ColChunk {
+    Empty
+    /// Texts, by their number in `Workbook.strings`
+    StrIds { ids: Vec<u32> }
+    /// Any cells: what they are, and their `PackedCell.bits`
+    Tagged { tags: Vec<u8>, payloads: Vec<u64> }
+    /// Less than a quarter of the slots up to the last cell, in order
+    Sparse { entries: Vec<(u16, u8, u64)> }
+}
+
+priv fn id_of_text(c: PackedCell) -> u32 { if c.bits == 0 { EMPTY_TEXT } else { c.bits.to_u32() } }
+
+@inline
+priv fn text_of_id(id: u32) -> PackedCell {
+    if id == 0 {
+        PackedCell { tag: TAG_EMPTY, bits: 0 }
+    } else {
+        PackedCell { tag: TAG_TEXT, bits: if id == EMPTY_TEXT { 0 } else { id.to_u64() } }
+    }
+}
+
+/// Position of a slot in the list of a sparse chunk, or where it would go.
+priv fn sparse_at(entries: [(u16, u8, u64)], at: u64) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if entries[mid].0.to_u64() < at { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < entries.len() && entries[lo].0.to_u64() == at)
+}
+
+@inline
+pub fn chunk_get(c: ColChunk, at: u64) -> PackedCell {
+    match c {
+        ColChunk.Empty => packed_empty(),
+        ColChunk.StrIds { ids } => if at < ids.len() { text_of_id(ids[at]) } else { packed_empty() },
+        ColChunk.Tagged { tags, payloads } => {
+            if at < tags.len() { PackedCell { tag: tags[at], bits: payloads[at] } } else { packed_empty() }
+        },
+        ColChunk.Sparse { entries } => {
+            let (i, found) = sparse_at(entries.view_of(), at)
+            if found { PackedCell { tag: entries[i].1, bits: entries[i].2 } } else { packed_empty() }
+        },
+    }
+}
+
+/// Slots up to the last cell.
+priv fn chunk_end(c: ColChunk) -> u64 {
+    match c {
+        ColChunk.Empty => 0,
+        ColChunk.StrIds { ids } => ids.len(),
+        ColChunk.Tagged { tags, .. } => tags.len(),
+        ColChunk.Sparse { entries } => if entries.is_empty() { 0 } else { entries[entries.len() - 1].0.to_u64() + 1 },
+    }
+}
+
+/// Cells of a chunk. This looks at all of them.
+priv fn chunk_count(c: ColChunk) -> u64 {
+    let n: u64 = 0
+    match c {
+        ColChunk.Empty => {},
+        ColChunk.StrIds { ids } => { for i in 0..ids.len() { if ids[i] != 0 { n = n + 1 } } },
+        ColChunk.Tagged { tags, .. } => { for i in 0..tags.len() { if tags[i] != TAG_EMPTY { n = n + 1 } } },
+        ColChunk.Sparse { entries } => { n = entries.len() },
+    }
+    n
+}
+
+priv fn chunk_to_sparse(c: ColChunk) -> Vec<(u16, u8, u64)> {
+    let out: Vec<(u16, u8, u64)> = Vec.new()
+    for i in 0..chunk_end(c) {
+        let cell = chunk_get(c, i)
+        if cell.tag != TAG_EMPTY { out.push((i.to_u16(), cell.tag, cell.bits)) }
+    }
+    out
+}
+
+/// Turn a list that has become long enough into a dense chunk.
+priv fn sparse_to_dense(entries: [(u16, u8, u64)], room: u64) -> ColChunk {
+    let end = entries[entries.len() - 1].0.to_u64() + 1
+    let texts = true
+    for i in 0..entries.len() { texts = texts && entries[i].1 == TAG_TEXT }
+    let cap = if entries.len() >= CHUNK_FULL_FROM { std.num.max(room, end) } else { end }
+    if texts {
+        let ids: Vec<u32> = Vec.with_capacity(cap)
+        for i in 0..entries.len() {
+            while ids.len() < entries[i].0.to_u64() { ids.push(0) }
+            ids.push(id_of_text(PackedCell { tag: TAG_TEXT, bits: entries[i].2 }))
+        }
+        return ColChunk.StrIds { ids: move ids }
+    }
+    let tags: Vec<u8> = Vec.with_capacity(cap)
+    let payloads: Vec<u64> = Vec.with_capacity(cap)
+    for i in 0..entries.len() {
+        while tags.len() < entries[i].0.to_u64() {
+            tags.push(TAG_EMPTY)
+            payloads.push(0)
+        }
+        tags.push(entries[i].1)
+        payloads.push(entries[i].2)
+    }
+    ColChunk.Tagged { tags: move tags, payloads: move payloads }
+}
+
+/// Write a cell and give back what was there. `room` is how many slots of the chunk the sheet has.
+priv fn chunk_set(mut c: ColChunk, at: u64, cell: PackedCell, room: u64) -> PackedCell {
+    match move std.mem.replace(mut c, ColChunk.Empty) {
+        ColChunk.Empty => {
+            if cell.tag == TAG_EMPTY { return cell }
+            if at >= 4 {
+                c = ColChunk.Sparse { entries: [(at.to_u16(), cell.tag, cell.bits)] }
+            } else if cell.tag == TAG_TEXT {
+                let ids: Vec<u32> = Vec.new()
+                while ids.len() < at { ids.push(0) }
+                ids.push(id_of_text(cell))
+                c = ColChunk.StrIds { ids: move ids }
+            } else {
+                let tags: Vec<u8> = Vec.new()
+                let payloads: Vec<u64> = Vec.new()
+                while tags.len() < at {
+                    tags.push(TAG_EMPTY)
+                    payloads.push(0)
+                }
+                tags.push(cell.tag)
+                payloads.push(cell.bits)
+                c = ColChunk.Tagged { tags: move tags, payloads: move payloads }
+            }
+            packed_empty()
+        },
+        ColChunk.StrIds { ids } => {
+            if cell.tag == TAG_TEXT || cell.tag == TAG_EMPTY {
+                let id = if cell.tag == TAG_TEXT { id_of_text(cell) } else { 0u32 }
+                if at < ids.len() {
+                    let old = text_of_id(ids[at])
+                    ids[at] = id
+                    if id == 0 {
+                        while ids.len() > 0 && ids[ids.len() - 1] == 0 { ids.truncate(ids.len() - 1) }
+                    }
+                    if !ids.is_empty() { c = ColChunk.StrIds { ids: move ids } }
+                    if id == 0 { chunk_thin_out(mut c, at) }
+                    return old
+                }
+                if id == 0 {
+                    c = ColChunk.StrIds { ids: move ids }
+                    return cell
+                }
+                if at < ids.len() + 8 {
+                    if ids.len() == CHUNK_FULL_FROM && room > ids.len() { ids.reserve(room - ids.len()) }
+                    while ids.len() < at { ids.push(0) }
+                    ids.push(id)
+                    c = ColChunk.StrIds { ids: move ids }
+                    return packed_empty()
+                }
+                c = ColChunk.StrIds { ids: move ids }
+                chunk_add_far(mut c, at, cell, room)
+                return packed_empty()
+            }
+            let tags: Vec<u8> = Vec.with_capacity(ids.cap())
+            let payloads: Vec<u64> = Vec.with_capacity(ids.cap())
+            for i in 0..ids.len() {
+                let was = text_of_id(ids[i])
+                tags.push(was.tag)
+                payloads.push(was.bits)
+            }
+            c = ColChunk.Tagged { tags: move tags, payloads: move payloads }
+            chunk_set(mut c, at, cell, room)
+        },
+        ColChunk.Tagged { tags, payloads } => {
+            if at < tags.len() {
+                let old = PackedCell { tag: tags[at], bits: payloads[at] }
+                tags[at] = cell.tag
+                payloads[at] = cell.bits
+                if cell.tag == TAG_EMPTY {
+                    let n = tags.len()
+                    while n > 0 && tags[n - 1] == TAG_EMPTY { n = n - 1 }
+                    tags.truncate(n)
+                    payloads.truncate(n)
+                }
+                if !tags.is_empty() { c = ColChunk.Tagged { tags: move tags, payloads: move payloads } }
+                if cell.tag == TAG_EMPTY { chunk_thin_out(mut c, at) }
+                return old
+            }
+            if cell.tag == TAG_EMPTY || at >= tags.len() + 8 {
+                c = ColChunk.Tagged { tags: move tags, payloads: move payloads }
+                if cell.tag != TAG_EMPTY { chunk_add_far(mut c, at, cell, room) }
+                return packed_empty()
+            }
+            if tags.len() == CHUNK_FULL_FROM && room > tags.len() {
+                tags.reserve(room - tags.len())
+                payloads.reserve(room - payloads.len())
+            }
+            while tags.len() < at {
+                tags.push(TAG_EMPTY)
+                payloads.push(0)
+            }
+            tags.push(cell.tag)
+            payloads.push(cell.bits)
+            c = ColChunk.Tagged { tags: move tags, payloads: move payloads }
+            packed_empty()
+        },
+        ColChunk.Sparse { entries } => {
+            let (i, found) = sparse_at(entries.view_of(), at)
+            let old = if found { PackedCell { tag: entries[i].1, bits: entries[i].2 } } else { packed_empty() }
+            if cell.tag == TAG_EMPTY {
+                if found {
+                    entries.copy_within(i, i + 1, entries.len() - i - 1)
+                    entries.truncate(entries.len() - 1)
+                }
+            } else if found {
+                entries[i] = (at.to_u16(), cell.tag, cell.bits)
+            } else {
+                entries.push((at.to_u16(), cell.tag, cell.bits))
+                let n = entries.len()
+                if i + 1 < n {
+                    entries.copy_within(i + 1, i, n - 1 - i)
+                    entries[i] = (at.to_u16(), cell.tag, cell.bits)
+                }
+            }
+            if entries.is_empty() { return old }
+            c = if entries.len() * 4 >= entries[entries.len() - 1].0.to_u64() + 1 {
+                sparse_to_dense(entries.view_of(), room)
+            } else {
+                ColChunk.Sparse { entries: move entries }
+            }
+            old
+        },
+    }
+}
+
+/// Add a cell some way below the last one of a dense chunk.
+priv fn chunk_add_far(mut c: ColChunk, at: u64, cell: PackedCell, room: u64) {
+    if at + 1 > 4 * (chunk_count(c) + 1) {
+        let entries = chunk_to_sparse(c)
+        entries.push((at.to_u16(), cell.tag, cell.bits))
+        c = ColChunk.Sparse { entries: move entries }
+        return
+    }
+    match move std.mem.replace(mut c, ColChunk.Empty) {
+        ColChunk.StrIds { ids } => {
+            while ids.len() < at { ids.push(0) }
+            c = ColChunk.StrIds { ids: move ids }
+        },
+        ColChunk.Tagged { tags, payloads } => {
+            while tags.len() < at {
+                tags.push(TAG_EMPTY)
+                payloads.push(0)
+            }
+            c = ColChunk.Tagged { tags: move tags, payloads: move payloads }
+        },
+        other => { c = move other },
+    }
+    let _ = chunk_set(mut c, at, cell, room)
+}
+
+/// Now and then while cells are cleared, see whether the few left are better listed one by one.
+priv fn chunk_thin_out(mut c: ColChunk, at: u64) {
+    if at % 32 != 0 { return }
+    let end = chunk_end(c)
+    if end < 64 || chunk_count(c) * 8 >= end { return }
+    let entries = chunk_to_sparse(c)
+    c = ColChunk.Sparse { entries: move entries }
+}
+
+priv fn chunk_heap_bytes(c: ColChunk) -> u64 {
+    match c {
+        ColChunk.Empty => 0,
+        ColChunk.StrIds { ids } => ids.cap() * 4,
+        ColChunk.Tagged { tags, payloads } => tags.cap() + payloads.cap() * 8,
+        ColChunk.Sparse { entries } => entries.cap() * std.mem.size_of<(u16, u8, u64)>(),
+    }
+}
+
+// ── Columns ─────────────────────────────────────────────────────────────────
+
+/// In `Sheet.cols`: nothing was ever written to the column
+priv const NO_COLUMN: u32 = 0xFFFFFFFF
+
+pub struct Column {
+    priv chunks: Vec<ColChunk>
+    /// Formulas by blocks of `TILE_SLOTS` slots: positions in `FormulaTiles.blocks`, or `NO_TILE`
+    priv tiles: Vec<u32>
+}
+
+priv fn column_new() -> Column { Column { chunks: Vec.new(), tiles: Vec.new() } }
+
+/// Position of a column in `Sheet.columns`, or `NO_COLUMN`.
+@inline
+priv fn sheet_column(s: Sheet, col: u32) -> u32 {
+    if col.to_u64() < s.cols.len() { s.cols[col.to_u64()] } else { NO_COLUMN }
+}
+
+priv fn sheet_ensure_column(mut s: Sheet, col: u32) -> u64 {
+    let known = sheet_column(s, col)
+    if known != NO_COLUMN { return known.to_u64() }
+    while s.cols.len() <= col.to_u64() { s.cols.push(NO_COLUMN) }
+    let at = match try s.free_columns.pop() {
+        .Ok(free) => free,
+        .Err(_) => {
+            s.columns.push(column_new())
+            s.columns.len().to_u32() - 1
+        },
+    }
+    s.cols[col.to_u64()] = at
+    at.to_u64()
+}
+
+@inline
+priv fn column_cell(c: Column, slot: u64) -> PackedCell {
+    let k = slot / CHUNK_SLOTS
+    if k < c.chunks.len() { chunk_get(c.chunks[k], slot % CHUNK_SLOTS) } else { packed_empty() }
+}
+
+/// What a cell holds, which for a formula is its result.
+@inline
+priv fn slot_cell(s: Sheet, slot: u64, col: u32) -> PackedCell {
+    let at = sheet_column(s, col)
+    if at == NO_COLUMN { packed_empty() } else { column_cell(s.columns[at.to_u64()], slot) }
+}
+
+/// Write a cell and give back what was there.
+priv fn slot_put(mut s: Sheet, slot: u64, col: u32, cell: PackedCell) -> PackedCell {
+    if cell.tag == TAG_EMPTY && sheet_column(s, col) == NO_COLUMN { return cell }
+    let at = sheet_ensure_column(mut s, col)
+    let k = slot / CHUNK_SLOTS
+    if k >= s.columns[at].chunks.len() {
+        if cell.tag == TAG_EMPTY { return cell }
+        while s.columns[at].chunks.len() <= k { s.columns[at].chunks.push(ColChunk.Empty) }
+    }
+    let room = std.num.min(CHUNK_SLOTS, s.slot_count.to_u64() - k * CHUNK_SLOTS)
+    chunk_set(mut s.columns[at].chunks[k], slot % CHUNK_SLOTS, cell, room)
+}
+
+/// Bytes that the lists above a cell take if it is written. Only for cells of files, where a few far apart
+/// could use up all memory.
+priv fn cell_padding(s: Sheet, slot: u64, col: u32) -> u64 {
+    let at = sheet_column(s, col)
+    let have = if at == NO_COLUMN { 0u64 } else { s.columns[at.to_u64()].chunks.len() }
+    let need = slot / CHUNK_SLOTS
+    // The place of the column among all
+    let bytes = if col.to_u64() >= s.cols.len() { (col.to_u64() + 1 - s.cols.len()) * 4 } else { 0u64 }
+    // And for a formula, its tiles
+    if need > have { bytes + (need - have) * (std.mem.size_of<ColChunk>() + 16) } else { bytes }
+}
+
+/// Go through the cells of a column between two rows that are not empty, from top to bottom.
+priv fn each_cell_in_column(s: Sheet, col: u32, first: u64, end: u64, f: |u64, PackedCell| -> ()) {
+    let at = sheet_column(s, col)
+    if at == NO_COLUMN { return }
+    let stop = std.num.min(end, s.phys_to_slot.len())
+    if !s.in_slot_order {
+        for row in first..stop {
+            let cell = column_cell(s.columns[at.to_u64()], s.phys_to_slot[row].to_u64())
+            if cell.tag != TAG_EMPTY { f(row, cell) }
+        }
+        return
+    }
+    if first >= stop { return }
+    for k in first / CHUNK_SLOTS..std.num.min((stop - 1) / CHUNK_SLOTS + 1, s.columns[at.to_u64()].chunks.len()) {
+        let base = k * CHUNK_SLOTS
+        let from = if first > base { first - base } else { 0u64 }
+        let to = std.num.min(stop - base, CHUNK_SLOTS)
+        match s.columns[at.to_u64()].chunks[k] {
+            ColChunk.Empty => {},
+            ColChunk.StrIds { ids } => {
+                for i in from..std.num.min(to, ids.len()) { if ids[i] != 0 { f(base + i, text_of_id(ids[i])) } }
+            },
+            ColChunk.Tagged { tags, payloads } => {
+                for i in from..std.num.min(to, tags.len()) {
+                    if tags[i] != TAG_EMPTY { f(base + i, PackedCell { tag: tags[i], bits: payloads[i] }) }
+                }
+            },
+            ColChunk.Sparse { entries } => {
+                let (start, _) = sparse_at(entries.view_of(), from)
+                for i in start..entries.len() {
+                    if entries[i].0.to_u64() >= to { break }
+                    f(base + entries[i].0.to_u64(), PackedCell { tag: entries[i].1, bits: entries[i].2 })
+                }
+            },
+        }
+    }
+}
+
+/// Bytes that the cells of a sheet take, without their texts.
+pub fn sheet_cell_bytes(s: Sheet) -> u64 {
+    let sum = s.cols.cap() * 4 + s.columns.cap() * std.mem.size_of<Column>()
+    for i in 0..s.columns.len() {
+        sum = sum + s.columns[i].chunks.cap() * std.mem.size_of<ColChunk>() + s.columns[i].tiles.cap() * 4
+        for k in 0..s.columns[i].chunks.len() { sum = sum + chunk_heap_bytes(s.columns[i].chunks[k]) }
+    }
+    sum
+}
+
+// ── Dropping Dead Texts ─────────────────────────────────────────────────────
+
+/// Forget the texts no cell has any more, once they are worth the effort. Cells get other numbers for
+/// their texts, so nothing may hold on to one while this runs.
+priv fn strings_settle(mut wb: Workbook) {
+    if string_pool_wants_compaction(wb.strings) { workbook_compact_strings(mut wb) }
+}
+
+/// Forget the texts no cell has any more.
+pub fn workbook_compact_strings(mut wb: Workbook) {
+    let live: Vec<bool> = Vec.filled(string_pool_len(wb.strings) + 1, false)
+    for i in 0..wb.sheets.len() {
+        for c in 0..wb.sheets[i].columns.len() {
+            for k in 0..wb.sheets[i].columns[c].chunks.len() { chunk_mark_texts(wb.sheets[i].columns[c].chunks[k], mut live) }
+        }
+    }
+    let moved = string_pool_keep(mut wb.strings, live)
+    for i in 0..wb.sheets.len() {
+        for c in 0..wb.sheets[i].columns.len() {
+            for k in 0..wb.sheets[i].columns[c].chunks.len() {
+                chunk_renumber_texts(mut wb.sheets[i].columns[c].chunks[k], moved.view_of())
+            }
+        }
+    }
+}
+
+priv fn chunk_mark_texts(c: ColChunk, mut live: Vec<bool>) {
+    match c {
+        ColChunk.Empty => {},
+        ColChunk.StrIds { ids } => {
+            for i in 0..ids.len() { if ids[i] != 0 && ids[i] != EMPTY_TEXT { live[ids[i].to_u64()] = true } }
+        },
+        ColChunk.Tagged { tags, payloads } => {
+            for i in 0..tags.len() { if tags[i] == TAG_TEXT { live[payloads[i]] = true } }
+        },
+        ColChunk.Sparse { entries } => {
+            for i in 0..entries.len() { if entries[i].1 == TAG_TEXT { live[entries[i].2] = true } }
+        },
+    }
+}
+
+priv fn chunk_renumber_texts(mut c: ColChunk, moved: [u32]) {
+    match move std.mem.replace(mut c, ColChunk.Empty) {
+        ColChunk.Empty => {},
+        ColChunk.StrIds { ids } => {
+            for i in 0..ids.len() { if ids[i] != 0 && ids[i] != EMPTY_TEXT { ids[i] = moved[ids[i].to_u64()] } }
+            c = ColChunk.StrIds { ids: move ids }
+        },
+        ColChunk.Tagged { tags, payloads } => {
+            for i in 0..tags.len() { if tags[i] == TAG_TEXT { payloads[i] = moved[payloads[i]].to_u64() } }
+            c = ColChunk.Tagged { tags: move tags, payloads: move payloads }
+        },
+        ColChunk.Sparse { entries } => {
+            for i in 0..entries.len() {
+                let (at, tag, bits) = entries[i]
+                if tag == TAG_TEXT { entries[i] = (at, tag, moved[bits].to_u64()) }
+            }
+            c = ColChunk.Sparse { entries: move entries }
+        },
+    }
+}
+
+/// Bytes of the texts in the cells of a sheet, counting one that several cells have for each.
+priv fn sheet_text_bytes(p: StringPool, s: Sheet) -> u64 {
+    let sum: u64 = 0
+    for c in 0..s.columns.len() {
+        for k in 0..s.columns[c].chunks.len() {
+            for i in 0..chunk_end(s.columns[c].chunks[k]) {
+                let cell = chunk_get(s.columns[c].chunks[k], i)
+                if cell.tag == TAG_TEXT { sum = sum + string_pool_text_len(p, packed_text_id(cell)) }
+            }
+        }
+    }
+    sum
+}

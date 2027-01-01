@@ -662,8 +662,9 @@ priv fn xlsx_sheet_xml(
 
     let rows: u64 = 0
     let width: u64 = 0
+    let widths = workbook_row_widths(wb, sidx)
     for row in 0..sheet_row_count(s) {
-        let used = used_width(s, row).to_u64()
+        let used = widths[row.to_u64()].to_u64()
         if used > 0 { rows = row.to_u64() + 1 }
         width = std.num.max(width, used)
     }
@@ -751,7 +752,7 @@ priv fn xlsx_sheet_xml(
         let height = row_metrics_get_override(s.metrics, row_id)
         let hidden = sheet_is_row_hidden(s, row) || sheet_is_row_filtered(s, row)
         let level = s.row_outline_levels.lookup(row_id)
-        let own_end = used_width(s, row)
+        let own_end = widths[row.to_u64()]
         let row_end = std.num.max(own_end, xlsx_header_end(s, row))
         let headers = row_end > own_end || xlsx_header_end(s, row) > 0
         for area in spills {
@@ -872,44 +873,26 @@ priv fn xlsx_push_cell(
     mut shared: XlsxSharedRuns,
 ) {
     let slot = s.phys_to_slot[addr.row.to_u64()].to_u64()
-    match s.row_slots[slot] {
-        RowCells.Empty => {},
-        RowCells.PackedI64 { values } => {
-            xlsx_push_cell_start(mut out, letters, addr.row, xf)
+    let cell = slot_cell(s, slot, addr.col)
+    if wb.formula_count > 0 && slot_place(wb.formula_tiles, s, slot, addr.col).is_some() {
+        xlsx_push_cell_start(mut out, letters, addr.row, xf)
+        xlsx_push_formula(mut out, mut w, wb, s, addr, letters, packed_value(wb.strings, cell), mut shared)
+        return
+    }
+    if cell.is_empty() && !own_format { return }
+    xlsx_push_cell_start(mut out, letters, addr.row, xf)
+    match cell.tag {
+        TAG_EMPTY => out.push_str("/>"),
+        TAG_INT => {
             out.push_str("><v>")
-            out.push_i64(values[addr.col.to_u64()])
+            out.push_i64(cell.bits.to_i64())
             out.push_str("</v></c>")
         },
-        RowCells.Mixed { values } => match values[addr.col.to_u64()] {
-            RawCell.Empty => {
-                if own_format {
-                    xlsx_push_cell_start(mut out, letters, addr.row, xf)
-                    out.push_str("/>")
-                }
-            },
-            RawCell.Int { val } => {
-                xlsx_push_cell_start(mut out, letters, addr.row, xf)
-                out.push_str("><v>")
-                out.push_i64(val)
-                out.push_str("</v></c>")
-            },
-            RawCell.Float { val } => {
-                xlsx_push_cell_start(mut out, letters, addr.row, xf)
-                xlsx_push_value(mut out, CellValue.Float { val })
-                out.push_str("</c>")
-            },
-            RawCell.Bool { val } => {
-                xlsx_push_cell_start(mut out, letters, addr.row, xf)
-                out.push_str(if val { " t=\"b\"><v>1</v></c>" } else { " t=\"b\"><v>0</v></c>" })
-            },
-            RawCell.Text { val } => {
-                xlsx_push_cell_start(mut out, letters, addr.row, xf)
-                xlsx_push_shared(mut out, mut w, val)
-            },
-            RawCell.Formula => {
-                xlsx_push_cell_start(mut out, letters, addr.row, xf)
-                xlsx_push_formula(mut out, mut w, wb, s, addr, letters, mut shared)
-            },
+        TAG_BOOL => out.push_str(if cell.bits != 0 { " t=\"b\"><v>1</v></c>" } else { " t=\"b\"><v>0</v></c>" }),
+        TAG_TEXT => xlsx_push_shared(mut out, mut w, string_pool_get(wb.strings, packed_text_id(cell))),
+        _ => {
+            xlsx_push_value(mut out, packed_value(wb.strings, cell))
+            out.push_str("</c>")
         },
     }
 }
@@ -983,13 +966,12 @@ priv fn xlsx_can_share(wb: Workbook, addr: CellAddr, end: u32, t: u32) -> bool {
 
 /// Template of a formula that stands for itself: no names, no text that failed to parse.
 priv fn xlsx_template_at(wb: Workbook, s: Sheet, row: u32, col: u32) -> Option<u32> {
-    if !sheet_is_formula(s, row, col) || xlsx_header_end(s, row) > 0 { return .None }
+    let place = slot_place(wb.formula_tiles, s, s.phys_to_slot[row.to_u64()].to_u64(), col)?
+    if xlsx_header_end(s, row) > 0 { return .None }
     let key = StableCellKey { sheet: s.id, row_id: s.row_ids[row.to_u64()], col }
     if !wb.formula_extras.is_empty() && wb.formula_extras.contains(key) { return .None }
-    match wb.formulas.get_view(key) {
-        .Some(rec) => if wb.templates.items[rec.template_id.to_u64()].traits.names { .None } else { .Some(rec.template_id) },
-        .None => .None,
-    }
+    let t = place_template(wb, place)
+    if wb.templates.items[t.to_u64()].traits.names { .None } else { .Some(t) }
 }
 
 priv fn xlsx_push_formula(
@@ -999,20 +981,17 @@ priv fn xlsx_push_formula(
     s: Sheet,
     addr: CellAddr,
     letters: str,
+    result: CellValue,
     mut shared: XlsxSharedRuns,
 ) {
     let key = StableCellKey { sheet: addr.sheet, row_id: s.row_ids[addr.row.to_u64()], col: addr.col }
-    let .Some(rec) = wb.formulas.get_view(key) else {
-        out.push_str("/>")
-        return
-    }
     let run = shared.runs[addr.col.to_u64()]
     if addr.row < run.end && run.id is .Some(id) {
-        xlsx_push_value_type(mut out, rec.cached)
+        xlsx_push_value_type(mut out, result)
         out.push_str("<f t=\"shared\" si=\"")
         out.push_u64(id.to_u64())
         out.push_str("\"/>")
-        xlsx_push_value_body(mut out, rec.cached)
+        xlsx_push_value_body(mut out, result)
         out.push_str("</c>")
         return
     }
@@ -1022,7 +1001,7 @@ priv fn xlsx_push_formula(
         xlsx_push_shared(mut out, mut w, formula_raw_source(wb, key) ?? "=")
         return
     }
-    xlsx_push_value_type(mut out, rec.cached)
+    xlsx_push_value_type(mut out, result)
     // The first cell of a run decides for the others, or long columns would be searched from each cell
     let first_of: Option<u32> = .None
     if addr.row >= run.end && xlsx_template_at(wb, s, addr.row, addr.col) is .Some(t) {
@@ -1049,7 +1028,7 @@ priv fn xlsx_push_formula(
     }
     xml.escape_text(mut out, formula)
     out.push_str("</f>")
-    xlsx_push_value_body(mut out, rec.cached)
+    xlsx_push_value_body(mut out, result)
     out.push_str("</c>")
 }
 

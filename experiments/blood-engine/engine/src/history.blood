@@ -28,7 +28,7 @@ pub struct DeletedFormulaSnapshot {
     pub key: StableCellKey
     pub template_id: u32
     pub raw_source: Option<str>
-    /// See `FormulaRecord.stamp`
+    /// See `SpillTable.stamps`
     pub stamp: u64 = 0
 }
 
@@ -39,12 +39,14 @@ pub struct LostFormulas {
     priv deleted: Vec<DeletedFormulaSnapshot>
     /// Formulas with a reference into the deleted cells, as they were
     priv broken: Vec<(StableCellKey, u32)>
-    /// About what the deleted cells take that are kept beside this
+    /// Texts of the deleted cells that are kept beside this
+    priv texts: StringPool
+    /// About what these cells take without their texts
     priv cell_bytes: u64 = 0
 }
 
 priv fn lost_formulas_new() -> LostFormulas {
-    LostFormulas { pool: formula_templates_new(), deleted: Vec.new(), broken: Vec.new() }
+    LostFormulas { pool: formula_templates_new(), deleted: Vec.new(), broken: Vec.new(), texts: string_pool_new() }
 }
 
 // ── Cell Batches ────────────────────────────────────────────────────────────
@@ -88,12 +90,14 @@ priv struct UndoRun {
 pub struct CellUndoBatch {
     priv cells: Vec<UndoCell>
     priv run: UndoRun
-    priv values: Vec<RawCell>
+    priv values: Vec<PackedCell>
+    /// Texts of `values`
+    priv texts: StringPool
     priv formulas: Vec<UndoFormula>
     priv sources: Vec<str>
     priv pool: FormulaTemplates
-    /// Bytes of texts in `values` and `sources`
-    priv text_bytes: u64
+    /// Bytes of `sources`
+    priv source_bytes: u64
 }
 
 priv fn cell_undo_batch_new() -> CellUndoBatch {
@@ -101,10 +105,11 @@ priv fn cell_undo_batch_new() -> CellUndoBatch {
         cells: Vec.new(),
         run: UndoRun { sheet: SheetId { raw: 0 }, col: 0, row_id: RowId { raw: 0 }, cols: 0, count: 0, kept: false },
         values: Vec.new(),
+        texts: string_pool_new(),
         formulas: Vec.new(),
         sources: Vec.new(),
         pool: formula_templates_new(),
-        text_bytes: 0,
+        source_bytes: 0,
     }
 }
 
@@ -144,16 +149,16 @@ priv fn undo_run_expand(mut b: CellUndoBatch) {
     b.cells.reserve(b.run.count.to_u64() + 1)
     for i in 0..b.run.count {
         let it = undo_run_cell(b.run, i)
-        if it.content != UNDO_EMPTY && b.values[i.to_u64()] is RawCell.Empty { it.content = UNDO_EMPTY }
+        if it.content != UNDO_EMPTY && b.values[i.to_u64()].is_empty() { it.content = UNDO_EMPTY }
         b.cells.push(it)
     }
     b.run.count = 0
 }
 
-/// Add a cell and its other content, which is no formula.
-priv fn undo_keep_cell(mut b: CellUndoBatch, row_id: RowId, sheet: SheetId, col: u32, move raw: RawCell) {
+/// Add a cell and its other content, which is no formula. A text has to be in `texts` already.
+priv fn undo_keep_cell(mut b: CellUndoBatch, row_id: RowId, sheet: SheetId, col: u32, cell: PackedCell) {
     if b.cells.is_empty() {
-        let blank = raw is RawCell.Empty
+        let blank = cell.is_empty()
         let fits = true
         if b.run.count == 0 {
             b.run = UndoRun { sheet, col, row_id, cols: 1, count: 1, kept: !blank }
@@ -161,15 +166,12 @@ priv fn undo_keep_cell(mut b: CellUndoBatch, row_id: RowId, sheet: SheetId, col:
             fits = (b.run.kept || blank) && undo_run_extend(mut b.run, row_id, sheet, col)
         }
         if fits {
-            if b.run.kept {
-                if raw is RawCell.Text { val } { b.text_bytes = b.text_bytes + val.len() }
-                b.values.push(move raw)
-            }
+            if b.run.kept { b.values.push(cell) }
             return
         }
         undo_run_expand(mut b)
     }
-    let content = undo_keep_value(mut b, move raw)
+    let content = undo_keep_value(mut b, cell)
     b.cells.push(UndoCell { row_id, sheet, col, content })
 }
 
@@ -180,10 +182,9 @@ priv fn undo_keep_formula_cell(mut b: CellUndoBatch, row_id: RowId, sheet: Sheet
 }
 
 /// Keep a literal. Returns its `UndoCell.content`.
-priv fn undo_keep_value(mut b: CellUndoBatch, move raw: RawCell) -> u32 {
-    if raw is RawCell.Empty { return UNDO_EMPTY }
-    if raw is RawCell.Text { val } { b.text_bytes = b.text_bytes + val.len() }
-    b.values.push(move raw)
+priv fn undo_keep_value(mut b: CellUndoBatch, cell: PackedCell) -> u32 {
+    if cell.is_empty() { return UNDO_EMPTY }
+    b.values.push(cell)
     b.values.len().to_u32() - 1
 }
 
@@ -191,7 +192,7 @@ priv fn undo_keep_value(mut b: CellUndoBatch, move raw: RawCell) -> u32 {
 priv fn undo_keep_formula(mut b: CellUndoBatch, template_id: u32, stamp: u64, move raw_source: Option<str>) -> u32 {
     let source: u32 = 0
     if move raw_source is .Some(text) {
-        b.text_bytes = b.text_bytes + text.len()
+        b.source_bytes = b.source_bytes + text.len()
         b.sources.push(move text)
         source = b.sources.len().to_u32()
     }
@@ -491,15 +492,16 @@ priv fn entry_bytes(entry: HistoryEntry) -> u64 {
 
 priv fn undo_batch_bytes(b: CellUndoBatch) -> u64 {
     b.cells.len() * std.mem.size_of<UndoCell>()
-        + b.values.len() * std.mem.size_of<RawCell>()
+        + b.values.len() * std.mem.size_of<PackedCell>()
         + b.formulas.len() * std.mem.size_of<UndoFormula>()
         + b.sources.len() * std.mem.size_of<str>()
         + b.pool.items.len() * TEMPLATE_BYTES
-        + b.text_bytes
+        + string_pool_bytes(b.texts) + string_pool_len(b.texts) * 4 + b.source_bytes
 }
 
 priv fn lost_formulas_bytes(l: LostFormulas) -> u64 {
     l.deleted.len() * std.mem.size_of<DeletedFormulaSnapshot>() + l.broken.len() * std.mem.size_of<(StableCellKey, u32)>() + l.pool.items.len() * TEMPLATE_BYTES + l.cell_bytes
+        + string_pool_bytes(l.texts) + string_pool_len(l.texts) * 4
 }
 
 priv fn formula_patches_bytes(p: FormulaPatches) -> u64 {

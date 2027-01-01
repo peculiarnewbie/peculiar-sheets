@@ -134,8 +134,8 @@ priv fn is_near(distance: u32) -> bool {
 
 /// Changes to make once all formulas have been looked at.
 priv struct RowMoves {
-    /// Positions in `Workbook.formulas` with their new template, counted already
-    swaps: Vec<(u64, u32)>
+    /// Places of formulas with their new template, counted already
+    swaps: Vec<(u32, u32)>
     /// Formulas to enter anew
     renewed: Vec<(StableCellKey, ExprArena)>
     /// For each template what it last became, and for which rows of its references
@@ -205,21 +205,18 @@ priv fn find_row_moves(
         }
         if wb.sheet_index_by_id.lookup(sheet) is .Some(sidx) {
             for row in first..std.num.min(end, sheet_row_count(wb.sheets[sidx])) {
-                for key in formula_keys_in_row(wb, sidx, row) {
-                    let .Some(i) = wb.formulas.index_of_opt(key) else { continue }
-                    let t = wb.formulas.values_view()[i].template_id.to_u64()
-                    if reach[t] is TemplateReach.Near {
-                        follow_rows(mut wb, i, sheet, edit, order, back, mut moves, mut lost, mut dirty_formulas)
+                for place in formula_places_in_row(wb, sidx, row) {
+                    if reach[place_template(wb, place).to_u64()] is TemplateReach.Near {
+                        follow_rows(mut wb, place, sheet, edit, order, back, mut moves, mut lost, mut dirty_formulas)
                     }
                 }
             }
         }
     }
     if far {
-        for i in 0..wb.formulas.len() {
-            let t = wb.formulas.values_view()[i].template_id.to_u64()
-            if reach[t] is TemplateReach.Far {
-                follow_rows(mut wb, i, sheet, edit, order, back, mut moves, mut lost, mut dirty_formulas)
+        for place in formula_places(wb) {
+            if reach[place_template(wb, place).to_u64()] is TemplateReach.Far {
+                follow_rows(mut wb, place, sheet, edit, order, back, mut moves, mut lost, mut dirty_formulas)
             }
         }
     }
@@ -229,7 +226,7 @@ priv fn find_row_moves(
 /// Work out what becomes of one formula.
 priv fn follow_rows(
     mut wb: Workbook,
-    i: u64,
+    place: u32,
     sheet: SheetId,
     edit: RowEdit,
     order: [u32],
@@ -238,10 +235,10 @@ priv fn follow_rows(
     mut lost: LostFormulas,
     mut dirty_formulas: Vec<StableCellKey>,
 ) {
-    let key = wb.formulas.keys_view()[i]
-    let template = wb.formulas.values_view()[i].template_id
+    let key = place_key(wb, place)
+    let template = place_template(wb, place)
     let t = template.to_u64()
-    let .Some(row) = workbook_get_physical_row(wb, key.sheet, key.row_id) else { return }
+    let row = place_cell(wb, place).row
     let on_sheet = key.sheet == sheet
     let old_row = if on_sheet { former_row(edit, back, row) } else { row }
     let traits = wb.templates.items[t].traits
@@ -281,14 +278,14 @@ priv fn follow_rows(
         if last.rows == rows {
             let next = last.template
             wb.templates.items[next.to_u64()].uses = wb.templates.items[next.to_u64()].uses + 1
-            moves.swaps.push((i, next))
+            moves.swaps.push((place, next))
             return
         }
     }
     let ast = template_formula(wb.templates, template, old_row, key.col)
     edit_rows(mut ast, key.sheet, sheet, edit, order)
     let next = template_intern(mut wb.templates, move ast, row, key.col)
-    moves.swaps.push((i, next))
+    moves.swaps.push((place, next))
     moves.memo.insert(template, TemplateMove { rows: move rows, template: next })
 }
 
@@ -303,14 +300,12 @@ priv fn edit_rows(mut ast: ExprArena, owner: SheetId, sheet: SheetId, edit: RowE
 priv fn apply_row_moves(mut wb: Workbook, sheet: SheetId, edit: RowEdit, order: [u32], move moves: RowMoves) {
     let RowMoves { swaps, renewed, .. } = move moves
     // Templates are released last, as `memo` and `reach` went by their ids
-    let swapped: Vec<StableCellKey> = Vec.with_capacity(swaps.len())
     for k in 0..swaps.len() {
-        let (i, next) = swaps[k]
-        let old = next
-        let key = wb.formulas.keys_view()[i]
-        swapped.push(key)
-        leave_column(mut wb.deps, TemplateColumnKey { template: wb.formulas.values_view()[i].template_id, sheet: key.sheet, col: key.col })
-        wb.formulas.with_value_mut(i) { mut rec => old = std.mem.replace(mut rec.template_id, next) }
+        let (place, next) = swaps[k]
+        let at = place_cell(wb, place)
+        let old = place_template(wb, place)
+        leave_column(mut wb.deps, TemplateColumnKey { template: old, sheet: at.sheet, col: at.col })
+        tile_put(mut wb.formula_tiles.blocks[(place / 256).to_u64()].tile, (place % 256).to_u64(), next)
         template_release(mut wb.templates, old)
     }
     let taken: Vec<(StableCellKey, TakenFormula)> = Vec.with_capacity(renewed.len())
@@ -327,24 +322,24 @@ priv fn apply_row_moves(mut wb: Workbook, sheet: SheetId, edit: RowEdit, order: 
         RowEdit.Delete { at, count } => dep_graph_shift_rows(mut wb.deps, sheet, at, count, false),
         RowEdit.Reorder => dep_graph_reorder_rows(mut wb.deps, sheet, order),
     }
-    // Only now do rows mean the same everywhere. Taking formulas out has moved the records.
-    for k in 0..swapped.len() {
-        if wb.formulas.index_of_opt(swapped[k]) is .Some(at) { track_formula(mut wb, at) }
-    }
+    // Only now do rows mean the same everywhere
+    for k in 0..swaps.len() { track_formula(mut wb, swaps[k].0) }
     for (key, f) in move taken { install_template(mut wb, key, move f) }
+}
+
+priv fn formula_places_in_row(wb: Workbook, sidx: u64, row: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    if row.to_u64() >= wb.sheets[sidx].phys_to_slot.len() || wb.formula_count == 0 { return out }
+    let slot = wb.sheets[sidx].phys_to_slot[row.to_u64()].to_u64()
+    for col in 0..wb.sheets[sidx].cols.len() {
+        if slot_place(wb.formula_tiles, wb.sheets[sidx], slot, col.to_u32()) is .Some(place) { out.push(place) }
+    }
+    out
 }
 
 /// Keys of the formulas in a row.
 priv fn formula_keys_in_row(wb: Workbook, sidx: u64, row: u32) -> Vec<StableCellKey> {
-    let out: Vec<StableCellKey> = Vec.new()
-    let .Some(row_id) = sheet_get_row_id(wb.sheets[sidx], row) else { return out }
-    let slot = wb.sheets[sidx].phys_to_slot[row.to_u64()].to_u64()
-    for col in 0..row_cells_len(wb.sheets[sidx].row_slots[slot]) {
-        if row_cells_get(wb.sheets[sidx].row_slots[slot], col) is RawCell.Formula {
-            out.push(StableCellKey { sheet: wb.sheets[sidx].id, row_id, col })
-        }
-    }
-    out
+    [place_key(wb, p) for p in formula_places_in_row(wb, sidx, row)]
 }
 
 // ── Columns ─────────────────────────────────────────────────────────────────
@@ -364,10 +359,11 @@ priv fn install_held(mut wb: Workbook, move held: Vec<HeldFormula>) {
     }
 }
 
-/// Have the formulas follow columns that were just inserted or deleted in the sheet. Of deleted ones, the
+/// Have the formulas follow columns that are about to be inserted or deleted in the sheet: those that
+/// move or change are taken out, for `install_held` once the cells have moved. Of deleted columns, the
 /// formulas have to be taken out before. All formulas that read the sheet are collected, by the keys
-/// they have now; those in `dirty_formulas` before get these keys as well.
-priv fn formulas_follow_cols(
+/// they will have; those in `dirty_formulas` before get these keys as well.
+priv fn hold_for_cols(
     mut wb: Workbook,
     sheet: SheetId,
     at: u32,
@@ -375,7 +371,7 @@ priv fn formulas_follow_cols(
     insert: bool,
     mut lost: LostFormulas,
     mut dirty_formulas: Vec<StableCellKey>,
-) {
+) -> Vec<HeldFormula> {
     shift_key_cols(mut dirty_formulas, sheet, at, count, insert)
     let keys = dep_graph_referencers_of_sheet(wb, sheet)
     let readers = keys.len()
@@ -402,8 +398,8 @@ priv fn formulas_follow_cols(
             let restored = expr_arena_clone(next)
             let _ = ast_shift_cols_insert(mut restored, key.sheet, sheet, at, count)
             if !same_formula(restored, (0, 0), ast, (0, 0)) {
-                if wb.formulas.get_view(key) is .Some(rec) {
-                    lost.broken.push((key, template_import(mut lost.pool, wb.templates, rec.template_id)))
+                if workbook_get_formula_template_id(wb, key) is .Some(t) {
+                    lost.broken.push((key, template_import(mut lost.pool, wb.templates, t)))
                 }
             }
         }
@@ -412,5 +408,5 @@ priv fn formulas_follow_cols(
         template_release(mut wb.templates, rec.template)
         held.push(HeldFormula { key: next_key, ast: move next, rec: move rec })
     }
-    install_held(mut wb, move held)
+    held
 }

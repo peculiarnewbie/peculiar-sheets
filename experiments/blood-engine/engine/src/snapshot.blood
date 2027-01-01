@@ -20,10 +20,10 @@ priv fn export_csv(wb: Workbook, sheet: SheetId, formulas: bool) -> str {
     let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return "" }
     let rows: u32 = 0
     let cols: u32 = 0
-    for row in 0..sheet_row_count(wb.sheets[sidx]) {
-        let width = used_width(wb.sheets[sidx], row)
-        if width > 0 { rows = row + 1 }
-        cols = std.num.max(cols, width)
+    let widths = workbook_row_widths(wb, sidx)
+    for row in 0..widths.len() {
+        if widths[row] > 0 { rows = row.to_u32() + 1 }
+        cols = std.num.max(cols, widths[row])
     }
     if !formulas {
         for area in spills_on_sheet(wb.spills, sheet) {
@@ -47,16 +47,6 @@ priv fn export_csv(wb: Workbook, sheet: SheetId, formulas: bool) -> str {
         out.push_str("\r\n")
     }
     out.to_str() ?? ""
-}
-
-/// Columns up to the last non-empty cell of a row.
-priv fn used_width(s: Sheet, row: u32) -> u32 {
-    let slot = s.phys_to_slot[row.to_u64()].to_u64()
-    let width = row_cells_len(s.row_slots[slot])
-    while width > 0 && row_cells_get(s.row_slots[slot], width - 1) is RawCell.Empty {
-        width = width - 1
-    }
-    width
 }
 
 priv fn push_csv_field(mut out: std.bytes.Bytes, field: str) {
@@ -91,7 +81,7 @@ pub fn workbook_import_csv(mut wb: Workbook, sheet: SheetId, csv_text: str) -> C
                 let input = csv_cell_input(record[i])
                 let col = i.to_u32()
                 // Clearing a cell that is empty already would only grow the sheet
-                if input is CellInput.Empty && sheet_get_raw(wb.sheets[sidx], row, col) is RawCell.Empty { continue }
+                if input is CellInput.Empty && sheet_get_raw(wb, sidx, row, col) is RawCell.Empty { continue }
                 writes.push(CellWriteOp { sheet, row, col, input: move input })
             }
             row = row + 1
@@ -292,12 +282,13 @@ pub fn workbook_save_snapshot(wb: Workbook) -> Vec<u8> {
     out.push_u32_le(wb.next_chart_id)
     out.push_u32_le(wb.next_pivot_id)
     for i in 0..wb.sheets.len() {
-        save_sheet(mut out, wb, wb.sheets[i])
+        save_sheet(mut out, wb, wb.sheets[i], workbook_row_widths(wb, i).view_of())
     }
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
+/// `widths` are those of `workbook_row_widths`.
+priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet, widths: [u32]) {
     out.push_u32_le(s.id.raw)
     put_str(mut out, s.name)
     out.push_u32_le(s.col_count)
@@ -308,21 +299,7 @@ priv fn save_sheet(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet) {
     out.push_u32_le(sheet_row_count(s))
     for i in 0..s.row_ids.len() { out.push_u64_le(s.row_ids[i].raw.to_u64()) }
     for i in 0..s.row_ids.len() {
-        match s.row_slots[s.phys_to_slot[i].to_u64()] {
-            RowCells.Empty => out.push_byte(0),
-            RowCells.PackedI64 { values } => {
-                out.push_byte(1)
-                out.push_u32_le(values.len().to_u32())
-                for k in 0..values.len() { out.push_u64_le(values[k].to_u64()) }
-            },
-            RowCells.Mixed { values } => {
-                out.push_byte(2)
-                out.push_u32_le(values.len().to_u32())
-                for k in 0..values.len() {
-                    save_cell(mut out, wb, values[k], CellAddr { sheet: s.id, row: i.to_u32(), col: k.to_u32() })
-                }
-            },
-        }
+        save_row(mut out, wb, s, i.to_u32(), widths[i])
     }
 
     save_structure(mut out, s)
@@ -448,29 +425,54 @@ priv fn put_side(mut out: std.bytes.Bytes, side: BorderSide) {
     }
 }
 
-priv fn save_cell(mut out: std.bytes.Bytes, wb: Workbook, cell: RawCell, addr: CellAddr) {
-    match cell {
-        RawCell.Empty => out.push_byte(0),
-        RawCell.Int { val } => {
-            out.push_byte(1)
-            out.push_u64_le(val.to_u64())
-        },
-        RawCell.Float { val } => {
-            out.push_byte(2)
-            put_f64(mut out, val)
-        },
-        RawCell.Bool { val } => {
-            out.push_byte(3)
-            out.push_byte(if val { 1 } else { 0 })
-        },
-        RawCell.Text { val } => {
-            out.push_byte(4)
-            put_str(mut out, val)
-        },
-        RawCell.Formula => {
+priv fn save_row(mut out: std.bytes.Bytes, wb: Workbook, s: Sheet, row: u32, width: u32) {
+    if width == 0 {
+        out.push_byte(0)
+        return
+    }
+    let slot = s.phys_to_slot[row.to_u64()].to_u64()
+    let ints = true
+    for col in 0..width {
+        if slot_cell(s, slot, col).tag != TAG_INT || (wb.formula_count > 0 && slot_place(wb.formula_tiles, s, slot, col).is_some()) {
+            ints = false
+            break
+        }
+    }
+    // A row of nothing but integers goes without their types
+    out.push_byte(if ints { 1 } else { 2 })
+    out.push_u32_le(width)
+    for col in 0..width {
+        let cell = slot_cell(s, slot, col)
+        if ints {
+            out.push_u64_le(cell.bits)
+        } else if wb.formula_count > 0 && slot_place(wb.formula_tiles, s, slot, col).is_some() {
             out.push_byte(5)
-            put_str(mut out, workbook_get_formula_text(wb, addr.sheet, addr.row, addr.col) ?? "")
+            put_str(mut out, workbook_get_formula_text(wb, s.id, row, col) ?? "")
+        } else {
+            save_cell(mut out, wb.strings, cell)
+        }
+    }
+}
+
+priv fn save_cell(mut out: std.bytes.Bytes, strings: StringPool, cell: PackedCell) {
+    match cell.tag {
+        TAG_INT => {
+            out.push_byte(1)
+            out.push_u64_le(cell.bits)
         },
+        TAG_FLOAT => {
+            out.push_byte(2)
+            out.push_u64_le(cell.bits)
+        },
+        TAG_BOOL => {
+            out.push_byte(3)
+            out.push_byte(if cell.bits != 0 { 1 } else { 0 })
+        },
+        TAG_TEXT => {
+            out.push_byte(4)
+            put_str(mut out, string_pool_get(strings, packed_text_id(cell)))
+        },
+        _ => out.push_byte(0),
     }
 }
 
@@ -616,7 +618,6 @@ priv fn load_name(mut wb: Workbook, d: DefinedName) -> bool {
 /// Install and evaluate the formulas of a loaded workbook, once every sheet they may name exists.
 priv fn install_saved_formulas(mut wb: Workbook, move formulas: Vec<SavedFormula>, move shared: Vec<SharedSource>) {
     let keys: Vec<StableCellKey> = Vec.with_capacity(formulas.len())
-    wb.formulas.reserve(formulas.len())
     let known: Vec<Option<SharedTemplate>> = Vec.with_capacity(shared.len())
     for i in 0..shared.len() { known.push(shared_template(mut wb, shared[i])) }
     for f in move formulas {
@@ -635,14 +636,14 @@ priv fn install_saved_formulas(mut wb: Workbook, move formulas: Vec<SavedFormula
             }
             if found is .Some(template) {
                 wb.templates.items[template.to_u64()].uses = wb.templates.items[template.to_u64()].uses + 1
-                install_template(mut wb, key, TakenFormula { template, cached: CellValue.Empty, raw_source: .None, stamp, drawn: .None })
+                install_template(mut wb, key, TakenFormula { template, raw_source: .None, stamp, drawn: .None })
                 continue
             }
             source = workbook_shift_formula_text(wb, shared[at].source, down, right)
         }
         let (ast, parsed) = parse_formula_checked(source, wb.sheet_id_by_lower_name)
         let raw_source: Option<str> = if parsed { .None } else { .Some(move source) }
-        install_formula(mut wb, key, move ast, move raw_source, CellValue.Empty, stamp)
+        install_formula(mut wb, key, move ast, move raw_source, stamp)
     }
     for i in 0..known.len() {
         if known[i] is .Some(s) { template_release(mut wb.templates, s.template) }
@@ -707,11 +708,8 @@ priv fn load_sheet(
         s.row_index_by_id.insert(row_id, i.to_u32())
         s.phys_to_slot.push(i.to_u32())
     }
-    for i in 0..row_count {
-        let cells = load_row(mut r, id, s.row_ids[i], mut formulas)?
-        if row_cells_len(cells) > col_count { fail bad_snapshot("row wider than its sheet") }
-        s.row_slots.push(move cells)
-    }
+    s.slot_count = row_count.to_u32()
+    for i in 0..row_count { load_row(mut r, mut wb.strings, mut s, i, mut padding_left, mut formulas)? }
     if version >= 5 { load_structure(mut r, mut s)? }
     if version >= 6 { load_rules(mut r, mut s)? }
     if version >= 7 { load_objects(mut r, wb, mut s)? }
@@ -876,39 +874,36 @@ priv fn take_old_format(mut r: std.bytes.Reader) -> CellFormat fails { SnapshotE
 
 priv fn load_row(
     mut r: std.bytes.Reader,
-    sheet: SheetId,
-    row_id: RowId,
+    mut strings: StringPool,
+    mut s: Sheet,
+    row: u64,
+    mut padding_left: u64,
     mut formulas: Vec<SavedFormula>,
-) -> RowCells fails { SnapshotError } {
-    match take_u8(mut r)? {
-        0 => RowCells.Empty,
-        1 => {
-            let count = take_count(mut r, 8)?
-            let values: Vec<i64> = Vec.with_capacity(count)
-            for _ in 0..count { values.push(r.i64_le() ?? fail bad_snapshot("truncated")) }
-            RowCells.PackedI64 { values: move values }
-        },
-        2 => {
-            let count = take_count(mut r, 1)?
-            let values: Vec<RawCell> = Vec.new()
-            for col in 0..count {
-                let cell = match take_u8(mut r)? {
-                    0 => RawCell.Empty,
-                    1 => RawCell.Int { val: r.i64_le() ?? fail bad_snapshot("truncated") },
-                    2 => RawCell.Float { val: std.f64.from_bits(take_u64(mut r)?) },
-                    3 => RawCell.Bool { val: take_bool(mut r)? },
-                    4 => RawCell.Text { val: take_str(mut r)? },
-                    5 => {
-                        let key = StableCellKey { sheet, row_id, col: col.to_u32() }
-                        formulas.push(SavedFormula { key, source: take_str(mut r)? })
-                        RawCell.Formula
-                    },
-                    _ => fail bad_snapshot("bad cell type"),
-                }
-                values.push(move cell)
-            }
-            RowCells.Mixed { values: move values }
-        },
-        _ => fail bad_snapshot("bad row type"),
+) fails { SnapshotError } {
+    let kind = take_u8(mut r)?
+    if kind == 0 { return }
+    if kind > 2 { fail bad_snapshot("bad row type") }
+    let count = take_count(mut r, if kind == 1 { 8 } else { 1 })?
+    if count > s.col_count.to_u64() { fail bad_snapshot("row wider than its sheet") }
+    for c in 0..count {
+        let col = c.to_u32()
+        let cell = match if kind == 1 { 1u8 } else { take_u8(mut r)? } {
+            0 => packed_empty(),
+            1 => packed_int(r.i64_le() ?? fail bad_snapshot("truncated")),
+            2 => packed_float(std.f64.from_bits(take_u64(mut r)?)),
+            3 => packed_bool(take_bool(mut r)?),
+            4 => packed_text(string_pool_intern(mut strings, take_str(mut r)?)),
+            5 => {
+                let key = StableCellKey { sheet: s.id, row_id: s.row_ids[row], col }
+                formulas.push(SavedFormula { key, source: take_str(mut r)? })
+                packed_empty()
+            },
+            _ => fail bad_snapshot("bad cell type"),
+        }
+        if cell.is_empty() { continue }
+        let padding = cell_padding(s, row, col)
+        if padding > padding_left { fail bad_snapshot("cells too far apart") }
+        padding_left = padding_left - padding
+        let _ = slot_put(mut s, row, col, cell)
     }
 }

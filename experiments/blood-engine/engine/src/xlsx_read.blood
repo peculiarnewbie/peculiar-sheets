@@ -59,22 +59,14 @@ const XLSX_BUILTIN_NAME: str = "_xlnm."
 /// Array formulas in one row whose further cells are recognized.
 const XLSX_MAX_OPEN_ARRAYS: u64 = 1000
 
-/// The shared strings, one after the other, and where each ends. A part is never larger than
-/// `XLSX_MAX_PART_BYTES`.
-priv struct XlsxTexts {
-    bytes: std.bytes.Bytes
-    ends: Vec<u32>
-}
-
-priv fn xlsx_texts_new() -> XlsxTexts { XlsxTexts { bytes: std.bytes.Bytes.new(), ends: Vec.new() } }
-
 priv struct XlsxLoad {
     wb: Workbook
     frozen_sheets: Vec<SheetId>
     formulas: Vec<SavedFormula>
     /// Shared formulas, which `SavedFormula.shared` counts from 1
     shared: Vec<SharedSource> = []
-    strings: XlsxTexts
+    /// Shared strings, which are the first entries of `Workbook.strings`
+    shared_texts: u64 = 0
     /// `cellXfs` in order
     formats: Vec<CellFormat>
     /// Their style ids
@@ -87,8 +79,12 @@ priv struct XlsxLoad {
     /// Charts and their sheets, to be placed when all cells are there
     charts: Vec<(u64, SheetChart)> = []
     date1904: bool
-    /// Cells in the row read last, which the next one likely has as well
-    row_len: u64 = 0
+    /// Cells of the row read last, kept for its room
+    cells: Vec<(u32, PackedCell)> = []
+    /// For each column one more than the last row with a cell in it
+    col_rows: Vec<u32> = []
+    /// Rows of the sheet that have cells
+    filled_rows: SlotSet
     extra_left: u64
 }
 
@@ -127,7 +123,7 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
         frozen_sheets: Vec.new(),
         formulas: Vec.new(),
         shared: Vec.new(),
-        strings: xlsx_texts_new(),
+        filled_rows: slot_set_new(),
         formats: Vec.new(),
         style_ids: Vec.new(),
         dxfs: Vec.new(),
@@ -139,7 +135,7 @@ priv fn xlsx_read(data: [u8]) -> LoadedXlsx fails { XlsxError } {
     let sheets = xlsx_read_book(mut pkg, book_part, dir, rels.view_of(), mut ld.date1904, mut names)?
     if sheets.is_empty() { fail bad_xlsx("no worksheets") }
     if xlsx_find_related(pkg, rels.view_of(), dir, "/sharedStrings", "sharedStrings.xml") is .Some(part) {
-        ld.strings = xlsx_read_strings(mut pkg, part)?
+        ld.shared_texts = xlsx_read_strings(mut pkg, part, mut ld.wb.strings)?
     }
     if xlsx_find_related(pkg, rels.view_of(), dir, "/styles", "styles.xml") is .Some(part) {
         let theme: Vec<Option<u32>> = Vec.new()
@@ -419,10 +415,10 @@ priv fn xlsx_rich_bytes(mut x: XlsxXml, node: XlsxNode, mut buf: std.bytes.Bytes
     }
 }
 
-priv fn xlsx_read_strings(mut pkg: XlsxPackage, part: u64) -> XlsxTexts fails { XlsxError } {
+/// Read the shared strings into a pool that is empty. Gives their number.
+priv fn xlsx_read_strings(mut pkg: XlsxPackage, part: u64, mut strings: StringPool) -> u64 fails { XlsxError } {
     let x = xlsx_stream_part(mut pkg, part)?
     let root = xlsx_root(mut x, "sst")?
-    let out = xlsx_texts_new()
     let buf = std.bytes.Bytes.new()
     while xlsx_child(mut x, root)? is .Some(node) {
         if !xlsx_named(x, node, "si") { continue }
@@ -430,15 +426,15 @@ priv fn xlsx_read_strings(mut pkg: XlsxPackage, part: u64) -> XlsxTexts fails { 
         if !node.empty { let _ = xlsx_only_text(mut x, "t", mut buf)? }
         xlsx_rich_bytes(mut x, node, mut buf)?
         let raw = buf.view_of()
+        // Whatever they say, each has its entry
         if std.bytes.find_byte(raw, 0, raw.len(), 95) == raw.len() {
-            out.bytes.push_bytes(raw)
+            let _ = string_pool_append(mut strings, std.text.from_utf8_lossy(raw))
         } else {
-            out.bytes.push_str(xlsx_unescape(raw))
+            let _ = string_pool_append(mut strings, xlsx_unescape(raw))
         }
-        out.ends.push(out.bytes.len().to_u32())
     }
     xlsx_finish(mut x)?
-    out
+    string_pool_len(strings)
 }
 
 // ── Colors ──────────────────────────────────────────────────────────────────
@@ -998,6 +994,8 @@ priv fn xlsx_read_sheet(mut ld: XlsxLoad, sidx: u64, move x: XlsxXml) fails { Xl
             while xlsx_child(mut x, node)? is .Some(col) { xlsx_read_col(mut ld, sidx, x, col) }
         } else if xlsx_named(x, node, "sheetData") {
             let next_row: u64 = 0
+            ld.col_rows.clear()
+            ld.filled_rows = slot_set_new()
             while xlsx_child(mut x, node)? is .Some(row) {
                 if xlsx_named(x, row, "row") {
                     next_row = xlsx_read_row(mut ld, sidx, mut x, row, next_row, mut shared, mut buf)? + 1
@@ -1131,12 +1129,14 @@ priv fn xlsx_read_row(
         }
     }
 
-    let cells: Vec<RawCell> = Vec.with_capacity(ld.row_len)
+    let cells = std.mem.replace(mut ld.cells, Vec.new())
+    cells.clear()
     let formulas: Vec<(u32, str, u32)> = Vec.new()
     let styles: Vec<(u32, u32)> = Vec.new()
     let plain_zero = ld.formats.is_empty() || cell_format_is_default(ld.formats[0])
     let next_col: u64 = 0
     let width: u64 = 0
+    let any_filled = false
     while xlsx_child(mut x, node)? is .Some(c) {
         if !xlsx_named(x, c, "c") { continue }
         let col = next_col
@@ -1170,7 +1170,7 @@ priv fn xlsx_read_row(
         let fmt = xlsx_format(ld, style)
         let formula: Option<str> = .None
         let shared_at: u32 = 0
-        let cell = RawCell.Empty
+        let cell = packed_empty()
         let has_formula = false
         if !c.empty {
             buf.clear()
@@ -1186,7 +1186,7 @@ priv fn xlsx_read_row(
                     let _ = xlsx_only_text(mut x, "v", mut buf)?
                 }
             } else if xlsx_named(x, child, "is") {
-                if kind == XlsxKind.Inline { cell = RawCell.Text { val: xlsx_rich_text(mut x, child, mut buf)? } }
+                if kind == XlsxKind.Inline { cell = xlsx_text_cell(mut ld, xlsx_rich_text(mut x, child, mut buf)?) }
             } else if xlsx_named(x, child, "v") {
                 buf.clear()
                 xlsx_text(mut x, child, mut buf)?
@@ -1198,21 +1198,25 @@ priv fn xlsx_read_row(
         // `xlsx_cell_value` can make a formula of an error, so ask for the element
         if !has_formula && xlsx_in_array(shared.arrays, row, col) {
             formula = .None
-            cell = RawCell.Empty
+            cell = packed_empty()
         }
+        let filled = !cell.is_empty()
         if formula is .Some(source) {
             if xlsx_formula_fits(source) {
                 formulas.push((col.to_u32(), source.clone(), shared_at))
-                cell = RawCell.Formula
+                cell = packed_empty()
+                filled = true
             } else {
-                cell = RawCell.Text { val: source.clone() }
+                cell = xlsx_text_cell(mut ld, source)
+                filled = true
             }
         }
-        if !(cell is RawCell.Empty) {
-            if col > cells.len() { xlsx_charge(mut ld, (col - cells.len()) * XLSX_BLANK_BYTES)? }
-            while cells.len() <= col { cells.push(RawCell.Empty) }
-            if !(cells[col] is RawCell.Empty) { fail xlsx_bad_part(x, "cell given twice") }
-            cells[col] = move cell
+        if filled {
+            while ld.col_rows.len() <= col { ld.col_rows.push(0) }
+            if ld.col_rows[col] == row.to_u32() + 1 && !ld.filled_rows.contains(row.to_u32()) { fail xlsx_bad_part(x, "cell given twice") }
+            ld.col_rows[col] = row.to_u32() + 1
+            any_filled = true
+            if !cell.is_empty() { cells.push((col.to_u32(), cell)) }
         }
         // Stored only where it differs from the column's
         let plain = style == 0 && plain_zero && ld.wb.sheets[sidx].col_formats.is_empty()
@@ -1227,11 +1231,13 @@ priv fn xlsx_read_row(
     let sheet = ld.wb.sheets[sidx].id
     let row_id = ld.wb.sheets[sidx].row_ids[row]
     let slot = ld.wb.sheets[sidx].phys_to_slot[row].to_u64()
-    ld.row_len = cells.len()
-    if !cells.is_empty() {
-        if !(ld.wb.sheets[sidx].row_slots[slot] is RowCells.Empty) { fail xlsx_bad_part(x, "row given twice") }
-        ld.wb.sheets[sidx].row_slots[slot] = row_cells_from_mixed(move cells)
+    if any_filled && ld.filled_rows.put(row.to_u32(), true) { fail xlsx_bad_part(x, "row given twice") }
+    for i in 0..cells.len() {
+        let (col, cell) = cells[i]
+        xlsx_charge(mut ld, cell_padding(ld.wb.sheets[sidx], slot, col))?
+        let _ = slot_put(mut ld.wb.sheets[sidx], slot, col, cell)
     }
+    ld.cells = move cells
     ld.wb.sheets[sidx].col_count = std.num.max(ld.wb.sheets[sidx].col_count, width.to_u32())
     if height.is_some() { let _ = row_metrics_set_height(mut ld.wb.sheets[sidx].metrics, row_id, height) }
     if hidden { sheet_set_row_hidden(mut ld.wb.sheets[sidx], row_id, true) }
@@ -1367,62 +1373,62 @@ priv fn xlsx_cell_value(
     raw: [u8],
     fmt: CellFormat,
     mut formula: Option<str>,
-) -> RawCell fails { XlsxError } {
+) -> PackedCell fails { XlsxError } {
     match kind {
         XlsxKind.Shared => {
             let index = xlsx_digits(raw) ?? xlsx_u64(std.text.from_utf8_lossy(raw).trim()) ?? std.u64.MAX
-            if index >= ld.strings.ends.len() { fail xlsx_bad_part(x, "unknown shared string") }
-            let from = if index == 0 { 0 } else { ld.strings.ends[index - 1].to_u64() }
-            let to = ld.strings.ends[index].to_u64()
-            xlsx_charge(mut ld, to - from)?
-            RawCell.Text { val: std.text.from_utf8_lossy(ld.strings.bytes.view_range(from, to)) }
+            if index >= ld.shared_texts { fail xlsx_bad_part(x, "unknown shared string") }
+            let id = StrId { raw: index.to_u32() + 1 }
+            if string_pool_text_len(ld.wb.strings, id) == 0 { packed_text(StrId { raw: 0 }) } else { packed_text(id) }
         },
-        XlsxKind.Text | XlsxKind.Inline => RawCell.Text { val: xlsx_unescape(raw) },
-        XlsxKind.Bool => RawCell.Bool { val: xlsx_is_true(std.text.from_utf8_lossy(raw)) },
+        XlsxKind.Text | XlsxKind.Inline => xlsx_text_cell(mut ld, xlsx_unescape(raw)),
+        XlsxKind.Bool => packed_bool(xlsx_is_true(std.text.from_utf8_lossy(raw))),
         XlsxKind.Error => {
             let err = parse_cell_error(std.text.from_utf8_lossy(raw).trim()) ?? CellError.Value
             formula = .Some("=${cell_error_code(err)}")
-            RawCell.Empty
+            packed_empty()
         },
         XlsxKind.Date => {
             let text = std.text.from_utf8_lossy(raw)
             match xlsx_iso_serial(text.trim()) {
                 .Some(serial) => xlsx_number(serial),
-                .None => RawCell.Text { val: move text },
+                .None => xlsx_text_cell(mut ld, text),
             }
         },
         XlsxKind.Number => {
             let is_date = fmt.num_fmt == NumberFormat.DateIso || fmt.num_fmt == NumberFormat.DateShort
             let days = if ld.date1904 && is_date { XLSX_1904_DAYS } else { 0 }
-            if xlsx_digits(raw) is .Some(val) { return RawCell.Int { val: val.to_i64() + days } }
+            if xlsx_digits(raw) is .Some(val) { return packed_int(val.to_i64() + days) }
             let text = std.text.from_utf8_lossy(raw)
             let trimmed = text.trim()
-            if trimmed.is_empty() { return RawCell.Empty }
+            if trimmed.is_empty() { return packed_empty() }
             let whole: Option<i64> = try std.num.parse_i64(trimmed)
             if whole is .Some(val) {
-                return RawCell.Int { val: std.i64.saturating_add(val, days) }
+                return packed_int(std.i64.saturating_add(val, days))
             }
             let parsed: Option<f64> = try std.num.parse_f64(trimmed)
             match parsed {
                 .Some(val) => {
                     if !std.f64.is_finite(val) {
                         formula = .Some("=#NUM!")
-                        return RawCell.Empty
+                        return packed_empty()
                     }
                     xlsx_number(val + days.to_f64())
                 },
                 // No valid number; shown as it is rather than lost
-                .None => RawCell.Text { val: text.clone() },
+                .None => xlsx_text_cell(mut ld, text),
             }
         },
     }
 }
 
+priv fn xlsx_text_cell(mut ld: XlsxLoad, text: str) -> PackedCell { packed_text(string_pool_intern(mut ld.wb.strings, text)) }
+
 /// A finite number, whole ones as integers.
-priv fn xlsx_number(val: f64) -> RawCell {
+priv fn xlsx_number(val: f64) -> PackedCell {
     match workbook_normalize_num(val) {
-        CellValue.Int { val: whole } => RawCell.Int { val: whole },
-        _ => RawCell.Float { val },
+        CellValue.Int { val: whole } => packed_int(whole),
+        _ => packed_float(val),
     }
 }
 

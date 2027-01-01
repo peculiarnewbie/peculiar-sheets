@@ -5,7 +5,7 @@ namespace engine
 // A spilled value is not stored in the sheet: `workbook_get_value` finds it here when the cell
 // itself is empty. Which formulas spill depends only on what the cells hold and on the order the
 // formulas were entered: a formula shows `#SPILL!` when a cell it needs is filled or belongs to the
-// spill of an older formula. `FormulaRecord.stamp` keeps that order through moves and undo.
+// spill of an older formula. `SpillTable.stamps` keeps that order through moves and undo.
 //
 // Areas use physical rows. Whatever moves rows or columns forgets the spills of the sheet
 // (`spill_forget_sheet`), and the recalculation that follows makes them anew.
@@ -58,6 +58,9 @@ pub struct SpillTable {
     priv blocked: Map<StableCellKey, BlockedSpill>
     /// Formulas whose result may be an array
     priv formulas: Set<StableCellKey>
+    /// When these were entered, as a number that grows with every formula. Of two arrays that overlap,
+    /// the older formula's stays.
+    priv stamps: Map<StableCellKey, u64>
     // For the next recalculation: areas given up, and sheets whose spills were forgotten
     priv released: Vec<SpillArea>
     priv moved_sheets: Vec<SheetId>
@@ -73,6 +76,7 @@ priv fn spill_table_new() -> SpillTable {
         blocks: Map.new(),
         blocked: Map.new(),
         formulas: Set.new(),
+        stamps: Map.new(),
         released: Vec.new(),
         moved_sheets: Vec.new(),
         overflow: false,
@@ -169,6 +173,13 @@ pub fn workbook_get_spill_area(wb: Workbook, sheet: SheetId, row: u32, col: u32)
         .Some(s) => .Some(s.area),
         .None => .None,
     }
+}
+
+/// Areas filled by all formulas of a sheet whose result is an array of several values.
+pub fn workbook_list_spill_areas(wb: Workbook, sheet: SheetId) -> Vec<SpillArea> {
+    let out: Vec<SpillArea> = Vec.new()
+    for s in wb.spills.active.values_view() { if s.area.sheet == sheet { out.push(s.area) } }
+    out
 }
 
 /// Cell whose formula fills the given one, if it is part of a spilled array but not its first cell.
@@ -490,16 +501,14 @@ priv fn spill_place(
 priv fn spill_area_free(wb: Workbook, key: StableCellKey, area: SpillArea, mut younger: Vec<StableCellKey>) -> bool {
     let .Some(sidx) = wb.sheet_index_by_id.lookup(area.sheet) else { return false }
     let stamp = formula_stamp(wb, key)
-    let rows = sheet_row_count(wb.sheets[sidx])
-    for r in 0..area.rows {
-        let row = area.row + r
-        if row >= rows { break }
-        let slot = wb.sheets[sidx].phys_to_slot[row.to_u64()].to_u64()
-        let width = row_cells_len(wb.sheets[sidx].row_slots[slot])
-        for c in 0..area.cols {
-            if area.col + c >= width { break }
-            if r == 0 && c == 0 { continue }
-            if !(row_cells_get(wb.sheets[sidx].row_slots[slot], area.col + c) is RawCell.Empty) { return false }
+    let rows = std.num.min(sheet_row_count(wb.sheets[sidx]), area.row + area.rows)
+    for c in 0..area.cols {
+        let col = area.col + c
+        if col.to_u64() >= wb.sheets[sidx].cols.len() { break }
+        if wb.sheets[sidx].cols[col.to_u64()] == NO_COLUMN { continue }
+        for row in area.row..rows {
+            if row == area.row && c == 0 { continue }
+            if !sheet_cell(wb.sheets[sidx], row, col).is_empty() || row_has_formula(wb, sidx, row, col) { return false }
         }
     }
     for other in spills_in_the_way(wb.spills, key, area) {
@@ -510,10 +519,7 @@ priv fn spill_area_free(wb: Workbook, key: StableCellKey, area: SpillArea, mut y
 }
 
 priv fn formula_stamp(wb: Workbook, key: StableCellKey) -> u64 {
-    match wb.formulas.get_view(key) {
-        .Some(rec) => rec.stamp,
-        .None => 0,
-    }
+    wb.spills.stamps.lookup(key) ?? 0
 }
 
 /// Whether the sheet is or can be made large enough for the area. Refused when the formula reads

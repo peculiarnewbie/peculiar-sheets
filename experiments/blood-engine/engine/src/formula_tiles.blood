@@ -1,0 +1,438 @@
+namespace engine
+
+// Which cells have a formula, and which.
+//
+// The result of a formula is in its cell (`col_store.blood`), and the formula itself is a template shared
+// with its copies (`templates.blood`). What is left is the template of each formula cell. A column keeps
+// it in tiles of 256 row slots: one that is filled with copies takes a mask of 32 bytes.
+//
+// A formula has a place: the number of its tile, times 256, plus its slot in there. It stays the same
+// until the formula is taken out, whatever rows are inserted, deleted or sorted, so the dependency graph
+// goes by it. Before columns are inserted or deleted, the formulas in those that move are taken out.
+
+pub const TILE_SLOTS: u64 = 256
+
+/// In `Column.tiles`: no formula in these slots
+priv const NO_TILE: u32 = 0xFFFFFFFF
+
+/// A tile with more formulas than this is not listed one by one, and one with fewer than half is again.
+priv const TILE_LIST_MAX: u64 = 96
+
+pub enum FormulaTile {
+    Empty
+    /// The same template in all slots of the mask
+    Uniform { template_id: u32, mask: [u64; 4] }
+    /// Slot and template, in order
+    Sparse { entries: Vec<(u8, u32)> }
+    /// One more than the template of each slot, or 0
+    Dense { ids: Vec<u32> }
+}
+
+priv struct FormulaBlock {
+    sheet: SheetId
+    col: u32
+    /// First slot, divided by `TILE_SLOTS`
+    block: u32
+    count: u32
+    tile: FormulaTile
+}
+
+pub struct FormulaTiles {
+    priv blocks: Vec<FormulaBlock>
+    priv free: Vec<u32>
+}
+
+priv fn formula_tiles_new() -> FormulaTiles { FormulaTiles { blocks: Vec.new(), free: Vec.new() } }
+
+// ── One Tile ────────────────────────────────────────────────────────────────
+
+@inline
+priv fn mask_has(mask: [u64; 4], at: u64) -> bool { mask[at / 64] & (1u64 << (at % 64)) != 0 }
+
+/// Position of a slot in a list of formulas, or where it would go.
+priv fn tile_list_at(entries: [(u8, u32)], at: u64) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if entries[mid].0.to_u64() < at { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < entries.len() && entries[lo].0.to_u64() == at)
+}
+
+/// Template of a slot.
+@inline
+priv fn tile_get(t: FormulaTile, at: u64) -> Option<u32> {
+    match t {
+        FormulaTile.Empty => .None,
+        FormulaTile.Uniform { template_id, mask } => if mask_has(mask, at) { .Some(template_id) } else { .None },
+        FormulaTile.Sparse { entries } => {
+            let (i, found) = tile_list_at(entries.view_of(), at)
+            if found { .Some(entries[i].1) } else { .None }
+        },
+        FormulaTile.Dense { ids } => if ids[at] == 0 { .None } else { .Some(ids[at] - 1) },
+    }
+}
+
+priv fn tile_list(t: FormulaTile) -> Vec<(u8, u32)> {
+    let out: Vec<(u8, u32)> = Vec.new()
+    for i in 0..TILE_SLOTS { if tile_get(t, i) is .Some(id) { out.push((i.to_u8(), id)) } }
+    out
+}
+
+/// The best form for some formulas.
+priv fn tile_from_list(move entries: Vec<(u8, u32)>) -> FormulaTile {
+    if entries.is_empty() { return FormulaTile.Empty }
+    let same = true
+    for i in 1..entries.len() { same = same && entries[i].1 == entries[0].1 }
+    if same {
+        let mask: [u64; 4] = [0, 0, 0, 0]
+        for i in 0..entries.len() {
+            let at = entries[i].0.to_u64()
+            mask[at / 64] = mask[at / 64] | (1u64 << (at % 64))
+        }
+        return FormulaTile.Uniform { template_id: entries[0].1, mask }
+    }
+    if entries.len() <= TILE_LIST_MAX { return FormulaTile.Sparse { entries: move entries } }
+    let ids: Vec<u32> = Vec.filled(TILE_SLOTS, 0)
+    for i in 0..entries.len() { ids[entries[i].0.to_u64()] = entries[i].1 + 1 }
+    FormulaTile.Dense { ids: move ids }
+}
+
+/// Give a slot a formula, or another one.
+priv fn tile_put(mut t: FormulaTile, at: u64, template: u32) {
+    match move std.mem.replace(mut t, FormulaTile.Empty) {
+        FormulaTile.Empty => { t = tile_from_list([(at.to_u8(), template)]) },
+        FormulaTile.Uniform { template_id, mask } => {
+            if template_id == template {
+                mask[at / 64] = mask[at / 64] | (1u64 << (at % 64))
+                t = FormulaTile.Uniform { template_id, mask }
+                return
+            }
+            let entries = tile_list(FormulaTile.Uniform { template_id, mask })
+            tile_list_put(mut entries, at, template)
+            t = tile_from_list(move entries)
+        },
+        FormulaTile.Sparse { entries } => {
+            tile_list_put(mut entries, at, template)
+            // All the same again, which the first and the last mostly tell
+            t = if entries.len() > TILE_LIST_MAX || entries[0].1 == entries[entries.len() - 1].1 {
+                tile_from_list(move entries)
+            } else {
+                FormulaTile.Sparse { entries: move entries }
+            }
+        },
+        FormulaTile.Dense { ids } => {
+            ids[at] = template + 1
+            t = FormulaTile.Dense { ids: move ids }
+            tile_unify(mut t)
+        },
+    }
+}
+
+priv fn tile_list_put(mut entries: Vec<(u8, u32)>, at: u64, template: u32) {
+    let (i, found) = tile_list_at(entries.view_of(), at)
+    if !found {
+        entries.push((at.to_u8(), template))
+        entries.copy_within(i + 1, i, entries.len() - 1 - i)
+    }
+    entries[i] = (at.to_u8(), template)
+}
+
+/// Go back to one template for a dense tile if all its formulas have the same.
+priv fn tile_unify(mut t: FormulaTile) {
+    let same = true
+    if t is FormulaTile.Dense { ids } {
+        let first: u32 = 0
+        let last = TILE_SLOTS
+        while ids[last - 1] == 0 { last = last - 1 }
+        for i in 0..last {
+            if ids[i] == 0 { continue }
+            if first == 0 {
+                first = ids[i]
+                if ids[last - 1] != first { same = false }
+            }
+            if ids[i] != first { same = false }
+            if !same { break }
+        }
+    }
+    if same { t = tile_from_list(tile_list(t)) }
+}
+
+/// Take the formula out of a slot that has one. `left` is how many others the tile has.
+priv fn tile_take(mut t: FormulaTile, at: u64, left: u64) {
+    match move std.mem.replace(mut t, FormulaTile.Empty) {
+        FormulaTile.Empty => {},
+        FormulaTile.Uniform { template_id, mask } => {
+            mask[at / 64] = mask[at / 64] & ~(1u64 << (at % 64))
+            if left > 0 { t = FormulaTile.Uniform { template_id, mask } }
+        },
+        FormulaTile.Sparse { entries } => {
+            let (i, found) = tile_list_at(entries.view_of(), at)
+            if found {
+                entries.copy_within(i, i + 1, entries.len() - i - 1)
+                entries.truncate(entries.len() - 1)
+            }
+            t = tile_from_list(move entries)
+        },
+        FormulaTile.Dense { ids } => {
+            ids[at] = 0
+            t = FormulaTile.Dense { ids: move ids }
+            if left == 0 || left == TILE_LIST_MAX / 2 { t = tile_from_list(tile_list(t)) }
+        },
+    }
+}
+
+// ── Places ──────────────────────────────────────────────────────────────────
+
+/// Position of a sheet in `Workbook.sheets`. Ids mostly are positions, until a sheet is deleted.
+@inline
+priv fn sheet_at(wb: Workbook, sheet: SheetId) -> Option<u64> {
+    let guess = sheet.raw.to_u64()
+    if guess < wb.sheets.len() && wb.sheets[guess].id == sheet { return .Some(guess) }
+    wb.sheet_index_by_id.lookup(sheet)
+}
+
+/// Place of the formula in a slot of a column.
+@inline
+priv fn slot_place(x: FormulaTiles, s: Sheet, slot: u64, col: u32) -> Option<u32> {
+    let c = sheet_column(s, col)
+    if c == NO_COLUMN { return .None }
+    let k = slot / TILE_SLOTS
+    if k >= s.columns[c.to_u64()].tiles.len() { return .None }
+    let id = s.columns[c.to_u64()].tiles[k]
+    if id == NO_TILE || tile_get(x.blocks[id.to_u64()].tile, slot % TILE_SLOTS).is_none() { return .None }
+    .Some(id * 256 + (slot % TILE_SLOTS).to_u32())
+}
+
+priv fn formula_place(wb: Workbook, key: StableCellKey) -> Option<u32> {
+    let sidx = sheet_at(wb, key.sheet)?
+    let slot = sheet_row_slot(wb.sheets[sidx], key.row_id)?
+    slot_place(wb.formula_tiles, wb.sheets[sidx], slot.to_u64(), key.col)
+}
+
+/// Template of the formula at a place.
+@inline
+priv fn place_template(wb: Workbook, place: u32) -> u32 {
+    tile_get(wb.formula_tiles.blocks[(place / 256).to_u64()].tile, (place % 256).to_u64()) ?? 0
+}
+
+@inline
+priv fn place_slot(wb: Workbook, place: u32) -> u64 {
+    wb.formula_tiles.blocks[(place / 256).to_u64()].block.to_u64() * TILE_SLOTS + (place % 256).to_u64()
+}
+
+/// Current address of the formula at a place.
+priv fn place_cell(wb: Workbook, place: u32) -> CellAddr {
+    let b = (place / 256).to_u64()
+    let sheet = wb.formula_tiles.blocks[b].sheet
+    let sidx = sheet_at(wb, sheet) ?? 0
+    CellAddr { sheet, row: slot_row(wb.sheets[sidx], place_slot(wb, place).to_u32()), col: wb.formula_tiles.blocks[b].col }
+}
+
+priv fn place_key(wb: Workbook, place: u32) -> StableCellKey {
+    let at = place_cell(wb, place)
+    let sidx = sheet_at(wb, at.sheet) ?? 0
+    StableCellKey { sheet: at.sheet, col: at.col, row_id: wb.sheets[sidx].row_ids[at.row.to_u64()] }
+}
+
+/// One more than the largest place there can be.
+priv fn place_limit(wb: Workbook) -> u64 { wb.formula_tiles.blocks.len() * TILE_SLOTS }
+
+/// Enter a formula, or another template for it. The result in its cell stays.
+priv fn put_formula(mut wb: Workbook, key: StableCellKey, template: u32) -> u32 {
+    let sidx = sheet_at(wb, key.sheet) ?? 0
+    let slot = (sheet_row_slot(wb.sheets[sidx], key.row_id) ?? 0).to_u64()
+    let c = sheet_ensure_column(mut wb.sheets[sidx], key.col)
+    let k = slot / TILE_SLOTS
+    while wb.sheets[sidx].columns[c].tiles.len() <= k { wb.sheets[sidx].columns[c].tiles.push(NO_TILE) }
+    let id = wb.sheets[sidx].columns[c].tiles[k]
+    if id == NO_TILE {
+        let fresh = FormulaBlock { sheet: key.sheet, col: key.col, block: k.to_u32(), count: 0, tile: FormulaTile.Empty }
+        id = match try wb.formula_tiles.free.pop() {
+            .Ok(free) => {
+                wb.formula_tiles.blocks[free.to_u64()] = move fresh
+                free
+            },
+            .Err(_) => {
+                wb.formula_tiles.blocks.push(move fresh)
+                wb.formula_tiles.blocks.len().to_u32() - 1
+            },
+        }
+        wb.sheets[sidx].columns[c].tiles[k] = id
+    }
+    let b = id.to_u64()
+    let at = slot % TILE_SLOTS
+    if tile_get(wb.formula_tiles.blocks[b].tile, at).is_none() {
+        wb.formula_tiles.blocks[b].count = wb.formula_tiles.blocks[b].count + 1
+        wb.formula_count = wb.formula_count + 1
+    }
+    tile_put(mut wb.formula_tiles.blocks[b].tile, at, template)
+    id * 256 + at.to_u32()
+}
+
+/// Take the formula at a place out, leaving its result in the cell.
+priv fn drop_place(mut wb: Workbook, place: u32) {
+    let b = (place / 256).to_u64()
+    let left = wb.formula_tiles.blocks[b].count - 1
+    wb.formula_tiles.blocks[b].count = left
+    wb.formula_count = wb.formula_count - 1
+    tile_take(mut wb.formula_tiles.blocks[b].tile, (place % 256).to_u64(), left.to_u64())
+    if left > 0 { return }
+    let sidx = sheet_at(wb, wb.formula_tiles.blocks[b].sheet) ?? 0
+    let c = sheet_column(wb.sheets[sidx], wb.formula_tiles.blocks[b].col).to_u64()
+    wb.sheets[sidx].columns[c].tiles[wb.formula_tiles.blocks[b].block.to_u64()] = NO_TILE
+    wb.formula_tiles.free.push(b.to_u32())
+}
+
+/// Places of all formulas. They come sheet by sheet and column by column, each in the order of its slots.
+priv fn formula_places(wb: Workbook) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(wb.formula_count)
+    for i in 0..wb.sheets.len() {
+        for col in 0..wb.sheets[i].cols.len() { push_column_places(wb, i, col.to_u32(), mut out) }
+    }
+    out
+}
+
+priv fn push_column_places(wb: Workbook, sidx: u64, col: u32, mut out: Vec<u32>) {
+    let c = sheet_column(wb.sheets[sidx], col)
+    if c == NO_COLUMN { return }
+    for k in 0..wb.sheets[sidx].columns[c.to_u64()].tiles.len() {
+        let id = wb.sheets[sidx].columns[c.to_u64()].tiles[k]
+        if id == NO_TILE { continue }
+        for at in 0..TILE_SLOTS {
+            if tile_get(wb.formula_tiles.blocks[id.to_u64()].tile, at).is_some() { out.push(id * 256 + at.to_u32()) }
+        }
+    }
+}
+
+/// Write the result of the formula at a place into its cell.
+priv fn put_result(mut wb: Workbook, place: u32, v: CellValue) {
+    let b = (place / 256).to_u64()
+    let sidx = sheet_at(wb, wb.formula_tiles.blocks[b].sheet) ?? 0
+    write_slot(mut wb, sidx, place_slot(wb, place), wb.formula_tiles.blocks[b].col, v)
+}
+
+/// Write a value into a cell, whose text is given up.
+priv fn write_slot(mut wb: Workbook, sidx: u64, slot: u64, col: u32, v: CellValue) {
+    let cell = pack_value(mut wb.strings, v)
+    let old = slot_put(mut wb.sheets[sidx], slot, col, cell)
+    if old.tag == TAG_TEXT { string_pool_drop_use(mut wb.strings, packed_text_id(old)) }
+}
+
+/// Whether the cell in a row has a formula.
+@inline
+priv fn row_has_formula(wb: Workbook, sidx: u64, row: u32, col: u32) -> bool {
+    row.to_u64() < wb.sheets[sidx].phys_to_slot.len()
+        && slot_place(wb.formula_tiles, wb.sheets[sidx], wb.sheets[sidx].phys_to_slot[row.to_u64()].to_u64(), col).is_some()
+}
+
+// ── Public API ──────────────────────────────────────────────────────────────
+
+pub fn workbook_formula_count(wb: Workbook) -> u64 { wb.formula_count }
+
+pub fn workbook_has_formula(wb: Workbook, key: StableCellKey) -> bool { formula_place(wb, key).is_some() }
+
+/// Number of the template a formula shares with its copies. It holds until the next change.
+pub fn workbook_get_formula_template_id(wb: Workbook, key: StableCellKey) -> Option<u32> {
+    .Some(place_template(wb, formula_place(wb, key)?))
+}
+
+/// Cells with a formula, sheet by sheet and column by column.
+pub fn workbook_list_formula_keys(wb: Workbook) -> Vec<StableCellKey> {
+    [place_key(wb, p) for p in formula_places(wb)]
+}
+
+/// Formulas whose result is an error, sheet by sheet, and the error.
+pub fn workbook_collect_formula_errors(wb: Workbook) -> Vec<(StableCellKey, CellError)> {
+    let out: Vec<(StableCellKey, CellError)> = Vec.new()
+    if wb.formula_count == 0 { return out }
+    for i in 0..wb.sheets.len() {
+        for col in 0..wb.sheets[i].cols.len() {
+            // Only formulas have errors
+            each_cell_in_column(wb.sheets[i], col.to_u32(), 0, std.u64.MAX) { row, cell =>
+                if cell.tag == TAG_ERR {
+                    out.push((StableCellKey { sheet: wb.sheets[i].id, col: col.to_u32(), row_id: wb.sheets[i].row_ids[row] }, error_from_bits(cell.bits)))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What is in a cell: a literal, or that it has a formula.
+pub fn sheet_get_raw(wb: Workbook, sidx: u64, phys_row: u32, col: u32) -> RawCell {
+    if phys_row.to_u64() >= wb.sheets[sidx].phys_to_slot.len() { return RawCell.Empty }
+    let slot = wb.sheets[sidx].phys_to_slot[phys_row.to_u64()].to_u64()
+    if wb.formula_count > 0 && slot_place(wb.formula_tiles, wb.sheets[sidx], slot, col).is_some() { return RawCell.Formula }
+    packed_raw(wb.strings, slot_cell(wb.sheets[sidx], slot, col))
+}
+
+/// Write a literal into a cell without a formula, and nothing else: no history, no recalculation.
+/// Gives what was there.
+pub fn sheet_set_raw(mut wb: Workbook, sidx: u64, phys_row: u32, col: u32, move cell: RawCell) -> RawCell {
+    while wb.sheets[sidx].row_ids.len() <= phys_row.to_u64() { let _ = sheet_append_empty_row(mut wb.sheets[sidx]) }
+    wb.sheets[sidx].col_count = std.num.max(wb.sheets[sidx].col_count, col + 1)
+    let slot = wb.sheets[sidx].phys_to_slot[phys_row.to_u64()].to_u64()
+    let packed = pack_raw(mut wb.strings, cell)
+    let old = slot_put(mut wb.sheets[sidx], slot, col, packed)
+    let raw = packed_raw(wb.strings, old)
+    if old.tag == TAG_TEXT { string_pool_drop_use(mut wb.strings, packed_text_id(old)) }
+    raw
+}
+
+/// Columns of a row up to the last cell with a value or a formula.
+pub fn workbook_row_width(wb: Workbook, sidx: u64, phys_row: u32) -> u32 {
+    if phys_row.to_u64() >= wb.sheets[sidx].phys_to_slot.len() { return 0 }
+    let slot = wb.sheets[sidx].phys_to_slot[phys_row.to_u64()].to_u64()
+    let width = wb.sheets[sidx].cols.len().to_u32()
+    while width > 0 {
+        if !slot_cell(wb.sheets[sidx], slot, width - 1).is_empty() { return width }
+        if slot_place(wb.formula_tiles, wb.sheets[sidx], slot, width - 1).is_some() { return width }
+        width = width - 1
+    }
+    0
+}
+
+/// `workbook_row_width` of all rows, which takes a look at each column once.
+pub fn workbook_row_widths(wb: Workbook, sidx: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(wb.sheets[sidx].row_ids.len(), 0)
+    for c in 0..wb.sheets[sidx].cols.len() {
+        let col = c.to_u32()
+        each_cell_in_column(wb.sheets[sidx], col, 0, std.u64.MAX) { row, _ => out[row] = col + 1 }
+        let at = sheet_column(wb.sheets[sidx], col)
+        if at == NO_COLUMN { continue }
+        // Formulas without a result
+        for k in 0..wb.sheets[sidx].columns[at.to_u64()].tiles.len() {
+            let id = wb.sheets[sidx].columns[at.to_u64()].tiles[k]
+            if id == NO_TILE { continue }
+            for i in 0..TILE_SLOTS {
+                if tile_get(wb.formula_tiles.blocks[id.to_u64()].tile, i).is_some() {
+                    out[slot_row(wb.sheets[sidx], (k * TILE_SLOTS + i).to_u32()).to_u64()] = col + 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The formulas of a column.
+@derive(Copy)
+pub struct ColumnFormulas {
+    count: u64
+    errors: u64
+    /// Row of the topmost one, or `std.u32.MAX`
+    first_row: u32
+}
+
+pub fn workbook_column_formulas(wb: Workbook, sidx: u64, col: u32) -> ColumnFormulas {
+    let places: Vec<u32> = Vec.new()
+    push_column_places(wb, sidx, col, mut places)
+    let out = ColumnFormulas { count: places.len(), errors: 0, first_row: std.u32.MAX }
+    for p in places.view_of() {
+        let slot = place_slot(wb, p)
+        out.first_row = std.num.min(out.first_row, slot_row(wb.sheets[sidx], slot.to_u32()))
+        if slot_cell(wb.sheets[sidx], slot, col).tag == TAG_ERR { out.errors = out.errors + 1 }
+    }
+    out
+}
