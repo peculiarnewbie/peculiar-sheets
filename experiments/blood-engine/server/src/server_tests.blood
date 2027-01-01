@@ -1019,6 +1019,119 @@ test "http: merges, hidden parts and outlines, with undo and files" {
     }
 }
 
+/// The sheets of a document in their order.
+priv fn tabs_of(client: protocol.Client, id: str) -> Result<str, str> needs { protocol.Transport } {
+    let sheets = client.doc_state(id)?.sheets
+    .Ok(std.text.join([sheets[i].name.clone() for i in 0..sheets.len()], "|"))
+}
+
+priv fn sheet_of(client: protocol.Client, id: str, name: str) -> Result<u32, str> needs { protocol.Transport } {
+    let sheets = client.doc_state(id)?.sheets
+    for i in 0..sheets.len() { if sheets[i].name == name { return .Ok(sheets[i].id) } }
+    .Err("there is no sheet $name")
+}
+
+/// Copied and moved sheets, as a client sees them. `path` is the file to save to.
+priv fn sheets_client(base: str, path: str) -> Result<(), str> needs { protocol.Transport } {
+    let client = protocol.Client.new(base, TEST_TOKEN)
+    let id = client.open_doc(protocol.OpenDocReq { mode: "blank" })?.doc.doc_id.clone()
+    let _ = client.patch(id, parsed_patch("""
+        {"ops":[{"op":"rename_sheet","sheet":"Sheet1","new_name":"Jan"},
+                {"op":"set_table","start":"A1","rows":[["Item","Qty"],["a",1],["b",2],["c",4]]},{"op":"add_table","name":"Sales","range":"A1:B4"},
+                {"op":"set_cell","cell":"D1","value":"=SUM(Jan!B2:B4)"},{"op":"set_cell","cell":"D2","value":"=SUM(Sales[Qty])*10"},
+                {"op":"add_chart","chart_kind":"column","series":[{"values_ref":"Jan!B2:B4"}]},
+                {"op":"set_format","range":"D1","bold":true},{"op":"add_sheet","name":"Mar"},{"op":"set_cell","cell":"Mar!B2","value":100},
+                {"op":"add_sheet","name":"All"},{"op":"set_cell","cell":"All!A1","value":"=SUM(Jan:Mar!B2)"},{"op":"set_cell","cell":"All!A2","value":"=SHEETS()"}]}
+        """)?)?
+    let (jan, all) = (sheet_of(client, id, "Jan")?, sheet_of(client, id, "All")?)
+    assert cell_of(client, id, all, 0, 0)? == "101" && cell_of(client, id, all, 1, 0)? == "3"
+
+    // A dry run tells the effect and leaves nothing
+    let revision = client.doc_state(id)?.doc.revision
+    let tried = client.patch(id, parsed_patch("{\"dry_run\":true,\"ops\":[{\"op\":\"duplicate_sheet\",\"sheet\":\"Jan\"}]}")?)?
+    assert tried.dry_run && tried.structural_changed && tried.summary == "Copied Jan as Jan (2)"
+    assert client.doc_state(id)?.doc.revision == revision && tabs_of(client, id)? == "Jan|Mar|All" && cell_of(client, id, all, 1, 0)? == "3"
+
+    // POST /v1/docs/{id}/patch, as anyone can send it
+    let (status, text) = raw_request(base, true, "/v1/docs/$id/patch", TEST_TOKEN,
+        .Some("{\"ops\":[{\"op\":\"duplicate_sheet\",\"sheet\":\"Jan\",\"new_name\":\"Feb\"},{\"op\":\"set_cell\",\"cell\":\"Feb!B2\",\"value\":50}]}"))
+    assert status == 200 && std.text.contains(text, "Copied Jan as Feb")
+    let feb = sheet_of(client, id, "Feb")?
+    assert tabs_of(client, id)? == "Jan|Feb|Mar|All" && cell_of(client, id, all, 0, 0)? == "151" && cell_of(client, id, all, 1, 0)? == "4"
+    assert cell_of(client, id, feb, 0, 3)? == "56" && cell_of(client, id, feb, 1, 3)? == "560"
+    assert cell_of(client, id, jan, 0, 3)? == "7" && cell_of(client, id, jan, 1, 3)? == "70"
+    let _ = client.undo(id, "a")?
+    assert tabs_of(client, id)? == "Jan|Mar|All" && cell_of(client, id, all, 0, 0)? == "101"
+    let _ = client.redo(id, "a")?
+    assert tabs_of(client, id)? == "Jan|Feb|Mar|All" && sheet_of(client, id, "Feb")? == feb && cell_of(client, id, all, 0, 0)? == "151"
+
+    // Moved out of the range, it no longer counts
+    let (moved, answer) = raw_request(base, true, "/v1/docs/$id/patch", TEST_TOKEN, .Some("{\"ops\":[{\"op\":\"move_sheet\",\"sheet\":\"Feb\",\"to_index\":3}]}"))
+    assert moved == 200 && std.text.contains(answer, "Feb is now sheet 4 of 4")
+    assert tabs_of(client, id)? == "Jan|Mar|All|Feb" && cell_of(client, id, all, 0, 0)? == "101"
+    let _ = client.undo(id, "a")?
+    assert tabs_of(client, id)? == "Jan|Feb|Mar|All" && cell_of(client, id, all, 0, 0)? == "151"
+    let _ = client.redo(id, "a")?
+    let kept = client.patch(id, parsed_patch("{\"ops\":[{\"op\":\"move_sheet\",\"sheet_id\":$feb,\"to_index\":3}]}")?)?
+    assert !kept.structural_changed && kept.summary == "Feb is sheet 4 of 4 already"
+    for (bad, want) in [
+        ("{\"op\":\"move_sheet\",\"sheet\":\"Feb\",\"to_index\":4}", 400u16), ("{\"op\":\"move_sheet\",\"to_index\":1}", 400),
+        ("{\"op\":\"move_sheet\",\"sheet\":\"Nope\",\"to_index\":1}", 404), ("{\"op\":\"duplicate_sheet\",\"sheet\":\"Nope\"}", 404),
+        ("{\"op\":\"duplicate_sheet\",\"sheet\":\"Jan\",\"new_name\":\"feb\"}", 409), ("{\"op\":\"duplicate_sheet\",\"sheet\":\"Jan\",\"new_name\":\" \"}", 400),
+    ] {
+        let (got, _) = raw_request(base, true, "/v1/docs/$id/patch", TEST_TOKEN, .Some("{\"ops\":[$bad]}"))
+        assert got == want
+    }
+
+    for file in ["$path.xlsx", "$path.pswb"] {
+        let now = client.list_docs()?.docs[0].doc_id.clone()
+        let saved = client.save(now, protocol.SaveReq { path: .Some(file.clone()) })?
+        let _ = client.close_doc(now, "a")?
+        let again = client.open_doc(protocol.OpenDocReq { path: .Some(saved.path) })?.doc.doc_id.clone()
+        assert again != now && tabs_of(client, again)? == "Jan|Mar|All|Feb"
+        let (copy, sum) = (sheet_of(client, again, "Feb")?, sheet_of(client, again, "All")?)
+        assert cell_of(client, again, copy, 0, 3)? == "56" && cell_of(client, again, copy, 1, 3)? == "560" && cell_of(client, again, sum, 0, 0)? == "101"
+        assert view_of(client, again, copy, 0, 3)?.fmt.bold
+        let state = client.doc_state(again)?
+        assert state.sheets[0].tables[0].name == "Sales" && state.sheets[3].tables[0].name == "Sales_2"
+        assert state.sheets[3].charts.len() == 1 && state.sheets[3].charts[0].series[0].values_ref == "Feb!B2:B4" && state.sheets[3].charts[0].id != state.sheets[0].charts[0].id
+        // Each still has its own cells
+        let _ = edit(client, again, "{\"op\":\"set_cell\",\"cell\":\"Feb!B3\",\"value\":0}")?
+        assert cell_of(client, again, copy, 1, 3)? == "540" && cell_of(client, again, sheet_of(client, again, "Jan")?, 1, 3)? == "70"
+        let _ = client.undo(again, "a")?
+    }
+    let (_, tools) = raw_request(base, true, "/mcp", TEST_TOKEN, .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"))
+    assert (try std.json.Value.parse(tools)).is_ok()
+    for word in ["duplicate_sheet", "move_sheet", "to_index"] { assert std.text.contains(tools, word) }
+    .Ok(())
+}
+
+test "http: duplicated and moved sheets, with undo and files" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live } {
+        let temp: str = std.sys.Env.var_non_empty("TEMP") ?? "/tmp"
+        let dir = std.path.join(temp, "blood-sheets-copies-${std.sys.Process.pid()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (srv, handle): (http.BoundServer, http.ServerHandle) = bind_server(0)?
+        defer handle.release()
+        let base = "http://127.0.0.1:${srv.port()}"
+        let path = std.path.join(dir, "copies")
+        let state = HttpState.new(TEST_TOKEN, "t", 42)
+        let (ran, outcome) = scope {
+            let clients = fork {
+                let outcome = sheets_client(base, path)
+                let _ = protocol.Client.new(base, TEST_TOKEN).shutdown()
+                outcome
+            }
+            let ran = try { run_server(move srv, handle, state)?; true } catch { _ => false }
+            (ran, std.tasks.Task.join<Result<(), str>, std.tasks.NoError>(move clients).ok() ?? .Err("the client crashed"))
+        }
+        release_state(move state)
+        assert outcome == .Ok(())
+        assert ran
+    }
+}
+
 /// One cell as the viewport sends it.
 priv fn view_of(client: protocol.Client, id: str, sheet: u32, row: u32, col: u32) -> Result<protocol.ViewportCellDto, str> needs { protocol.Transport } {
     let view = client.viewport(id, protocol.ViewportReq { sheet, start_row: row, row_count: 1, start_col: col, col_count: 1 })?

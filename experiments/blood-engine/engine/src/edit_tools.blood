@@ -245,28 +245,65 @@ pub fn workbook_copy_cells(wb: Workbook, sheet: SheetId, r0: u32, c0: u32, r1: u
         a.r1 = std.num.min(a.r1, rows - 1)
         a.c1 = std.num.min(a.c1, cols - 1)
     }
-    for row in a.r0..=a.r1 {
-        let cells: Vec<ClipboardCell> = Vec.with_capacity((a.c1 - a.c0).to_u64() + 1)
-        for col in a.c0..=a.c1 {
-            let input = match sheet_get_raw(wb, sidx, row, col) {
-                RawCell.Empty => CellInput.Empty,
-                RawCell.Int { val } => CellInput.Int { val },
-                RawCell.Float { val } => CellInput.Float { val },
-                RawCell.Bool { val } => CellInput.Bool { val },
-                RawCell.Text { val } => CellInput.Text { val: val.clone() },
-                RawCell.Formula => CellInput.Formula { source: workbook_get_formula_text(wb, sheet, row, col) ?? "" },
-            }
-            let fmt = workbook_get_cell_format(wb, sheet, row, col)
-            cells.push(ClipboardCell {
-                input: move input,
-                value: workbook_get_value(wb, sheet, row, col),
-                fmt,
-                custom_num_fmt: workbook_get_num_fmt_code(wb, fmt.custom_num_fmt_id),
-            })
-        }
-        out.push(move cells)
+    // All that is the same down a column is looked up once: this can be half a million cells
+    let cols: Vec<CopiedColumn> = Vec.with_capacity((a.c1 - a.c0).to_u64() + 1)
+    for col in a.c0..=a.c1 {
+        let at = sheet_column(wb.sheets[sidx], col)
+        cols.push(CopiedColumn {
+            col,
+            at,
+            formulas: wb.formula_count > 0 && at != NO_COLUMN && !wb.sheets[sidx].columns[at.to_u64()].tiles.is_empty(),
+            fmt: sheet_get_col_format(wb.sheets[sidx], col),
+        })
     }
+    out.reserve((a.r1 - a.r0).to_u64() + 1)
+    for row in a.r0..=a.r1 { out.push(copy_row(wb, sidx, row, cols)) }
     out
+}
+
+@derive(Copy)
+priv struct CopiedColumn {
+    col: u32
+    /// Position in `Sheet.columns`, or `NO_COLUMN`
+    at: u32
+    /// It may have some
+    formulas: bool
+    fmt: CellFormat
+}
+
+priv fn copy_row(wb: Workbook, sidx: u64, row: u32, cols: Vec<CopiedColumn>) -> Vec<ClipboardCell> {
+    let s = wb.sheets[sidx]
+    let inside = row.to_u64() < s.phys_to_slot.len()
+    let slot = if inside { s.phys_to_slot[row.to_u64()].to_u64() } else { 0u64 }
+    let styled = if inside { slot_style_width(s, slot) } else { 0u32 }
+    let arrays = !wb.spills.blocks.is_empty()
+    let cells: Vec<ClipboardCell> = Vec.with_capacity(cols.len())
+    for k in 0..cols.len() {
+        let col = cols[k].col
+        let cell = if inside && cols[k].at != NO_COLUMN { column_cell(s.columns[cols[k].at.to_u64()], slot) } else { packed_empty() }
+        let formula = inside && cols[k].formulas && slot_place(wb.formula_tiles, s, slot, col).is_some()
+        let input = if formula {
+            CellInput.Formula { source: workbook_get_formula_text(wb, s.id, row, col) ?? "" }
+        } else {
+            match cell.tag {
+                TAG_INT => CellInput.Int { val: cell.bits.to_i64() },
+                TAG_FLOAT => CellInput.Float { val: std.f64.from_bits(cell.bits) },
+                TAG_BOOL => CellInput.Bool { val: cell.bits != 0 },
+                TAG_TEXT => CellInput.Text { val: string_pool_get(wb.strings, packed_text_id(cell)).to_owned() },
+                _ => CellInput.Empty,
+            }
+        }
+        let value = if cell.tag == TAG_EMPTY && arrays && !formula { spilled_value(wb, s.id, row, col) } else { packed_value(wb.strings, cell) }
+        let style: u32 = if col < styled { slot_style(s, slot, col) } else { 0 }
+        let fmt = if style != 0 { wb.styles[style.to_u64()] } else { cols[k].fmt }
+        cells.push(ClipboardCell {
+            input: move input,
+            value: move value,
+            fmt,
+            custom_num_fmt: if fmt.custom_num_fmt_id == 0 { .None } else { workbook_get_num_fmt_code(wb, fmt.custom_num_fmt_id) },
+        })
+    }
+    cells
 }
 
 /// Paste cells from `workbook_copy_cells` at a destination, as one undo step. `src_r0` and `src_c0`

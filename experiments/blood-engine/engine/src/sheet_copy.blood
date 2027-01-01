@@ -1,0 +1,434 @@
+namespace engine
+
+// Moving a sheet to another place among the tabs, and making a copy of one.
+//
+// Both are single undo steps. History keeps no copied cells: redoing a copy makes it again, from a source
+// that is then as it was, and with the same ids. So what was undone after it finds its sheet again.
+
+/// Longest name a sheet can have in Excel. Only names made up here keep to it.
+const MAX_MADE_UP_NAME: u64 = 31
+
+/// How a copy of a sheet was made, and what it changed elsewhere.
+pub struct SheetDuplicate {
+    source: SheetId
+    sheet: SheetId
+    index: u32
+    name: str
+    /// Charts, pivot tables and arrays of the copy are numbered from these on
+    first_chart_id: u32
+    first_pivot_id: u32
+    first_stamp: u64
+    /// Formulas and names that were waiting for a sheet with this name
+    formula_patches: FormulaPatches
+    name_patches: Vec<NamePatch>
+}
+
+/// What references in the copy have to follow.
+priv struct CopyTargets {
+    from: SheetId
+    to: SheetId
+    to_name: str
+    /// New names of tables by their old ones in lowercase
+    tables: Map<str, str>
+}
+
+priv struct CopiedFormula {
+    key: StableCellKey
+    template: u32
+    stamp: u64
+    raw_source: Option<str>
+}
+
+// ── Public API ──────────────────────────────────────────────────────────────
+
+/// Move a sheet to another place among the tabs, counted from 0 with the sheet itself taken out, as one
+/// undo step. References to several sheets, as in `SUM(Jan:Dec!B4)`, then take in the sheets that
+/// lie between the two now. Does nothing if the sheet is there already.
+pub fn workbook_move_sheet(mut wb: Workbook, sheet: SheetId, new_index: u32) -> Result<ChangeSet, str> {
+    let .Some(old) = wb.sheet_index_by_id.lookup(sheet) else { return .Err("unknown sheet") }
+    if new_index.to_u64() >= wb.sheets.len() { return .Err("the workbook has only ${wb.sheets.len()} sheets") }
+    if old == new_index.to_u64() { return .Ok(empty_change_set(wb.revision)) }
+    place_sheet(mut wb, sheet, new_index)
+    wb.revision = wb.revision + 1
+    let cs = empty_change_set(wb.revision)
+    cs.structural_changed = true
+    recalc_into(mut wb, [], mut cs)
+    push_history(mut wb, HistoryEntry.MoveSheet { sheet, old_index: old.to_u32(), new_index })
+    .Ok(move cs)
+}
+
+/// Copy a sheet with all there is on it, as one undo step: contents, formats, sizes, hidden parts, rules,
+/// links, notes, tables, charts, pivot tables and the names only it can see. References of the sheet to itself
+/// mean the copy there; those to other sheets, and to several sheets at once, stay as they are.
+/// Tables get a new name, which the formulas of the copy use. Without `new_name` it is called `Data (2)`,
+/// and without `insert_at` it comes right after the sheet. Of what an `.xlsx` file had and we do not know,
+/// pictures and other parts of their own stay with the source only.
+pub fn workbook_duplicate_sheet(
+    mut wb: Workbook,
+    source: SheetId,
+    new_name: Option<str>,
+    insert_at: Option<u32>,
+) -> Result<(SheetId, ChangeSet), str> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(source) else { return .Err("unknown sheet") }
+    let index = insert_at ?? (sidx.to_u32() + 1)
+    if index.to_u64() > wb.sheets.len() { return .Err("the workbook has only ${wb.sheets.len()} sheets") }
+    let name = match new_name {
+        .Some(text) => {
+            if text.trim().is_empty() { return .Err("a sheet needs a name") }
+            if workbook_find_sheet_id(wb, text).is_some() { return .Err("there is a sheet \"${text}\" already") }
+            text.clone()
+        },
+        .None => free_copy_name(wb, wb.sheets[sidx].name),
+    }
+    if wb.sheets[sidx].charts.len() >= (std.u32.MAX - wb.next_chart_id).to_u64() { return .Err("too many charts") }
+    if wb.sheets[sidx].pivots.len() >= (std.u32.MAX - wb.next_pivot_id).to_u64() { return .Err("too many pivot tables") }
+
+    let sheet = SheetId { raw: wb.next_sheet_id }
+    wb.next_sheet_id = wb.next_sheet_id + 1
+    let copy = SheetDuplicate {
+        source,
+        sheet,
+        index,
+        name: move name,
+        first_chart_id: wb.next_chart_id,
+        first_pivot_id: wb.next_pivot_id,
+        first_stamp: wb.next_stamp,
+        formula_patches: formula_patches_new(),
+        name_patches: Vec.new(),
+    }
+    let dirty: Vec<StableCellKey> = Vec.new()
+    make_sheet_copy(mut wb, mut copy, mut dirty)
+    wb.revision = wb.revision + 1
+    let cs = empty_change_set(wb.revision)
+    cs.structural_changed = true
+    recalc_into(mut wb, dirty.view_of(), mut cs)
+    push_history(mut wb, HistoryEntry.DuplicateSheet { copy: move copy })
+    .Ok((sheet, move cs))
+}
+
+// ── Order of the Tabs ───────────────────────────────────────────────────────
+
+/// Put a sheet at another place, as far as there are that many, without recalculating.
+priv fn place_sheet(mut wb: Workbook, sheet: SheetId, index: u32) {
+    let .Some(from) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    let to = std.num.min(index.to_u64(), wb.sheets.len() - 1)
+    let .Ok(taken) = try wb.sheets.remove(from) else { return }
+    let _ = try wb.sheets.insert(to, move taken)
+    index_sheets_from(mut wb, std.num.min(from, to))
+    // References to several sheets go by the order, and INDIRECT may have one
+    mark_live_formulas(mut wb)
+}
+
+priv fn index_sheets_from(mut wb: Workbook, first: u64) {
+    for i in first..wb.sheets.len() { wb.sheet_index_by_id.insert(wb.sheets[i].id, i) }
+}
+
+// ── Names ───────────────────────────────────────────────────────────────────
+
+/// `Data (2)` for a copy of `Data` or of `Data (2)`, or the next number that no sheet has.
+priv fn free_copy_name(wb: Workbook, name: str) -> str {
+    let base = without_number(name)
+    let n: u64 = 2
+    loop {
+        let tail = " ($n)"
+        let made = "${shortened(base, MAX_MADE_UP_NAME - tail.len())}$tail"
+        if workbook_find_sheet_id(wb, made).is_none() { return made }
+        n = n + 1
+    }
+}
+
+/// A name without the ` (2)` at its end.
+priv fn without_number(name: str) -> str {
+    if !name.ends_with(")") { return name.clone() }
+    let at = name.len() - 1
+    while at > 0 && is_digit(name.byte(at - 1)) { at = at - 1 }
+    if at == name.len() - 1 || at < 3 || name.byte(at - 1) != 40 || name.byte(at - 2) != 32 { return name.clone() }
+    name[0..at - 2].clone()
+}
+
+/// The first characters of a text.
+priv fn shortened(text: str, limit: u64) -> str {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        // Not a byte inside a character
+        if text.byte(i) & 0xC0 == 0x80 { continue }
+        if count == limit { return text[0..i].trim_end().clone() }
+        count = count + 1
+    }
+    text.clone()
+}
+
+/// New names for tables, by their old ones in lowercase: `Sales_2` for `Sales`, and `Sales_3` for
+/// `Sales_2` if there is a `Sales`.
+priv fn free_table_names(wb: Workbook, tables: Vec<SheetTable>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let taken: Set<str> = Set.new()
+    for i in 0..tables.len() {
+        let base = tables[i].name.clone()
+        let end = base.len()
+        while end > 0 && is_digit(base.byte(end - 1)) { end = end - 1 }
+        if end < base.len() && end > 1 && base.byte(end - 1) == 95 && table_position(wb, base[0..end - 1]).is_some() {
+            base = base[0..end - 1].clone()
+        }
+        let n: u64 = 2
+        loop {
+            let tail = "_$n"
+            let made = "${shortened(base, MAX_NAME_LEN / 4 - tail.len())}$tail"
+            if table_name_problem(wb, made).is_none() && taken.insert(std.text.ascii_lower_str(made)) {
+                out.insert(std.text.ascii_lower_str(tables[i].name), move made)
+                break
+            }
+            n = n + 1
+        }
+    }
+    out
+}
+
+// ── Making and Dropping a Copy ──────────────────────────────────────────────
+
+/// Make the copy that `copy` describes, and put into it what had to change elsewhere. Without
+/// recalculating: what has to be is in `dirty_formulas`.
+priv fn make_sheet_copy(mut wb: Workbook, mut copy: SheetDuplicate, mut dirty_formulas: Vec<StableCellKey>) {
+    let .Some(from) = wb.sheet_index_by_id.lookup(copy.source) else { return }
+    // Creating sheets is no undo step, so since then there can be another one with the name
+    if workbook_find_sheet_id(wb, copy.name).is_some() { copy.name = free_copy_name(wb, copy.name) }
+    let targets = CopyTargets {
+        from: copy.source,
+        to: copy.sheet,
+        to_name: copy.name.clone(),
+        tables: free_table_names(wb, wb.sheets[from].tables),
+    }
+    let formulas = formulas_to_copy(wb, from)
+
+    // The copy has all values, but no formulas yet
+    let next = wb.sheets[from].clone()
+    next.id = copy.sheet
+    next.name = copy.name.clone()
+    for i in 0..next.columns.len() { next.columns[i].tiles = Vec.new() }
+    for i in 0..next.tables.len() {
+        let lower = std.text.ascii_lower_str(next.tables[i].name)
+        if targets.tables.lookup(lower) is .Some(name) { next.tables[i].name = move name }
+    }
+    for i in 0..next.pivots.len() {
+        next.pivots[i].id = copy.first_pivot_id + i.to_u32()
+        if next.pivots[i].source_sheet == copy.source { next.pivots[i].source_sheet = copy.sheet }
+    }
+    wb.next_pivot_id = std.num.max(wb.next_pivot_id, copy.first_pivot_id + next.pivots.len().to_u32())
+    for i in 0..next.charts.len() { next.charts[i].id = copy.first_chart_id + i.to_u32() }
+    wb.next_chart_id = std.num.max(wb.next_chart_id, copy.first_chart_id + next.charts.len().to_u32())
+    let at = std.num.min(copy.index.to_u64(), wb.sheets.len())
+    let _ = try wb.sheets.insert(at, move next)
+    index_sheets_from(mut wb, at)
+    wb.sheet_names_by_id.insert(copy.sheet, copy.name.clone())
+    wb.sheet_id_by_lower_name.insert(std.text.ascii_lower_str(copy.name), copy.sheet)
+    copy_rule_texts(mut wb, at, targets)
+    copy_kept_xlsx(mut wb, copy.source, copy.sheet)
+
+    // Names come before the formulas that use them
+    for i in 0..wb.name_records.len() {
+        if wb.name_records[i].scope != .Some(copy.source) { continue }
+        let rec = name_record_clone(wb.name_records[i])
+        rec.scope = .Some(copy.sheet)
+        let _ = ast_follow_copy(mut rec.ast, targets)
+        let lower = rec.lower.clone()
+        // It goes behind the one of the source or further: ids count up
+        put_name(mut wb, lower, .Some(copy.sheet), .Some(move rec))
+    }
+    install_copied(mut wb, move formulas, targets, copy.first_stamp)
+
+    let bound: Vec<StableCellKey> = Vec.new()
+    copy.name_patches = edit_names(mut wb, copy.sheet, RefEdit.BindSheet, mut bound)
+    copy.formula_patches = bind_waiting_formulas(mut wb, std.text.ascii_lower_str(copy.name), copy.sheet)
+    for i in 0..copy.formula_patches.items.len() { bound.push(copy.formula_patches.items[i].key) }
+    // Those of the copy go with it
+    copy.formula_patches.items = [p for p in copy.formula_patches.items if p.key.sheet != copy.sheet]
+    let tables = table_names(wb.sheets[at].tables)
+    rebind_name_users(mut wb, tables.view_of(), mut bound)
+    for key in bound { if key.sheet != copy.sheet { dirty_formulas.push(key) } }
+    cells_moved(mut wb, copy.sheet, mut dirty_formulas)
+    for key in formula_keys_from_col(wb, copy.sheet, 0) { dirty_formulas.push(key) }
+}
+
+/// Take a copy away again, when everything after it is undone.
+priv fn drop_sheet_copy(mut wb: Workbook, copy: SheetDuplicate, mut dirty_formulas: Vec<StableCellKey>) {
+    let sheet = copy.sheet
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return }
+    for key in formula_keys_from_col(wb, sheet, 0) {
+        if move take_formula(mut wb, key) is .Some(f) { template_release(mut wb.templates, f.template) }
+    }
+    let tables = table_names(wb.sheets[sidx].tables)
+    forget_sheet_name(mut wb, sheet, sidx)
+    let _ = wb.sheet_names_by_id.remove(sheet)
+    let _ = wb.sheet_index_by_id.remove(sheet)
+    let _ = try wb.sheets.remove(sidx)
+    index_sheets_from(mut wb, sidx)
+    xlsx_forget_sheet(mut wb, sheet)
+    cells_moved(mut wb, sheet, mut dirty_formulas)
+
+    apply_patches(mut wb, copy.formula_patches, copy.name_patches.view_of(), true, mut dirty_formulas)
+    drop_names_of_sheet(mut wb, sheet)
+    forget_named_programs(mut wb.templates, sheet)
+    rebind_name_users(mut wb, tables.view_of(), mut dirty_formulas)
+    for key in dep_graph_referencers_of_sheet(wb, sheet) { dirty_formulas.push(key) }
+}
+
+priv fn formulas_to_copy(wb: Workbook, sidx: u64) -> Vec<CopiedFormula> {
+    let out: Vec<CopiedFormula> = Vec.new()
+    if wb.formula_count == 0 { return out }
+    for col in 0..wb.sheets[sidx].cols.len() {
+        let places: Vec<u32> = Vec.new()
+        push_column_places(wb, sidx, col.to_u32(), mut places)
+        for p in places {
+            let key = place_key(wb, p)
+            out.push(CopiedFormula {
+                key,
+                template: place_template(wb, p),
+                stamp: wb.spills.stamps.lookup(key) ?? 0,
+                raw_source: formula_raw_source(wb, key),
+            })
+        }
+    }
+    out
+}
+
+/// Enter the formulas in the copy. All that mean no certain sheet or table share the template of their source.
+priv fn install_copied(mut wb: Workbook, move formulas: Vec<CopiedFormula>, targets: CopyTargets, first_stamp: u64) {
+    // Arrays entered earlier still come first
+    let stamps: Vec<u64> = [f.stamp for f in formulas if f.stamp != 0]
+    stamps.sort()
+    let order: Map<u64, u64> = Map.new()
+    for i in 0..stamps.len() { order.insert(stamps[i], first_stamp + i) }
+    wb.next_stamp = std.num.max(wb.next_stamp, first_stamp + stamps.len())
+
+    let made: Map<u32, u32> = Map.new()
+    for f in move formulas {
+        let key = StableCellKey { sheet: targets.to, ..f.key }
+        let template: u32 = match made.lookup(f.template) {
+            .Some(known) => {
+                let i = known.to_u64()
+                wb.templates.items[i].uses = wb.templates.items[i].uses + 1
+                known
+            },
+            .None => {
+                let (row, col) = formula_cell(wb, key)
+                let ast = template_formula(wb.templates, f.template, row, col)
+                let _ = ast_follow_copy(mut ast, targets)
+                let t = template_intern(mut wb.templates, move ast, row, col)
+                made.insert(f.template, t)
+                t
+            },
+        }
+        install_template(mut wb, key, TakenFormula {
+            template,
+            raw_source: clone_opt_str(f.raw_source),
+            stamp: if f.stamp == 0 { 0 } else { order.lookup(f.stamp) ?? 0 },
+            drawn: .None,
+        })
+    }
+}
+
+/// Have the references of a copied formula that mean the source, or a table on it, mean the copy.
+priv fn ast_follow_copy(mut a: ExprArena, t: CopyTargets) -> bool {
+    let changed = false
+    for i in 0..a.nodes.len() {
+        let next: Option<ExprNode> = match a.nodes[i] {
+            ExprNode.CellRef { r } => {
+                if r.target_sheet == .Some(t.from) { .Some(ExprNode.CellRef { r: cell_ref_of_copy(r, t) }) } else { .None }
+            },
+            ExprNode.SpillRef { r } => {
+                if r.target_sheet == .Some(t.from) { .Some(ExprNode.SpillRef { r: cell_ref_of_copy(r, t) }) } else { .None }
+            },
+            ExprNode.RangeRef { r } => {
+                if r.target_sheet == .Some(t.from) {
+                    let to = range_ref_clone(r)
+                    to.target_sheet = .Some(t.to)
+                    to.sheet_name = .Some(t.to_name.clone())
+                    .Some(ExprNode.RangeRef { r: move to })
+                } else {
+                    .None
+                }
+            },
+            ExprNode.NameRef { name } => match t.tables.lookup(std.text.ascii_lower_str(name)) {
+                .Some(to) => .Some(ExprNode.NameRef { name: to.clone() }),
+                .None => .None,
+            },
+            ExprNode.TableRef { r } => match t.tables.lookup(std.text.ascii_lower_str(r.table)) {
+                .Some(name) => {
+                    let to = table_ref_clone(r)
+                    to.table = name.clone()
+                    .Some(ExprNode.TableRef { r: move to })
+                },
+                .None => .None,
+            },
+            _ => .None,
+        }
+        if move next is .Some(node) {
+            a.nodes[i] = move node
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn cell_ref_of_copy(r: CellRefNode, t: CopyTargets) -> CellRefNode {
+    let to = cell_ref_clone(r)
+    to.target_sheet = .Some(t.to)
+    to.sheet_name = .Some(t.to_name.clone())
+    to
+}
+
+/// Do the same for the formulas that rules and charts of the copy have as text.
+priv fn copy_rule_texts(mut wb: Workbook, sidx: u64, t: CopyTargets) {
+    for i in 0..wb.sheets[sidx].cond_formats.len() {
+        let kind = cond_kind_map(wb.sheets[sidx].cond_formats[i].kind, { text => text_of_copy(wb, t, text) })
+        wb.sheets[sidx].cond_formats[i].kind = move kind
+    }
+    for i in 0..wb.sheets[sidx].validations.len() {
+        let kind = validation_kind_map(wb.sheets[sidx].validations[i].kind, { text => text_of_copy(wb, t, text) })
+        wb.sheets[sidx].validations[i].kind = move kind
+    }
+    for i in 0..wb.sheets[sidx].charts.len() {
+        let chart = wb.sheets[sidx].charts[i].clone()
+        chart.categories_ref = chart_ref_of_copy(wb, t, chart.categories_ref)
+        for k in 0..chart.series.len() {
+            chart.series[k].values_ref = chart_ref_of_copy(wb, t, chart.series[k].values_ref)
+            // Else it is a label, or a cell of whatever sheet the chart is on
+            if chart.series[k].name.contains("!") { chart.series[k].name = chart_ref_of_copy(wb, t, chart.series[k].name) }
+        }
+        wb.sheets[sidx].charts[i] = move chart
+    }
+}
+
+priv fn text_of_copy(wb: Workbook, t: CopyTargets, source: str) -> str {
+    if !source.starts_with("=") { return source.clone() }
+    let .Some(ast) = move rule_ast(wb, source) else { return source.clone() }
+    if ast_follow_copy(mut ast, t) { format_formula(ast, wb.sheet_names_by_id) } else { source.clone() }
+}
+
+priv fn chart_ref_of_copy(wb: Workbook, t: CopyTargets, text: str) -> str {
+    if text.is_empty() { return "" }
+    let out = text_of_copy(wb, t, "=$text")
+    out[1..out.len()].clone()
+}
+
+/// Keep for the copy what the file had for its source, as far as it is no part of its own.
+priv fn copy_kept_xlsx(mut wb: Workbook, source: SheetId, sheet: SheetId) {
+    let .Some(k) = move std.mem.replace(mut wb.xlsx_passthrough, .None) else { return }
+    if xlsx_kept_index(k, source) is .Some(at) {
+        // The page setup names the settings of a printer, but means as much without them
+        let elements: Vec<XlsxKeptXml> = Vec.new()
+        for e in k.sheets[at].elements {
+            if !e.rel_id.is_empty() && e.name != "pageSetup" { continue }
+            elements.push(XlsxKeptXml { name: e.name.clone(), attrs: e.attrs.clone(), body: e.body.clone(), rel_id: "" })
+        }
+        let next = XlsxKeptSheet {
+            sheet,
+            very_hidden: k.sheets[at].very_hidden,
+            properties: k.sheets[at].properties.clone(),
+            view_attrs: k.sheets[at].view_attrs.clone(),
+            elements: move elements,
+        }
+        k.sheets.push(move next)
+    }
+    wb.xlsx_passthrough = .Some(move k)
+}

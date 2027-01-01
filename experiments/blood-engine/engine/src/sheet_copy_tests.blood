@@ -1,0 +1,408 @@
+namespace engine
+
+// Moving and duplicating sheets.
+
+priv fn sc_tabs(wb: Workbook) -> str {
+    std.text.join([wb.sheets[i].name.clone() for i in 0..wb.sheets.len()], "|")
+}
+
+/// What every other state has, and the sheets by name and id.
+priv fn sc_state(wb: Workbook) -> Vec<str> {
+    let out = bi_state(wb)
+    for i in 0..wb.sheets.len() {
+        let s = wb.sheets[i]
+        out.push("tab ${i} ${s.name} ${s.id.raw} hidden ${s.hidden}")
+        out.push("found ${(workbook_find_sheet_id(wb, s.name) ?? SheetId { raw: 99 }).raw} at ${wb.sheet_index_by_id.lookup(s.id) ?? 99} as ${workbook_find_sheet_name(wb, s.id) ?? "?"}")
+    }
+    out.push("maps ${wb.sheet_index_by_id.len()} ${wb.sheet_id_by_lower_name.len()} ${wb.sheet_names_by_id.len()}")
+    out
+}
+
+/// Whether all results are what they should be. Evaluating an array formula anew takes other means.
+priv fn sc_check(wb: Workbook) -> str { if wb.spills.formulas.is_empty() { fz_check_caches(wb) } else { ar_check_table(wb) } }
+
+priv fn sc_undo_redo(mut wb: Workbook, before: Vec<str>) -> str {
+    let after = sc_state(wb)
+    for _ in 0..2 {
+        if workbook_undo(mut wb).is_none() { return "nothing to undo" }
+        let undone = fz_diff(before, sc_state(wb))
+        if undone != "" { return "undo: ${undone}" }
+        if sc_check(wb) != "" { return "undo: ${sc_check(wb)}" }
+        if workbook_redo(mut wb).is_none() { return "nothing to redo" }
+        let redone = fz_diff(after, sc_state(wb))
+        if redone != "" { return "redo: ${redone}" }
+        if sc_check(wb) != "" { return "redo: ${sc_check(wb)}" }
+    }
+    ""
+}
+
+priv fn sc_copy(mut wb: Workbook, source: SheetId) -> SheetId {
+    match move workbook_duplicate_sheet(mut wb, source, .None, .None) {
+        .Ok((id, _)) => id,
+        .Err(_) => SheetId { raw: 999 },
+    }
+}
+
+priv fn sc_formula(wb: Workbook, sheet: SheetId, row: u32, col: u32) -> str {
+    workbook_get_formula_text(wb, sheet, row, col) ?? "-"
+}
+
+/// Three months with a number each, and a sheet "Year" that adds them up.
+priv fn sc_year() -> Workbook {
+    let wb = workbook_new()
+    for name in ["Jan", "Feb", "Mar", "Year"] { let _ = workbook_create_sheet(mut wb, name.clone(), 5, 4) }
+    for i in 0u32..3 { st_type(mut wb, SheetId { raw: i }, 0, 0, "${i + 1}") }
+    st_type(mut wb, SheetId { raw: 3 }, 0, 0, "=SUM(Jan:Feb!A1)")
+    st_type(mut wb, SheetId { raw: 3 }, 1, 0, "=SHEET()")
+    st_type(mut wb, SheetId { raw: 3 }, 2, 0, "=SHEETS()")
+    st_type(mut wb, SheetId { raw: 3 }, 3, 0, "=SHEET(Mar!A1)")
+    wb
+}
+
+// ── Moving ──────────────────────────────────────────────────────────────────
+
+test "sheet_copy: moving a sheet changes what lies between two others" {
+    let wb = sc_year()
+    let year = SheetId { raw: 3 }
+    assert bi_cells(wb, year, 0, 0, 3, 0) == "3 / 4 / 4 / 3"
+    let before = sc_state(wb)
+    let steps = wb.history.undo_stack.len()
+    let .Ok(cs) = move workbook_move_sheet(mut wb, SheetId { raw: 2 }, 1) else {
+        assert false
+        return
+    }
+    assert cs.structural_changed && sc_tabs(wb) == "Jan|Mar|Feb|Year"
+    assert bi_cells(wb, year, 0, 0, 3, 0) == "6 / 4 / 4 / 2"
+    assert sc_formula(wb, year, 3, 0) == "=SHEET(Mar!A1)"
+    assert wb.history.undo_stack.len() == steps + 1
+    assert sc_undo_redo(mut wb, before) == ""
+
+    assert workbook_move_sheet(mut wb, year, 0).is_ok()
+    assert sc_tabs(wb) == "Year|Jan|Mar|Feb" && bi_cells(wb, year, 0, 0, 3, 0) == "6 / 1 / 4 / 3"
+    // Ids stay, so edits find their sheet
+    st_type(mut wb, SheetId { raw: 2 }, 0, 0, "10")
+    assert xt_shown(wb, year, 0, 0) == "13"
+}
+
+test "sheet_copy: moving a sheet to where it is does nothing" {
+    let wb = sc_year()
+    let before = sc_state(wb)
+    let (steps, revision) = (wb.history.undo_stack.len(), wb.revision)
+    let .Ok(cs) = move workbook_move_sheet(mut wb, SheetId { raw: 1 }, 1) else {
+        assert false
+        return
+    }
+    assert !cs.structural_changed && cs.dirty_cells.is_empty()
+    assert workbook_move_sheet(mut wb, SheetId { raw: 1 }, 4).is_err()
+    assert workbook_move_sheet(mut wb, SheetId { raw: 9 }, 0).is_err()
+    assert wb.history.undo_stack.len() == steps && wb.revision == revision
+    assert fz_diff(before, sc_state(wb)) == ""
+}
+
+test "sheet_copy: a changed order of sheets is saved" {
+    let wb = sc_year()
+    let _ = workbook_set_defined_name(mut wb, "Own", .Some(SheetId { raw: 2 }), "=Mar!$$A$$1*2")
+    st_type(mut wb, SheetId { raw: 2 }, 1, 0, "=Own")
+    assert workbook_move_sheet(mut wb, SheetId { raw: 2 }, 0).is_ok()
+    assert workbook_duplicate_sheet(mut wb, SheetId { raw: 2 }, .None, .Some(4)).is_ok()
+    let .Ok(loaded) = move workbook_load_snapshot(workbook_save_snapshot(wb).view_of()) else {
+        assert false
+        return
+    }
+    assert fz_diff(bi_state(wb), bi_state(loaded)) == "" && sc_tabs(loaded) == "Mar|Jan|Feb|Year|Mar (2)"
+    let file = xt_load(xt_save(wb, []).view_of()).wb
+    assert sc_tabs(file) == "Mar|Jan|Feb|Year|Mar (2)"
+    for i in 0..5 {
+        for r in 0u32..4 { assert xt_shown(file, file.sheets[i].id, r, 0) == xt_shown(wb, wb.sheets[i].id, r, 0) }
+    }
+    assert sc_formula(file, file.sheets[4].id, 1, 0) == "=Own" && xt_shown(file, file.sheets[4].id, 1, 0) == "6"
+}
+
+// ── Duplicating ─────────────────────────────────────────────────────────────
+
+test "sheet_copy: a copied sheet counts on its own" {
+    let wb = bi_book()
+    for r in 1u32..7 { st_type(mut wb, ST_A, r, 4, "=C${r + 1}*D${r + 1}*Summary!$$A$$1") }
+    st_type(mut wb, ST_B, 0, 0, "2")
+    st_type(mut wb, ST_A, 8, 4, "=SUM(Data!E2:E7)")
+    st_type(mut wb, ST_A, 9, 4, "=SUM(Data:Summary!A1)")
+    st_type(mut wb, ST_A, 10, 4, "=INDIRECT(\"Data!C2\")")
+    st_type(mut wb, ST_B, 1, 0, "=SUM(Data!E2:E7)")
+    st_type(mut wb, ST_B, 2, 0, "=SHEETS()")
+    st_type(mut wb, ST_B, 3, 0, "='data (2)'!E9")
+    st_type(mut wb, ST_B, 4, 0, "=IFERROR(INDIRECT(\"'Data (2)'!C2\"), \"none\")")
+    assert bi_cells(wb, ST_B, 1, 0, 4, 0) == "212 / 2 / #REF! / none"
+    let before = sc_state(wb)
+    let steps = wb.history.undo_stack.len()
+
+    let copy = sc_copy(mut wb, ST_A)
+    assert sc_tabs(wb) == "Data|Data (2)|Summary" && wb.history.undo_stack.len() == steps + 1
+    assert sc_formula(wb, copy, 1, 4) == "=C2*D2*Summary!$$A$$1"
+    assert sc_formula(wb, copy, 8, 4) == "=SUM('Data (2)'!E2:E7)"
+    assert sc_formula(wb, copy, 9, 4) == "=SUM(Data:Summary!A1)"
+    assert sc_formula(wb, copy, 10, 4) == "=INDIRECT(\"Data!C2\")"
+    assert sc_formula(wb, ST_A, 8, 4) == "=SUM(Data!E2:E7)"
+    assert bi_cells(wb, ST_B, 1, 0, 4, 0) == "212 / 3 / 212 / 10"
+    assert sc_undo_redo(mut wb, before) == ""
+
+    // Each has its own cells from here on
+    st_type(mut wb, copy, 1, 2, "110")
+    assert xt_shown(wb, copy, 8, 4) == "612" && xt_shown(wb, ST_A, 8, 4) == "212" && xt_shown(wb, ST_B, 3, 0) == "612"
+    st_type(mut wb, ST_A, 1, 2, "0")
+    assert xt_shown(wb, copy, 8, 4) == "612" && xt_shown(wb, ST_A, 8, 4) == "172"
+    let _ = workbook_insert_rows(mut wb, copy, 2, 3)
+    assert sc_formula(wb, copy, 11, 4) == "=SUM('Data (2)'!E2:E10)" && sc_formula(wb, ST_A, 8, 4) == "=SUM(Data!E2:E7)"
+    assert fz_check_caches(wb) == "" && fz_check_rows(mut wb) == ""
+    while wb.history.undo_stack.len() > steps { let _ = workbook_undo(mut wb) }
+    assert fz_diff(before, sc_state(wb)) == ""
+    for _ in 0..4 { assert workbook_redo(mut wb).is_some() }
+    assert xt_shown(wb, copy, 11, 4) == "612" && fz_check_caches(wb) == ""
+}
+
+test "sheet_copy: copies of formulas share their templates" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Data", 400, 4)
+    let writes: Vec<CellWriteOp> = Vec.new()
+    for r in 0u32..400 {
+        writes.push(CellWriteOp { sheet: s, row: r, col: 0, input: CellInput.Int { val: r.to_i64() } })
+        writes.push(CellWriteOp { sheet: s, row: r, col: 1, input: CellInput.Formula { source: "=A${r + 1}*2" } })
+    }
+    let _ = workbook_set_cells(mut wb, move writes)
+    let templates = wb.templates.items.len()
+    let copy = sc_copy(mut wb, s)
+    assert wb.templates.items.len() == templates && workbook_formula_count(wb) == 800
+    assert xt_shown(wb, copy, 399, 1) == "798"
+    let _ = workbook_undo(mut wb)
+    assert workbook_formula_count(wb) == 400 && xt_shown(wb, s, 399, 1) == "798"
+}
+
+test "sheet_copy: names of copied sheets" {
+    let wb = workbook_new()
+    let s = workbook_create_sheet(mut wb, "Data", 3, 3)
+    let _ = workbook_create_sheet(mut wb, "DATA (3)", 3, 3)
+    let second = sc_copy(mut wb, s)
+    let _ = sc_copy(mut wb, second)
+    assert sc_tabs(wb) == "Data|Data (2)|Data (4)|DATA (3)"
+    for bad in ["", "  ", "data", "Data (2)"] { assert workbook_duplicate_sheet(mut wb, s, .Some(bad.clone()), .None).is_err() }
+    assert workbook_duplicate_sheet(mut wb, s, .None, .Some(5)).is_err()
+    assert workbook_duplicate_sheet(mut wb, SheetId { raw: 77 }, .None, .None).is_err()
+    assert workbook_duplicate_sheet(mut wb, s, .Some("First"), .Some(0)).is_ok()
+    assert workbook_duplicate_sheet(mut wb, s, .Some("Last"), .Some(5)).is_ok()
+    assert sc_tabs(wb) == "First|Data|Data (2)|Data (4)|DATA (3)|Last"
+    assert free_copy_name(wb, "A very long name for one sheet!") == "A very long name for one sh (2)"
+    assert free_copy_name(wb, "(2)") == "(2) (2)" && free_copy_name(wb, "Sum (x2)") == "Sum (x2) (2)"
+    // Every character counts as one
+    assert free_copy_name(wb, "ééééééééééééééééééééééééééééééé") == "ééééééééééééééééééééééééééé (2)"
+}
+
+test "sheet_copy: everything on a sheet is copied" {
+    let wb = bi_sales()
+    let _ = workbook_set_cells(mut wb, [CellWriteOp { sheet: ST_A, row: 9, col: 1, input: CellInput.Text { val: "note" } }])
+    let _ = workbook_set_row_height(mut wb, ST_A, workbook_get_row_id(wb, ST_A, 3) ?? RowId { raw: 0 }, .Some(44.0))
+    let _ = workbook_set_col_width(mut wb, ST_A, 2, .Some(150.0))
+    let _ = workbook_set_rows_hidden(mut wb, ST_A, 8, 8, true)
+    let _ = workbook_set_cols_hidden(mut wb, ST_A, 7, 7, true)
+    let _ = workbook_set_rows_outline(mut wb, ST_A, 9, 10, 2)
+    let _ = workbook_set_freeze(mut wb, ST_A, 1, 2)
+    assert workbook_merge_cells(mut wb, ST_A, 11, 0, 12, 1).is_ok()
+    let _ = workbook_set_cell_formats(mut wb, ST_A, [CellFormatEdit { row: 1, col: 1, fmt: CellFormat { bold: true, fill_rgb: .Some(0xFFE4B5) } }])
+    let _ = workbook_set_col_format(mut wb, ST_A, 3, CellFormat { num_fmt: NumberFormat.Currency })
+    let _ = workbook_set_hyperlink(mut wb, ST_A, 9, 1, md_link("https://example.com", "tip"))
+    let _ = workbook_set_comment(mut wb, ST_A, 9, 2, md_note("A", "look"))
+    assert workbook_add_cond_format(mut wb, ST_A, md_rule(1, 2, 6, 2, CondRuleKind.Formula { formula: "=Data!C2>Summary!$$A$$1" })).is_ok()
+    assert workbook_set_validation(mut wb, ST_A, md_check(1, 0, 6, 0, ValidationKind.List { items: [], formula_range: .Some("=Data!$$A$$2:$$A$$7") })).is_ok()
+    assert workbook_set_auto_filter(mut wb, ST_A, .Some(AutoFilter { r0: 0, c0: 0, r1: 6, c1: 4, col_filters: [ColFilter { col_offset: 0, criteria: FilterCriteria.Values { values: ["North"], include_blanks: false } }] })).is_ok()
+    assert workbook_set_defined_name(mut wb, "Rate", .Some(ST_A), "=Data!$$D$$2").is_ok()
+    assert workbook_set_defined_name(mut wb, "All", .None, "=Data!$$C$$2").is_ok()
+    st_type(mut wb, ST_A, 8, 5, "=Rate*ROWS(Sales)+SUBTOTAL(9, Sales[Units])+All")
+    st_type(mut wb, ST_A, 0, 6, "=SEQUENCE(3)")
+    st_type(mut wb, ST_A, 9, 6, "=SUM(G1#)")
+    let chart = SheetChart { id: 0, categories_ref: "Data!A2:A7", series: [ChartSeries { name: "Data!E1", values_ref: "E2:E7" }, ChartSeries { name: "Plain", values_ref: "Summary!A1:A3" }] }
+    let .Ok((chart_id, _)) = move workbook_add_chart(mut wb, ST_A, chart) else {
+        assert false
+        return
+    }
+    let spec = bi_pivot(["Region"], [], [PivotValueField { col_name: "Units", agg: PivotAgg.Sum }])
+    spec.dest_r0 = 0
+    spec.dest_c0 = 10
+    let .Ok((pivot_id, _)) = move workbook_create_pivot(mut wb, ST_A, spec) else {
+        assert false
+        return
+    }
+    st_type(mut wb, ST_B, 0, 1, "=SUM(Sales_2[Units])")
+    assert xt_shown(wb, ST_B, 0, 1).starts_with("#")
+    assert bi_check_book(wb) == ""
+    let before = sc_state(wb)
+    let steps = wb.history.undo_stack.len()
+
+    let copy = sc_copy(mut wb, ST_A)
+    assert wb.history.undo_stack.len() == steps + 1 && bi_check_book(wb) == ""
+    let (a, b) = (wb.sheets[0].clone(), wb.sheets[1].clone())
+    assert b.id == copy && b.name == "Data (2)"
+    for r in 0u32..14 {
+        for c in 0u32..14 {
+            assert xt_shown(wb, copy, r, c) == xt_shown(wb, ST_A, r, c)
+            assert workbook_get_cell_format(wb, copy, r, c) == workbook_get_cell_format(wb, ST_A, r, c)
+        }
+        assert sheet_is_row_hidden(a, r) == sheet_is_row_hidden(b, r) && sheet_is_row_filtered(a, r) == sheet_is_row_filtered(b, r)
+    }
+    assert sheet_is_row_filtered(b, 2) && sheet_is_row_hidden(b, 8) && b.hidden_cols.contains(7) && b.row_outline_levels.len() == 2
+    assert b.freeze_rows == 1 && b.freeze_cols == 2 && b.merges == a.merges && b.col_widths.lookup(2) == .Some(150.0)
+    assert row_metrics_get_override(b.metrics, b.row_ids[3]) == .Some(44.0) && b.auto_filter == a.auto_filter
+    assert workbook_list_hyperlinks(wb, copy) == workbook_list_hyperlinks(wb, ST_A) && workbook_list_hyperlinks(wb, copy).len() == 1
+    assert workbook_list_comments(wb, copy) == workbook_list_comments(wb, ST_A) && workbook_list_comments(wb, copy).len() == 1
+    assert b.cond_formats[0].kind == CondRuleKind.Formula { formula: "='Data (2)'!C2>Summary!$$A$$1" }
+    assert b.validations[0].kind == ValidationKind.List { items: [], formula_range: .Some("='Data (2)'!$$A$$2:$$A$$7") }
+
+    // Tables, charts and pivot tables are told apart
+    assert b.tables[0].name == "Sales_2" && b.tables[0].columns == a.tables[0].columns
+    assert sc_formula(wb, copy, 1, 4) == "=[@Units]*[@Price]" && xt_shown(wb, ST_B, 0, 1) == "36"
+    assert sc_formula(wb, copy, 8, 5) == "=Rate*ROWS(Sales_2)+SUBTOTAL(9,Sales_2[Units])+All"
+        || sc_formula(wb, copy, 8, 5) == "=Rate*ROWS(Sales_2)+SUBTOTAL(9, Sales_2[Units])+All"
+    assert b.charts.len() == 1 && b.charts[0].id == chart_id + 1 && b.charts[0].categories_ref == "'Data (2)'!A2:A7"
+    assert b.charts[0].series[0].name == "'Data (2)'!E1" && b.charts[0].series[0].values_ref == "E2:E7"
+    assert b.charts[0].series[1].name == "Plain" && b.charts[0].series[1].values_ref == "Summary!A1:A3"
+    assert b.pivots.len() == 1 && b.pivots[0].id == pivot_id + 1 && b.pivots[0].source_sheet == copy
+    let rate = workbook_get_defined_name(wb, "Rate", .Some(copy))
+    assert rate is .Some(n) && n.formula == "='Data (2)'!$$D$$2"
+    assert sc_undo_redo(mut wb, before) == ""
+
+    // The copy and its source go their own ways
+    st_type(mut wb, copy, 1, 3, "1000")
+    assert xt_shown(wb, copy, 8, 5) != xt_shown(wb, ST_A, 8, 5) && sc_check(wb) == ""
+    assert workbook_refresh_pivot(mut wb, copy, pivot_id + 1).is_ok()
+    let third = sc_copy(mut wb, copy)
+    assert workbook_get_tables(wb, third)[0].name == "Sales_3" && workbook_get_charts(wb, third)[0].id == chart_id + 2
+    while wb.history.undo_stack.len() > steps { let _ = workbook_undo(mut wb) }
+    assert fz_diff(before, sc_state(wb)) == ""
+}
+
+test "sheet_copy: redoing a copy whose name was taken" {
+    let wb = bi_sales()
+    st_type(mut wb, ST_B, 0, 0, "='Data (2)'!C2")
+    let copy = sc_copy(mut wb, ST_A)
+    assert xt_shown(wb, ST_B, 0, 0) == "10"
+    let _ = workbook_undo(mut wb)
+    assert xt_shown(wb, ST_B, 0, 0) == "#REF!"
+    // No undo step, so the copy can still be redone
+    let other = workbook_create_sheet(mut wb, "Data (2)", 3, 3)
+    assert other != copy && workbook_redo(mut wb).is_some()
+    assert sc_tabs(wb) == "Data|Data (3)|Summary|Data (2)" && workbook_find_sheet_id(wb, "data (3)") == .Some(copy)
+    assert xt_shown(wb, ST_B, 0, 0) == "0" || xt_shown(wb, ST_B, 0, 0) == ""
+    assert bi_check_book(wb) == "" && fz_check_caches(wb) == ""
+    let _ = workbook_undo(mut wb)
+    assert sc_tabs(wb) == "Data|Summary|Data (2)" && fz_check_caches(wb) == ""
+}
+
+// ── Random Changes ──────────────────────────────────────────────────────────
+
+priv fn sc_any_sheet(mut t: std.Tape, wb: Workbook) -> SheetId { wb.sheets[t.pick(wb.sheets.len())].id }
+
+priv fn sc_random_op(mut t: std.Tape, mut wb: Workbook) {
+    let sheet = sc_any_sheet(mut t, wb)
+    let count = wb.sheets.len()
+    match t.pick(12) {
+        0 | 1 | 2 => { let _ = workbook_move_sheet(mut wb, sheet, fz_u32(mut t, count)) },
+        3 | 4 | 5 => {
+            if count > 5 { return }
+            let name: Option<str> = if t.pick(3) == 2 { .Some("Missing") } else { .None }
+            let at: Option<u32> = if t.bool() { .Some(fz_u32(mut t, count + 1)) } else { .None }
+            let _ = workbook_duplicate_sheet(mut wb, sheet, name, at)
+        },
+        6 | 7 => {
+            let rows = workbook_sheet_row_count(wb, sheet)
+            if rows == 0 { return }
+            let (row, col) = (fz_u32(mut t, rows.to_u64()), fz_u32(mut t, 5))
+            let input = match t.pick(6) {
+                0 => CellInput.Formula { source: "=SUM(Data:Summary!${fz_a1(fz_u32(mut t, 3), fz_u32(mut t, 5), 0)})" },
+                1 => CellInput.Formula { source: "=SHEET()*10+SHEETS()" },
+                2 => CellInput.Formula { source: "=SUM(INDIRECT(\"'Data (2)'!A1:B4\"))" },
+                3 => CellInput.Formula { source: "='Summary (2)'!${fz_a1(fz_u32(mut t, 4), fz_u32(mut t, 5), 1)}" },
+                _ => fz_any_input(mut t, rows),
+            }
+            let _ = workbook_set_cell(mut wb, sheet, row, col, move input)
+        },
+        8 => match t.pick(4) {
+            0 => { let _ = workbook_insert_rows(mut wb, sheet, fz_u32(mut t, 5), 1) },
+            1 => { let _ = workbook_delete_rows(mut wb, sheet, fz_u32(mut t, 5), 1) },
+            2 => { let _ = workbook_insert_cols(mut wb, sheet, fz_u32(mut t, 4), 1) },
+            _ => { let _ = workbook_delete_cols(mut wb, sheet, fz_u32(mut t, 4), 1) },
+        },
+        9 => fz_name_op(mut t, mut wb),
+        _ => bi_random_op(mut t, mut wb),
+    }
+}
+
+test "fuzz_copied_and_moved_sheets_survive_undo_redo_and_files" (seed: u64, mut random: std.Tape) {
+    let wb = st_book(6)
+    let states: Vec<Vec<str>> = [sc_state(wb)]
+    let base = wb.history.undo_stack.len()
+    let ops = 8 + random.pick(14)
+    for _ in 0..ops {
+        let depth = wb.history.undo_stack.len()
+        sc_random_op(mut random, mut wb)
+        assert bi_check_book(wb) == ""
+        assert fz_check_rows(mut wb) == ""
+        assert fz_check_caches(wb) == ""
+        if wb.history.undo_stack.len() == depth {
+            assert fz_diff(states[states.len() - 1], sc_state(wb)) == ""
+            continue
+        }
+        assert wb.history.undo_stack.len() == depth + 1
+        states.push(sc_state(wb))
+    }
+    let saved = workbook_save_snapshot(wb)
+    let .Ok(loaded) = workbook_load_snapshot(saved.view_of()) else {
+        assert sn_error(saved.view_of()) == ""
+        return
+    }
+    assert fz_diff(bi_state(wb), bi_state(loaded)) == "" && sc_tabs(wb) == sc_tabs(loaded)
+    let file = xt_save(wb, [])
+    assert !file.is_empty() && xt_error(file.view_of()) == "loaded"
+
+    let at = states.len() - 1
+    while wb.history.undo_stack.len() > base {
+        let _ = workbook_undo(mut wb)
+        at = at - 1
+        assert fz_diff(states[at], sc_state(wb)) == ""
+        assert fz_check_caches(wb) == ""
+    }
+    while at + 1 < states.len() {
+        let _ = workbook_redo(mut wb)
+        at = at + 1
+        assert fz_diff(states[at], sc_state(wb)) == ""
+        assert fz_check_caches(wb) == "" && bi_check_book(wb) == ""
+    }
+}
+
+/// Which of two arrays gives way goes by which one was entered first, so copies have to keep that order.
+test "fuzz_copied_arrays_are_reproducible" (seed: u64, mut random: std.Tape) {
+    let wb = fz_two_sheets(6)
+    let states: Vec<Vec<str>> = [fz_snapshot(wb)]
+    let ops = 6 + random.pick(14)
+    for _ in 0..ops {
+        let depth = wb.history.undo_stack.len()
+        match random.pick(5) {
+            0 => if wb.sheets.len() < 5 { let _ = workbook_duplicate_sheet(mut wb, sc_any_sheet(mut random, wb), .None, .None) },
+            1 => { let _ = workbook_move_sheet(mut wb, sc_any_sheet(mut random, wb), fz_u32(mut random, wb.sheets.len())) },
+            _ => ar_fuzz_op(mut random, mut wb, false),
+        }
+        assert ar_check_table(wb) == ""
+        assert ar_check_results(wb) == ""
+        if wb.history.undo_stack.len() > depth { states.push(fz_snapshot(wb)) }
+    }
+    let k = states.len() - 1
+    assert wb.history.undo_stack.len() == k
+    while k > 0 {
+        k = k - 1
+        assert workbook_undo(mut wb).is_some()
+        assert ar_check_table(wb) == ""
+        assert fz_diff(states[k], fz_snapshot(wb)) == ""
+    }
+    while k + 1 < states.len() {
+        k = k + 1
+        assert workbook_redo(mut wb).is_some()
+        assert ar_check_table(wb) == ""
+        assert fz_diff(states[k], fz_snapshot(wb)) == ""
+    }
+}
