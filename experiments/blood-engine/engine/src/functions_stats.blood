@@ -42,7 +42,10 @@ priv fn fn_quartile(c: FnCall) -> CellValue fails { CellError } {
 
 /// Most frequent number; of several the one that comes first. `#N/A` when none repeats.
 priv fn fn_mode(c: FnCall) -> CellValue fails { CellError } {
-    let xs = number_args(c, 0)?
+    mode_of(number_args(c, 0)?.view_of())?
+}
+
+priv fn mode_of(xs: [f64]) -> CellValue fails { CellError } {
     let counts: Map<u64, u64> = Map.new()
     let most: u64 = 1
     for i in 0..xs.len() {
@@ -153,17 +156,18 @@ priv fn fn_extreme_ifs(c: FnCall, largest: bool) -> CellValue fails { CellError 
 
 // ── SUBTOTAL ────────────────────────────────────────────────────────────────
 
+/// Whether there is a SUBTOTAL or an AGGREGATE: both depend on hidden rows and leave out each other.
 priv fn ast_has_subtotal(a: ExprArena) -> bool {
     for i in 0..a.nodes.len() {
         if a.nodes[i] is ExprNode.Call { name, .. } {
-            if name == "SUBTOTAL" { return true }
+            if name == "SUBTOTAL" || name == "AGGREGATE" { return true }
         }
     }
     false
 }
 
 /// Aggregate of references, chosen by number: 1 to 11 leave out rows hidden by the filter, 101 to 111
-/// also those hidden by hand. Cells that contain a SUBTOTAL themselves never count, so that totals can include the area
+/// also those hidden by hand. Cells that contain a SUBTOTAL or AGGREGATE themselves never count, so that totals can include the area
 /// of subtotals.
 priv fn fn_subtotal(c: FnCall) -> CellValue fails { CellError } {
     if c.count < 2 { fail CellError.Value }
@@ -217,4 +221,565 @@ priv fn fn_subtotal(c: FnCall) -> CellValue fails { CellError } {
         10 => variance_of(xs.view_of(), false, false)?,
         _ => variance_of(xs.view_of(), true, false)?,
     }
+}
+
+// ── AGGREGATE ───────────────────────────────────────────────────────────────
+
+/// Like SUBTOTAL with more functions, where the second argument says what is left out. Functions 1 to
+/// 13 take references, 14 to 19 one array and their k.
+priv fn fn_aggregate(c: FnCall) -> CellValue fails { CellError } {
+    if c.count < 3 { fail CellError.Value }
+    let kind = int_arg(c, 0)?
+    let options = opt_int_arg(c, 1, 0.0)?
+    if kind < 1.0 || kind > 19.0 || options < 0.0 || options > 7.0 { fail CellError.Value }
+    let skip = options.to_u64()
+    let skip_nested = skip <= 3 && c.wb.subtotal_formulas.len() > 0
+    let skip_hidden = skip % 2 == 1
+    let skip_errors = skip % 4 >= 2
+    let with_k = kind >= 14.0
+    if with_k { need_args(c, 4, 4)? }
+
+    let xs: Vec<f64> = Vec.new()
+    let filled: i64 = 0
+    for k in 2..(if with_k { 3 } else { c.count }) {
+        let g = if with_k { ref_grid(c, k)? ?? grid_of(c, any_array_arg(c, k)) } else { range_arg(c, k)? }
+        let in_sheet = g.computed.is_none()
+        for row in 0..g.used_rows {
+            let phys_row = g.row0 + row.to_u32()
+            if in_sheet && skip_hidden && workbook_is_row_hidden(c.wb, g.sheet, phys_row) { continue }
+            for col in 0..g.used_cols {
+                if in_sheet && skip_nested {
+                    let .Some(row_id) = workbook_get_row_id(c.wb, g.sheet, phys_row) else { continue }
+                    if c.wb.subtotal_formulas.contains(StableCellKey { sheet: g.sheet, row_id, col: g.col0 + col.to_u32() }) { continue }
+                }
+                let v = grid_get(c, g, row, col)
+                if v is CellValue.Empty { continue }
+                if v is CellValue.Err { err } {
+                    if skip_errors { continue }
+                    // COUNT and COUNTA do not mind them
+                    if kind != 2.0 && kind != 3.0 { fail err }
+                }
+                filled = filled + 1
+                if number_in(v) is .Some(x) { xs.push(x) }
+            }
+        }
+    }
+    aggregate_of(kind.to_u64(), mut xs, filled, if with_k { num_arg(c, 3)? } else { 0.0 })?
+}
+
+priv fn aggregate_of(kind: u64, mut xs: Vec<f64>, filled: i64, k: f64) -> CellValue fails { CellError } {
+    let n = xs.len()
+    let ordered = kind == 4 || kind == 5 || kind == 12 || kind >= 14
+    if ordered { sort_numbers(mut xs) }
+    match kind {
+        1 => mean_of(xs.view_of())?,
+        2 => CellValue.Int { val: n.to_i64() },
+        3 => CellValue.Int { val: filled },
+        // Both are 0 without numbers
+        4 => workbook_normalize_num(if n == 0 { 0.0 } else { xs[n - 1] }),
+        5 => workbook_normalize_num(if n == 0 { 0.0 } else { xs[0] }),
+        6 => {
+            let product = if n == 0 { 0.0 } else { 1.0 }
+            for x in xs { product = product * x }
+            workbook_normalize_num(product)
+        },
+        7 => variance_of(xs.view_of(), false, true)?,
+        8 => variance_of(xs.view_of(), true, true)?,
+        9 => workbook_normalize_num(sum_of(xs.view_of())),
+        10 => variance_of(xs.view_of(), false, false)?,
+        11 => variance_of(xs.view_of(), true, false)?,
+        12 => percentile_of(xs.view_of(), 0.5)?,
+        13 => mode_of(xs.view_of())?,
+        14 | 15 => {
+            let at = std.f64.trunc(k)
+            if at < 1.0 || at > n.to_f64() { fail CellError.Num }
+            let i = at.to_u64()
+            workbook_normalize_num(if kind == 15 { xs[i - 1] } else { xs[n - i] })
+        },
+        16 => percentile_of(xs.view_of(), k)?,
+        17 => percentile_of(xs.view_of(), std.f64.trunc(k) / 4.0)?,
+        18 => percentile_exclusive(xs.view_of(), k)?,
+        _ => percentile_exclusive(xs.view_of(), std.f64.trunc(k) / 4.0)?,
+    }
+}
+
+/// Like `percentile_of`, but the ends of the data are not 0 and 1: there is something beyond them.
+priv fn percentile_exclusive(sorted: [f64], k: f64) -> CellValue fails { CellError } {
+    let n = sorted.len().to_f64()
+    let at = snap_to_integer(k * (n + 1.0))
+    if k <= 0.0 || k >= 1.0 || at < 1.0 || at > n { fail CellError.Num }
+    let below = std.f64.floor(at)
+    let i = below.to_u64()
+    if i == sorted.len() { return workbook_normalize_num(sorted[i - 1]) }
+    workbook_normalize_num(sorted[i - 1] + (at - below) * (sorted[i] - sorted[i - 1]))
+}
+
+// ── Means & Ranks ───────────────────────────────────────────────────────────
+
+priv fn sum_of(xs: [f64]) -> f64 {
+    let sum = 0.0
+    for x in xs { sum = sum + x }
+    sum
+}
+
+priv fn mean_of(xs: [f64]) -> CellValue fails { CellError } {
+    if xs.is_empty() { fail CellError.DivZero }
+    workbook_normalize_num(sum_of(xs) / xs.len().to_f64())
+}
+
+/// GEOMEAN, or HARMEAN with `harmonic`.
+priv fn fn_positive_mean(c: FnCall, harmonic: bool) -> CellValue fails { CellError } {
+    let xs = number_args(c, 0)?
+    if xs.is_empty() { fail CellError.Num }
+    let n = xs.len().to_f64()
+    let product = 1.0
+    let logs = 0.0
+    let inverses = 0.0
+    for x in xs {
+        if x <= 0.0 { fail CellError.Num }
+        product = product * x
+        logs = logs + std.f64.ln(x)
+        inverses = inverses + 1.0 / x
+    }
+    if harmonic { return workbook_normalize_num(n / inverses) }
+    // The product is more exact as long as a double can hold it
+    let fits = product > 0.000000000001 && product < 1000000000000000000.0
+    workbook_normalize_num(snap_to_integer(if fits { std.f64.pow(product, 1.0 / n) } else { std.f64.exp(logs / n) }))
+}
+
+/// Mean without a share of the numbers, half of them from either end.
+priv fn fn_trimmean(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let xs = numbers_of_arg(c, 0)?
+    let share = num_arg(c, 1)?
+    if share < 0.0 || share >= 1.0 || xs.is_empty() { fail CellError.Num }
+    let cut = std.f64.floor(snap_to_integer(xs.len().to_f64() * share) / 2.0).to_u64()
+    sort_numbers(mut xs)
+    mean_of(xs[cut..xs.len() - cut])?
+}
+
+/// Like RANK, but equal numbers share the mean of their positions.
+priv fn fn_rank_avg(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 3)?
+    let x = num_arg(c, 0)?
+    let xs: Vec<f64> = Vec.new()
+    push_grid_numbers(c, range_arg(c, 1)?, mut xs)?
+    let ascending = num_arg_or(c, 2, 0.0)? != 0.0
+    let equal: u64 = 0
+    let ahead: u64 = 0
+    for other in xs {
+        if other == x { equal = equal + 1 }
+        if (ascending && other < x) || (!ascending && other > x) { ahead = ahead + 1 }
+    }
+    if equal == 0 { fail CellError.Na }
+    workbook_normalize_num(ahead.to_f64() + (equal.to_f64() + 1.0) / 2.0)
+}
+
+/// Numbers for AVERAGEA, MAXA and MINA: in references and arrays a text is 0, TRUE 1 and FALSE 0.
+priv fn any_value_args(c: FnCall) -> Vec<f64> fails { CellError } {
+    if c.count == 0 { fail CellError.Value }
+    let out: Vec<f64> = Vec.new()
+    for k in 0..c.count {
+        let g = ref_grid(c, k)?
+        if g.is_none() && !may_be_array(c.arena, arg_node(c, k)) {
+            out.push(num_arg(c, k)?)
+            continue
+        }
+        let grid = g ?? grid_of(c, any_array_arg(c, k))
+        for row in 0..grid.used_rows {
+            for col in 0..grid.used_cols {
+                match grid_get(c, grid, row, col) {
+                    CellValue.Empty => {},
+                    CellValue.Int { val } => out.push(val.to_f64()),
+                    CellValue.Float { val } => out.push(val),
+                    CellValue.Bool { val } => out.push(if val { 1.0 } else { 0.0 }),
+                    CellValue.Text { .. } => out.push(0.0),
+                    CellValue.Err { err } => fail err,
+                }
+            }
+        }
+    }
+    out
+}
+
+/// MAXA, or MINA without `largest`; 0 when there is nothing.
+priv fn fn_extreme_a(c: FnCall, largest: bool) -> CellValue fails { CellError } {
+    let xs = any_value_args(c)?
+    if xs.is_empty() { return CellValue.Int { val: 0 } }
+    let best = xs[0]
+    for x in xs { best = if largest { std.f64.max(best, x) } else { std.f64.min(best, x) } }
+    workbook_normalize_num(best)
+}
+
+/// How many numbers fall into each bin: above the next lower one up to the bin itself, and in the last
+/// place those above all. Counts stand in the order the bins were given; equal bins leave 0 for all but
+/// the first.
+priv fn fn_frequency(c: FnCall) -> ArrayVal fails { CellError } {
+    need_args(c, 2, 2)?
+    let xs = numbers_of_arg(c, 0)?
+    let bins = numbers_of_arg(c, 1)?
+    let n = bins.len()
+    if n + 1 > MAX_ARRAY_CELLS { fail CellError.Num }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by { a, b =>
+        if bins[a] < bins[b] || (bins[a] == bins[b] && a < b) { Ordering.Less } else if a == b { Ordering.Equal } else { Ordering.Greater }
+    }
+    let counts: Vec<i64> = Vec.filled(n + 1, 0i64)
+    for x in xs {
+        // First bin that is not below the number
+        let lo: u64 = 0
+        let hi = n
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if bins[order[mid]] < x { lo = mid + 1 } else { hi = mid }
+        }
+        let at = if lo < n { order[lo] } else { n }
+        counts[at] = counts[at] + 1
+    }
+    let data: Vec<CellValue> = Vec.with_capacity(n + 1)
+    for count in counts { data.push(CellValue.Int { val: count }) }
+    ArrayVal { rows: n + 1, cols: 1, data: move data }
+}
+
+// ── Two Variables ───────────────────────────────────────────────────────────
+
+/// Means, and sums of squares and products around them.
+@derive(Copy)
+priv struct PairStats {
+    n: f64
+    x_mean: f64
+    y_mean: f64
+    xx: f64
+    yy: f64
+    xy: f64
+}
+
+/// Statistics of the pairs in two arguments of equal size, without those where either is no number.
+priv fn pair_stats(c: FnCall, x_k: u64, y_k: u64) -> PairStats fails { CellError } {
+    let gx = grid_arg(c, x_k)?
+    let gy = grid_arg(c, y_k)?
+    let xs: Vec<f64> = Vec.new()
+    let ys: Vec<f64> = Vec.new()
+    if same_shape(gx, gy) {
+        for row in 0..std.num.max(gx.used_rows, gy.used_rows) {
+            for col in 0..std.num.max(gx.used_cols, gy.used_cols) {
+                push_pair(grid_get(c, gx, row, col), grid_get(c, gy, row, col), mut xs, mut ys)?
+            }
+        }
+    } else {
+        if gx.rows * gx.cols != gy.rows * gy.cols { fail CellError.Na }
+        for i in 0..gx.rows * gx.cols {
+            push_pair(grid_get(c, gx, i / gx.cols, i % gx.cols), grid_get(c, gy, i / gy.cols, i % gy.cols), mut xs, mut ys)?
+        }
+    }
+    if xs.is_empty() { fail CellError.DivZero }
+    let n = xs.len().to_f64()
+    let s = PairStats { n, x_mean: sum_of(xs.view_of()) / n, y_mean: sum_of(ys.view_of()) / n, xx: 0.0, yy: 0.0, xy: 0.0 }
+    for i in 0..xs.len() {
+        let dx = xs[i] - s.x_mean
+        let dy = ys[i] - s.y_mean
+        s.xx = s.xx + dx * dx
+        s.yy = s.yy + dy * dy
+        s.xy = s.xy + dx * dy
+    }
+    s
+}
+
+priv fn push_pair(x: CellValue, y: CellValue, mut xs: Vec<f64>, mut ys: Vec<f64>) fails { CellError } {
+    if x is CellValue.Err { err } { fail err }
+    if y is CellValue.Err { err } { fail err }
+    if number_in(x) is .Some(a) && number_in(y) is .Some(b) {
+        xs.push(a)
+        ys.push(b)
+    }
+}
+
+/// CORREL, or RSQ with `squared`.
+priv fn fn_correl(c: FnCall, squared: bool) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let s = pair_stats(c, 0, 1)?
+    if s.xx == 0.0 || s.yy == 0.0 { fail CellError.DivZero }
+    let r = snap_to_integer(std.f64.clamp(s.xy / (std.f64.sqrt(s.xx) * std.f64.sqrt(s.yy)), -1.0, 1.0))
+    workbook_normalize_num(if squared { r * r } else { r })
+}
+
+priv fn fn_covariance(c: FnCall, population: bool) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let s = pair_stats(c, 0, 1)?
+    let divisor = if population { s.n } else { s.n - 1.0 }
+    if divisor <= 0.0 { fail CellError.DivZero }
+    workbook_normalize_num(s.xy / divisor)
+}
+
+/// Slope of the line through the points. These functions take y before x.
+priv fn slope_of(s: PairStats) -> f64 fails { CellError } {
+    if s.xx == 0.0 { fail CellError.DivZero }
+    s.xy / s.xx
+}
+
+/// SLOPE, or INTERCEPT with `intercept`.
+priv fn fn_slope(c: FnCall, intercept: bool) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let s = pair_stats(c, 1, 0)?
+    let slope = slope_of(s)?
+    workbook_normalize_num(if intercept { s.y_mean - slope * s.x_mean } else { slope })
+}
+
+priv fn fn_forecast(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 3, 3)?
+    let x = num_arg(c, 0)?
+    let s = pair_stats(c, 2, 1)?
+    workbook_normalize_num(s.y_mean + slope_of(s)? * (x - s.x_mean))
+}
+
+// ── Linear Regression ───────────────────────────────────────────────────────
+
+/// Arguments of LINEST and TREND: the y values, and for each variable its x values.
+priv struct Observations {
+    y: Vec<f64>
+    x: Vec<Vec<f64>>
+    rows: u64
+    cols: u64
+}
+
+/// An array in which everything has to be a number.
+priv fn all_numbers(a: ArrayVal) -> Vec<f64> fails { CellError } {
+    let out: Vec<f64> = Vec.with_capacity(a.data.len())
+    for i in 0..a.data.len() {
+        if a.data[i] is CellValue.Err { err } { fail err }
+        out.push(number_in(a.data[i]) ?? fail CellError.Value)
+    }
+    out
+}
+
+priv fn counting_up(n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(i.to_f64() + 1.0) }
+    out
+}
+
+/// Rows of an array with `cols` columns, or its columns.
+priv fn lanes_of(values: Vec<f64>, cols: u64, by_col: bool) -> Vec<Vec<f64>> {
+    let rows = values.len() / cols
+    let out: Vec<Vec<f64>> = Vec.new()
+    for i in 0..(if by_col { cols } else { rows }) {
+        let lane: Vec<f64> = Vec.new()
+        for k in 0..(if by_col { rows } else { cols }) { lane.push(if by_col { values[k * cols + i] } else { values[i * cols + k] }) }
+        out.push(move lane)
+    }
+    out
+}
+
+priv fn observations(c: FnCall) -> Observations fails { CellError } {
+    let known_y = array_arg(c, 0)?
+    let y = all_numbers(known_y)?
+    let (rows, cols) = (known_y.rows, known_y.cols)
+    let x: Vec<Vec<f64>> = Vec.new()
+    if !has_arg(c, 1) {
+        x.push(counting_up(y.len()))
+        return Observations { y: move y, x: move x, rows, cols }
+    }
+    let known_x = array_arg(c, 1)?
+    let values = all_numbers(known_x)?
+    if known_x.rows == rows && known_x.cols == cols {
+        x.push(move values)
+    } else if cols == 1 && known_x.rows == rows {
+        x = lanes_of(values, known_x.cols, true)
+    } else if rows == 1 && known_x.cols == cols {
+        x = lanes_of(values, known_x.cols, false)
+    } else {
+        fail CellError.Ref
+    }
+    Observations { y: move y, x: move x, rows, cols }
+}
+
+/// Least squares: y is about `y_mean` plus each slope times the distance of its x from `x_means`. All
+/// means are 0 for a fit through the origin.
+priv struct LinearFit {
+    slopes: Vec<f64>
+    x_means: Vec<f64>
+    y_mean: f64
+    /// Variance of each slope and of the intercept, as multiples of the variance of the residuals
+    slope_vars: Vec<f64>
+    intercept_var: f64
+    /// Variables that tell something the ones before them do not; the others have slope 0
+    rank: u64
+    /// Degrees of freedom left
+    free: f64
+    total: f64
+    residual: f64
+}
+
+priv fn dot(a: Vec<f64>, b: Vec<f64>) -> f64 {
+    let sum = 0.0
+    for i in 0..a.len() { sum = sum + a[i] * b[i] }
+    sum
+}
+
+/// Take the mean out of the numbers, twice because the first one is rounded.
+priv fn center(mut xs: Vec<f64>) -> f64 {
+    let n = xs.len().to_f64()
+    let mean = 0.0
+    for _ in 0..2 {
+        let rest = sum_of(xs.view_of()) / n
+        for i in 0..xs.len() { xs[i] = xs[i] - rest }
+        mean = mean + rest
+    }
+    mean
+}
+
+/// Fit by making the variables orthogonal one after the other (Gram-Schmidt), which loses far fewer
+/// digits than the normal equations.
+priv fn linear_fit(o: Observations, constant: bool) -> LinearFit {
+    let n = o.y.len()
+    let y = o.y.clone()
+    let fit = LinearFit {
+        slopes: Vec.filled(o.x.len(), 0.0),
+        x_means: Vec.filled(o.x.len(), 0.0),
+        y_mean: if constant { center(mut y) } else { 0.0 },
+        slope_vars: Vec.filled(o.x.len(), 0.0),
+        intercept_var: 0.0,
+        rank: 0,
+        free: 0.0,
+        total: dot(y, y),
+        residual: 0.0,
+    }
+    let axes: Vec<Vec<f64>> = Vec.new()
+    // Each axis as a combination of the centered variables: `mixes[j][i]` of variable `i`
+    let mixes: Vec<Vec<f64>> = Vec.new()
+    for i in 0..o.x.len() {
+        let axis = o.x[i].clone()
+        let size = std.f64.sqrt(dot(axis, axis))
+        if constant { fit.x_means[i] = center(mut axis) }
+        let spread = std.f64.sqrt(dot(axis, axis))
+        let mix: Vec<f64> = Vec.filled(o.x.len(), 0.0)
+        mix[i] = 1.0
+        // Twice, for what rounding leaves over
+        for _ in 0..2 {
+            for j in 0..axes.len() {
+                let part = dot(axes[j], axis)
+                for t in 0..n { axis[t] = axis[t] - part * axes[j][t] }
+                for t in 0..mix.len() { mix[t] = mix[t] - part * mixes[j][t] }
+            }
+        }
+        let left = std.f64.sqrt(dot(axis, axis))
+        // A constant, or a combination of the variables before
+        if left <= spread * 0.000000000001 || left <= size * 0.00000000000001 { continue }
+        for t in 0..n { axis[t] = axis[t] / left }
+        for t in 0..mix.len() { mix[t] = mix[t] / left }
+        axes.push(move axis)
+        mixes.push(move mix)
+    }
+
+    let residuals = y.clone()
+    fit.intercept_var = if constant { 1.0 / n.to_f64() } else { 0.0 }
+    for j in 0..axes.len() {
+        let part = dot(axes[j], residuals)
+        for t in 0..n { residuals[t] = residuals[t] - part * axes[j][t] }
+        let at_origin = 0.0
+        for i in 0..o.x.len() {
+            fit.slopes[i] = fit.slopes[i] + part * mixes[j][i]
+            fit.slope_vars[i] = fit.slope_vars[i] + mixes[j][i] * mixes[j][i]
+            at_origin = at_origin + mixes[j][i] * fit.x_means[i]
+        }
+        fit.intercept_var = fit.intercept_var + at_origin * at_origin
+    }
+    fit.rank = axes.len()
+    let used = fit.rank + (if constant { 1 } else { 0 })
+    fit.free = if n > used { (n - used).to_f64() } else { 0.0 }
+    let residual = dot(residuals, residuals)
+    // No more than rounding of the y values can leave
+    let noise = dot(o.y, o.y) * 0.0000000000000000000000000000001 * n.to_f64()
+    fit.residual = if fit.free == 0.0 || residual <= noise { 0.0 } else { residual }
+    fit
+}
+
+priv fn predict(fit: LinearFit, x: Vec<f64>) -> f64 {
+    let y = fit.y_mean
+    for i in 0..x.len() { y = y + fit.slopes[i] * (x[i] - fit.x_means[i]) }
+    y
+}
+
+/// Whether the fit has a constant term, as it does unless argument `k` is FALSE.
+priv fn constant_arg(c: FnCall, k: u64) -> bool fails { CellError } {
+    if has_arg(c, k) { bool_arg(c, k)? } else { true }
+}
+
+/// Slopes from the last variable to the first and the intercept; with statistics four more rows:
+/// standard errors, R² and the standard error of y, F and the degrees of freedom, and the sums of
+/// squares of regression and residuals.
+priv fn fn_linest(c: FnCall) -> ArrayVal fails { CellError } {
+    need_args(c, 1, 4)?
+    let o = observations(c)?
+    let constant = constant_arg(c, 2)?
+    let stats = opt_bool_arg(c, 3)?
+    let fit = linear_fit(o, constant)
+    let vars = o.x.len()
+    let cols = vars + 1
+    let data: Vec<CellValue> = Vec.new()
+    for i in 0..vars { data.push(workbook_normalize_num(snap_to_integer(fit.slopes[vars - 1 - i]))) }
+    // Of a line through the origin only rounding noise would be left
+    let rise = fit.y_mean
+    for i in 0..vars { rise = cancelled(rise, fit.slopes[i] * fit.x_means[i]) }
+    data.push(workbook_normalize_num(snap_to_integer(rise)))
+    if !stats { return ArrayVal { rows: 1, cols, data: move data } }
+
+    let variance = if fit.free == 0.0 { 0.0 } else { fit.residual / fit.free }
+    for i in 0..vars { data.push(workbook_normalize_num(std.f64.sqrt(fit.slope_vars[vars - 1 - i] * variance))) }
+    data.push(if constant { workbook_normalize_num(std.f64.sqrt(fit.intercept_var * variance)) } else { CellValue.Err { err: CellError.Na } })
+    let explained = fit.total - fit.residual
+    // Dividing by 0 gives `#NUM!`, as for the F of a perfect fit
+    let pairs: [f64; 6] = [
+        explained / fit.total,
+        std.f64.sqrt(variance),
+        explained / fit.rank.to_f64() / variance,
+        fit.free,
+        explained,
+        fit.residual,
+    ]
+    for row in 0u64..3 {
+        for col in 0..cols {
+            data.push(if col < 2 { workbook_normalize_num(pairs[row * 2 + col]) } else { CellValue.Err { err: CellError.Na } })
+        }
+    }
+    ArrayVal { rows: 5, cols, data: move data }
+}
+
+/// Values on the line of the best fit, at the known x or at new ones.
+priv fn fn_trend(c: FnCall) -> ArrayVal fails { CellError } {
+    need_args(c, 1, 4)?
+    let o = observations(c)?
+    let fit = linear_fit(o, constant_arg(c, 3)?)
+    let vars = o.x.len()
+    let rows = o.rows
+    let cols = o.cols
+    // For each variable the places to predict
+    let at: Vec<Vec<f64>> = Vec.new()
+    if has_arg(c, 2) {
+        let a = array_arg(c, 2)?
+        let values = all_numbers(a)?
+        if vars == 1 {
+            rows = a.rows
+            cols = a.cols
+            at.push(move values)
+        } else if o.cols == 1 {
+            if a.cols != vars { fail CellError.Ref }
+            rows = a.rows
+            at = lanes_of(values, a.cols, true)
+        } else {
+            if a.rows != vars { fail CellError.Ref }
+            cols = a.cols
+            at = lanes_of(values, a.cols, false)
+        }
+    } else {
+        for i in 0..vars { at.push(o.x[i].clone()) }
+    }
+    let data: Vec<CellValue> = Vec.with_capacity(rows * cols)
+    for i in 0..rows * cols {
+        let x: Vec<f64> = Vec.with_capacity(vars)
+        for k in 0..vars { x.push(at[k][i]) }
+        data.push(workbook_normalize_num(snap_to_integer(predict(fit, x))))
+    }
+    ArrayVal { rows, cols, data: move data }
 }

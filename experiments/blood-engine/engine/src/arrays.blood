@@ -74,6 +74,8 @@ priv fn is_array_function(name: str) -> bool {
     match name {
         "FILTER" | "UNIQUE" | "SORT" | "SORTBY" | "SEQUENCE" | "TRANSPOSE" | "TOCOL" | "TOROW" => true,
         "VSTACK" | "HSTACK" | "TAKE" | "DROP" | "LET" | "ARRAYFORMULA" => true,
+        "TEXTSPLIT" | "CHOOSECOLS" | "CHOOSEROWS" | "WRAPROWS" | "WRAPCOLS" | "EXPAND" | "RANDARRAY" => true,
+        "LINEST" | "TREND" | "FREQUENCY" | "MMULT" | "MINVERSE" | "MUNIT" => true,
         _ => false,
     }
 }
@@ -92,6 +94,16 @@ priv fn lifts_argument(name: str, k: u64) -> bool {
         "TIME" | "HOUR" | "MINUTE" | "SECOND" | "WEEKNUM" | "ISOWEEKNUM" | "CONCATENATE" => true,
         "ISBLANK" | "ISERROR" | "ISERR" | "ISNA" | "ISNUMBER" | "ISTEXT" | "ISLOGICAL" | "N" | "T" => true,
         "PMT" | "PV" | "FV" | "NPER" | "SLN" | "ADDRESS" => true,
+        "RATE" | "IPMT" | "PPMT" | "CUMIPMT" | "CUMPRINC" | "EFFECT" | "NOMINAL" | "DB" | "DDB" | "SYD" => true,
+        "NUMBERVALUE" | "UNICHAR" | "UNICODE" | "DOLLAR" | "HYPERLINK" => true,
+        "ASIN" | "ACOS" | "ATAN" | "ATAN2" | "DAYS" | "DAYS360" | "YEARFRAC" | "TIMEVALUE" => true,
+        "ISNONTEXT" | "ISEVEN" | "ISODD" | "ERROR.TYPE" => true,
+        // Several delimiters are alternatives
+        "TEXTBEFORE" | "TEXTAFTER" => k != 1,
+        "FORECAST" | "FORECAST.LINEAR" | "RANK.AVG" => k == 0,
+        "TRIMMEAN" => k == 1,
+        // k of its array form, such as `AGGREGATE(14, 6, A1:A9, {1,2})`
+        "AGGREGATE" => k == 3,
         "MATCH" | "XMATCH" | "VLOOKUP" | "HLOOKUP" | "XLOOKUP" | "LOOKUP" | "RANK" | "RANK.EQ" => k == 0,
         "LARGE" | "SMALL" | "PERCENTILE" | "PERCENTILE.INC" | "QUARTILE" | "QUARTILE.INC" => k == 1,
         "INDEX" => k == 1 || k == 2,
@@ -114,6 +126,10 @@ priv fn refuses_plain_range(name: str) -> bool {
 
 priv fn argument_is_lifted(a: ExprArena, name: str, k: u64, node: u32) -> bool {
     if !lifts_argument(name, k) || !may_be_array(a, node) { return false }
+    // There it is another range to aggregate
+    if name == "AGGREGATE" && (a.nodes[node.to_u64()] is ExprNode.RangeRef { .. } || a.nodes[node.to_u64()] is ExprNode.SpillRef { .. }) {
+        return false
+    }
     !(a.nodes[node.to_u64()] is ExprNode.RangeRef { .. } && refuses_plain_range(name))
 }
 
@@ -134,9 +150,9 @@ priv fn may_be_array(a: ExprArena, node: u32) -> bool {
         ExprNode.Call { name, arg_start, arg_count } => {
             // A LET is not looked into: its variables may be shared many times over
             if is_array_function(name) || name == "INDIRECT" || name == "OFFSET" { return true }
-            if arg_count == 0 || !(lifts_argument(name, 0) || lifts_argument(name, 1) || lifts_argument(name, 2)) {
-                return false
-            }
+            if maps_reference(name) { return arg_count == 1 && may_be_array(a, a.call_args[arg_start.to_u64()]) }
+            let lifts = lifts_argument(name, 0) || lifts_argument(name, 1) || lifts_argument(name, 2) || lifts_argument(name, 3)
+            if arg_count == 0 || !lifts { return false }
             for k in 0..arg_count.to_u64() {
                 if argument_is_lifted(a, name, k, a.call_args[arg_start.to_u64() + k]) { return true }
             }
@@ -203,8 +219,9 @@ priv fn eval_full(wb: Workbook, sheet: SheetId, arena: ExprArena, node: u32) -> 
             EvalResult.Many { a: ArrayVal { rows, cols, data: move data } }
         },
         ExprNode.Call { name, arg_start, arg_count } => {
-            let c = FnCall { wb, sheet, arena, start: arg_start.to_u64(), count: arg_count.to_u64() }
+            let c = FnCall { wb, sheet, arena, start: arg_start.to_u64(), count: arg_count.to_u64(), node }
             if is_array_function(name) { return eval_array_function(c, name) }
+            if maps_reference(name) { return eval_reference_map(c, name) }
             // These evaluate only the argument they pick
             if name == "IF" && c.count >= 2 && c.count <= 3 && !may_be_array(arena, arg_node(c, 0)) {
                 let cond = raw_arg(c, 0)
@@ -348,6 +365,19 @@ priv fn call_array_function(c: FnCall, name: str) -> EvalResult fails { CellErro
         "HSTACK" => fn_stack(c, false)?,
         "TAKE" => fn_take_drop(c, true)?,
         "DROP" => fn_take_drop(c, false)?,
+        "CHOOSECOLS" => fn_choose_lanes(c, true)?,
+        "CHOOSEROWS" => fn_choose_lanes(c, false)?,
+        "WRAPROWS" => fn_wrap(c, true)?,
+        "WRAPCOLS" => fn_wrap(c, false)?,
+        "EXPAND" => fn_expand(c)?,
+        "TEXTSPLIT" => fn_textsplit(c)?,
+        "RANDARRAY" => fn_randarray(c)?,
+        "LINEST" => fn_linest(c)?,
+        "TREND" => fn_trend(c)?,
+        "FREQUENCY" => fn_frequency(c)?,
+        "MMULT" => fn_mmult(c)?,
+        "MINVERSE" => fn_minverse(c)?,
+        "MUNIT" => fn_munit(c)?,
         _ => fail CellError.Name,
     }
     EvalResult.Many { a: move a }
@@ -684,4 +714,67 @@ priv fn fn_take_drop(c: FnCall, take: bool) -> ArrayVal fails { CellError } {
         for col in left..right { data.push(cell_value_clone(a.data[row * a.cols + col])) }
     }
     ArrayVal { rows: bottom - top, cols: right - left, data: move data }
+}
+
+/// What fills the cells that an array does not reach: argument `k`, or `#N/A` without it.
+priv fn pad_arg(c: FnCall, k: u64) -> CellValue {
+    if has_arg(c, k) { raw_arg(c, k) } else { CellValue.Err { err: CellError.Na } }
+}
+
+/// CHOOSECOLS (`by_col`) or CHOOSEROWS. Negative numbers count from the end, and each argument may be
+/// an array of numbers.
+priv fn fn_choose_lanes(c: FnCall, by_col: bool) -> ArrayVal fails { CellError } {
+    if c.count < 2 { fail CellError.Value }
+    let a = array_arg(c, 0)?
+    let n = (if by_col { a.cols } else { a.rows }).to_f64()
+    let picked: Vec<u64> = Vec.new()
+    for k in 1..c.count {
+        let wanted = array_arg(c, k)?
+        for i in 0..wanted.data.len() {
+            if wanted.data[i] is CellValue.Err { err } { fail err }
+            let at = std.f64.trunc(cell_value_as_f64(wanted.data[i]) ?? fail CellError.Value)
+            if !(std.f64.abs(at) >= 1.0 && std.f64.abs(at) <= n) { fail CellError.Value }
+            picked.push((if at > 0.0 { at - 1.0 } else { n + at }).to_u64())
+        }
+    }
+    let across = if by_col { a.rows } else { a.cols }
+    if picked.len() * across > MAX_ARRAY_CELLS { fail CellError.Num }
+    array_select(a, picked.view_of(), by_col)?
+}
+
+/// WRAPROWS, or WRAPCOLS without `rows`.
+priv fn fn_wrap(c: FnCall, rows: bool) -> ArrayVal fails { CellError } {
+    need_args(c, 2, 3)?
+    let a = array_arg(c, 0)?
+    let size = int_arg(c, 1)?
+    if a.rows != 1 && a.cols != 1 { fail CellError.Value }
+    if size < 1.0 { fail CellError.Num }
+    let n = a.data.len()
+    // A vector that fits into one line is not filled up
+    let width = std.f64.min(size, n.to_f64()).to_u64()
+    let lines = (n + width - 1) / width
+    let pad = pad_arg(c, 2)
+    let data: Vec<CellValue> = Vec.with_capacity(lines * width)
+    for i in 0..lines * width { data.push(if i < n { cell_value_clone(a.data[i]) } else { cell_value_clone(pad) }) }
+    let out = ArrayVal { rows: lines, cols: width, data: move data }
+    if rows { move out } else { array_transposed(out) }
+}
+
+priv fn fn_expand(c: FnCall) -> ArrayVal fails { CellError } {
+    need_args(c, 2, 4)?
+    let a = array_arg(c, 0)?
+    let rows = opt_int_arg(c, 1, a.rows.to_f64())?
+    let cols = opt_int_arg(c, 2, a.cols.to_f64())?
+    if rows < a.rows.to_f64() || cols < a.cols.to_f64() { fail CellError.Value }
+    if rows * cols > MAX_ARRAY_CELLS.to_f64() { fail CellError.Num }
+    let pad = pad_arg(c, 3)
+    let (height, width) = (rows.to_u64(), cols.to_u64())
+    let data: Vec<CellValue> = Vec.with_capacity(height * width)
+    for row in 0..height {
+        for col in 0..width {
+            let inside = row < a.rows && col < a.cols
+            data.push(if inside { cell_value_clone(a.data[row * a.cols + col]) } else { cell_value_clone(pad) })
+        }
+    }
+    ArrayVal { rows: height, cols: width, data: move data }
 }

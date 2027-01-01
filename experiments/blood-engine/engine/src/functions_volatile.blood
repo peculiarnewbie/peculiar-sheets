@@ -10,6 +10,7 @@ namespace engine
 // RAND and RANDBETWEEN are replaced by their number before evaluation (`live_refs.blood`). It depends
 // on the generator's state, the cell and the place in the formula, and the state moves on once per
 // recalculation. So the rounds of one recalculation agree on it, in whatever order cells are evaluated.
+// RANDARRAY draws its numbers the same way, but during evaluation.
 
 /// 2026-01-01 00:00
 pub const DEFAULT_CLOCK_SERIAL: f64 = 46023.0
@@ -46,7 +47,10 @@ pub fn workbook_recalc_volatile(mut wb: Workbook) -> ChangeSet {
 priv fn ast_is_volatile(a: ExprArena) -> bool {
     for i in 0..a.nodes.len() {
         if a.nodes[i] is ExprNode.Call { name, .. } {
-            if name == "TODAY" || name == "NOW" || name == "RAND" || name == "RANDBETWEEN" { return true }
+            if name == "TODAY" || name == "NOW" || name == "RAND" || name == "RANDBETWEEN" || name == "RANDARRAY" { return true }
+            // No dependency tells of a renamed, added or moved sheet, or of a formula whose text changes
+            // along with the cells it refers to
+            if name == "FORMULATEXT" || name == "SHEET" || name == "SHEETS" { return true }
         }
     }
     false
@@ -83,6 +87,48 @@ priv fn random_number(wb: Workbook, sheet: SheetId, a: ExprArena, name: str, sta
     let high = std.f64.floor(early_arg(wb, sheet, a, start, count, 1)? ?? 0.0)
     if low > high { fail CellError.Num }
     std.f64.min(low + std.f64.floor(unit * (high - low + 1.0)), high)
+}
+
+/// Cell of the formula being evaluated: its template is on loan just then (`take_program`), and was
+/// written out for this cell. Nobody lends one for an expression that belongs to no cell, and a formula
+/// with live references has given it back before (`recalc_round`).
+priv fn evaluating_cell(wb: Workbook, sheet: SheetId) -> Option<CellAddr> {
+    for i in 0..wb.templates.items.len() {
+        if wb.templates.items[i].uses == 0 { continue }
+        if wb.templates.items[i].arena.nodes.is_empty() {
+            return .Some(CellAddr { sheet, row: wb.templates.items[i].row, col: wb.templates.items[i].col })
+        }
+        if named_program_at(wb.templates, i.to_u32(), sheet) is .Some(k) {
+            if wb.templates.items[i].programs[k].arena.nodes.is_empty() {
+                return .Some(CellAddr { sheet, row: wb.templates.items[i].programs[k].row, col: wb.templates.items[i].programs[k].col })
+            }
+        }
+    }
+    .None
+}
+
+priv fn fn_randarray(c: FnCall) -> ArrayVal fails { CellError } {
+    need_args(c, 0, 5)?
+    let rows = opt_int_arg(c, 0, 1.0)?
+    let cols = opt_int_arg(c, 1, 1.0)?
+    let low = num_arg_or(c, 2, 0.0)?
+    let high = num_arg_or(c, 3, 1.0)?
+    let whole = opt_bool_arg(c, 4)?
+    if rows < 0.0 || cols < 0.0 || low > high { fail CellError.Value }
+    if whole && (low != std.f64.trunc(low) || high != std.f64.trunc(high)) { fail CellError.Value }
+    if rows == 0.0 || cols == 0.0 { fail CellError.Calc }
+    if rows * cols > MAX_SEQUENCE_CELLS { fail CellError.Num }
+    let n = (rows * cols).to_u64()
+    let cell = evaluating_cell(c.wb, c.sheet) ?? CellAddr { sheet: c.sheet, row: 0, col: 0 }
+    // One state for the call, from which each element draws like a formula of its own
+    let state = std.f64.to_bits(random_unit(c.wb.rng_state, cell, c.node.to_u64()))
+    let data: Vec<CellValue> = Vec.with_capacity(n)
+    for i in 0..n {
+        let unit = random_unit(state, cell, i)
+        let x = if whole { low + std.f64.floor(unit * (high - low + 1.0)) } else { low + unit * (high - low) }
+        data.push(workbook_normalize_num(std.f64.min(x, high)))
+    }
+    ArrayVal { rows: rows.to_u64(), cols: cols.to_u64(), data: move data }
 }
 
 // ── Times ───────────────────────────────────────────────────────────────────

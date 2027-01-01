@@ -1,0 +1,300 @@
+namespace engine
+
+// Dispatch of the second wave of functions, and those about values, cells, sheets and matrices. The
+// others are with their kind: `functions_fin.blood`, `functions_text.blood`, `functions_stats.blood`,
+// `functions_math.blood`, `dates.blood`. Functions that give arrays are in `call_array_function`.
+
+priv fn dispatch_tier2(c: FnCall, name: str) -> CellValue fails { CellError } {
+    match name {
+        // Money
+        "RATE" => fn_rate(c)?,
+        "IPMT" => fn_payment_part(c, true)?,
+        "PPMT" => fn_payment_part(c, false)?,
+        "CUMIPMT" => fn_cumulative_part(c, true)?,
+        "CUMPRINC" => fn_cumulative_part(c, false)?,
+        "XNPV" => fn_xnpv(c)?,
+        "XIRR" => fn_xirr(c)?,
+        "MIRR" => fn_mirr(c)?,
+        "EFFECT" => fn_effect(c, false)?,
+        "NOMINAL" => fn_effect(c, true)?,
+        "DB" => fn_db(c)?,
+        "DDB" => fn_ddb(c)?,
+        "SYD" => fn_syd(c)?,
+        // Text
+        "TEXTBEFORE" => fn_text_beside(c, true)?,
+        "TEXTAFTER" => fn_text_beside(c, false)?,
+        "NUMBERVALUE" => fn_numbervalue(c)?,
+        "UNICHAR" => fn_unichar(c)?,
+        "UNICODE" => fn_unicode(c)?,
+        "DOLLAR" => fn_dollar(c)?,
+        "HYPERLINK" => {
+            need_args(c, 1, 2)?
+            let link = value_arg(c, 0)?
+            if has_arg(c, 1) { value_arg(c, 1)? } else { move link }
+        },
+        // Statistics
+        "CORREL" => fn_correl(c, false)?,
+        "RSQ" => fn_correl(c, true)?,
+        "COVARIANCE.P" => fn_covariance(c, true)?,
+        "COVARIANCE.S" => fn_covariance(c, false)?,
+        "SLOPE" => fn_slope(c, false)?,
+        "INTERCEPT" => fn_slope(c, true)?,
+        "FORECAST" | "FORECAST.LINEAR" => fn_forecast(c)?,
+        "GEOMEAN" => fn_positive_mean(c, false)?,
+        "HARMEAN" => fn_positive_mean(c, true)?,
+        "TRIMMEAN" => fn_trimmean(c)?,
+        "RANK.AVG" => fn_rank_avg(c)?,
+        "AVERAGEA" => mean_of(any_value_args(c)?.view_of())?,
+        "MAXA" => fn_extreme_a(c, true)?,
+        "MINA" => fn_extreme_a(c, false)?,
+        "AGGREGATE" => fn_aggregate(c)?,
+        "MDETERM" => fn_mdeterm(c)?,
+        // Numbers
+        "ASIN" => fn_arc(c, false)?,
+        "ACOS" => fn_arc(c, true)?,
+        "ATAN" => workbook_normalize_num(std.f64.atan(only_num(c)?)),
+        "ATAN2" => fn_atan2(c)?,
+        // Dates
+        "DAYS" => fn_days(c)?,
+        "DAYS360" => fn_days360(c)?,
+        "YEARFRAC" => fn_yearfrac(c)?,
+        "TIMEVALUE" => fn_timevalue(c)?,
+        // Info
+        "ISNONTEXT" => CellValue.Bool { val: !(only_arg(c)? is CellValue.Text { .. }) },
+        "ISEVEN" => CellValue.Bool { val: !is_odd_arg(c)? },
+        "ISODD" => CellValue.Bool { val: is_odd_arg(c)? },
+        "TYPE" => fn_type(c)?,
+        "ERROR.TYPE" => fn_error_type(c)?,
+        "ISFORMULA" | "FORMULATEXT" => single_value(eval_reference_map(c, name)),
+        "SHEET" => fn_sheet(c)?,
+        "SHEETS" => fn_sheets(c)?,
+        "AREAS" => {
+            need_args(c, 1, 1)?
+            // Formulas have no references of several areas
+            let _ = range_arg(c, 0)?
+            CellValue.Int { val: 1 }
+        },
+        _ => fail CellError.Name,
+    }
+}
+
+// ── Values ──────────────────────────────────────────────────────────────────
+
+priv fn is_odd_arg(c: FnCall) -> bool fails { CellError } {
+    let v = only_arg(c)?
+    if v is CellValue.Bool { .. } { fail CellError.Value }
+    std.f64.abs(int_arg(c, 0)?) % 2.0 == 1.0
+}
+
+/// An error is a kind of value here, as is an array.
+priv fn fn_type(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 1, 1)?
+    let code: i64 = match eval_full(c.wb, c.sheet, c.arena, arg_node(c, 0)) {
+        EvalResult.Many { a } => if a.data.len() > 1 { 64 } else { type_code(a.data[0]) },
+        EvalResult.One { v } => type_code(v),
+    }
+    CellValue.Int { val: code }
+}
+
+priv fn type_code(v: CellValue) -> i64 {
+    match v {
+        CellValue.Empty | CellValue.Int { .. } | CellValue.Float { .. } => 1,
+        CellValue.Text { .. } => 2,
+        CellValue.Bool { .. } => 4,
+        CellValue.Err { .. } => 16,
+    }
+}
+
+priv fn fn_error_type(c: FnCall) -> CellValue fails { CellError } {
+    let v = only_arg(c)?
+    let CellValue.Err { err } = v else { fail CellError.Na }
+    let code: i64 = match err {
+        // 1 is #NULL!, which no formula gives here
+        CellError.DivZero => 2,
+        CellError.Value => 3,
+        CellError.Ref => 4,
+        CellError.Name => 5,
+        CellError.Num => 6,
+        CellError.Na => 7,
+        CellError.Spill => 9,
+        CellError.Calc => 14,
+        // Excel has no such errors
+        CellError.Cycle | CellError.Parse => fail CellError.Na,
+    }
+    CellValue.Int { val: code }
+}
+
+// ── Cells & Sheets ──────────────────────────────────────────────────────────
+
+/// Functions about the cells of a reference rather than their values: one result for each cell.
+priv fn maps_reference(name: str) -> bool {
+    name == "ISFORMULA" || name == "FORMULATEXT"
+}
+
+priv fn eval_reference_map(c: FnCall, name: str) -> EvalResult {
+    match move try reference_map(c, name == "FORMULATEXT") {
+        .Ok(a) => EvalResult.Many { a: move a },
+        .Err(err) => eval_error(err),
+    }
+}
+
+priv fn reference_map(c: FnCall, text: bool) -> ArrayVal fails { CellError } {
+    need_args(c, 1, 1)?
+    let g = range_arg(c, 0)?
+    if g.rows > MAX_ARRAY_CELLS || g.cols > MAX_ARRAY_CELLS || g.rows * g.cols > MAX_ARRAY_CELLS { fail CellError.Num }
+    let data: Vec<CellValue> = Vec.with_capacity(g.rows * g.cols)
+    for row in 0..g.rows {
+        for col in 0..g.cols {
+            let (r, k) = (g.row0 + row.to_u32(), g.col0 + col.to_u32())
+            data.push(if !text {
+                CellValue.Bool { val: workbook_is_formula(c.wb, g.sheet, r, k) }
+            } else {
+                match move workbook_get_formula_text(c.wb, g.sheet, r, k) {
+                    .Some(source) => CellValue.Text { val: move source },
+                    .None => CellValue.Err { err: CellError.Na },
+                }
+            })
+        }
+    }
+    ArrayVal { rows: g.rows, cols: g.cols, data: move data }
+}
+
+/// Place of a sheet, from 1: of the formula's own, of a reference, or of the sheet with a name.
+priv fn fn_sheet(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 0, 1)?
+    let sheet = c.sheet
+    if has_arg(c, 0) {
+        match move ref_grid(c, 0)? {
+            .Some(g) => { sheet = g.sheet },
+            .None => { sheet = workbook_find_sheet_id(c.wb, text_arg(c, 0)?) ?? fail CellError.Na },
+        }
+    }
+    CellValue.Int { val: (c.wb.sheet_index_by_id.lookup(sheet) ?? fail CellError.Ref).to_i64() + 1 }
+}
+
+priv fn fn_sheets(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 0, 1)?
+    if !has_arg(c, 0) { return CellValue.Int { val: c.wb.sheets.len().to_i64() } }
+    // No reference spans several sheets
+    let _ = range_arg(c, 0)?
+    CellValue.Int { val: 1 }
+}
+
+// ── Matrices ────────────────────────────────────────────────────────────────
+
+priv struct Matrix {
+    rows: u64
+    cols: u64
+    data: Vec<f64>
+}
+
+/// Argument `k` as a matrix, where everything has to be a number.
+priv fn matrix_arg(c: FnCall, k: u64) -> Matrix fails { CellError } {
+    let a = array_arg(c, k)?
+    Matrix { rows: a.rows, cols: a.cols, data: all_numbers(a)? }
+}
+
+priv fn square_arg(c: FnCall) -> Matrix fails { CellError } {
+    need_args(c, 1, 1)?
+    let m = matrix_arg(c, 0)?
+    if m.rows != m.cols { fail CellError.Value }
+    m
+}
+
+priv fn array_of_matrix(m: Matrix) -> ArrayVal {
+    let data: Vec<CellValue> = Vec.with_capacity(m.data.len())
+    for i in 0..m.data.len() { data.push(workbook_normalize_num(m.data[i])) }
+    ArrayVal { rows: m.rows, cols: m.cols, data: move data }
+}
+
+priv fn fn_mmult(c: FnCall) -> ArrayVal fails { CellError } {
+    need_args(c, 2, 2)?
+    let a = matrix_arg(c, 0)?
+    let b = matrix_arg(c, 1)?
+    if a.cols != b.rows { fail CellError.Value }
+    if a.rows * b.cols > MAX_ARRAY_CELLS { fail CellError.Num }
+    let out = Matrix { rows: a.rows, cols: b.cols, data: Vec.filled(a.rows * b.cols, 0.0) }
+    for i in 0..a.rows {
+        for k in 0..a.cols {
+            let factor = a.data[i * a.cols + k]
+            for j in 0..b.cols { out.data[i * b.cols + j] = out.data[i * b.cols + j] + factor * b.data[k * b.cols + j] }
+        }
+    }
+    array_of_matrix(out)
+}
+
+/// `a - b`, where a difference that is no more than rounding noise is 0. So a singular matrix shows.
+priv fn cancelled(a: f64, b: f64) -> f64 {
+    let d = a - b
+    if std.f64.abs(d) <= 0.000000000000004 * std.f64.max(std.f64.abs(a), std.f64.abs(b)) { 0.0 } else { d }
+}
+
+/// Bring the largest entry of column `at`, from row `at` down, to the diagonal. Returns whether rows
+/// changed places, or `.None` if all are 0.
+priv fn pivot(mut m: Matrix, at: u64) -> Option<bool> {
+    let best = at
+    for row in at + 1..m.rows {
+        if std.f64.abs(m.data[row * m.cols + at]) > std.f64.abs(m.data[best * m.cols + at]) { best = row }
+    }
+    if m.data[best * m.cols + at] == 0.0 { return .None }
+    if best == at { return .Some(false) }
+    for col in 0..m.cols {
+        let held = m.data[at * m.cols + col]
+        m.data[at * m.cols + col] = m.data[best * m.cols + col]
+        m.data[best * m.cols + col] = held
+    }
+    .Some(true)
+}
+
+/// Take a multiple of row `at` from another, so that its entry in column `at` becomes 0.
+priv fn eliminate(mut m: Matrix, at: u64, row: u64) {
+    let factor = m.data[row * m.cols + at] / m.data[at * m.cols + at]
+    if factor == 0.0 { return }
+    m.data[row * m.cols + at] = 0.0
+    for col in at + 1..m.cols {
+        m.data[row * m.cols + col] = cancelled(m.data[row * m.cols + col], factor * m.data[at * m.cols + col])
+    }
+}
+
+priv fn fn_mdeterm(c: FnCall) -> CellValue fails { CellError } {
+    let m = square_arg(c)?
+    let product = 1.0
+    for at in 0..m.rows {
+        let .Some(swapped) = pivot(mut m, at) else { return CellValue.Int { val: 0 } }
+        product = product * m.data[at * m.cols + at]
+        if swapped { product = -product }
+        for row in at + 1..m.rows { eliminate(mut m, at, row) }
+    }
+    workbook_normalize_num(snap_to_integer(product))
+}
+
+/// Gauss-Jordan elimination on the matrix with the identity next to it.
+priv fn fn_minverse(c: FnCall) -> ArrayVal fails { CellError } {
+    let a = square_arg(c)?
+    let n = a.rows
+    let m = Matrix { rows: n, cols: n * 2, data: Vec.filled(n * n * 2, 0.0) }
+    for row in 0..n {
+        for col in 0..n { m.data[row * n * 2 + col] = a.data[row * n + col] }
+        m.data[row * n * 2 + n + row] = 1.0
+    }
+    for at in 0..n {
+        if pivot(mut m, at).is_none() { fail CellError.Num }
+        for row in 0..n { if row != at { eliminate(mut m, at, row) } }
+    }
+    let out = Matrix { rows: n, cols: n, data: Vec.with_capacity(n * n) }
+    for row in 0..n {
+        for col in 0..n { out.data.push(m.data[row * n * 2 + n + col] / m.data[row * n * 2 + row]) }
+    }
+    array_of_matrix(out)
+}
+
+priv fn fn_munit(c: FnCall) -> ArrayVal fails { CellError } {
+    need_args(c, 1, 1)?
+    let size = int_arg(c, 0)?
+    if size < 1.0 { fail CellError.Value }
+    if size * size > MAX_ARRAY_CELLS.to_f64() { fail CellError.Num }
+    let n = size.to_u64()
+    let m = Matrix { rows: n, cols: n, data: Vec.filled(n * n, 0.0) }
+    for i in 0..n { m.data[i * n + i] = 1.0 }
+    array_of_matrix(m)
+}

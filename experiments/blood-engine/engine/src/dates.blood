@@ -189,3 +189,98 @@ priv fn fn_datevalue(c: FnCall) -> CellValue fails { CellError } {
     need_args(c, 1, 1)?
     CellValue.Int { val: date_parse_text(text_arg(c, 0)?) ?? fail CellError.Value }
 }
+
+// ── Differences ─────────────────────────────────────────────────────────────
+
+priv fn fn_days(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 2)?
+    let end = date_arg(c, 0)?
+    CellValue.Int { val: end - date_arg(c, 1)? }
+}
+
+priv fn is_month_end(d: DateParts) -> bool {
+    d.day == days_in_month(d.year, d.month)
+}
+
+priv fn is_leap_year(year: i64) -> bool {
+    days_in_month(year, 2) == 29
+}
+
+/// Days between dates in months of 30 days, where `a_day` and `b_day` stand for the days of the month.
+priv fn days_of_360(a: DateParts, a_day: i64, b: DateParts, b_day: i64) -> i64 {
+    (b.year - a.year) * 360 + (b.month - a.month) * 30 + b_day - a_day
+}
+
+priv fn days_360_european(a: DateParts, b: DateParts) -> i64 {
+    days_of_360(a, std.num.min(a.day, 30), b, std.num.min(b.day, 30))
+}
+
+priv fn fn_days360(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 3)?
+    let a = date_from_serial(date_arg(c, 0)?)
+    let b = date_from_serial(date_arg(c, 1)?)
+    if opt_bool_arg(c, 2)? { return CellValue.Int { val: days_360_european(a, b) } }
+    let from = if is_month_end(a) { 30 } else { a.day }
+    // The 31st after an earlier start counts as the 1st of the next month, which is a day more
+    let to = if b.day == 31 && from >= 30 { 30 } else { b.day }
+    CellValue.Int { val: days_of_360(a, from, b, to) }
+}
+
+priv fn fn_yearfrac(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 2, 3)?
+    let one = date_arg(c, 0)?
+    let other = date_arg(c, 1)?
+    let basis = opt_int_arg(c, 2, 0.0)?
+    if basis < 0.0 || basis > 4.0 { fail CellError.Num }
+    let start = std.num.min(one, other)
+    let end = std.num.max(one, other)
+    let a = date_from_serial(start)
+    let b = date_from_serial(end)
+    let days = (end - start).to_f64()
+    workbook_normalize_num(match basis.to_u64() {
+        0 => {
+            // Unlike in DAYS360, the end of February counts at both ends
+            let a_february = a.month == 2 && is_month_end(a)
+            let from = if a_february || a.day == 31 { 30 } else { a.day }
+            let to = b.day
+            if (a_february && b.month == 2 && is_month_end(b)) || (b.day == 31 && from == 30) { to = 30 }
+            days_of_360(a, from, b, to).to_f64() / 360.0
+        },
+        1 => days / mean_year_length(start, a, end, b),
+        2 => days / 360.0,
+        3 => days / 365.0,
+        _ => days_360_european(a, b).to_f64() / 360.0,
+    })
+}
+
+/// Days of a year for the actual/actual basis as Excel sees it: up to a year apart it depends on
+/// whether there is a February 29th in between, else it is the average of the calendar years touched.
+priv fn mean_year_length(start: i64, a: DateParts, end: i64, b: DateParts) -> f64 {
+    if a.year == b.year { return if is_leap_year(a.year) { 366.0 } else { 365.0 } }
+    if a.year + 1 == b.year && (a.month > b.month || (a.month == b.month && a.day >= b.day)) {
+        let leap = (is_leap_year(a.year) && start <= date_serial(a.year, 2, 29)) || (is_leap_year(b.year) && end >= date_serial(b.year, 2, 29))
+        return if leap { 366.0 } else { 365.0 }
+    }
+    let days = date_serial(b.year + 1, 1, 1) - date_serial(a.year, 1, 1)
+    days.to_f64() / (b.year - a.year + 1).to_f64()
+}
+
+/// Time of day in a text as a fraction of the day. A date in front of it does not count.
+priv fn fn_timevalue(c: FnCall) -> CellValue fails { CellError } {
+    need_args(c, 1, 1)?
+    let v = value_arg(c, 0)?
+    if v is CellValue.Text { val } { return workbook_normalize_num(time_in_text(val.trim()) ?? fail CellError.Value) }
+    fail CellError.Value
+}
+
+priv fn time_in_text(s: str) -> Option<f64> {
+    if parse_time_of_day(s) is .Some(t) { return .Some(day_fraction(t.0)) }
+    for i in 1..s.len() {
+        if s.byte(i) != 32 { continue }
+        let date = s[0..i].trim()
+        if date_parse_text(date).is_none() && parse_local_date(date).is_none() { continue }
+        if parse_time_of_day(s[i + 1..s.len()]) is .Some(t) { return .Some(day_fraction(t.0)) }
+    }
+    let found = parse_date_time(s)?
+    .Some(found.serial - std.f64.floor(found.serial))
+}
