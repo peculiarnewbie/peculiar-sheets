@@ -14,6 +14,10 @@ const MENU_MORE_H: f32 = 14.0
 const MENU_MARGIN: f32 = 4.0
 /// How far a menu covers the one it came out of.
 const SUBMENU_LAP: f32 = 3.0
+/// How long the pointer may rest on its way to a submenu before the entry under it takes its turn.
+const MENU_AIM_MS: i64 = 200
+/// A shorter way than this says nothing about the direction.
+const MENU_AIM_STEP: f32 = 3.0
 
 priv const MENU_TITLES: [(str, OpenMenu, f32); 6] = [
     ("File", .File, 42.0), ("Edit", .Edit, 42.0), ("Insert", .Insert, 52.0),
@@ -490,6 +494,9 @@ priv fn sheet_entries(s: DesktopApp) -> Vec<MenuEntry> {
     let others = has_other_sheet(s)
     [
         entry("rename", "Rename", .Edit, .OpenRenameSheet),
+        entry("duplicate", "Duplicate", .CopyDoc, .DuplicateSheet),
+        MenuEntry { enabled: moved_sheet_index(s, -1).is_some(), ..entry("move_left", "Move Left", .ChevronLeft, .MoveSheet { delta: -1 }) },
+        MenuEntry { enabled: moved_sheet_index(s, 1).is_some(), ..entry("move_right", "Move Right", .ChevronRight, .MoveSheet { delta: 1 }) },
         MenuEntry { enabled: others, danger: true, ..entry("delete", "Delete", .Trash, .DeleteActiveSheet) },
         MenuEntry { enabled: others, ..entry("hide_sheet", "Hide", .Hide, .HideActiveSheet) },
         unhide_sheet_entry(s),
@@ -640,6 +647,58 @@ priv fn menu_open_submenu(mut s: DesktopApp, key: str, into: bool) {
     if into { s.submenu_highlight = step_highlight(entries[i].sub, .None, true) }
 }
 
+// ── On the Way to a Submenu ─────────────────────────────────────────────────
+
+/// Whether a pointer that came from `from` to `p` heads for a submenu, of which `edge` is the side it will reach:
+/// `p` then lies in the triangle of `from` and the two corners there.
+pub fn point_in_submenu_triangle(p: (f32, f32), from: (f32, f32), edge: f32, top: f32, bottom: f32) -> bool {
+    let way = edge - from.0
+    if way == 0.0 { return false }
+    let part = (p.0 - from.0) / way
+    if part <= 0.0 || part > 1.0 { return false }
+    p.1 >= from.1 + (top - from.1) * part && p.1 <= from.1 + (bottom - from.1) * part
+}
+
+priv fn menu_drop_aim(mut s: DesktopApp) { s.menu_aim = MenuAim { gen: s.menu_aim.gen + 1 } }
+
+priv fn heads_for_submenu(s: DesktopApp, entries: [MenuEntry], sub_at: u64, from: (f32, f32), p: (f32, f32)) -> bool {
+    let menu = open_menu_frame(s, entries)
+    let sub = submenu_frame(s, entries, menu, sub_at)
+    point_in_submenu_triangle(p, from, if sub.x >= menu.x { sub.x } else { sub.x + MENU_W }, sub.y, sub.y + sub.h)
+}
+
+/// The pointer is over an entry of the open menu, or between two. That lights the entry, unless the pointer
+/// only crosses it on its way to the submenu.
+priv fn menu_point(mut s: DesktopApp, p: (f32, f32), index: Option<u32>) {
+    let entries = open_menu_entries(s)
+    let hover: Option<AppMsg> = match index {
+        .Some(i) if i.to_u64() < entries.len() => entry_hover(s, entries[i.to_u64()], i, false)
+        _ => .None
+    }
+    if open_sub_index(s, entries) is .Some(sub_at) && index != .Some(sub_at.to_u32()) && s.menu_aim.from is .Some(from) {
+        let rests = std.f32.abs(p.0 - from.0) < MENU_AIM_STEP && std.f32.abs(p.1 - from.1) < MENU_AIM_STEP
+        if rests || heads_for_submenu(s, entries, sub_at, from, p) {
+            let waits = hover.is_some()
+            s.menu_aim = MenuAim { from: .Some(if rests { from } else { p }), held: if waits { index } else { .None }, gen: s.menu_aim.gen + 1, due: waits }
+            return
+        }
+    }
+    if move hover is .Some(msg) { app_note(mut s, msg) }
+    s.menu_aim = MenuAim { from: .Some(p), gen: s.menu_aim.gen + 1 }
+}
+
+/// The pointer has stopped before it got to the submenu.
+priv fn menu_aim_timer(mut s: DesktopApp, gen: u64) {
+    if gen != s.menu_aim.gen { return }
+    let .Some(i) = s.menu_aim.held else { return }
+    let from = s.menu_aim.from
+    menu_drop_aim(mut s)
+    let entries = open_menu_entries(s)
+    if i.to_u64() >= entries.len() { return }
+    if move entry_hover(s, entries[i.to_u64()], i, false) is .Some(msg) { app_note(mut s, msg) }
+    s.menu_aim.from = from
+}
+
 // ── Keys ────────────────────────────────────────────────────────────────────
 
 /// The next entry that can be chosen, going round at the end. From `.None`, the first or last one.
@@ -705,6 +764,8 @@ priv fn menu_input(s: DesktopApp, in_sub: bool, e: ui.InputEvent) -> ui.Reply<Ap
             .None => .Take
         }
         .Wheel { dy, .. } => if dy == 0.0 { .Take } else { .Send(.ScrollMenu { delta: if dy > 0.0 { 1 } else { -1 }, submenu: in_sub }) }
+        // It has got there, over whatever part of the submenu. Entries get this as well
+        .Move => if in_sub && s.menu_aim.from.is_some() { .Send(.MenuAimDrop) } else { .Pass }
         _ => .Take
     }
 }
@@ -840,7 +901,7 @@ priv fn draw_menu_panel(s: DesktopApp, p: Palette, entries: [MenuEntry], f: Menu
             v.row("more_below", strip) { mut v => if f.last < entries.len() { v.text("mark", ICON_DOWN, more) } }
         }
     }
-    v.on_input_masked(ui.InputMask.of(.Key).with(.Text).with(.Wheel)) { move e => menu_input(s, in_sub, e) }
+    v.on_input_masked(ui.InputMask.of(.Key).with(.Text).with(.Wheel).with(.Move)) { move e => menu_input(s, in_sub, e) }
 }
 
 /// The pointer on an entry lights it as the keys do, so that there is only ever one.
@@ -858,8 +919,14 @@ priv fn draw_entry(s: DesktopApp, p: Palette, e: MenuEntry, index: u32, lit: boo
     if e.kind == .Rule {
         let line = v.style(ui.Style { bg: .Some(p.divider) })
         v.col(e.key, ui.Box { h: .Fixed(MENU_RULE_H), justify: .Center }) { mut v => v.rect("line", ui.Box { h: .Fixed(1.0), style: line }) }
-        // Or the menu would lose the keys
-        v.on_input_masked(ui.InputMask.of(.Down)) { move _ => .Take }
+        let crossed = !in_sub && s.open_submenu.is_some()
+        v.on_input_masked(ui.InputMask.of(.Down).with(.Move)) { move ev =>
+            match ev.kind {
+                .Move => if crossed { .Send(.MenuPoint { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, index: .None }) } else { .Pass }
+                // Or the menu would lose the keys
+                _ => .Take
+            }
+        }
         return
     }
     let row = v.style(ui.Style { bg: .Some(if lit && e.enabled { p.active } else { p.raised }), radius: 4.0, pad: ui.Insets.xy(MENU_ROW_PAD, 0.0) })
@@ -890,9 +957,11 @@ priv fn draw_entry(s: DesktopApp, p: Palette, e: MenuEntry, index: u32, lit: boo
         if e.kind == .Sub { v.on_click(.OpenSubmenu { key: e.key.clone() }) }
     }
     v.describe_label(if e.checked { "${e.name}, on" } else { e.name.clone() })
-    let (hover, dead) = (entry_hover(s, e, index, in_sub), !e.enabled)
+    let (hover, dead, sub_open) = (entry_hover(s, e, index, in_sub), !e.enabled, s.open_submenu.is_some())
     v.on_input_masked(ui.InputMask.of(.Move).with(.Down)) { move ev =>
         match ev.kind {
+            // In the menu itself it depends on where the pointer came from
+            .Move if !in_sub && (hover.is_some() || sub_open) => .Send(.MenuPoint { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y, index: .Some(index) })
             .Move => if hover is .Some(msg) { .Send(msg.clone()) } else { .Pass }
             .Down { .. } if dead => .Take
             _ => .Pass

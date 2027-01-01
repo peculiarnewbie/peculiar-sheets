@@ -1,0 +1,464 @@
+/// Copies and places of sheets, the way of the pointer to a submenu, reading ahead of scrolling, what is marked of
+/// an agent's change, and the group of rows that ends with the sheet.
+namespace desktop
+
+// ── A Large Copy ────────────────────────────────────────────────────────────
+
+test "trackb: an edit inside a copy of 50,000 rows keeps one row, not all of them" {
+    let app = desktop_app_new_blank()
+    let sheet = app.active_sheet
+    let writes: Vec<engine.CellWriteOp> = Vec.new()
+    for row in 0..50000u32 { for col in 0..10u32 { writes.push(engine.CellWriteOp { sheet, row, col, input: .Int { val: row.to_i64() * 10 + col.to_i64() } }) } }
+    let _ = engine.workbook_set_cells(mut app.wb, move writes)
+    app_refresh(mut app)
+    let r = rig(move app)
+    pick_range(mut r, 0, 0, 49999, 9)
+    press_ctrl(mut r, .Char { ch: 'c' })
+    assert r.st.app.internal_clip.deferred
+    pick_cell(mut r, 7, 3)
+    enter(mut r, "changed")
+    pick_cell(mut r, 49999, 0)
+    enter(mut r, "last")
+    assert value(r, 7, 3) == "changed" && r.st.app.internal_clip.deferred && r.st.app.internal_clip.kept.len() == 2
+    pick_cell(mut r, 0, 12)
+    press_ctrl(mut r, .Char { ch: 'v' })
+    assert value(r, 7, 15) == "73" && value(r, 49999, 12) == "499990" && value(r, 6, 15) == "63" && value(r, 7, 3) == "changed"
+    for _ in 0..3u32 { press_ctrl(mut r, .Char { ch: 'z' }) }
+    assert value(r, 7, 3) == "73" && value(r, 49999, 0) == "499990" && value(r, 7, 15) == ""
+    // What was copied is still what it was
+    pick_cell(mut r, 0, 12)
+    press_ctrl(mut r, .Char { ch: 'v' })
+    assert value(r, 7, 15) == "73" && value(r, 49999, 21) == "499999"
+}
+
+// ── Sheets ──────────────────────────────────────────────────────────────────
+
+priv fn tab_names(r: Rig) -> str {
+    let out = ""
+    for t in r.st.app.tabs { out = "$out${if out.is_empty() { "" } else { "," }}${t.name}" }
+    out
+}
+
+/// Whether an entry of the menu of sheets can be chosen.
+priv fn sheet_entry_on(r: Rig, key: str) -> bool {
+    for e in sheet_entries(r.st.app) { if e.key == key { return e.enabled } }
+    false
+}
+
+test "trackb: a sheet is duplicated from its menu, and undo goes back to it" {
+    let r = sheets_rig(3)
+    enter(mut r, "5")
+    enter(mut r, "=A1*2")
+    press_node(mut r, tab_id(0).child("menu"))
+    choose_context(mut r, "duplicate")
+    assert tab_names(r) == "Sheet1,Sheet1 (2),Sheet2,Sheet3" && sheet_name(r) == "Sheet1 (2)" && said(r) == "Duplicated Sheet1 as Sheet1 (2)"
+    assert value(r, 1, 0) == "10" && r.st.app.unsaved && r.scene.focused() == grid_id() && is_drawn(r, tab_id(1))
+    pick_cell(mut r, 0, 0)
+    enter(mut r, "7")
+    assert value(r, 1, 0) == "14"
+    press_ctrl(mut r, .Char { ch: 'z' })
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert tab_names(r) == "Sheet1,Sheet2,Sheet3" && sheet_name(r) == "Sheet1" && value(r, 1, 0) == "10"
+    press_ctrl(mut r, .Char { ch: 'y' })
+    assert tab_names(r) == "Sheet1,Sheet1 (2),Sheet2,Sheet3" && sheet_name(r) == "Sheet1"
+    send(mut r, .StepSheet { forward: true })
+    assert sheet_name(r) == "Sheet1 (2)" && value(r, 1, 0) == "10"
+    // A copy of a sheet further on goes back to that one, not to the first
+    send(mut r, .SwitchSheet { sheet: r.st.app.tabs[3].id })
+    send(mut r, .DuplicateSheet)
+    assert sheet_name(r) == "Sheet3 (2)"
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert sheet_name(r) == "Sheet3"
+}
+
+test "trackb: a sheet moves past the tabs beside it" {
+    let r = sheets_rig(4)
+    assert !sheet_entry_on(r, "move_left") && sheet_entry_on(r, "move_right")
+    right_tab(mut r, 0)
+    choose_context(mut r, "move_right")
+    assert tab_names(r) == "Sheet2,Sheet1,Sheet3,Sheet4" && sheet_name(r) == "Sheet1" && said(r) == "Moved Sheet1 to the right" && r.st.app.unsaved
+    assert sheet_entry_on(r, "move_left") && sheet_entry_on(r, "move_right")
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert tab_names(r) == "Sheet1,Sheet2,Sheet3,Sheet4" && sheet_name(r) == "Sheet1"
+    press_ctrl(mut r, .Char { ch: 'y' })
+    assert tab_names(r) == "Sheet2,Sheet1,Sheet3,Sheet4" && sheet_name(r) == "Sheet1"
+
+    // Past a hidden sheet, which is no tab
+    send(mut r, .SwitchSheet { sheet: r.st.app.tabs[2].id })
+    send(mut r, .HideActiveSheet)
+    send(mut r, .SwitchSheet { sheet: r.st.app.tabs[1].id })
+    send(mut r, .MoveSheet { delta: 1 })
+    assert tab_names(r) == "Sheet2,Sheet3,Sheet4,Sheet1" && !sheet_entry_on(r, "move_right")
+    send(mut r, .MoveSheet { delta: 1 })
+    assert tab_names(r) == "Sheet2,Sheet3,Sheet4,Sheet1" && said(r) == "Sheet1 is the last sheet already"
+    send(mut r, .MoveSheet { delta: -9 })
+    assert tab_names(r) == "Sheet1,Sheet2,Sheet3,Sheet4"
+    // A hidden sheet before the first tab is no place to go to
+    send(mut r, .HideActiveSheet)
+    assert sheet_name(r) == "Sheet2" && !sheet_entry_on(r, "move_left") && sheet_entry_on(r, "move_right")
+}
+
+test "trackb: the tab stays in view when its sheet is copied or moved" {
+    let r = sheets_rig(25)
+    resize(mut r, 760.0, 460.0)
+    send(mut r, .PickSheet { sheet: r.st.app.tabs[24].id })
+    send(mut r, .DuplicateSheet)
+    assert sheet_name(r) == "Sheet25 (2)" && tab_is_drawn(r.st.app, r.st.app.active_sheet)
+    send(mut r, .MoveSheet { delta: -25 })
+    assert r.st.app.tabs[0].name == "Sheet25 (2)" && r.st.app.tab_first == 0 && is_drawn(r, tab_id(0))
+    press_ctrl(mut r, .Char { ch: 'z' })
+    assert r.st.app.tabs[25].name == "Sheet25 (2)" && is_drawn(r, tab_id(25))
+    press_ctrl(mut r, .Char { ch: 'y' })
+    assert is_drawn(r, tab_id(0)) && sheet_name(r) == "Sheet25 (2)"
+    for _ in 0..25u32 {
+        send(mut r, .MoveSheet { delta: 1 })
+        assert tab_is_drawn(r.st.app, r.st.app.active_sheet)
+    }
+    assert r.st.app.tabs[25].name == "Sheet25 (2)"
+}
+
+test "remote: trackb: sheets of the server are copied and moved, with undo" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("trackb-sheets")?
+        let r = live_rig(new_doc(srv.client, "blank"))
+        live_send(mut r, .AddSheet)
+        live_send(mut r, .AddSheet)
+        live_send(mut r, .SwitchSheet { sheet: r.st.app.tabs[1].id })
+        live_enter(mut r, "5")
+        live_enter(mut r, "=A1*2")
+        let (first, own, last) = (r.st.app.tabs[0].name.clone(), r.st.app.tabs[1].name.clone(), r.st.app.tabs[2].name.clone())
+        live_send(mut r, .DuplicateSheet)
+        assert tab_names(r) == "$first,$own,$own (2),$last" && sheet_name(r) == "$own (2)" && said(r) == "Duplicated $own as $own (2)"
+        assert drawn(r, 1, 0).contains("10") && is_drawn(r, tab_id(2))
+        live_send(mut r, .MoveSheet { delta: -1 })
+        assert tab_names(r) == "$first,$own (2),$own,$last" && sheet_name(r) == "$own (2)" && said(r) == "Moved $own (2) to the left"
+        live_ctrl(mut r, 'z')
+        assert tab_names(r) == "$first,$own,$own (2),$last" && sheet_name(r) == "$own (2)"
+        // The copy goes, and its source is what is shown, not the first sheet
+        live_ctrl(mut r, 'z')
+        assert tab_names(r) == "$first,$own,$last" && sheet_name(r) == own && said(r) == "Undone"
+        live_ctrl(mut r, 'y')
+        live_ctrl(mut r, 'y')
+        assert tab_names(r) == "$first,$own (2),$own,$last" && sheet_name(r) == own
+        live_send(mut r, .MoveSheet { delta: 5 })
+        assert tab_names(r) == "$first,$own (2),$last,$own"
+        live_send(mut r, .MoveSheet { delta: 1 })
+        assert said(r) == "$own is the last sheet already"
+        // The server has them in the same order
+        assert srv.client.doc_state(r.st.app.remote.doc_id) is .Ok(seen) && seen.sheets.len() == 4 && seen.sheets[1].name == "$own (2)" && seen.sheets[3].name == own
+        assert stop_server(move srv)
+    }
+}
+
+// ── The Way to a Submenu ────────────────────────────────────────────────────
+
+/// For a submenu whose near side is at 100, from 10 to 210, seen from (20, 20).
+priv fn inside(x: f32, y: f32) -> bool { point_in_submenu_triangle((x, y), (20.0, 20.0), 100.0, 10.0, 210.0) }
+
+test "trackb: the triangle between the pointer and a submenu" {
+    assert inside(60.0, 60.0) && inside(60.0, 16.0) && inside(60.0, 114.0) && inside(100.0, 10.0) && inside(100.0, 210.0)
+    // Above and below it, straight down, away from it, beyond it, and not moved at all
+    assert !inside(60.0, 14.0) && !inside(60.0, 116.0) && !inside(20.0, 60.0) && !inside(10.0, 21.0) && !inside(101.0, 60.0) && !inside(20.0, 20.0)
+    // To the left, where the window ends to the right
+    assert point_in_submenu_triangle((60.0, 60.0), (100.0, 20.0), 20.0, 10.0, 210.0)
+    assert !point_in_submenu_triangle((110.0, 30.0), (100.0, 20.0), 20.0, 10.0, 210.0)
+    assert !point_in_submenu_triangle((100.0, 30.0), (100.0, 20.0), 100.0, 10.0, 210.0)
+}
+
+priv fn move_to(mut r: Rig, x: f32, y: f32) { input(mut r, .Move { x, y }) }
+
+/// The Format menu with the pointer on `Number`, whose submenu is then open. Gives that point.
+priv fn aim_rig(mut r: Rig) -> (f32, f32) {
+    send(mut r, .ToggleMenu { menu: .Format })
+    hover(mut r, menu_panel_id().child("number"))
+    let .Some(b) = r.scene.rect_of(menu_panel_id().child("number")) else { assert false; return (0.0, 0.0) }
+    assert r.st.app.open_submenu == .Some("number")
+    (b.x + b.w / 2.0, b.y + b.h / 2.0)
+}
+
+test "trackb: a submenu stays open while the pointer goes there across other entries" {
+    let r = blank()
+    let (x, y) = aim_rig(mut r)
+    // To an entry far down in the list, across Text and Align
+    let .Some(to) = r.scene.rect_of(submenu_panel_id().child("date")) else { assert false; return }
+    let (tx, ty) = (to.x + 20.0, to.y + to.h / 2.0)
+    let crossed = false
+    for i in 1..=12u32 {
+        let part = i.to_f32() / 12.0
+        move_to(mut r, x + (tx - x) * part, y + (ty - y) * part)
+        assert r.st.app.open_submenu == .Some("number") && lit_key(r) == "number"
+        if r.st.app.menu_aim.held.is_some() { crossed = true }
+    }
+    assert crossed && r.st.app.submenu_highlight.is_some() && r.st.app.menu_aim.held.is_none() && r.st.app.menu_aim.from.is_none()
+    // A timer from the way there comes too late
+    send(mut r, .MenuAimTimer { gen: r.st.app.menu_aim.gen })
+    send(mut r, .MenuAimTimer { gen: r.st.app.menu_aim.gen - 1 })
+    assert r.st.app.open_submenu == .Some("number")
+    press_node(mut r, submenu_panel_id().child("date"))
+    assert format_at(r, 0, 0).num_fmt == .DateIso && r.st.app.open_menu == .None
+}
+
+test "trackb: straight down, or after a rest, the next entry has its turn" {
+    let r = blank()
+    let (x, y) = aim_rig(mut r)
+    move_to(mut r, x, y + MENU_ROW_H)
+    assert r.st.app.open_submenu == .Some("text") && lit_key(r) == "text"
+    move_to(mut r, x, y + 2.0 * MENU_ROW_H)
+    assert r.st.app.open_submenu == .Some("align")
+    // Back to the first one, then towards its list, and a stop on the entry below
+    move_to(mut r, x, y)
+    assert r.st.app.open_submenu == .Some("number")
+    move_to(mut r, x + 30.0, y + MENU_ROW_H)
+    assert r.st.app.open_submenu == .Some("number") && r.st.app.menu_aim.held == .Some(1) && !r.st.app.menu_aim.due
+    // Only the last timer counts
+    send(mut r, .MenuAimTimer { gen: r.st.app.menu_aim.gen - 1 })
+    assert r.st.app.open_submenu == .Some("number")
+    send(mut r, .MenuAimTimer { gen: r.st.app.menu_aim.gen })
+    assert r.st.app.open_submenu == .Some("text") && lit_key(r) == "text"
+
+    // Turning away on the way there
+    move_to(mut r, x, y)
+    move_to(mut r, x + 30.0, y + MENU_ROW_H)
+    assert r.st.app.open_submenu == .Some("number")
+    move_to(mut r, x + 30.0, y + 2.0 * MENU_ROW_H)
+    assert r.st.app.open_submenu == .Some("align")
+    // An entry without a list closes the one that is open, and the keys count at once
+    move_to(mut r, x, y)
+    press(mut r, .Down)
+    assert r.st.app.open_submenu.is_none() && lit_key(r) == "text" && r.st.app.menu_aim.from.is_none()
+    hover(mut r, menu_panel_id().child("number"))
+    hover(mut r, menu_panel_id().child("merge"))
+    assert r.st.app.open_submenu.is_none() && lit_key(r) == "merge"
+}
+
+test "trackb: the line between two groups of entries does not close a submenu, nor does a rest on it" {
+    let r = blank()
+    send(mut r, .ToggleMenu { menu: .Format })
+    hover(mut r, menu_panel_id().child("cond"))
+    let (.Some(from), .Some(line)) = (r.scene.rect_of(menu_panel_id().child("cond")), r.scene.rect_of(menu_panel_id().child("rule_colors"))) else { assert false; return }
+    move_to(mut r, from.x + from.w / 2.0 + 30.0, line.y + line.h / 2.0)
+    assert r.st.app.open_submenu == .Some("cond") && r.st.app.menu_aim.held.is_none() && r.st.app.menu_aim.from == .Some((from.x + from.w / 2.0 + 30.0, line.y + line.h / 2.0))
+    // The padding of the submenu is part of it
+    let .Some(sub) = r.scene.rect_of(submenu_panel_id()) else { assert false; return }
+    move_to(mut r, sub.x + 20.0, sub.y + 2.0)
+    assert r.st.app.open_submenu == .Some("cond") && r.st.app.menu_aim.from.is_none()
+}
+
+test "trackb: single steps of a slow pointer down the menu do not hold it up" {
+    let r = blank()
+    let (x, y) = aim_rig(mut r)
+    // The edge to the next entry is half a row below
+    for i in 1..=18u32 { move_to(mut r, x, y + i.to_f32()) }
+    assert r.st.app.open_submenu == .Some("text")
+}
+
+// ── Reading Ahead ───────────────────────────────────────────────────────────
+
+test "trackb: rows are read ahead within one screen of the end of those that are there" {
+    // 30 visible rows, and the 120 from 1000 on
+    assert prefetch_rows(1045, 30, 1000, 120, 50000, 3).is_none() && prefetch_rows(1060, 30, 1000, 120, 50000, 1).is_none()
+    assert prefetch_rows(1061, 30, 1000, 120, 50000, 1) == .Some((1031, 120))
+    // It depends on the direction
+    assert prefetch_rows(1061, 30, 1000, 120, 50000, -1).is_none() && prefetch_rows(1061, 30, 1000, 120, 50000, 0).is_none()
+    assert prefetch_rows(1030, 30, 1000, 120, 50000, -1).is_none() && prefetch_rows(1029, 30, 1000, 120, 50000, -1) == .Some((969, 120))
+    // What was read keeps both directions quiet
+    assert prefetch_rows(1061, 30, 1031, 120, 50000, 1).is_none() && prefetch_rows(1061, 30, 1031, 120, 50000, -1).is_none()
+    // At both ends of the sheet
+    assert prefetch_rows(5, 30, 0, 120, 50000, -1).is_none() && prefetch_rows(10, 30, 9, 120, 50000, -1) == .Some((0, 120))
+    assert prefetch_rows(49960, 30, 49880, 120, 50000, 1).is_none() && prefetch_rows(49950, 30, 49870, 120, 50000, 1) == .Some((49880, 120))
+    assert prefetch_rows(10, 30, 0, 50, 50, 5).is_none()
+    // A view outside of them is not one to go on from, and the largest one has no room
+    assert prefetch_rows(1100, 30, 1000, 120, 50000, 1).is_none() && prefetch_rows(0, 500, 0, 500, 50000, 1).is_none()
+    // Whatever the size, it covers the view and adds something
+    for count in [1u32, 29, 60, 125, 200, 400, 499] {
+        for at in [500u32, 501, 620, 777] {
+            for moved in [1i64, -1] {
+                let Option.Some((from, len)) = prefetch_rows(at, count, std.num.min<u32>(at, 500), at + count - std.num.min<u32>(at, 500), 50000, moved) else { continue }
+                assert from <= at && from + len >= at + count && len <= MAX_VIEW_ROWS
+                assert if moved > 0 { from + len > at + count } else { from < at }
+            }
+        }
+    }
+}
+
+/// An answer of the server with nothing in it.
+priv fn empty_view(revision: u64) -> protocol.ViewportResp {
+    protocol.ViewportResp { revision, total_rows: 50000, total_cols: 26, total_height: 0.0, rows: [], frozen_row: .None }
+}
+
+/// Of a window of its own, without a server behind it: what it shows, as read ahead.
+priv fn key_in_view(s: DesktopApp) -> PrefetchKey {
+    PrefetchKey { sheet: s.active_sheet, revision: s.revision, row: s.view_rows[0], rows: 120, col: 0, cols: 40 }
+}
+
+test "trackb: one thing is read ahead at a time, and what is out of date is dropped" {
+    let app = desktop_app_new_sample_50k()
+    app.remote.live = true
+    app.revision = 7
+    let key = key_in_view(app)
+    assert prefetch_take(mut app).is_none()
+    app.remote.prefetch_due = .Some(key)
+    assert prefetch_take(mut app) == .Some(key) && app.remote.prefetch_due.is_none() && app.remote.prefetch_busy == .Some(key)
+    // While that is under way, nothing else begins, nor is it asked for
+    app.remote.prefetch_due = .Some(PrefetchKey { row: 60, ..key })
+    assert prefetch_take(mut app).is_none()
+    let there = Overscan { sheet: app.active_sheet, row: 0, rows: 120, col: 0, cols: 40, view: empty_view(7) }
+    assert prefetch_key(app, there, 1, (85, 30), (0, 10)).is_none()
+    remote_take_prefetch(mut app, key, .Err("gone"))
+    assert app.remote.prefetch_busy.is_none() && app.remote.overscan.is_none()
+    assert prefetch_key(app, there, 1, (85, 30), (0, 10)) is .Some(next) && next.row == 55 && next.rows == 120 && next.revision == 7 && next.cols >= 10
+
+    // Of another revision or sheet, before the request or after it, and not of what is in view
+    for (k, revision) in [(key, 8u64), (key, 6), (PrefetchKey { revision: 6, ..key }, 7), (PrefetchKey { sheet: engine.SheetId { raw: 999 }, ..key }, 7), (PrefetchKey { row: 20000, ..key }, 7)] {
+        remote_take_prefetch(mut app, k, .Ok(empty_view(revision)))
+        assert app.remote.overscan.is_none()
+    }
+    remote_take_prefetch(mut app, key, .Ok(empty_view(7)))
+    assert app.remote.overscan is .Some(o) && o.row == key.row && o.rows == 120
+    // The document has gone on between the scroll and the start of the request
+    for stale in [PrefetchKey { revision: 6, ..key }, PrefetchKey { sheet: engine.SheetId { raw: 999 }, ..key }] {
+        app.remote.prefetch_due = .Some(stale)
+        assert prefetch_take(mut app).is_none() && app.remote.prefetch_busy.is_none()
+    }
+    app.remote.prefetch_due = .Some(key)
+    app.remote.lost = .Some("gone")
+    assert prefetch_take(mut app).is_none()
+}
+
+/// What the worker brings, within the time a test waits.
+priv fn next_prefetched(inbox: std.sync.Mutex<LiveInbox>) -> Option<AppMsg> needs { std.sys.Clock } {
+    for _ in 0..NEWS_WAIT_MS {
+        if move take_prefetched(inbox) is .Some(msg) { return .Some(move msg) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+test "remote: trackb: scrolling on never waits for the server once rows are read ahead" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, protocol.Transport.Live, WakeCount.Live, CountedWake } {
+        let srv = start_server("trackb-ahead")?
+        let client = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "sample_50k"))
+        let doc = r.st.app.remote.doc_id.clone()
+        live_send(mut r, .JumpTo { row: 1000, col: 0 })
+        let asked = r.st.app.remote.view_requests
+        let (inbox, jobs) = (LiveInbox.open(), prefetch_jobs())
+        let got: u64 = 0
+        scope {
+            let reader = fork { prefetch_worker(client, doc, jobs, inbox) }
+            for up in [false, true] {
+                for _ in 0..40u32 {
+                    live_send(mut r, .ScrollRows { delta: if up { -8 } else { 8 } })
+                    let at = r.st.app.scroll_row
+                    assert r.st.app.rows[0].row == at && drawn(r, at.to_u64(), 0) != ""
+                    prefetch_start(mut r.st.app, jobs)
+                    if r.st.app.remote.prefetch_busy.is_none() { continue }
+                    let news = next_prefetched(inbox)
+                    assert news.is_some()
+                    if move news is .Some(msg) { live_send(mut r, move msg) }
+                    assert r.st.app.remote.prefetch_busy.is_none() && r.st.app.remote.overscan.is_some()
+                    got = got + 1
+                }
+            }
+            assert r.st.app.scroll_row == 1000 && got >= 6 && got < 40 && WakeCount.add() == got
+            // Row heights come along, so not even those were asked for
+            assert r.st.app.remote.view_requests == asked
+
+            // An edit by someone else while it is being read
+            live_send(mut r, .JumpTo { row: 5000, col: 0 })
+            for _ in 0..30u32 { if r.st.app.remote.prefetch_due.is_none() { live_send(mut r, .ScrollRows { delta: 4 }) } }
+            assert r.st.app.remote.prefetch_due.is_some()
+            let at = agent_does(client, doc, "Changed it", [agent_sets("A1", "fresh")])
+            prefetch_start(mut r.st.app, jobs)
+            let late = next_prefetched(inbox)
+            assert late is .Some(.OverscanFetched { view: .Ok(view), .. }) && view.revision == at
+            let before: u32 = match r.st.app.remote.overscan { .Some(o) => o.row, .None => 0 }
+            if move late is .Some(msg) { live_send(mut r, move msg) }
+            assert r.st.app.remote.overscan is .Some(o) && o.row == before && o.view.revision == r.st.app.revision && r.st.app.remote.prefetch_busy.is_none()
+            std.tasks.Task.cancel(move reader)
+        }
+        std.sync.Channel.release<PrefetchKey>(move jobs)
+        let _ = std.sync.Mutex.into_inner<LiveInbox>(move inbox)
+        assert stop_server(move srv)
+    }
+}
+
+// ── What an Agent Has Changed ───────────────────────────────────────────────
+
+priv fn area(r0: u32, c0: u32, r1: u32, c1: u32) -> AgentHighlightRect { AgentHighlightRect { r0, c0, r1, c1 } }
+
+test "trackb: changed cells become the fewest rectangles that have no others in them" {
+    assert agent_rects([]).is_empty()
+    assert agent_rects([(0u32, 0u32), (19, 5)]) == [area(0, 0, 0, 0), area(19, 5, 19, 5)]
+    assert agent_rects([(1u32, 1u32), (1, 2), (1, 2), (2, 1), (2, 2), (3, 1), (3, 2)]) == [area(1, 1, 3, 2)]
+    // An L, two columns apart, and a gap of one row
+    assert agent_rects([(0u32, 0u32), (1, 0), (2, 0), (2, 1)]) == [area(0, 0, 1, 0), area(2, 0, 2, 1)]
+    assert agent_rects([(0u32, 0u32), (0, 2), (1, 0), (1, 2)]) == [area(0, 0, 1, 0), area(0, 2, 1, 2)]
+    assert agent_rects([(0u32, 0u32), (2, 0)]) == [area(0, 0, 0, 0), area(2, 0, 2, 0)]
+    // Sixteen are marked one by one, and more as a whole
+    let cells: Vec<(u32, u32)> = [(2 * i, i % 3) for i in 0..16u32]
+    assert agent_rects(cells).len() == 16
+    cells.push((40, 9))
+    assert agent_rects(cells) == [area(0, 0, 40, 9)]
+}
+
+test "remote: trackb: only the cells that an agent has changed are marked" {
+    provide { std.sys.Host, protocol.Transport.Live } {
+        let srv = start_server("trackb-marks")?
+        let who = srv.client.clone()
+        let r = live_rig(new_doc(srv.client, "blank"))
+        let _ = agent_edits(mut r, who, "set_cell ×2", [agent_sets("A1", "1"), agent_sets("F20", "2")])
+        assert r.st.app.agent_highlight == [area(0, 0, 0, 0), area(19, 5, 19, 5)]
+        // Also where the summary has one range around them
+        let _ = agent_edits(mut r, who, "Filled A1:F20", [agent_sets("A1", "3"), agent_sets("B1", "3"), agent_sets("F20", "4")])
+        assert r.st.app.agent_highlight == [area(0, 0, 0, 1), area(19, 5, 19, 5)]
+        // The first has no room above it for who it was, so that is on the second
+        assert is_drawn(r, app_id().child("agent_layer").child("tag"))
+        // A range that goes on below the window is marked to its end
+        let _ = agent_edits(mut r, who, "Filled C1:C500", [.FillRange { range: "C1:C500", source: .None }, agent_sets("C1", "1"), .FillRange { range: "C1:C500", source: .Some("C1") }])
+        assert r.st.app.agent_highlight == [area(0, 2, 499, 2)]
+        // The list still has one place for all of it
+        assert r.st.app.remote.changes[1].at is .Some(at) && (at.r0, at.c0, at.r1, at.c1) == (0, 0, 19, 5)
+        assert stop_server(move srv)
+    }
+}
+
+// ── The Last Group ──────────────────────────────────────────────────────────
+
+priv fn group(mut r: Rig, first: u32, last: u32) {
+    send(mut r, .SelectRow { row: first, extend: false })
+    send(mut r, .SelectRow { row: last, extend: true })
+    send(mut r, .GroupSelectedRows)
+}
+
+test "trackb: a group that ends with the sheet has its button on the last row shown" {
+    let r = blank()
+    let total = r.st.app.total_rows
+    group(mut r, total - 4, total - 1)
+    send(mut r, .ScrollRows { delta: total.to_i32() })
+    assert is_drawn(r, row_id(total.to_u64() - 1)) && app_group_at_end(r.st.app, total - 1) == .Some((total - 4, total - 1)) && app_group_at_end(r.st.app, total - 2).is_none()
+    assert group_buttons(r.st.app, total - 1) == [(total, 1.0f32)] && group_buttons(r.st.app, total - 2).is_empty()
+    click_grid(mut r, 7.0, row_top(r, total - 1) + 10.0)
+    assert said(r) == "Collapsed rows ${total - 3} to $total" && r.st.app.hidden_rows.len() == 4
+    // Now it is on the row above the group
+    assert group_buttons(r.st.app, total - 5) == [(total, 1.0f32)] && app_group_collapsed(r.st.app, total)
+    click_grid(mut r, 7.0, row_top(r, total - 5) + 10.0)
+    assert said(r) == "Expanded rows ${total - 3} to $total" && r.st.app.hidden_rows.is_empty()
+    // The number still has the rest of the header for itself
+    click_grid(mut r, 40.0, row_top(r, total - 1) + 10.0)
+    assert app_selects_whole_rows(r.st.app) && r.st.app.hidden_rows.is_empty()
+}
+
+test "trackb: the last row has room for the buttons of two groups" {
+    let r = blank()
+    let total = r.st.app.total_rows
+    group(mut r, total - 6, total - 1)
+    group(mut r, total - 4, total - 2)
+    send(mut r, .ScrollRows { delta: total.to_i32() })
+    assert group_buttons(r.st.app, total - 1) == [(total - 1, 1.0f32), (total, GROUP_SECOND_X)]
+    let y = row_top(r, total - 1) + 10.0
+    assert header_mark_at(r.st.app, 5.0, y) == .Some(.Group { row: total - 1 }) && header_mark_at(r.st.app, GROUP_SECOND_X + 5.0, y) == .Some(.Group { row: total })
+    assert header_mark_at(r.st.app, 45.0, y).is_none()
+    click_grid(mut r, GROUP_SECOND_X + 5.0, y)
+    assert r.st.app.hidden_rows.len() == 6 && group_buttons(r.st.app, total - 7) == [(total, 1.0f32)]
+}

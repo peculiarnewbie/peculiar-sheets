@@ -18,6 +18,12 @@ priv struct ClipResult {
     value: engine.CellValue
 }
 
+/// A row of a deferred clipboard as it was when copied, because something in it has changed since.
+priv struct ClipKeptRow {
+    row: u32
+    cells: Vec<engine.ClipboardCell>
+}
+
 /// What was last copied in this window. The corners are in order, the last ones inclusive. The text
 /// that went to the OS clipboard with it is `DesktopApp.clip_tsv`.
 pub struct InternalClipboard {
@@ -29,18 +35,20 @@ pub struct InternalClipboard {
     pub c1: u32 = 0
     /// Empty in Live mode, where the server copies from the source range itself, and while `deferred`
     pub cells: Vec<Vec<engine.ClipboardCell>>
-    /// The cells are still to be read from the source range, which must not change before that:
-    /// `internal_clip_materialize` comes first.
+    /// The cells are still to be read from the source range. Before that changes comes
+    /// `internal_clip_keep` for a few cells, and `internal_clip_materialize` for all else.
     pub deferred: bool = false
     /// Last row and column to read while `deferred`. Before `r1` and `c1` where the sheet ends sooner.
     priv end_r: u32 = 0
     priv end_c: u32 = 0
     /// Results at the time of copying, row by row, as edits elsewhere may change them.
     priv results: Vec<ClipResult>
+    /// Rows that are no longer to be read from the sheet, from the top down
+    priv kept: Vec<ClipKeptRow>
 }
 
 pub fn internal_clip_empty() -> InternalClipboard {
-    InternalClipboard { source_sheet: engine.SheetId { raw: 0 }, cells: Vec.new(), results: Vec.new() }
+    InternalClipboard { source_sheet: engine.SheetId { raw: 0 }, cells: Vec.new(), results: Vec.new(), kept: Vec.new() }
 }
 
 /// `(first row, first column, last row, last column)` of corners in any order.
@@ -73,6 +81,7 @@ pub fn internal_clip_capture_local(
         c1: max_c,
         cells: move cells,
         results: Vec.new(),
+        kept: Vec.new(),
     }
 }
 
@@ -99,7 +108,7 @@ priv fn clip_defer(wb: engine.Workbook, sheet: engine.SheetId, area: (u32, u32, 
         }
     }
     .Some(InternalClipboard {
-        active: true, source_sheet: sheet, r0, c0, r1, c1, cells: Vec.new(), deferred: true, end_r, end_c, results: move results,
+        active: true, source_sheet: sheet, r0, c0, r1, c1, cells: Vec.new(), deferred: true, end_r, end_c, results: move results, kept: Vec.new(),
     })
 }
 
@@ -116,20 +125,58 @@ pub fn internal_clip_materialize(mut clip: InternalClipboard, wb: engine.Workboo
     clip.cells = clip_read_rows(clip, wb, clip.r0, clip.end_r)
     clip.deferred = false
     clip.results = Vec.new()
+    clip.kept = Vec.new()
+}
+
+/// The same before a change to these cells of the source sheet only. For a few rows, those are kept
+/// and the rest stays in the sheet: reading half a million cells would hold up the edit.
+pub fn internal_clip_keep(mut clip: InternalClipboard, wb: engine.Workbook, r0: u32, r1: u32) {
+    if !clip.deferred { return }
+    let (first, last) = (std.num.max<u32>(r0, clip.r0), std.num.min<u32>(r1, clip.end_r))
+    if first > last { return }
+    let width = (clip.end_c - clip.c0).to_u64() + 1
+    if (clip.kept.len() + (last - first).to_u64() + 1) * width > LAZY_CLIP_CELL_THRESHOLD {
+        internal_clip_materialize(mut clip, wb)
+        return
+    }
+    for row in first..=last {
+        let at = clip_kept_from(clip, row)
+        if at < clip.kept.len() && clip.kept[at].row == row { continue }
+        for cells in clip_read_rows(clip, wb, row, row) {
+            let _ = try clip.kept.insert(at, ClipKeptRow { row, cells: [cells[k].clone() for k in 0..cells.len()] })
+        }
+    }
+}
+
+/// Position in `kept` of the first row from this one on.
+priv fn clip_kept_from(clip: InternalClipboard, row: u32) -> u64 {
+    let (at, end) = (0u64, clip.kept.len())
+    while at < end {
+        let mid = (at + end) / 2
+        if clip.kept[mid].row < row { at = mid + 1 } else { end = mid }
+    }
+    at
 }
 
 /// These rows of a deferred clipboard, as they were when copied.
 priv fn clip_read_rows(clip: InternalClipboard, wb: engine.Workbook, first: u32, last: u32) -> Vec<Vec<engine.ClipboardCell>> {
     let cells = engine.workbook_copy_cells(wb, clip.source_sheet, first, clip.c0, last, clip.end_c)
-    if engine.workbook_formula_count(wb) == 0 && clip.results.is_empty() { return cells }
+    if engine.workbook_formula_count(wb) == 0 && clip.results.is_empty() && clip.kept.is_empty() { return cells }
     // The first result from `first` on
     let (next, end) = (0u64, clip.results.len())
     while next < end {
         let mid = (next + end) / 2
         if clip.results[mid].row < first { next = mid + 1 } else { end = mid }
     }
+    let kept = clip_kept_from(clip, first)
     for i in 0..cells.len() {
         let row = first + i.to_u32()
+        if kept < clip.kept.len() && clip.kept[kept].row == row {
+            cells[i] = clip.kept[kept].cells.clone()
+            kept = kept + 1
+            while next < clip.results.len() && clip.results[next].row == row { next = next + 1 }
+            continue
+        }
         for k in 0..cells[i].len() {
             if !(cells[i][k].input is .Formula { .. } | .Empty) { continue }
             let col = clip.c0 + k.to_u32()
@@ -162,6 +209,7 @@ pub fn internal_clip_capture_remote(
         c1: max_c,
         cells: Vec.new(),
         results: Vec.new(),
+        kept: Vec.new(),
     }
 }
 

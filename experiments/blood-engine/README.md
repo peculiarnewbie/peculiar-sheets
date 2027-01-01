@@ -1,134 +1,143 @@
-# Blood Unified Spreadsheet Engine Experiment
+# Blood Sheets: Spreadsheet Engine, Server, CLI and Desktop App
 
-Prototype unified headless spreadsheet **core engine** and **formula engine** written in **Blood (`v0.0.28`)**, designed to eliminate the duplicated grid state and full-matrix serialization between host, `SheetStore`, `WorkbookCoordinator`, and HyperFormula/IronCalc in `peculiar-sheets`, while targeting both web (`peculiar-sheets`) and a native desktop frontend.
+An experiment: a spreadsheet engine in **Blood v0.0.28** that keeps cells, formulas, formats and undo history in one place, and the programs around it. The engine runs inside a native desktop app, a local server that agents and the app share, a command line tool, a native library and a WebAssembly module for `peculiar-sheets` on the web.
+
+Blood is pre-alpha and promises no compatibility before 1.0.
 
 ## Workspace Layout
 
-- `workspace.blood` — Blood workspace grouping 3 members:
-  - `engine/` (`caps: []`, zero FFI, zero `unsafe`) — Pure headless spreadsheet engine:
-    - `src/types.blood` — `SheetId`, `RowId`, `CellAddr`, `StableCellKey`, `CellValue`, `RawCell`, `CellInput`, `ChangeSet`, `ViewportSlice`, `Command`
-    - `src/metrics.blood` — Sparse `RowMetrics` (`O(1)` uniform, `O(log overrides)` binary search with prefix deltas, mirroring `packages/spreadsheets/src/grid/rowMetrics.ts`)
-    - `src/storage.blood` — `Sheet` with row slots that keep their place when rows are inserted, deleted or reordered, and `O(1)` `RowId <-> physical row` map
-    - `src/col_store.blood` — Cells by column in chunks of 1,024 row slots (`Empty` / `StrIds` / `Tagged` / `Sparse`), formula results included; inserting and deleting columns moves no cells
-    - `src/string_pool.blood` — Append-only pool of all cell texts in 256 KB segments (`StrId`), compacted when most of it is dead. Undo history has its own texts, so it can move between workbooks
-    - `src/formula_tiles.blood` — Which cells have a formula, and its template, in tiles of 256 row slots per column (`Empty` / `Uniform` / `Sparse` / `Dense`)
-    - `src/ast.blood` — Arena-indexed `ExprArena` AST, A1 conversion, canonical AST-to-string formatter, AST structural reference shifting (`insert`, `delete`, `reorder`, `copy_delta`), and dependency extraction
-    - `src/parser.blood` — Formula lexer + recursive-descent parser (cell/range refs, `$` absolute refs, cross-sheet refs including `'Quoted Sheet'!A1:B5`, operators, precedence, function calls, error literals)
-    - `src/depgraph.blood` — Two-tier dependency DAG (O(1) point deps + per-sheet bounding-box range deps so `=SUM(A1:A50000)` is 1 edge, not 50,000), sheet-level referencer index, Kahn's topological sort, and cycle detection (`#CYCLE!`)
-    - `src/history.blood` — Unified workbook+sheet transactional undo/redo log with compact inverse entries (`CellBatch`, `InsertRows`, `DeleteRows`, `ReorderRows`, `RowHeight`, `ColWidth`) and per-formula AST patches
-    - `src/workbook.blood` — Unified `Workbook`, streaming range evaluator, batch command ingress (`workbook_apply_batch` with compound batch undo), viewport-slice reads (`workbook_read_viewport`), row/column insert & delete, sheet rename/delete, autofill formula shifting, and incremental topological recalculation
-    - `src/criteria.blood`, `src/functions.blood`, `src/functions_tests.blood` — 50 additional Tier-1 Excel functions (64 total: `IFERROR`/`IFNA`/`IFS`/`XOR`, `SUMIF(S)`/`COUNTIF(S)`/`AVERAGEIF(S)` with wildcards, `INDEX`/`MATCH`/`VLOOKUP`/`HLOOKUP`/`XLOOKUP`, `SUMPRODUCT`, math, UTF-8 text, and type/info functions)
-    - `src/workbook_tests.blood`, `src/structural_tests.blood`, `src/fuzz_tests.blood` — Unit, structural, and `std.Tape` property-based fuzz tests (78 Blood tests total, 50–150 seeds verified per property)
-  - `ffi/` — Zero-`unsafe` C-ABI & WebAssembly boundary:
-    - `src/cabi.blood` — Opaque `u64` handle exports via `std.hot.try_box_new` / `try_with_box_mut`
-    - `src/binary_abi.blood` & `src/binary_abi_tests.blood` — ABI v2 little-endian binary batch command ingress (`ps_apply_batch_bin`, opcodes 1–13 incl. `InsertCols`, `DeleteCols`, `RenameSheet`), binary viewport slice read (`ps_read_viewport_bin`), binary `ChangeSet` undo/redo (`ps_undo_bin`, `ps_redo_bin`), `ps_delete_sheet_bin`, `ps_shift_formula_delta`, and sheet lookup (`ps_find_sheet_id`, `ps_find_sheet_name`)
-  - `ts/` — TypeScript WASM client & `peculiar-sheets` adapter spike:
-    - `binary-protocol.ts` — Pure zero-dependency LE binary encoder/decoder (`encodeBatchCommands`, `decodeChangeSet`, `decodeViewportSlice`)
-    - `blood-wasm-client.ts` — `createBloodEngineWasm` client with scratch buffer growth, memory-growth-safe views, and `ChangeSet` subscriptions
-    - `peculiar-adapter.ts` — Drop-in `createBloodFormulaEngine` (`FormulaEngine` contract) + SolidJS 2 `createBloodViewportBridge` (fine-grained per-`RowId` reactive signals, zero `SheetStore` matrix duplication)
-    - `blood-wasm.test.ts` — 43 Bun tests (243 assertions) covering binary codec, v2 WASM client, Tier-1 functions, whole-axis ranges, column/sheet/autofill ops, `FormulaEngine` conformance, and SolidJS reactive viewport bridge
-  - `bench/` — 50,000-row release benchmark (`src/main.blood`)
-- `probe-native-ffi.ts` — Live TypeScript/Bun (`bun:ffi`) integration test calling `out/ps_engine.dll`
+`workspace.blood` has seven members:
 
-## Running Tests, Interop Probe, and Benchmark
+| Member | What it is |
+| --- | --- |
+| `engine/` | The engine. No capabilities, no FFI, no `unsafe` |
+| `ffi/` | C ABI and WebAssembly exports: `ps_engine.dll` and `ps_engine.wasm` |
+| `protocol/` | Requests and answers between server and clients, as JSON over HTTP, and the client |
+| `server/` | `ps_server`: holds the open documents, on `127.0.0.1` |
+| `cli/` | `ps_cli`: commands for terminals and agents, and an MCP server on stdin and stdout |
+| `desktop/` | `ps_desktop`, packaged as `BloodSheets.exe`: the app, drawn by Blood's `pkg/ui` |
+| `bench/` | 50,000-row benchmark |
+
+Beside them, `ts/` has the WebAssembly client and the adapters for `peculiar-sheets`, and `scripts/` has the Linux build, the Windows package and the benchmark runner.
+
+## The Engine
+
+### How It Stores a Workbook
+
+- **Cells** are stored by column, in chunks of 1,024 row slots (`col_store.blood`). A chunk takes the form that suits its content: 4 bytes per cell if all are texts, 9 for anything else, or a list if there are only a few. Inserting, deleting and sorting rows moves no cells, and neither does inserting or deleting columns.
+- **Texts** are in an append-only pool of segments, and a cell holds the number of its text, a `StrId` (`string_pool.blood`).
+- **Formulas** that are copies of each other share one template (`templates.blood`). Which cell has which template is kept in tiles of 256 row slots per column (`formula_tiles.blood`).
+- **Dependencies** of copied formulas follow from one rule for all of them (`dep_rules.blood`). Only the other formulas have entries of their own in the graph (`depgraph.blood`). An edit recalculates only what depends on it.
+- **Formats** are kept once per workbook, and cells refer to them by a `u16` number (`styles.blood`).
+- **Undo** covers cells, structure and formats, and also copying, moving and renaming sheets. History keeps what changed, not copies of the sheet.
+
+### What It Calculates
+
+- **238 functions**, listed in `function_catalog.blood`
+- Dynamic arrays that spill, such as `FILTER`, `SORT`, `UNIQUE` and `SEQUENCE`, and `SPARKLINE` for a small chart in a cell
+- Ranges across sheets (`SUM(Jan:Dec!B4)`), computed ranges (`A1:INDEX(...)`), whole rows and columns, names, and table references (`Sales[Q4]`)
+- Circular formulas by iteration, if that is switched on. Otherwise they give `#CYCLE!`
+
+### Files
+
+- **`.xlsx`**: read and written, with formats, merges, tables, filters, conditional formats, validations, links, comments, charts and pivot tables. Pivot tables are written as OOXML (ECMA-376) parts. What the engine does not know, such as the theme, pictures and page setup, is kept and saved again. It does not follow edits: a picture stays at its row and column.
+- **`.pswb`**: a binary snapshot of the workbook
+- **CSV**: one sheet, without formats
+- **PDF**: export only
+
+## The Programs
+
+- **Desktop app**: a native window, drawn with Direct3D 12 on Windows, and with Vulkan through `wgpu-native` on Linux, including Wayland. It opens its document in the server, so edits by an agent show up in the window and share its undo history. Cells that an agent has just changed are marked for a moment. Without a server it works alone.
+- **`ps_server`**: started by the app or the command line when needed.
+- **`ps_cli`**: `inspect`, `read`, `set`, `eval`, `audit`, `convert` and more; see `ps_cli --help`. `ps_cli mcp` is an MCP server with 15 tools:
+
+  ```powershell
+  claude mcp add sheets -- "C:\path\to\ps_cli.exe" mcp
+  ```
+
+- **`ps_engine.wasm`**: imports nothing from its host. The build in `apps/solid-sheet-www/public/` is 1.44 MB uncompressed.
+
+## Building and Testing
+
+### Windows
 
 ```powershell
 $blood = "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe"
 
-# Check, lint, and run all 12 unit/integration tests
 & $blood check
-& $blood lint
+
+# The programs. The tests of the desktop app start the server from server/out, so build that first
+& $blood build server.main --release -o server/out/ps_server.exe
+& $blood build cli.main --release -o cli/out/ps_cli.exe
+& $blood build desktop.main --release -o desktop/out/ps_desktop.exe
+
+# All tests, or those of one member
 & $blood test
+& $blood test desktop --engine native
 
-# Build native Windows DLL + auto-generated C11 header (out/ps_engine.h)
+# The native library with its C header, and a test of it from Bun
 & $blood build ffi --emit cdylib --emit-header out/ps_engine.h -o out/ps_engine.dll
-
-# Run live TypeScript/Bun FFI integration probe against ps_engine.dll
 bun run probe-native-ffi.ts
 
-# Build and run the 50,000-row release benchmark
-& $blood build bench.main -o out/ps_bench.exe
-.\out\ps_bench.exe
-
-# Run the head-to-head Bun 1.4.4 comparison against peculiar-sheets Core, HyperFormula 3.5, and IronCalc WASM 0.9
-cd ..\..
-bun run --conditions=browser experiments/blood-engine/compare-bun.ts
+# A zip with the three programs and a sample workbook
+.\scripts\package-windows.ps1
 ```
+
+The WebAssembly build takes `--target wasm32-unknown-unknown --emit cdylib`, and an LLVM with the `wasm32` backend, which the one in Visual Studio 2022 lacks. Install LLVM, and set `BLOOD_CC` and `BLOOD_WASM_LD`.
 
 ### Building the Apps on Linux
 
 `scripts/build-linux.sh` builds `ps_server`, `ps_cli` and `ps_desktop` with Blood v0.0.28. The desktop app needs a Vulkan driver, [wgpu-native v29](https://github.com/gfx-rs/wgpu-native/releases) unpacked in `~/.local/wgpu-native` (or `$WGPU_NATIVE`), and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. When it runs, it uses `zenity` for file dialogs and `xdg-open` for links. Most icons are vectors that the app draws itself, so they need no icon font. Install Noto Sans for numbers and italics, and DejaVu Sans for the few symbols that are still text, such as check marks.
 
-## Head-to-Head Comparison in Bun 1.4.4 (50,000 Rows)
+### Tests
 
-Exact same dataset (50,000 rows × 4 `i64`/`i32` ints + 200 sparse row-height overrides + 1,000 row formulas `=A{r}+B{r}*2` + 5 cross-sheet range formulas `SUM`/`AVERAGE`/`MIN`/`MAX` over `A1:A50000` and `SUM` over `E1:E1000`) measured on the same machine in Bun `1.4.4`:
+| Member | Tests | What they cover |
+| --- | ---: | --- |
+| `engine` | 529 | Functions, structure, files, undo, and random edits |
+| `desktop` | 468 | The app's own drawing and input code without a window, and live mode against a real `ps_server` |
+| `server` | 62 | HTTP API, MCP, and edits from several clients at once |
+| `cli` | 53 | Commands, options and output |
+| `protocol` | 28 | Encoding, and finding the server |
+| `ffi` | 13 | The binary interface |
+| **Total** | **1,153** | |
 
-| Operation | `peculiar-sheets` Core only (TS) | `+ HyperFormula 3.5` | `+ IronCalc WASM 0.9` | Blood via `bun:ffi` (DLL) | Blood Native (`ps_bench.exe`) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Bulk load 50k × 4 | 8.06 ms | 723.76 ms | 788.49 ms | **1.84 ms** | **0.34 ms** |
-| `RowId` lookup (per op) | 47.69 µs | 50.48 µs | 46.27 µs | **0.20 µs** | **0.02 µs** |
-| Setup 1k row + 5×50k formulas | 1.70 ms *(strings)* | 125.78 ms | 85.35 ms | **6.71 ms** | **4.14 ms** |
-| Incr. edit (1 row + 1k `SUM`) | 1.03 µs *(no eval)* | 162.47 µs | 79.06 ms | **28.78 µs** | **27.33 µs** |
-| Incr. edit (4× 50k ranges) | N/A | 17.97 ms | 78.08 ms | **0.71 ms** | **0.74 ms** |
-| Viewport read (50×5 slice) | **6.22 µs** | 8.39 µs | 14.16 µs | 32.42 µs *(JSON)* | **7.20 µs** |
-| `insertRows(at=500, n=1)` | 5.31 ms | 48.19 ms | 551.34 ms | **4.46 ms** | **4.29 ms** |
-| Undo `insertRows` | 3.71 ms | 36.68 ms | 516.99 ms | **2.96 ms** | **3.12 ms** |
-| `deleteRows(at=500, n=1)` | 3.26 ms | 32.09 ms | 511.98 ms | **3.16 ms** | **3.46 ms** |
-| Undo `deleteRows` | 2.94 ms | 30.63 ms | 474.46 ms | **3.10 ms** | **3.16 ms** |
-| Reorder all 50,000 rows | 14.89 ms | 60,005.91 ms | N/A *(O(N²))* | **4.73 ms** | **4.90 ms** |
-| Undo 50k-row reorder | 25.26 ms | 60,647.40 ms | N/A *(O(N²))* | **4.20 ms** | **4.37 ms** |
-| Edit + Undo + Redo (per cycle) | 13.45 µs *(no eval)* | 503.78 µs | 249.15 ms | **84.28 µs** | **94.86 µs** |
+All of them passed on Windows on 2027-01-02. The desktop tests use no GPU, so they do not show that the real window draws correctly. `ts/` has 61 more tests for Bun, which need the packages of this repository installed and `out/ps_engine.wasm`.
 
-Key takeaways from the Bun comparison:
-- **Unified state eliminates sync tax:** `SheetStore` + HyperFormula/IronCalc pay ~724–788 ms just to duplicate 50k rows across two grids, and `insertRows`/`deleteRows` pay 32–551 ms because both stores mutate and rewrite independently. Blood does bulk load in **1.84 ms** over `bun:ffi` (flat `BigInt64Array`) and structural insert/delete in **3.0–4.5 ms** — faster than even the formula-free TS `SheetStore` alone.
-- **Full-sheet reorder is night and day:** Reversing 50k rows takes **60 seconds** in HyperFormula (and is `O(N²)` `moveRows` in the IronCalc adapter), **14.9–25.3 ms** in TS `SheetStore` (copying 50k row arrays), and **4.2–4.7 ms** in Blood (`RowSlot` indirection + AST remapping, zero row-buffer copying).
-- **Incremental DAG vs full-workbook recalc:** IronCalc calls full `model.evaluate()` per edit (~78–79 ms/edit on 50k rows); HyperFormula takes 162 µs (local) / 18.0 ms (4×50k ranges); Blood's two-tier DAG + streaming `PackedI64` range evaluator takes **28.8 µs** (local) / **0.71 ms** (4×50k ranges).
-- **Where JS in-process still wins (and why):** Viewport reads (`50×5` cells) take **6.2 µs** in JS `SheetStore` vs **32.4 µs** across `bun:ffi` because our FFI probe serializes and `JSON.parse`s JSON on every read; native Blood without JSON is **7.2 µs**, so a compact binary viewport buffer would close most of that FFI gap while still being 0.03 ms vs a 16.6 ms frame budget.
-- **Quick win already visible for TS `SheetStore`:** `getPhysicalRowForRowId` currently uses `rowIds().indexOf(id)` (`O(N)` → **47.7 µs/lookup** at 50k rows) vs **0.20 µs** in Blood FFI (`Map<RowId, u32>`). Adding a `Map<RowId, PhysicalRowIndex>` in `state.ts` would immediately fix that in the existing TS core too.
+## Benchmarks
 
-## 50,000-Row Release Benchmark Results (Windows x86-64, Blood v0.0.28)
+Seven workloads on Windows 11 with 32 logical processors, run on 2027-01-01 with commit `f3e334b`, against IronCalc, HyperFormula, LibreOffice, calamine with rust_xlsxwriter, and others. Times are medians, mostly of 5 runs. All 135 checks of the results against separately computed values passed, in every run.
 
-Dataset: 50,000 rows × 4 `PackedI64` columns + 200 sparse row-height overrides + 1,000 row formulas (`=A{r}+B{r}*2`) + 5 cross-sheet range formulas (`SUM`, `AVERAGE`, `MIN`, `MAX` over `A1:A50000`, `SUM` over `E1:E1000`):
+Of 46 measurements that have a competitor, this engine was ahead of the best one in **44**, tied in 0 and behind in **2**. Counting only the 27 whole operations that were timed, it was ahead in all 27. The 46 overlap, so they are not independent tests. Some competitor values come from earlier runs on the same machine.
 
-| Operation | Measured Time | Notes |
-| --- | --- | --- |
-| Bulk load 50k × 4 (`PackedI64`) | **0.341 ms** | 0 extra heap allocs during load |
-| `RowId` `O(1)` lookup (50,000 lookups) | **0.944 ms** | **~19 ns/lookup** |
-| Parse + DAG + Eval (1k row + 5×50k ranges) | **4.143 ms** | 1,005 dirty cells, exact `SUM=1250025000` |
-| Incremental edit (1 row + 1k `SUM`) | **27.33 µs/op** | 2.733 ms for 100 edits |
-| Incremental edit (4× 50k cross-sheet ranges) | **0.745 ms/op** | 14.897 ms for 20 edits (200k range cells/edit) |
-| Viewport slice read (50×5 + sparse metrics) | **7.20 µs/op** | 7.209 ms for 1,000 reads (~138k reads/sec) |
-| Structural `insert_rows(at=500, count=1)` | **4.287 ms** | Shifts 500 ASTs + 49.5k `RowId`s + recalc |
-| Undo / Redo `insert_rows` | **3.118 ms / 3.038 ms** | Compact AST patches, no matrix snapshot |
-| Structural `delete_rows(at=500, count=1)` | **3.461 ms** | Compact 1-row + AST-patch undo entry |
-| Undo `delete_rows` | **3.155 ms** | Restores deleted row + ASTs |
-| Full 50,000-row reorder (reverse) | **4.900 ms** | `RowSlot` indirection: zero row-buffer copying |
-| Undo 50,000-row reorder | **4.372 ms** | Restores order + remapped ASTs |
-| Cell edit + Undo + Redo cycle | **94.86 µs/op** | 9.486 ms for 100 full cycles |
+| Operation | This engine | Best competitor |
+| --- | ---: | ---: |
+| Enter and calculate 50,000 rows with 210,000 formulas | **311 ms** | 1,224 ms (IronCalc) |
+| Load the same as `.xlsx` and calculate | **521 ms** | 1,046 ms (LibreOffice) |
+| Edit a cell with 10,004 dependents | **4.2 ms** | 27.9 ms (HyperFormula) |
+| Insert a row in that workbook | **0.69 ms** | 13.3 ms (HyperFormula) |
+| Save it as `.xlsx` | **165 ms** | 789 ms (IronCalc) |
+| Peak memory when loading it | **31.5 MB** | 37.8 MB (IronCalc) |
+| 10,000 lookups over 50,000 rows, entered and calculated | **53.7 ms** | 4,338 ms (LibreOffice, recalculation only) |
+| 600 formulas such as `SUMIFS` over 50,000 rows, entered and calculated | **44.2 ms** | 255 ms (LibreOffice, recalculation only) |
+| Read 750,000 texts from `.xlsx` | **470 ms** | 567 ms (calamine) |
+| Insert a column in 2,000 × 200 cells | **15.3 ms** | 68.7 ms (HyperFormula) |
+| Plain data entry of the first workload | 13.8 ms | **8.57 ms** (IronCalc) |
+| Plain data entry, 2,000 × 200 decimals | 27.3 ms | **9.93 ms** (IronCalc) |
 
-Artifact sizes:
-- `ps_engine.dll` (native Windows x64 `cdylib`, full engine + runtime): **439 KB**
-- `ps_engine.h` (auto-generated C11 header): **2.98 KB**
+The last two rows are the two losses. They are the part of entering a workbook before anything is calculated.
 
-## Feasibility Assessment
+Known weak spots in that run:
 
-### 1. Ergonomics & Language Fit
-- **Strong fit for a spreadsheet engine:** Zero-GC deterministic memory with no lifetime annotations (`view`/`mut`/`move` + inline 23-byte `str` + 24-byte `Vec`/`Map`), fast incremental `blood check` (~0.2–1s), and remarkably clear compiler diagnostics that caught escaping borrowed slices, unnecessary clones, and move-in-closure errors directly.
-- **No-`unsafe` FFI handle table:** `std.hot.try_box_new` / `try_with_box_mut` let us expose the stateful `Workbook` over C ABI and WASM with **zero `unsafe`** and automatic trap protection (`blood_last_trap_code()`).
-- **Quirks encountered:**
-  - `match` cannot mutably borrow inside enum variants; `std.mem.replace` + `match move` is the idiomatic workaround (clean and zero-copy for `Vec` headers).
-  - Closures passed to `Map.modify` cannot move captured owned values (needed a small `remove` + `insert` helper for replacing `ExprArena` in-place).
-  - String interpolation treats `$` specially (`r"..."` or `$$` required for Excel `$A$1` literals).
+- An edit of a document that is being saved waits for the save: 122 ms at the median for a 50,000-row file. Reading does not wait.
+- Searching 750,000 cells takes about 270 ms.
+- The app reserves much more private memory than it uses: 534 MB, with a working set of 143 MB.
+- The first edit inside a copied range of 50,000 × 10 cells took 57.5 ms, as the whole range was read then. This has been fixed since: only the edited row is kept. That step alone now takes 3 to 13 µs, against 61 to 64 ms for reading the whole range (release build, 8 runs, 2027-01-02).
 
-### 2. Integration Boundaries (Web vs Desktop)
-- **Web (`peculiar-sheets`):** Compile `ffi/` with `--target wasm32-unknown-unknown --emit cdylib` and drive it from a thin TS adapter using batch command ingress + `ps_read_viewport_json` (or binary `bind.Pack` viewport buffer) + dirty cell/row sets. Eliminates `replaceSheet`/`serializeSheet` completely.
-  - **Windows toolchain note:** Visual Studio 2022's bundled `clang.exe` does **not** include the LLVM `wasm32` backend, so `--target wasm32-unknown-unknown` fails until upstream LLVM (`winget install LLVM.LLVM` or `scoop install llvm`, setting `BLOOD_CC` + `BLOOD_WASM_LD`) is installed. Native Windows `cdylib` (`ps_engine.dll`) builds out of the box with VS 2022 LLVM.
-- **Native Desktop App:** Three clean paths share the exact same `engine/` package:
-  1. **Direct Blood native UI (`pkg/ui`):** Blood ships a first-party GPU-accelerated native desktop UI framework (`pkg/ui` + `ui.app.run`) that imports `engine` directly with zero FFI serialization overhead. (Note: `pkg/ui` on Windows is still marked experimental in Blood `0.x`.)
-  2. **Native C-ABI shared library (`ps_engine.dll` / `.dylib` / `.so` + auto-generated `ps_engine.h`):** Ready today for Rust/Tauri, C++, Zig, Swift, or Bun/Electron native addons (`bun:ffi` verified end-to-end).
-  3. **JSON/binary IPC sidecar:** Compile `engine` into a tiny native executable talking over stdio/named pipes if process isolation is desired.
+`scripts/run-benchmarks.ps1` runs a smaller comparison. The programs for the other libraries are not part of this repository.
 
-### 3. Pre-Alpha Risks & Recommendation
-- **Risks:** Blood `v0.0.28` is explicitly pre-alpha with **no backward compatibility before 1.0** (though `blood rewrite --to X.Y.Z` automates migrations), Windows support is still labeled experimental (`pkg/ui` Windows CI is catching up to store rewrites, `blood toolchain install` isn't on Windows yet), the ecosystem has no third-party spreadsheet/Excel parser crates yet (you own Excel function parity: date serials, locale parsing, array formulas, `XLOOKUP`/`INDEX`/`MATCH`, etc.), and the ownership checker has documented pre-alpha soundness gaps.
-- **Verdict:** **Technically very promising — performance, binary size (439 KB DLL), zero-`unsafe` C-ABI ergonomics, and compiler speed all exceeded expectations.**
-  - **Near-term recommendation:** Keep `peculiar-sheets`'s architectural boundary (unified batch command ingress + viewport-slice reads + fine-grained dirty sets + AST-native structural ops) engine-agnostic, and treat this Blood engine as a serious contender for the next-gen desktop-first engine (especially if paired with `pkg/ui` once Blood's Windows UI CI stabilizes, or embedded via `ps_engine.dll`/WASM). For immediate production stability in `peculiar-sheets` web today, Rust+WASM remains lower-risk on toolchain/compatibility stability, whereas Blood is compelling if you are willing to track `0.x` releases for its faster compile loop, smaller WASM/native footprint, and unified language+native-UI stack.
+## Notes on Blood
+
+- The ownership checker and the compiler's messages catch many mistakes early, and checking the whole workspace takes seconds.
+- The C ABI needs no `unsafe`: `std.hot.try_box_new` and `try_with_box_mut` keep the workbook behind a `u64` handle.
+- `match` cannot borrow mutably inside enum variants. `std.mem.replace` with `match move` does the same without copying.
+- `$` begins an interpolation in strings, so Excel references such as `$A$1` need `r"..."` or `$$`.

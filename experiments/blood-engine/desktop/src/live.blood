@@ -44,6 +44,10 @@ priv struct Overscan {
     view: protocol.ViewportResp
 }
 
+/// Rows and columns to read ahead of scrolling, which count for one revision of one sheet.
+@derive(Copy, Eq)
+pub struct PrefetchKey { pub sheet: engine.SheetId, pub revision: u64, pub row: u32, pub rows: u32, pub col: u32, pub cols: u32 }
+
 /// Cells that a change was about.
 @derive(Copy, Eq)
 pub struct ChangedCells { pub sheet: engine.SheetId, pub r0: u32, pub c0: u32, pub r1: u32, pub c1: u32 }
@@ -67,7 +71,13 @@ pub struct RemoteDoc {
     /// Set while a message is applied that changes no cell, such as scrolling: the view may then come from
     /// `overscan`. Everything else reads it anew, so that it also sees what others did.
     pub reuse_view: bool = false
-    /// Requests for cells and row heights so far.
+    /// The first row at the last look at `overscan`, which tells the direction of scrolling.
+    priv view_row: u32 = 0
+    /// To be read ahead by `prefetch_worker`, once the window gets to it, and what it is reading now. Only
+    /// the window starts it, so that without one nothing is read ahead.
+    priv prefetch_due: Option<PrefetchKey> = .None
+    priv prefetch_busy: Option<PrefetchKey> = .None
+    /// Requests for cells and row heights that the window has waited for so far.
     pub view_requests: u64 = 0
     pub client: protocol.Client
     pub doc_id: str
@@ -372,6 +382,7 @@ priv fn remote_panes(mut s: DesktopApp, mut fresh: bool) -> Result<ViewPanes, st
         // One request has all panes
         let (row, row_count) = row_runs[0]
         let (col, col_count) = col_runs[0]
+        let was_row = std.mem.replace(mut s.remote.view_row, row)
         let kept = std.mem.replace(mut s.remote.overscan, .None)
         let got = match move kept {
             .Some(o) if s.remote.reuse_view && overscan_covers(s, o, row, row_count, col, col_count) => move o
@@ -392,7 +403,10 @@ priv fn remote_panes(mut s: DesktopApp, mut fresh: bool) -> Result<ViewPanes, st
         panes.corner = if got.col == 0 {
             remote_rows(mut s, got.view.frozen_rows, above, beside)
         } else { remote_rows(mut s, got.view.frozen_corner_rows, above, beside) }
-        if fresh && s.remote.reuse_view { s.remote.overscan = .Some(move got) }
+        if fresh && s.remote.reuse_view {
+            s.remote.prefetch_due = prefetch_key(s, got, row.to_i64() - was_row.to_i64(), (row, row_count), (col, col_count))
+            s.remote.overscan = .Some(move got)
+        }
     } else {
         // Much is hidden in between
         panes.main = remote_pane(mut s, rows, cols, mut fresh)?
@@ -422,16 +436,87 @@ priv fn overscan_span(at: u32, count: u32, wanted: u32, total: u32) -> (u32, u32
 /// scrolling.
 priv fn remote_fetch_view(mut s: DesktopApp, row: u32, rows: u32, col: u32, cols: u32) -> Result<Overscan, str> needs { protocol.Transport } {
     let more = s.remote.reuse_view
-    let tall = std.num.min<u32>(std.num.max<u32>(rows * OVERSCAN_SCREENS, OVERSCAN_MIN_ROWS), MAX_VIEW_ROWS)
-    let wide = std.num.min<u32>(cols + 2 * OVERSCAN_COLS, MAX_VIEW_COLS)
-    let (from, count) = if more { overscan_span(row, rows, tall, s.total_rows) } else { (row, rows) }
-    let (first_col, col_count) = if more { overscan_span(col, cols, wide, s.display_col_count) } else { (col, cols) }
+    let (from, count) = if more { overscan_span(row, rows, overscan_rows(rows), s.total_rows) } else { (row, rows) }
+    let (first_col, col_count) = if more { overscan_cols(s, col, cols) } else { (col, cols) }
+    let key = PrefetchKey { sheet: s.active_sheet, revision: s.revision, row: from, rows: count, col: first_col, cols: col_count }
     s.remote.view_requests += 1
-    let view = s.remote.client.viewport(s.remote.doc_id, protocol.ViewportReq {
-        sheet: s.active_sheet.raw, start_row: from, row_count: count, start_col: first_col, col_count, include_frozen_panes: true,
-    })?
+    let view = s.remote.client.viewport(s.remote.doc_id, prefetch_request(key))?
+    .Ok(remote_note_view(mut s, key, move view))
+}
+
+/// How many rows to read at once for a view with this many.
+priv fn overscan_rows(rows: u32) -> u32 { std.num.min<u32>(std.num.max<u32>(rows * OVERSCAN_SCREENS, OVERSCAN_MIN_ROWS), MAX_VIEW_ROWS) }
+
+priv fn overscan_cols(s: DesktopApp, col: u32, cols: u32) -> (u32, u32) {
+    overscan_span(col, cols, std.num.min<u32>(cols + 2 * OVERSCAN_COLS, MAX_VIEW_COLS), s.display_col_count)
+}
+
+priv fn prefetch_request(key: PrefetchKey) -> protocol.ViewportReq {
+    protocol.ViewportReq {
+        sheet: key.sheet.raw, start_row: key.row, row_count: key.rows, start_col: key.col, col_count: key.cols, include_frozen_panes: true,
+    }
+}
+
+/// The answer to `prefetch_request`, whose row heights are good to know as well.
+priv fn remote_note_view(mut s: DesktopApp, key: PrefetchKey, move view: protocol.ViewportResp) -> Overscan {
     if view.revision == s.revision { for r in view.rows { s.remote.row_heights.insert(r.row, r.height.to_f32()) } }
-    .Ok(Overscan { sheet: s.active_sheet, row: from, rows: count, col: first_col, cols: col_count, view: move view })
+    Overscan { sheet: key.sheet, row: key.row, rows: key.rows, col: key.col, cols: key.cols, view: move view }
+}
+
+// ── Reading Ahead ───────────────────────────────────────────────────────────
+
+/// Start and count of the rows to read ahead, if scrolling by `moved` has come within a screen of the end of those
+/// that are there. `at` and `count` are the visible rows, `from` and `len` those that are there. The new ones
+/// reach one screen back, so that turning around does not read at once again.
+pub fn prefetch_rows(at: u32, count: u32, from: u32, len: u32, total: u32, moved: i64) -> Option<(u32, u32)> {
+    let tall = overscan_rows(count)
+    let margin = std.num.min<u32>(count, std.u32.saturating_sub(tall, count) / 3)
+    let (end, have_end) = (at + count, from + len)
+    if moved == 0 || margin == 0 || at < from || end > have_end { return .None }
+    if moved > 0 {
+        if have_end >= total || have_end - end >= margin { return .None }
+        let start = std.num.min<u32>(std.u32.saturating_sub(at, margin), std.u32.saturating_sub(total, tall))
+        let last = std.num.min<u32>(start + tall, total)
+        return if last > have_end { .Some((start, last - start)) } else { .None }
+    }
+    if from == 0 || at - from >= margin { return .None }
+    let start = std.u32.saturating_sub(at, tall - count - margin)
+    if start < from { .Some((start, std.num.min<u32>(tall, std.num.max<u32>(total, end) - start))) } else { .None }
+}
+
+/// What to read ahead of a view that `o` covers. Nothing while something is being read already.
+priv fn prefetch_key(s: DesktopApp, o: Overscan, moved: i64, rows: (u32, u32), cols: (u32, u32)) -> Option<PrefetchKey> {
+    if s.remote.prefetch_busy.is_some() { return .None }
+    let (row, count) = prefetch_rows(rows.0, rows.1, o.row, o.rows, s.total_rows, moved)?
+    let (col, col_count) = overscan_cols(s, cols.0, cols.1)
+    .Some(PrefetchKey { sheet: s.active_sheet, revision: s.revision, row, rows: count, col, cols: col_count })
+}
+
+/// What `prefetch_worker` is to read now. From here on it is under way, until `remote_take_prefetch`.
+pub fn prefetch_take(mut s: DesktopApp) -> Option<PrefetchKey> {
+    let key = std.mem.replace(mut s.remote.prefetch_due, .None)?
+    if s.remote.prefetch_busy.is_some() || s.remote.lost.is_some() || key.sheet != s.active_sheet || key.revision != s.revision { return .None }
+    s.remote.prefetch_busy = .Some(key)
+    .Some(key)
+}
+
+/// Hand it to the worker. Never waits.
+priv fn prefetch_start(mut s: DesktopApp, jobs: std.sync.Channel<PrefetchKey>) {
+    let .Some(key) = prefetch_take(mut s) else { return }
+    // It can still be at one for the same document as it was before connecting again
+    if jobs.try_send(key).is_err() { s.remote.prefetch_busy = .None }
+}
+
+/// Keep what was read ahead, if it is still about this sheet as the window shows it, and has what is visible.
+priv fn remote_take_prefetch(mut s: DesktopApp, key: PrefetchKey, move answer: Result<protocol.ViewportResp, str>) {
+    s.remote.prefetch_busy = .None
+    // The watcher finds out if the server is gone
+    let .Ok(view) = move answer else { return }
+    if !s.remote.live || key.sheet != s.active_sheet || key.revision != s.revision || view.revision != s.revision { return }
+    let (rows, cols) = (read_runs(s.view_rows, MAX_VIEW_ROWS), read_runs(s.view_cols, MAX_VIEW_COLS))
+    if rows.len() != 1 || cols.len() != 1 { return }
+    let got = remote_note_view(mut s, key, move view)
+    if overscan_covers(s, got, rows[0].0, rows[0].1, cols[0].0, cols[0].1) { s.remote.overscan = .Some(move got) }
 }
 
 /// `app_read_pane` for a document on the server.
@@ -593,23 +678,76 @@ priv fn seen_cells(s: DesktopApp) -> SeenCells {
     SeenCells { sheet: s.active_sheet, scroll: (s.scroll_row, s.scroll_col), cells: move cells }
 }
 
-/// Bounds of the cells that are different from `before`. Formulas that only follow from others do not
+/// The cells that are different from `before`, row by row. Formulas that only follow from others do not
 /// count, unless nothing else has changed in view.
-priv fn changed_cells(s: DesktopApp, before: SeenCells) -> Option<ChangedCells> {
-    if before.sheet != s.active_sheet || before.scroll != (s.scroll_row, s.scroll_col) { return .None }
+priv fn changed_cells(s: DesktopApp, before: SeenCells) -> Vec<(u32, u32)> {
+    let direct: Vec<(u32, u32)> = Vec.new()
+    let any: Vec<(u32, u32)> = Vec.new()
+    if before.sheet != s.active_sheet || before.scroll != (s.scroll_row, s.scroll_col) { return any }
     let now = seen_cells(s)
-    let direct: Option<ChangedCells> = .None
-    let any: Option<ChangedCells> = .None
     for key in now.cells.keys_view() {
         let (.Some(new), .Some(old)) = (now.cells.lookup(key), before.cells.lookup(key)) else { continue }
         let same = engine.cell_value_to_display(new.value) == engine.cell_value_to_display(old.value)
         if same && new.fmt == old.fmt && new.is_formula == old.is_formula { continue }
-        let (row, col) = ((key / 0x100000000).to_u32(), (key % 0x100000000).to_u32())
-        any = .Some(with_cell(any, s.active_sheet, row, col))
+        let at = ((key / 0x100000000).to_u32(), (key % 0x100000000).to_u32())
+        any.push(at)
         let follows = new.is_formula && old.is_formula && new.fmt == old.fmt
-        if !follows { direct = .Some(with_cell(direct, s.active_sheet, row, col)) }
+        if !follows { direct.push(at) }
     }
-    if direct.is_some() { direct } else { any }
+    let out = if direct.is_empty() { move any } else { move direct }
+    out.sort()
+    out
+}
+
+priv fn changed_bounds(sheet: engine.SheetId, cells: [(u32, u32)]) -> Option<ChangedCells> {
+    let out: Option<ChangedCells> = .None
+    for (row, col) in cells { out = .Some(with_cell(out, sheet, row, col)) }
+    out
+}
+
+/// The most groups of cells that are marked each by itself.
+pub const AGENT_RECTS_MAX: u64 = 16
+
+/// Rectangles with exactly these cells, which come row by row. Too many of them become one around all.
+pub fn agent_rects(cells: [(u32, u32)]) -> Vec<AgentHighlightRect> {
+    let out: Vec<AgentHighlightRect> = Vec.new()
+    let i: u64 = 0
+    while i < cells.len() {
+        let (row, c0) = cells[i]
+        let c1 = c0
+        while i < cells.len() && cells[i].0 == row && cells[i].1 <= c1 + 1 {
+            c1 = cells[i].1
+            i = i + 1
+        }
+        // The same columns as in the row above make it one taller
+        let joined = false
+        for k in 0..out.len() {
+            if out[k].r1 + 1 != row || out[k].c0 != c0 || out[k].c1 != c1 { continue }
+            out[k].r1 = row
+            joined = true
+            break
+        }
+        if !joined { out.push(AgentHighlightRect { r0: row, c0, r1: row, c1 }) }
+    }
+    if out.len() <= AGENT_RECTS_MAX { return out }
+    let all = out[0]
+    for a in out {
+        all = AgentHighlightRect { r0: std.num.min<u32>(all.r0, a.r0), c0: std.num.min<u32>(all.c0, a.c0), r1: std.num.max<u32>(all.r1, a.r1), c1: std.num.max<u32>(all.c1, a.c1) }
+    }
+    [all]
+}
+
+/// What to mark of a change at `at`: all of it if nothing in view says that part of it is as before, as it may go
+/// on outside, else the cells that have changed.
+priv fn agent_marks(seen: SeenCells, at: ChangedCells, changed: [(u32, u32)]) -> Vec<AgentHighlightRect> {
+    let inside: u64 = 0
+    if !changed.is_empty() {
+        for key in seen.cells.keys_view() {
+            let (row, col) = ((key / 0x100000000).to_u32(), (key % 0x100000000).to_u32())
+            if row >= at.r0 && row <= at.r1 && col >= at.c0 && col <= at.c1 { inside = inside + 1 }
+        }
+    }
+    if inside == changed.len() { [AgentHighlightRect { r0: at.r0, c0: at.c0, r1: at.r1, c1: at.c1 }] } else { agent_rects(changed) }
 }
 
 priv fn with_cell(at: Option<ChangedCells>, sheet: engine.SheetId, row: u32, col: u32) -> ChangedCells {
@@ -699,12 +837,12 @@ priv fn app_server_news(mut s: DesktopApp, events: Vec<protocol.DocEvent>, lost:
         app_check_builders(mut s, sheet_before)
         if !s.unsaved { s.agent_edits_since_save = 0 }
         // Cells that were moved look changed everywhere
-        let changed: Option<ChangedCells> = if structural { .None } else { changed_cells(s, seen) }
+        let changed: Vec<(u32, u32)> = if structural { Vec.new() } else { changed_cells(s, seen) }
         for i in 0..heard.len() {
             if heard[i].who == "You" { continue }
             let last = i + 1 == heard.len()
-            heard[i].at = change_place(s, heard[i].summary, if last { changed } else { .None })
-            if last && by_agent && heard[i].at is .Some(at) { app_mark_agent(mut s, heard[i].actor.clone(), at) }
+            heard[i].at = change_place(s, heard[i].summary, if last { changed_bounds(s.active_sheet, changed) } else { .None })
+            if last && by_agent && heard[i].at is .Some(at) { app_mark_agent(mut s, heard[i].actor.clone(), at.sheet, agent_marks(seen, at, changed)) }
         }
     }
     let changes: Vec<LiveChange> = Vec.new()
@@ -1017,9 +1155,15 @@ priv fn remote_freeze(mut s: DesktopApp, rows: u32, cols: u32, move done: str) n
 /// `undo` reverts the last change of the document, also one that an agent made.
 priv fn remote_undo_redo(mut s: DesktopApp, undo: bool) needs { protocol.Transport } {
     let (who, before) = (s.last_edit_actor.clone(), s.revision)
+    let (sheet, at) = (s.active_sheet, tab_index(s, s.active_sheet) ?? 0)
     let answer = if undo { s.remote.client.undo(s.remote.doc_id, LIVE_ACTOR) } else { s.remote.client.redo(s.remote.doc_id, LIVE_ACTOR) }
     let out = remote_edited(mut s, move answer)
     if !out.ok { return }
+    // A copy is gone again: back to what it was made from
+    if undo && !s.remote.sheets.is_empty() && remote_sheet_at(s, sheet).is_none() {
+        let next = s.remote.sheets[shown_sheet_near(remote_sheets_hidden(s), std.u64.saturating_sub(at, 1))].id
+        app_open_sheet(mut s, engine.SheetId { raw: next })
+    }
     // With more than one step, it was a change that this window had not heard of
     let theirs = undo && out.changed && s.revision == before + 1 && !who.is_empty() && who != "you" && who != LIVE_ACTOR
     if out.changed { remote_note_undone(mut s, if theirs { who } else { LIVE_ACTOR }) }
@@ -1050,6 +1194,20 @@ priv fn remote_add_sheet(mut s: DesktopApp) needs { protocol.Transport } {
         }
     }
     s.status_msg = "Added $name"
+}
+
+priv fn remote_duplicate_sheet(mut s: DesktopApp) needs { protocol.Transport } {
+    let (source, name) = (s.active_sheet, remote_sheet_name(s, s.active_sheet))
+    let known: Set<u32> = Set.new()
+    for i in 0..s.remote.sheets.len() { let _ = known.insert(s.remote.sheets[i].id) }
+    let out = remote_patch(mut s, [.DuplicateSheet { sheet_id: remote_sheet_id(s) }], "Duplicated $name")
+    if !out.ok { return }
+    s.status_msg = "Duplicated $name"
+    // The server puts it right after its source
+    let at = (remote_sheet_at(s, source) ?? return) + 1
+    if at >= s.remote.sheets.len() || known.contains(s.remote.sheets[at].id) { return }
+    app_open_sheet(mut s, engine.SheetId { raw: s.remote.sheets[at].id })
+    s.status_msg = "Duplicated $name as ${remote_sheet_name(s, s.active_sheet)}"
 }
 
 priv fn remote_has_name(s: DesktopApp, name: str) -> bool {
@@ -1183,6 +1341,8 @@ pub struct LiveInbox {
     pub events: Vec<protocol.DocEvent> = []
     pub lost: Option<str> = .None
     pub news: bool = false
+    /// What `prefetch_worker` has read, or why it could not
+    pub fetched: Option<(PrefetchKey, Result<protocol.ViewportResp, str>)> = .None
 }
 
 pub fn LiveInbox.open() -> std.sync.Mutex<LiveInbox> { std.sync.Mutex.new<LiveInbox>(LiveInbox {}) }
@@ -1194,6 +1354,31 @@ pub fn take_live_news(inbox: std.sync.Mutex<LiveInbox>) -> Option<AppMsg> {
             box.news = false
             .Some(AppMsg.ServerNews { events: std.mem.replace(mut box.events, Vec.new()), lost: box.lost.clone() })
         }
+    }
+}
+
+/// The message with what was read ahead, if anything was.
+pub fn take_prefetched(inbox: std.sync.Mutex<LiveInbox>) -> Option<AppMsg> {
+    let got = std.sync.Mutex.with<LiveInbox, Option<(PrefetchKey, Result<protocol.ViewportResp, str>)>>(inbox) { mut box => std.mem.replace(mut box.fetched, .None) }
+    match move got {
+        .Some((key, view)) => .Some(AppMsg.OverscanFetched { key, view: move view })
+        .None => .None
+    }
+}
+
+/// For `prefetch_worker`. One at a time is all that is ever asked for.
+pub fn prefetch_jobs() -> std.sync.Channel<PrefetchKey> { std.sync.Channel.new<PrefetchKey>(1) }
+
+/// Runs on its own thread beside `watch_document`: reads what the window will soon scroll to, and wakes it. Ends when
+/// its scope is cancelled.
+pub fn prefetch_worker(client: protocol.Client, doc_id: str, jobs: std.sync.Channel<PrefetchKey>, inbox: std.sync.Mutex<LiveInbox>)
+    needs { protocol.Transport, UiWake } {
+    loop {
+        let .Ok(key) = try jobs.recv() else { return }
+        let view = client.viewport(doc_id, prefetch_request(key))
+        if std.tasks.scope_cancelled() { return }
+        std.sync.Mutex.with<LiveInbox, ()>(inbox) { mut box => box.fetched = .Some((key, move view)) }
+        UiWake.wake()
     }
 }
 

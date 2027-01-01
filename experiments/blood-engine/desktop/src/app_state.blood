@@ -76,6 +76,18 @@ pub enum RibbonPop { Number, Borders, Align, Chart, Sum, More }
 @derive(Copy, Eq)
 pub enum OpenMenu { None, File, Edit, Insert, Format, Data, View, Ribbon { pop: RibbonPop } }
 
+/// The pointer on its way from an entry to the submenu beside it. The entries that it crosses there wait.
+@derive(Copy, Eq)
+pub struct MenuAim {
+    /// Where it was before, in window points
+    pub from: Option<(f32, f32)> = .None
+    /// The entry it is over, which takes its turn when the pointer stops or turns away
+    pub held: Option<u32> = .None
+    pub gen: u64 = 0
+    /// `app_update_live` has to start the timer of `held`
+    pub due: bool = false
+}
+
 /// What was clicked with the right button, which decides what the context menu offers.
 @derive(Copy, Eq)
 pub enum ContextTarget {
@@ -246,6 +258,7 @@ pub struct DesktopApp {
     pub open_submenu: Option<str> = .None
     pub submenu_highlight: Option<u32> = .None
     pub submenu_first: u32 = 0
+    pub menu_aim: MenuAim = MenuAim {}
     /// The "save your changes?" prompt is open for this.
     pub pending_confirm: Option<PendingDiscardAction>
     /// Goes ahead once the save now under way succeeds.
@@ -444,10 +457,8 @@ pub struct DesktopApp {
 
     /// The cells that an agent has just changed, marked until the `ClearAgentHighlight` of this `gen`.
     pub agent_highlight_sheet: Option<engine.SheetId> = .None
-    pub agent_highlight_r0: u32 = 0
-    pub agent_highlight_c0: u32 = 0
-    pub agent_highlight_r1: u32 = 0
-    pub agent_highlight_c1: u32 = 0
+    /// From the top down. No more than `AGENT_RECTS_MAX`
+    pub agent_highlight: Vec<AgentHighlightRect> = []
     pub agent_highlight_actor: str = ""
     pub agent_highlight_gen: u64 = 0
     /// `app_update_live` has to start the timer that ends it
@@ -456,6 +467,10 @@ pub struct DesktopApp {
     pub last_edit_actor: str = ""
     pub agent_edits_since_save: u32 = 0
 }
+
+/// Part of the cells that an agent has changed, corners included.
+@derive(Copy, Eq, Show)
+pub struct AgentHighlightRect { pub r0: u32, pub c0: u32, pub r1: u32, pub c1: u32 }
 
 /// A selected range with the active cell somewhere in it. It counts only as long as that is where the
 /// cursor is.
@@ -752,6 +767,11 @@ pub enum AppMsg {
     /// The list of the entry `key` of the open menu. `into` also moves the keys there.
     OpenSubmenu { key: str, into: bool = false }
     CloseSubmenu
+    /// The pointer has moved over the open menu, in window points: over an entry, or between them.
+    MenuPoint { x: f32, y: f32, index: Option<u32> }
+    /// It has reached the submenu.
+    MenuAimDrop
+    MenuAimTimer { gen: u64 }
     /// By so many entries, in a window too low for all of them.
     ScrollMenu { delta: i32, submenu: bool = false }
     /// Also selects the cell, row or column, unless it is in the selection, or shows the sheet.
@@ -779,6 +799,10 @@ pub enum AppMsg {
     /// To the next or previous tab, going around.
     StepSheet { forward: bool }
     AddSheet
+    /// Copy the active sheet, and go to the copy right after it.
+    DuplicateSheet
+    /// Take the active sheet past so many tabs, to the left if negative.
+    MoveSheet { delta: i32 }
     /// From the list of all sheets: shows the sheet again if it is hidden, and brings its tab into view.
     PickSheet { sheet: engine.SheetId }
     /// By so many tabs.
@@ -836,6 +860,8 @@ pub enum AppMsg {
 
     // Live mode
     /// What the watcher heard: changes of the document, or why the server cannot be reached.
+    /// What `prefetch_worker` has read ahead, or why it could not.
+    OverscanFetched { key: PrefetchKey, view: Result<protocol.ViewportResp, str> }
     ServerNews { events: Vec<protocol.DocEvent>, lost: Option<str> }
     /// `created` is false if the document was opened from a file.
     ServerDocOpened { client: protocol.Client, doc_id: str, created: bool, note: str }
@@ -2509,6 +2535,54 @@ priv fn app_add_sheet(mut s: DesktopApp) needs { protocol.Transport } {
     s.status_msg = "Added Sheet$n"
 }
 
+priv fn app_duplicate_sheet(mut s: DesktopApp) needs { protocol.Transport } {
+    if s.remote.live { return remote_duplicate_sheet(mut s) }
+    let name = app_active_sheet_name(s)
+    match move engine.workbook_duplicate_sheet(mut s.wb, s.active_sheet, .None, .None) {
+        .Ok((made, _)) => {
+            app_open_sheet(mut s, made)
+            s.status_msg = "Duplicated $name as ${app_active_sheet_name(s)}"
+        }
+        .Err(reason) => { s.status_msg = "Cannot duplicate $name: $reason" }
+    }
+}
+
+/// Place of a sheet among all tabs, those of hidden sheets included.
+priv fn tab_index(s: DesktopApp, sheet: engine.SheetId) -> Option<u64> {
+    for i in 0..s.tabs.len() { if s.tabs[i].id == sheet { return .Some(i) } }
+    .None
+}
+
+/// Where the active sheet goes to get past `delta` tabs, or as many as there are. Hidden sheets count as
+/// places, but not as tabs. `.None` if it is at that end already.
+pub fn moved_sheet_index(s: DesktopApp, delta: i32) -> Option<u32> {
+    let shown = shown_tabs(s)
+    for n in 0..shown.len() {
+        if s.tabs[shown[n]].id != s.active_sheet { continue }
+        let to = std.num.clamp<i64>(n.to_i64() + delta.to_i64(), 0, shown.len().to_i64() - 1).to_u64()
+        return if to == n { .None } else { .Some(shown[to].to_u32()) }
+    }
+    .None
+}
+
+priv fn app_move_sheet(mut s: DesktopApp, delta: i32) needs { protocol.Transport } {
+    let name = app_active_sheet_name(s)
+    let side = if delta < 0 { "left" } else { "right" }
+    let .Some(to) = moved_sheet_index(s, delta) else {
+        s.status_msg = "$name is the ${if delta < 0 { "first" } else { "last" }} sheet already"
+        return
+    }
+    if s.remote.live {
+        let op = protocol.PatchOp.MoveSheet { sheet_id: remote_sheet_id(s), to_index: to }
+        let _ = remote_edit(mut s, [move op], "Moved $name to the $side", "$name is there already")
+        return
+    }
+    s.status_msg = match move engine.workbook_move_sheet(mut s.wb, s.active_sheet, to) {
+        .Ok(_) => "Moved $name to the $side"
+        .Err(reason) => "Cannot move $name: $reason"
+    }
+}
+
 /// Turn the active tab into a field with all of the name selected.
 priv fn app_open_rename(mut s: DesktopApp) {
     s.rename_open = true
@@ -2651,12 +2725,9 @@ priv fn app_reconnect(mut s: DesktopApp) -> AppEffect needs { protocol.Transport
 }
 
 /// Mark cells for a while. Whatever was marked before is not any more.
-priv fn app_mark_agent(mut s: DesktopApp, actor: str, at: ChangedCells) {
-    s.agent_highlight_sheet = .Some(at.sheet)
-    s.agent_highlight_r0 = at.r0
-    s.agent_highlight_c0 = at.c0
-    s.agent_highlight_r1 = at.r1
-    s.agent_highlight_c1 = at.c1
+priv fn app_mark_agent(mut s: DesktopApp, actor: str, sheet: engine.SheetId, move rects: Vec<AgentHighlightRect>) {
+    s.agent_highlight_sheet = .Some(sheet)
+    s.agent_highlight = move rects
     s.agent_highlight_actor = actor.clone()
     s.agent_highlight_gen += 1
     s.agent_highlight_due = true
@@ -3157,6 +3228,13 @@ pub fn app_group_above(s: DesktopApp, row: u32) -> Option<(u32, u32)> {
     if first == row { .None } else { .Some((first, row - 1)) }
 }
 
+/// The same for the group that ends with the sheet. No row follows it, so the last one shown has its button,
+/// which goes by the row that would come next.
+pub fn app_group_at_end(s: DesktopApp, row: u32) -> Option<(u32, u32)> {
+    if row >= s.total_rows || shown_from(row + 1, s.total_rows, s.hidden_rows).is_some() { return .None }
+    app_group_above(s, s.total_rows)
+}
+
 pub fn app_group_collapsed(s: DesktopApp, row: u32) -> bool { row > 0 && app_row_hidden_by_hand(s, row - 1) }
 
 /// Whether the form of the conditional formats holds a rule that the sheet has already.
@@ -3204,7 +3282,7 @@ priv fn app_msg_kind(s: DesktopApp, msg: AppMsg) -> AppMsgKind {
         .Resized { .. } | .Wheel { .. } | .FlushWheel | .ScrollRows { .. } | .ScrollCols { .. } | .JumpTo { .. }
             | .UpdateColResize { .. } | .UpdateRowResize { .. } | .DragChart { .. } | .DragChartCorner { .. }
             | .StepZoom { .. } | .SetZoom { .. } | .HoverMenu { .. } | .MenuHighlight { .. } | .OpenSubmenu { .. } | .CloseSubmenu | .ScrollMenu { .. }
-            | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. } => .View
+            | .MenuPoint { .. } | .MenuAimDrop | .MenuAimTimer { .. } | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. } => .View
         .EditFormulaField { .. } | .PickFormulaCell { .. } | .PickFormulaCols { .. } | .PickFormulaRows { .. } | .PointFormula { .. } | .CycleFormulaRef
             | .CaretSeen { .. } | .ClearClip | .EditFindField { .. }
             | .MoveSuggestion { .. } | .AcceptSuggestion { .. } | .CloseSuggestions
@@ -3245,7 +3323,7 @@ priv fn app_spares_clip(msg: AppMsg) -> bool {
         .RecalcVolatile => true
         .ToggleTheme | .StepZoom { .. } | .SetZoom { .. } | .ToggleMenu { .. } | .OpenContextMenu { .. } | .CloseOverlays
             | .HoverMenu { .. } | .MenuHighlight { .. } | .OpenSubmenu { .. } | .CloseSubmenu | .ScrollMenu { .. }
-            | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. }
+            | .MenuPoint { .. } | .MenuAimDrop | .MenuAimTimer { .. } | .TipHover { .. } | .TipLeave { .. } | .TipTimer { .. }
             | .SwitchSheet { .. } | .StepSheet { .. } | .ScrollTabs { .. } | .WheelTabs { .. } | .ToggleChromePopup { .. } | .CopyText { .. }
             | .OpenRenameSheet | .RenameSheet { .. } | .UpdateRenameInput { .. } | .EditRenameField { .. } | .CancelRenameSheet | .RenameBlurred
             | .ToggleFind | .UpdateFindInput { .. } | .EditFindField { .. } | .RunFindOrGoto | .FindPrev | .CloseFind
@@ -3310,11 +3388,13 @@ priv fn app_close_submenu(mut s: DesktopApp) {
     s.open_submenu = .None
     s.submenu_highlight = .None
     s.submenu_first = 0
+    menu_drop_aim(mut s)
 }
 
 /// Whether a message only moves within the open menu or to the one beside it.
 priv fn app_moves_in_menu(msg: AppMsg) -> bool {
     msg is .HoverMenu { .. } | .MenuHighlight { .. } | .OpenSubmenu { .. } | .CloseSubmenu | .ScrollMenu { .. }
+        | .MenuPoint { .. } | .MenuAimDrop | .MenuAimTimer { .. }
 }
 
 /// Whether a message only notes something down, which the sheet does not show.
@@ -3356,7 +3436,10 @@ priv fn app_note(mut s: DesktopApp, msg: AppMsg) {
             app_reset_menu(mut s)
         }
         .MenuHighlight { index, submenu } => {
-            if submenu { s.submenu_highlight = index } else {
+            if submenu {
+                s.submenu_highlight = index
+                menu_drop_aim(mut s)
+            } else {
                 s.menu_highlight = index
                 app_close_submenu(mut s)
             }
@@ -3364,6 +3447,9 @@ priv fn app_note(mut s: DesktopApp, msg: AppMsg) {
         }
         .OpenSubmenu { key, into } => menu_open_submenu(mut s, key, into)
         .CloseSubmenu => app_close_submenu(mut s)
+        .MenuPoint { x, y, index } => menu_point(mut s, (x, y), index)
+        .MenuAimDrop => menu_drop_aim(mut s)
+        .MenuAimTimer { gen } => menu_aim_timer(mut s, gen)
         .ScrollMenu { delta, submenu } => menu_scroll(mut s, delta, submenu)
         _ => {}
     }
@@ -3408,6 +3494,11 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
         if was_cut && !s.clip_is_cut { s.clip_shown = .None }
         app_refresh_hits(mut s)
         return move effect
+    }
+    if msg is .OverscanFetched { .. } {
+        // Nothing to see of it until the next scroll
+        if move msg is .OverscanFetched { key, view } { remote_take_prefetch(mut s, key, move view) }
+        return .None
     }
     if msg is .CaretSeen { anchor, caret, in_bar } && s.editing {
         // Comes with every move of the caret, and changes nothing that has to be read again
@@ -3454,6 +3545,9 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
     let moved = pastes && s.clip_is_cut
     let by_tab = msg is .SwitchSheet { .. } | .OpenContextMenu { .. } | .RenameSheet { .. }
     let to_tab = msg is .PickSheet { .. }
+    // Undo may put it elsewhere among the tabs
+    let places_tab = msg is .MoveSheet { .. } | .Undo | .Redo
+    let tab_before = tab_index(s, sheet_before)
     let effect = app_dispatch(mut s, move msg)
     match kind {
         .Document => app_refresh_all(mut s)
@@ -3472,7 +3566,7 @@ pub fn app_apply(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { proto
     }
     if !(kind is .View) { app_refresh_hits(mut s) }
     if !s.unsaved { s.agent_edits_since_save = 0 }
-    if s.active_sheet != sheet_before || to_tab {
+    if s.active_sheet != sheet_before || to_tab || (places_tab && tab_index(s, sheet_before) != tab_before) {
         // A tab that was clicked stays where it is
         if !by_tab || !tab_is_drawn(s, s.active_sheet) { tab_reveal(mut s, s.active_sheet) }
     }
@@ -3633,7 +3727,12 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             } else if s.remote.live {
                 remote_undo_redo(mut s, true)
             } else {
+                let at = tab_index(s, sheet) ?? 0
                 s.status_msg = if engine.workbook_undo(mut s.wb) is .Some(_) { "Undone" } else { "Nothing to undo" }
+                // A copy is gone again: back to what it was made from
+                if !s.wb.sheet_index_by_id.contains(sheet) {
+                    app_open_sheet(mut s, s.wb.sheets[shown_sheet_near(local_sheets_hidden(s), std.u64.saturating_sub(at, 1))].id)
+                }
             }
         }
         .Redo => {
@@ -3898,6 +3997,8 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             if next_visible_sheet_tab(s.tabs, sheet, forward) is .Some(target) { app_switch_sheet(mut s, target) }
         }
         .AddSheet => app_add_sheet(mut s)
+        .DuplicateSheet => app_duplicate_sheet(mut s)
+        .MoveSheet { delta } => app_move_sheet(mut s, delta)
         .PickSheet { sheet: target } => app_pick_sheet(mut s, target)
         .ScrollTabs { delta } => tab_scroll(mut s, delta)
         .WheelTabs { distance } => {
@@ -3990,7 +4091,7 @@ priv fn app_dispatch(mut s: DesktopApp, move msg: AppMsg) -> AppEffect needs { p
             return app_after_save(mut s)
         }
         .FileError { msg } => { s.status_msg = move msg }
-        .ServerNews { .. } => {}
+        .ServerNews { .. } | .OverscanFetched { .. } | .MenuPoint { .. } | .MenuAimDrop | .MenuAimTimer { .. } => {}
         .ServerDocOpened { client, doc_id, created, note } => app_replace_with_server_doc(mut s, client, doc_id, created, note)
     }
     .None
