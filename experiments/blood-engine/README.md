@@ -101,7 +101,7 @@ The WebAssembly build takes `--target wasm32-unknown-unknown --emit cdylib`, and
 | `ffi` | 13 | The binary interface |
 | **Total** | **1,153** | |
 
-All of them passed on Windows on 2027-01-02. The desktop tests use no GPU, so they do not show that the real window draws correctly. `ts/` has 61 more tests for Bun, which need the packages of this repository installed and `out/ps_engine.wasm`.
+All of them passed on Windows on 2027-01-02. The desktop tests use no GPU, so they do not show that the real window draws correctly. `ts/` has 63 more tests for Bun, which need the packages of this repository installed and `out/ps_engine.wasm`.
 
 ## Benchmarks
 
