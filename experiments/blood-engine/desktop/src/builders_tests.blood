@@ -1,0 +1,435 @@
+/// Tests of `builders.blood`. What the builders make is given to the engine as well where it can tell
+/// whether that is right.
+namespace desktop
+
+const BUILD_SHEET: engine.SheetId = engine.SheetId { raw: 1 }
+
+priv fn build_wb(rows: Vec<Vec<str>>) -> (engine.Workbook, engine.SheetId) {
+    let wb = engine.workbook_new()
+    let sheet = engine.workbook_create_sheet(mut wb, "Data", rows.len().to_u32(), 8)
+    for r in 0..rows.len() {
+        for c in 0..rows[r].len() {
+            if !rows[r][c].is_empty() { let _ = engine.workbook_set_cell(mut wb, sheet, r.to_u32(), c.to_u32(), parse_user_input(rows[r][c])) }
+        }
+    }
+    (wb, sheet)
+}
+
+priv fn build_sales() -> (engine.Workbook, engine.SheetId) {
+    build_wb([["Region", "Product", "Units"], ["North", "Tea", "3"], ["South", "Tea", "5"], ["North", "Milk", "4"]])
+}
+
+/// The reason of an `Err`, or "" for an `Ok`.
+priv fn refusal<T>(r: Result<T, str>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(reason) => reason.clone()
+    }
+}
+
+// ── Pivot Table ─────────────────────────────────────────────────────────────
+
+priv fn build_pivot_state() -> PivotBuilderState { pivot_builder_open(BUILD_SHEET, 0, 0, 3, 2, ["Region", "Product", "Units"], 4) }
+
+test "builders_pivot: opens with the first text column as rows and the last column as values" {
+    assert !pivot_builder_closed().open
+    let st = build_pivot_state()
+    assert st.open && st.dest_new_sheet && st.name_input == "PivotTable4" && st.dest_cell_input == "A1"
+    assert st.row_fields == ["Region"] && st.col_fields.is_empty()
+    assert st.value_fields == [PivotValueDraft { col_name: "Units" }]
+    // A year is no text
+    assert pivot_builder_open(BUILD_SHEET, 0, 0, 3, 2, ["2023", "Name", "2024"], 1).row_fields == ["Name"]
+    assert pivot_builder_open(BUILD_SHEET, 0, 0, 3, 1, ["2023", "2024"], 1).row_fields == ["2023"]
+    let single = pivot_builder_open(BUILD_SHEET, 0, 0, 3, 0, ["Region"], 1)
+    assert single.row_fields == ["Region"] && single.value_fields.is_empty()
+    let none = pivot_builder_open(BUILD_SHEET, 0, 0, 3, 0, [], 1)
+    assert none.row_fields.is_empty() && none.value_fields.is_empty()
+}
+
+test "builders_pivot: a field groups rows or columns, never both" {
+    let st = pivot_builder_toggle_col_field(build_pivot_state(), "region")
+    assert st.row_fields.is_empty() && st.col_fields == ["region"]
+    st = pivot_builder_toggle_row_field(st, "Region")
+    assert st.row_fields == ["Region"] && st.col_fields.is_empty()
+    st = pivot_builder_toggle_row_field(st, "Product")
+    assert st.row_fields == ["Region", "Product"]
+    st = pivot_builder_toggle_row_field(st, "Region")
+    assert st.row_fields == ["Product"]
+    assert pivot_builder_toggle_row_field(st, "Nothing") == st && pivot_builder_toggle_col_field(st, "Nothing") == st
+}
+
+test "builders_pivot: value fields toggle and go through all ways to work them out" {
+    let st = pivot_builder_toggle_value_field(build_pivot_state(), "Region")
+    assert st.value_fields.len() == 2 && st.value_fields[1].col_name == "Region"
+    let seen: Vec<engine.PivotAgg> = Vec.new()
+    for _ in 0..5 {
+        st = pivot_builder_cycle_value_agg(st, 1)
+        seen.push(st.value_fields[1].agg)
+    }
+    assert seen == [engine.PivotAgg.Count, engine.PivotAgg.Average, engine.PivotAgg.Min, engine.PivotAgg.Max, engine.PivotAgg.Sum]
+    assert st.value_fields[0].agg == engine.PivotAgg.Sum
+    assert pivot_builder_cycle_value_agg(st, 9) == st
+    assert pivot_builder_toggle_value_field(st, "Nothing") == st
+    st = pivot_builder_toggle_value_field(st, "UNITS")
+    assert st.value_fields.len() == 1 && st.value_fields[0].col_name == "Region"
+}
+
+test "builders_pivot: the engine takes the spec" {
+    let (wb, sheet) = build_sales()
+    let st = pivot_builder_toggle_col_field(pivot_builder_open(sheet, 0, 0, 3, 2, ["Region", "Product", "Units"], 1), "Product")
+    st.show_row_totals = false
+    let .Ok(spec) = pivot_builder_build_spec(st, 0, 5) else { assert false; return }
+    assert spec.name == "PivotTable1" && spec.dest_c0 == 5 && !spec.show_row_totals && spec.show_col_totals
+    assert engine.workbook_create_pivot(mut wb, sheet, spec).is_ok()
+    // North is the first row, and has 4 of Milk, the first column
+    assert engine.workbook_format_value(wb, sheet, 1, 5) == "North"
+    assert engine.workbook_format_value(wb, sheet, 1, 6) == "4"
+}
+
+test "builders_pivot: refuses what cannot be worked out" {
+    let st = build_pivot_state()
+    assert refusal(pivot_builder_build_spec(st, 0, 0)) == ""
+    assert refusal(pivot_builder_build_spec(PivotBuilderState { value_fields: [], ..st.clone() }, 0, 0)).contains("value field")
+    assert refusal(pivot_builder_build_spec(PivotBuilderState { col_fields: ["REGION"], ..st.clone() }, 0, 0)).contains("both")
+    assert refusal(pivot_builder_build_spec(PivotBuilderState { row_fields: ["Region", "region"], ..st.clone() }, 0, 0)).contains("twice")
+    assert refusal(pivot_builder_build_spec(PivotBuilderState { row_fields: ["Gone"], ..st.clone() }, 0, 0)).contains("no column")
+    assert refusal(pivot_builder_build_spec(PivotBuilderState { value_fields: [PivotValueDraft { col_name: "Gone" }], ..st.clone() }, 0, 0)).contains("no column")
+    assert refusal(pivot_builder_build_spec(PivotBuilderState { source_r1: 0, ..st.clone() }, 0, 0)).contains("below its header")
+    assert refusal(pivot_builder_build_spec(PivotBuilderState { source_c0: 7, ..st.clone() }, 0, 0)).contains("valid range")
+    assert refusal(pivot_builder_build_spec(pivot_builder_closed(), 0, 0)) != ""
+    assert refusal(pivot_builder_build_spec(st, 0, 20000)).contains("outside")
+}
+
+// ── Chart ───────────────────────────────────────────────────────────────────
+
+priv fn build_chart() -> engine.SheetChart {
+    engine.SheetChart {
+        id: 7, kind: .Line, title: "Sales", categories_ref: "A2:A4", anchor_col: 4, anchor_row: 2, x_axis_title: "Region", show_data_labels: true,
+        series: [engine.ChartSeries { name: "C1", values_ref: "C2:C4", color_rgb: .Some(0x2563EB) }, engine.ChartSeries { name: "", values_ref: "'My; Sheet'!B2:B4" }],
+    }
+}
+
+test "builders_chart: the kinds go round and have names" {
+    let kind = engine.ChartKind.Column
+    let names: Vec<str> = Vec.new()
+    for _ in 0..9 {
+        names.push(chart_kind_display_name(kind))
+        kind = chart_kind_cycle(kind)
+    }
+    assert kind == engine.ChartKind.Column
+    assert names == ["Column", "Stacked column", "Bar", "Stacked bar", "Line", "Area", "Pie", "Donut", "Scatter"]
+}
+
+test "builders_chart: an editor that changes nothing gives the same chart" {
+    assert !chart_editor_closed().open
+    let chart = build_chart()
+    let st = chart_editor_from_spec(chart)
+    assert st.open && st.chart_id == 7 && st.kind == engine.ChartKind.Line && st.show_data_labels
+    assert st.series_spec_input == "C1=C2:C4@#2563EB; 'My; Sheet'!B2:B4"
+    assert chart_editor_apply_to_spec(st, chart) == .Ok(chart.clone())
+    // Also one from a file that is larger than dragging allows
+    let wide = engine.SheetChart { width_px: 3000.0, ..chart.clone() }
+    assert chart_editor_apply_to_spec(chart_editor_from_spec(wide), wide) == .Ok(wide.clone())
+}
+
+test "builders_chart: the engine takes an edited chart" {
+    let (wb, sheet) = build_sales()
+    let chart = engine.SheetChart { series: [engine.ChartSeries { name: "C1", values_ref: "C2:C4" }], ..build_chart() }
+    let st = chart_editor_from_spec(chart)
+    st.kind = .Donut
+    st.title_input = "  Units "
+    st.y_axis_input = "Pieces"
+    st.show_legend = false
+    st.width_px = 5000.0
+    st.series_spec_input = "Units sold=Data!C2:C4@#abc;"
+    let .Ok(got) = chart_editor_apply_to_spec(st, chart) else { assert false; return }
+    assert got.id == 7 && got.anchor_col == 4 && got.kind == engine.ChartKind.Donut && got.title == "Units" && got.y_axis_title == "Pieces"
+    assert !got.show_legend && got.width_px == CHART_MAX_W && got.height_px == 280.0
+    assert got.series == [engine.ChartSeries { name: "Units sold", values_ref: "Data!C2:C4", color_rgb: .Some(0xAABBCC) }]
+    let .Ok((id, _)) = engine.workbook_add_chart(mut wb, sheet, got) else { assert false; return }
+    let .Some(shown) = engine.workbook_eval_chart(wb, sheet, id) else { assert false; return }
+    assert shown.series[0].values == [Option.Some(3.0), Option.Some(5.0), Option.Some(4.0)]
+}
+
+test "builders_chart: names of series read back as they were" {
+    for name in ["Q1, Q2", "Bob's", "'quoted'", "a=b", "a;b", "say \"hi\"", " spaced ", "two\nlines", "Data!E1", "\"", "x@#123456"] {
+        let series: Vec<engine.ChartSeries> = [engine.ChartSeries { name: name.clone(), values_ref: "B2:B9" }, engine.ChartSeries { name: "next", values_ref: "'It''s; =1'!C2:C9", color_rgb: .Some(1) }]
+        assert chart_series_parse(chart_series_text(series)) == .Ok(series)
+    }
+}
+
+test "builders_chart: refuses series that say nothing" {
+    let chart = build_chart()
+    let st = chart_editor_from_spec(chart)
+    st.series_spec_input = " ; \n "
+    assert refusal(chart_editor_apply_to_spec(st, chart)).contains("at least one series")
+    st.series_spec_input = "B2:B4; Revenue="
+    assert refusal(chart_editor_apply_to_spec(st, chart)) == "Series 2 has no range"
+    st.series_spec_input = "B2:B4@#12"
+    assert refusal(chart_editor_apply_to_spec(st, chart)).contains("not a color")
+}
+
+test "builders_chart: resizing follows the pointer at any zoom and keeps to the limits" {
+    assert clamp_chart_size(1.0, 1.0) == (CHART_MIN_W, CHART_MIN_H)
+    assert clamp_chart_size(1e9, 1e9) == (CHART_MAX_W, CHART_MAX_H)
+    assert clamp_chart_size(480.0, 280.0) == (480.0, 280.0)
+    assert clamp_chart_size(std.f64.NAN, 300.0) == (CHART_MIN_W, 300.0)
+    assert chart_resize_preview(480.0, 280.0, 100.0, -50.0, 100) == (580.0, 230.0)
+    assert chart_resize_preview(480.0, 280.0, 100.0, -50.0, 200) == (530.0, 255.0)
+    assert chart_resize_preview(480.0, 280.0, 100.0, 50.0, 50) == (680.0, 380.0)
+    assert chart_resize_preview(480.0, 280.0, -900.0, 9000.0, 100) == (CHART_MIN_W, CHART_MAX_H)
+    let drag = chart_resize_move(chart_resize_start(7, 10.0, 20.0, 480.0, 280.0), 500.0, 20.0, 100)
+    // Each step counts from where the drag began
+    drag = chart_resize_move(drag, 30.0, 50.0, 100)
+    assert drag.id == 7 && drag.width_px == 500.0 && drag.height_px == 310.0
+}
+
+// ── Names ───────────────────────────────────────────────────────────────────
+
+test "builders_names: lists the names with what can use them" {
+    let (wb, sheet) = build_sales()
+    assert engine.workbook_set_defined_name(mut wb, "Rate", .None, "=0.08").is_ok()
+    assert engine.workbook_set_defined_name(mut wb, "Units", .Some(sheet), "=Data!$$C$$2:$$C$$4").is_ok()
+    assert !name_manager_closed().open && name_manager_closed().items.is_empty()
+    let items = name_manager_load_local(wb)
+    assert items.len() == 2
+    assert items[0] == NameItem { name: "Rate", formula: "=0.08", scope_sheet: .None, scope_label: "Workbook" }
+    assert items[1].name == "Units" && items[1].scope_sheet == .Some(sheet) && items[1].scope_label == "Data"
+}
+
+test "builders_names: entries are tidied up, and refused by the rules of the engine" {
+    assert name_manager_validate_entry(" Tax_Rate ", " 0.08 ") == .Ok(("Tax_Rate", "=0.08"))
+    assert name_manager_validate_entry("Units", "=Data!C2:C4") == .Ok(("Units", "=Data!C2:C4"))
+    for name in ["", "  ", "A1", "R1C1", "two words", "1st", "TRUE", "a-b"] { assert name_manager_validate_entry(name, "=1").is_err() }
+    for formula in ["", "  ", "=", "=1+", "=SUM("] { assert name_manager_validate_entry("Good", formula).is_err() }
+}
+
+// ── Conditional Format ──────────────────────────────────────────────────────
+
+priv fn build_cf(kind_idx: u8, val1: str) -> CfEditorState { CfEditorState { range_input: "B2:B10", kind_idx, val1_input: val1.clone(), ..cf_editor_closed() } }
+
+priv fn cf_text(st: CfEditorState) -> str {
+    match cf_editor_build_rule(st) {
+        .Ok(rule) => cf_rule_summary(rule)
+        .Err(reason) => "refused: $reason"
+    }
+}
+
+test "builders_cf: every kind of rule is made and described" {
+    assert !cf_editor_closed().open
+    assert cf_text(build_cf(CF_COMPARE, "100")) == "B2:B10: value greater than 100"
+    assert cf_text(CfEditorState { op_idx: 6, val2_input: "9", ..build_cf(CF_COMPARE, "1") }) == "B2:B10: value between 1 and 9"
+    assert cf_text(build_cf(CF_TEXT_CONTAINS, "late")) == "B2:B10: text contains \"late\""
+    assert cf_text(build_cf(CF_BLANK, "")) == "B2:B10: blank"
+    assert cf_text(build_cf(CF_NOT_BLANK, "")) == "B2:B10: not blank"
+    assert cf_text(build_cf(CF_FORMULA, "B2>C2")) == "B2:B10: formula =B2>C2"
+    assert cf_text(build_cf(CF_COLOR_SCALE, "")) == "B2:B10: color scale #FFFFFF to #D6F4E5"
+    assert cf_text(build_cf(CF_DATA_BAR, "")) == "B2:B10: data bar #D6F4E5"
+    let scale = engine.CondRuleKind.ColorScale3 { min_rgb: 0, mid_rgb: 1, max_rgb: 2 }
+    assert cf_rule_summary(engine.CondFormatRule { r0: 0, c0: 0, r1: 0, c1: 0, priority: 1, kind: scale }) == "A1: color scale #000000 to #000001 to #000002"
+}
+
+test "builders_cf: a rule has the looks that were chosen, and the engine applies them" {
+    let (wb, sheet) = build_sales()
+    let st = CfEditorState { range_input: "$$C$$4:C2", op_idx: 1, text_hex: "#060", bold: true, ..build_cf(CF_COMPARE, "4") }
+    let .Ok(rule) = cf_editor_build_rule(st) else { assert false; return }
+    assert (rule.r0, rule.c0, rule.r1, rule.c1) == (1, 2, 3, 2) && rule.priority == 0
+    assert rule.fill_rgb == .Some(0xD6F4E5) && rule.text_rgb == .Some(0x006600) && rule.bold == .Some(true)
+    assert engine.workbook_add_cond_format(mut wb, sheet, rule).is_ok()
+    let plain = engine.workbook_get_cell_format(wb, sheet, 1, 2)
+    assert engine.workbook_eval_cell_cond_format(wb, sheet, 1, 2, plain).fmt == plain
+    assert engine.workbook_eval_cell_cond_format(wb, sheet, 2, 2, plain).fmt.fill_rgb == .Some(0xD6F4E5)
+    // Scales and bars keep their color to themselves
+    let .Ok(bar) = cf_editor_build_rule(build_cf(CF_DATA_BAR, "")) else { assert false; return }
+    assert bar.fill_rgb.is_none() && bar.bold.is_none()
+}
+
+test "builders_cf: refuses what is missing or wrong" {
+    assert refusal(cf_editor_build_rule(cf_editor_closed())).contains("cells")
+    assert refusal(cf_editor_build_rule(CfEditorState { range_input: "nonsense", ..build_cf(CF_COMPARE, "1") })).contains("not a range")
+    assert refusal(cf_editor_build_rule(build_cf(CF_COMPARE, " "))).contains("value")
+    assert refusal(cf_editor_build_rule(CfEditorState { op_idx: 7, ..build_cf(CF_COMPARE, "1") })).contains("second value")
+    assert refusal(cf_editor_build_rule(CfEditorState { op_idx: 8, ..build_cf(CF_COMPARE, "1") })).contains("compare")
+    assert refusal(cf_editor_build_rule(build_cf(CF_COMPARE, "=1+"))).contains("not a valid formula")
+    assert refusal(cf_editor_build_rule(build_cf(CF_TEXT_CONTAINS, ""))).contains("text")
+    assert refusal(cf_editor_build_rule(build_cf(CF_FORMULA, "="))).contains("formula")
+    assert refusal(cf_editor_build_rule(build_cf(CF_FORMULA, "=SUM("))).contains("not a valid formula")
+    assert refusal(cf_editor_build_rule(build_cf(7, "1"))).contains("kind")
+    assert refusal(cf_editor_build_rule(CfEditorState { fill_hex: "green", ..build_cf(CF_BLANK, "") })).contains("not a color")
+    assert refusal(cf_editor_build_rule(CfEditorState { fill_hex: "", ..build_cf(CF_BLANK, "") })).contains("fill")
+    assert refusal(cf_editor_build_rule(CfEditorState { fill_hex: "", ..build_cf(CF_DATA_BAR, "") })).contains("color")
+    assert refusal(cf_editor_build_rule(CfEditorState { fill_hex: "", bold: true, ..build_cf(CF_BLANK, "") })) == ""
+}
+
+// ── Validation ──────────────────────────────────────────────────────────────
+
+priv fn build_dv(kind_idx: u8, op_idx: u8, val1: str, val2: str) -> DvEditorState {
+    DvEditorState { range_input: "A1:A10", kind_idx, op_idx, val1_input: val1.clone(), val2_input: val2.clone(), ..dv_editor_closed() }
+}
+
+priv fn dv_text(st: DvEditorState) -> str {
+    match dv_editor_build_rule(st) {
+        .Ok(rule) => dv_rule_summary(rule)
+        .Err(reason) => "refused: $reason"
+    }
+}
+
+test "builders_dv: every kind of rule is made and described" {
+    assert !dv_editor_closed().open && dv_editor_closed().allow_blank
+    assert dv_text(DvEditorState { list_input: " Yes, No,, Maybe ", ..build_dv(DV_LIST, 0, "", "") }) == "A1:A10: list of Yes, No, Maybe"
+    assert dv_text(DvEditorState { list_input: "=Lists!A1:A3", ..build_dv(DV_LIST, 0, "", "") }) == "A1:A10: list of =Lists!A1:A3"
+    assert dv_text(build_dv(DV_WHOLE, 6, "1", "9")) == "A1:A10: whole number between 1 and 9"
+    assert dv_text(build_dv(DV_DECIMAL, 2, "0.5", "ignored")) == "A1:A10: number less than 0.5"
+    assert dv_text(build_dv(DV_DATE, 1, "2026-01-31", "")) == "A1:A10: date at least 2026-01-31"
+    assert dv_text(DvEditorState { style_idx: 1, ..build_dv(DV_TEXT_LENGTH, 3, "20", "") }) == "A1:A10: text length at most 20 (warning)"
+    assert dv_text(DvEditorState { style_idx: 2, ..build_dv(DV_CUSTOM, 0, "A1<>B1", "") }) == "A1:A10: formula =A1<>B1 (information)"
+    assert dv_rule_summary(engine.DataValidation { r0: 0, c0: 0, r1: 0, c1: 0, kind: .Any }) == "A1: anything"
+}
+
+test "builders_dv: the engine judges input by the rule" {
+    let (wb, sheet) = build_sales()
+    let .Ok(rule) = dv_editor_build_rule(DvEditorState { allow_blank: false, ..build_dv(DV_WHOLE, 6, "1", "9") }) else { assert false; return }
+    assert !rule.allow_blank && rule.error_style == "stop"
+    assert engine.workbook_set_validation(mut wb, sheet, rule).is_ok()
+    assert engine.workbook_validate_cell_input(wb, sheet, 2, 0, parse_user_input("5")).is_ok()
+    assert engine.workbook_validate_cell_input(wb, sheet, 2, 0, parse_user_input("10")).is_err()
+}
+
+test "builders_dv: refuses what is missing or wrong" {
+    assert refusal(dv_editor_build_rule(dv_editor_closed())).contains("cells")
+    assert refusal(dv_editor_build_rule(DvEditorState { list_input: " , ", ..build_dv(DV_LIST, 0, "", "") })).contains("options")
+    assert refusal(dv_editor_build_rule(DvEditorState { list_input: "=", ..build_dv(DV_LIST, 0, "", "") })).contains("range")
+    assert refusal(dv_editor_build_rule(build_dv(DV_WHOLE, 0, "", ""))).contains("value")
+    assert refusal(dv_editor_build_rule(build_dv(DV_WHOLE, 0, "1.5", ""))).contains("whole")
+    assert refusal(dv_editor_build_rule(build_dv(DV_WHOLE, 0, "many", ""))).contains("not a number")
+    assert refusal(dv_editor_build_rule(build_dv(DV_DECIMAL, 6, "1", ""))).contains("second value")
+    assert refusal(dv_editor_build_rule(build_dv(DV_DECIMAL, 6, "9", "1"))).contains("larger")
+    assert refusal(dv_editor_build_rule(build_dv(DV_DATE, 7, "2026-02-01", "2026-01-01"))).contains("larger")
+    assert refusal(dv_editor_build_rule(build_dv(DV_TEXT_LENGTH, 0, "-1", ""))).contains("negative")
+    assert refusal(dv_editor_build_rule(build_dv(DV_WHOLE, 9, "1", ""))).contains("compare")
+    assert refusal(dv_editor_build_rule(build_dv(DV_CUSTOM, 0, "=SUM(", ""))).contains("not a valid formula")
+    assert refusal(dv_editor_build_rule(build_dv(DV_CUSTOM, 0, "", ""))).contains("formula")
+    assert refusal(dv_editor_build_rule(build_dv(6, 0, "1", ""))).contains("allow")
+    assert refusal(dv_editor_build_rule(DvEditorState { style_idx: 3, ..build_dv(DV_WHOLE, 0, "1", "") })) != ""
+}
+
+// ── Data Tools ──────────────────────────────────────────────────────────────
+
+priv fn sort_cols(st: SortDialogState) -> Vec<u32> { [key.col for key in st.levels] }
+
+test "builders_sort: levels are added, changed and removed without using a column twice" {
+    assert !sort_dialog_closed().open
+    let st = sort_dialog_open(0, 2, 9, 4, true, ["Region", ""])
+    assert st.open && st.col_labels == ["Region", "Column D", "Column E"] && st.levels == [engine.SortKey { col: 2 }]
+    st = sort_dialog_add_level(sort_dialog_add_level(st))
+    assert sort_cols(st) == [2, 3, 4]
+    // All are taken
+    assert sort_dialog_add_level(st) == st && sort_dialog_cycle_col(st, 0) == st
+    st = sort_dialog_remove_level(st, 1)
+    assert sort_cols(st) == [2, 4]
+    st = sort_dialog_cycle_col(st, 1)
+    assert sort_cols(st) == [2, 3]
+    st = sort_dialog_cycle_col(sort_dialog_cycle_col(st, 0), 0)
+    assert sort_cols(st) == [2, 3]
+    st = sort_dialog_toggle_dir(st, 1)
+    assert st.levels[0].ascending && !st.levels[1].ascending
+    assert sort_dialog_toggle_dir(st, 5) == st && sort_dialog_cycle_col(st, 5) == st && sort_dialog_remove_level(st, 5) == st
+    st = sort_dialog_remove_level(sort_dialog_remove_level(st, 0), 0)
+    assert sort_cols(st) == [3]
+}
+
+test "builders_sort: the engine sorts by several levels" {
+    let (wb, sheet) = build_sales()
+    let st = sort_dialog_cycle_col(sort_dialog_add_level(sort_dialog_open(0, 0, 3, 2, true, [])), 1)
+    st = sort_dialog_toggle_dir(st, 1)
+    assert sort_cols(st) == [0, 2]
+    assert engine.workbook_sort_range(mut wb, sheet, st.r0, st.c0, st.r1, st.c1, st.levels, .Some(st.has_header)).is_ok()
+    let units: Vec<str> = [engine.workbook_format_value(wb, sheet, row, 2) for row in 0u32..4]
+    assert units == ["Units", "4", "3", "5"]
+}
+
+test "builders_dedupe: gives the chosen columns of the sheet" {
+    assert !dedupe_dialog_closed().open
+    let st = dedupe_dialog_open(0, 2, 9, 4, true, ["A", "B", "C"])
+    assert dedupe_selected_cols(st) == [2, 3, 4] && st.col_labels == ["A", "B", "C"]
+    st = dedupe_dialog_toggle_col(st, 1)
+    assert dedupe_selected_cols(st) == [2, 4] && dedupe_key_cols(st) == .Ok([2, 4])
+    assert dedupe_dialog_toggle_col(st, 9) == st
+    st = dedupe_dialog_toggle_col(dedupe_dialog_toggle_col(st, 0), 2)
+    assert dedupe_selected_cols(st).is_empty() && dedupe_key_cols(st).is_err()
+}
+
+test "builders_split: previews the pieces for every delimiter" {
+    assert !split_dialog_closed().open
+    let st = split_dialog_open(0, 1, 0, ["a,\"b,c\"", "a\tb;c d|e"])
+    assert split_dialog_preview(st) == [["a", "b,c"], ["a\tb;c d|e"]]
+    let second: Vec<Vec<str>> = Vec.new()
+    for preset in [SPLIT_TAB, SPLIT_SEMICOLON, SPLIT_SPACE, SPLIT_PIPE] {
+        st.delimiter_preset = preset
+        second.push(split_dialog_preview(st)[1].clone())
+    }
+    assert second == [["a", "b;c d|e"], ["a\tb", "c d|e"], ["a\tb;c", "d|e"], ["a\tb;c d", "e"]]
+    let own = SplitTextDialogState { delimiter_preset: SPLIT_CUSTOM, parse_typed: false, ..split_dialog_open(0, 0, 0, ["a--b----c"]) }
+    assert split_dialog_preview(own) == [["a--b----c"]]
+    own.custom_delimiter = "--"
+    assert split_dialog_preview(own) == [["a", "b", "", "c"]]
+    own.consecutive_as_one = true
+    assert split_dialog_preview(own) == [["a", "b", "c"]]
+    let opts = split_dialog_options(own)
+    assert opts.delimiter == "--" && opts.consecutive_as_one && !opts.parse_typed
+}
+
+test "builders_fill: the step is a number or left to the cells" {
+    assert !fill_series_dialog_closed().open
+    assert fill_series_dialog_open(0, 0, 9, 0).direction == engine.FillDirection.Down
+    assert fill_series_dialog_open(3, 0, 3, 5).direction == engine.FillDirection.Right
+    assert fill_series_dialog_open(0, 0, 9, 0).kind == engine.FillSeriesKind.Auto
+    assert fill_series_parse_step("  ") == .Ok(.None)
+    assert fill_series_parse_step(" 2.5 ") == .Ok(.Some(2.5))
+    assert fill_series_parse_step("-3") == .Ok(.Some(-3.0))
+    for text in ["two", "1,5", "inf", "nan", "1e999", "-"] { assert fill_series_parse_step(text).is_err() }
+}
+
+// ── Filter ──────────────────────────────────────────────────────────────────
+
+test "builders_filter: search ignores case and finds text anywhere" {
+    let values: Vec<str> = ["", "North", "South", "Northeast", "ÉCOLE"]
+    assert filter_search_matches(values, "NORTH") == [1, 3]
+    assert filter_search_matches(values, " th ") == [1, 2, 3]
+    assert filter_search_matches(values, "école") == [4]
+    assert filter_search_matches(values, "") == [0, 1, 2, 3, 4]
+    assert filter_search_matches(values, "west").is_empty()
+}
+
+test "builders_filter: conditions are read by their place in the list" {
+    let ops = [engine.FilterOp.Eq, engine.FilterOp.Ne, engine.FilterOp.Gt, engine.FilterOp.Ge, engine.FilterOp.Lt, engine.FilterOp.Le, engine.FilterOp.Contains, engine.FilterOp.StartsWith]
+    for i in 0..ops.len() {
+        assert filter_parse_condition(i.to_u8(), " 5 ") == .Ok(.Compare { op: ops[i], value: "5" })
+        // Only these two can mean blanks
+        assert filter_parse_condition(i.to_u8(), " ").is_ok() == (i < 2)
+    }
+    assert filter_parse_condition(8, "10") == .Ok(.TopN { count: 10, top: true })
+    for text in ["", "0", "-1", "1.5", "ten", "99999999999"] { assert filter_parse_condition(8, text).is_err() }
+    assert filter_parse_condition(9, "5").is_err()
+}
+
+// ── Double-Click on the Fill Handle ─────────────────────────────────────────
+
+test "builders_autofill: goes as far as the column beside it" {
+    // A ends in row 4, C in row 6 after a gap in row 3; D has only a formula that shows nothing
+    let (wb, sheet) = build_wb([["a", "", "c", ""], ["a", "", "c", ""], ["a", "", "", ""], ["a", "", "c", ""], ["", "", "c", "=\"\""], ["", "", "c", "=\"\""]])
+    assert autofill_double_click_end_row_local(wb, sheet, 0, 0, 1, 1) == .Some(3)
+    assert autofill_double_click_end_row_local(wb, sheet, 0, 1, 1, 1) == .Some(3)
+    assert autofill_double_click_end_row_local(wb, sheet, 1, 0, 1, 1) == .Some(3)
+    // The left column ends with the selection
+    assert autofill_double_click_end_row_local(wb, sheet, 3, 3, 1, 1).is_none()
+    // Left of it is nothing, so the right one counts, up to the last row of the sheet
+    assert autofill_double_click_end_row_local(wb, sheet, 4, 4, 1, 1) == .Some(5)
+    assert autofill_double_click_end_row_local(wb, sheet, 5, 5, 1, 1).is_none()
+    // At the first column there is only the right one
+    assert autofill_double_click_end_row_local(wb, sheet, 0, 0, 0, 1) == .Some(1)
+    assert autofill_double_click_end_row_local(wb, sheet, 0, 0, 0, 0).is_none()
+    // A formula counts whatever it shows
+    assert autofill_double_click_end_row_local(wb, sheet, 4, 4, 4, 5) == .Some(5)
+    assert autofill_double_click_end_row_local(wb, sheet, 0, 0, 6, 7).is_none()
+}

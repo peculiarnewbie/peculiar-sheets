@@ -1,0 +1,888 @@
+/// What the dialogs that make pivot tables, charts, names, rules and sorted or filled ranges hold, and
+/// what they come to. Nothing here touches `DesktopApp` or draws: each step gives the next state, and a
+/// `_build_` function what the engine takes, or the reason to show in the dialog.
+namespace desktop
+
+// ── Shared ──────────────────────────────────────────────────────────────────
+
+priv fn same_text(a: str, b: str) -> bool { std.text.lower(a.trim()) == std.text.lower(b.trim()) }
+
+priv fn text_index(items: Vec<str>, text: str) -> Option<u64> {
+    for i in 0..items.len() { if same_text(items[i], text) { return .Some(i) } }
+    .None
+}
+
+/// Without the text if it is there, else with it at the end.
+priv fn toggle_text(items: Vec<str>, text: str) -> Vec<str> {
+    let out = without_text(items, text)
+    if out.len() == items.len() { out.push(text.clone()) }
+    out
+}
+
+priv fn without_text(items: Vec<str>, text: str) -> Vec<str> { [item.clone() for item in items if !same_text(item, text)] }
+
+/// Of a range typed into a dialog: first row, first column, last row, last column.
+priv fn dialog_range(text: str) -> Result<(u32, u32, u32, u32), str> {
+    if text.trim().is_empty() { return .Err("Give the cells the rule is for") }
+    match parse_goto_range(text) {
+        .Some(area) => .Ok(area)
+        .None => .Err("\"${text.trim()}\" is not a range such as A1:B10")
+    }
+}
+
+/// Labels of the columns `c0` to `c1`, with the letters of those that have none.
+priv fn column_labels(c0: u32, c1: u32, labels: Vec<str>) -> Vec<str> {
+    [if i < labels.len() && !labels[i].trim().is_empty() { labels[i].clone() } else { "Column ${engine.col_index_to_letters(c0 + i.to_u32())}" }
+        for i in 0..(c1 - c0 + 1).to_u64()]
+}
+
+/// A workbook to have the engine judge a rule or name before it goes to the real one.
+priv fn trial_workbook() -> (engine.Workbook, engine.SheetId) {
+    let wb = engine.workbook_new()
+    let sheet = engine.workbook_create_sheet(mut wb, "Trial", 1, 1)
+    (wb, sheet)
+}
+
+/// `CondOp` by its place in the list of a dialog: greater than, at least, less than, at most, equal to,
+/// not equal to, between, not between.
+pub fn cond_op_at(idx: u8) -> Option<engine.CondOp> {
+    match idx {
+        0 => .Some(.Gt)
+        1 => .Some(.Ge)
+        2 => .Some(.Lt)
+        3 => .Some(.Le)
+        4 => .Some(.Eq)
+        5 => .Some(.Ne)
+        6 => .Some(.Between)
+        7 => .Some(.NotBetween)
+        _ => .None
+    }
+}
+
+pub fn cond_op_label(op: engine.CondOp) -> str {
+    match op {
+        .Gt => "greater than"
+        .Ge => "at least"
+        .Lt => "less than"
+        .Le => "at most"
+        .Eq => "equal to"
+        .Ne => "not equal to"
+        .Between => "between"
+        .NotBetween => "not between"
+    }
+}
+
+/// Operator and values of a comparison. Only a range keeps the second value.
+priv fn dialog_operands(op_idx: u8, val1: str, val2: str) -> Result<(engine.CondOp, str, Option<str>), str> {
+    let op = cond_op_at(op_idx) ?? return .Err("Choose how to compare")
+    let first = val1.trim().clone()
+    if first.is_empty() { return .Err("Give a value to compare with") }
+    if op != engine.CondOp.Between && op != engine.CondOp.NotBetween { return .Ok((op, move first, .None)) }
+    let second = val2.trim().clone()
+    if second.is_empty() { return .Err("Give the second value of the range") }
+    .Ok((op, move first, .Some(move second)))
+}
+
+/// "greater than 5", "between 1 and 9"
+priv fn operands_summary(op: engine.CondOp, val1: str, val2: Option<str>) -> str {
+    match val2 {
+        .Some(second) => "${cond_op_label(op)} $val1 and $second"
+        .None => "${cond_op_label(op)} $val1"
+    }
+}
+
+priv fn with_equals(text: str) -> str {
+    let body = text.trim()
+    if body.starts_with("=") { body.clone() } else { "=$body" }
+}
+
+/// Whether there is anything besides the `=`.
+priv fn is_blank_formula(text: str) -> bool {
+    let body = text.trim()
+    body.is_empty() || body == "="
+}
+
+// ── Pivot Table ─────────────────────────────────────────────────────────────
+
+@derive(Eq)
+pub struct PivotValueDraft {
+    pub col_name: str
+    pub agg: engine.PivotAgg = engine.PivotAgg.Sum
+    pub label: str = ""
+}
+
+@derive(Eq)
+pub struct PivotBuilderState {
+    pub open: bool = false
+    pub source_sheet: engine.SheetId
+    pub source_r0: u32 = 0
+    pub source_c0: u32 = 0
+    pub source_r1: u32 = 0
+    pub source_c1: u32 = 0
+    pub headers: Vec<str>
+    pub row_fields: Vec<str>
+    pub col_fields: Vec<str>
+    pub value_fields: Vec<PivotValueDraft>
+    pub dest_new_sheet: bool = true
+    pub dest_cell_input: str = "A1"
+    pub name_input: str = "PivotTable1"
+    pub show_row_totals: bool = true
+    pub show_col_totals: bool = true
+    pub error: Option<str> = .None
+}
+
+pub fn pivot_builder_closed() -> PivotBuilderState {
+    PivotBuilderState { source_sheet: engine.SheetId { raw: 0 }, headers: [], row_fields: [], col_fields: [], value_fields: [] }
+}
+
+/// Starts with a row for each value of the first column that is titled with text, and the sum of the last
+/// column. `headers` are the texts of row `r0`.
+pub fn pivot_builder_open(source_sheet: engine.SheetId, r0: u32, c0: u32, r1: u32, c1: u32, headers: Vec<str>, next_num: u32) -> PivotBuilderState {
+    let rows: Vec<str> = Vec.new()
+    for h in headers { if rows.is_empty() && is_text_header(h) { rows.push(h.clone()) } }
+    if rows.is_empty() && !headers.is_empty() && !headers[0].trim().is_empty() { rows.push(headers[0].clone()) }
+    let values: Vec<PivotValueDraft> = Vec.new()
+    // A column without a title cannot be a field
+    if headers.len() >= 2 && !headers[headers.len() - 1].trim().is_empty() {
+        values.push(PivotValueDraft { col_name: headers[headers.len() - 1].clone() })
+    }
+    PivotBuilderState {
+        open: true, source_sheet, source_r0: r0, source_c0: c0, source_r1: r1, source_c1: c1,
+        headers: headers.clone(), row_fields: move rows, col_fields: [], value_fields: move values, name_input: "PivotTable$next_num",
+    }
+}
+
+/// Whether a title is more than a number or date, such as a year.
+priv fn is_text_header(text: str) -> bool { !text.trim().is_empty() && parse_user_input(text) is .Text { .. } }
+
+/// Group rows by a column, or stop to. It cannot do so for columns as well, and leaves those.
+pub fn pivot_builder_toggle_row_field(st: PivotBuilderState, name: str) -> PivotBuilderState {
+    if text_index(st.headers, name).is_none() { return st.clone() }
+    PivotBuilderState { row_fields: toggle_text(st.row_fields, name), col_fields: without_text(st.col_fields, name), error: .None, ..st.clone() }
+}
+
+/// The same for columns.
+pub fn pivot_builder_toggle_col_field(st: PivotBuilderState, name: str) -> PivotBuilderState {
+    if text_index(st.headers, name).is_none() { return st.clone() }
+    PivotBuilderState { col_fields: toggle_text(st.col_fields, name), row_fields: without_text(st.row_fields, name), error: .None, ..st.clone() }
+}
+
+/// Add the sum of a column, or remove all that is worked out from it. A column that groups can be a value too.
+pub fn pivot_builder_toggle_value_field(st: PivotBuilderState, name: str) -> PivotBuilderState {
+    if text_index(st.headers, name).is_none() { return st.clone() }
+    let kept: Vec<PivotValueDraft> = [v.clone() for v in st.value_fields if !same_text(v.col_name, name)]
+    if kept.len() == st.value_fields.len() { kept.push(PivotValueDraft { col_name: name.clone() }) }
+    PivotBuilderState { value_fields: move kept, error: .None, ..st.clone() }
+}
+
+priv fn pivot_agg_next(agg: engine.PivotAgg) -> engine.PivotAgg {
+    match agg {
+        .Sum => .Count
+        .Count => .Average
+        .Average => .Min
+        .Min => .Max
+        .Max => .Sum
+    }
+}
+
+/// Work out the value field at `index` in the next way.
+pub fn pivot_builder_cycle_value_agg(st: PivotBuilderState, index: u64) -> PivotBuilderState {
+    let next = st.clone()
+    if index < next.value_fields.len() { next.value_fields[index].agg = pivot_agg_next(next.value_fields[index].agg) }
+    next
+}
+
+/// What to give `workbook_create_pivot`, which assigns the `id`.
+pub fn pivot_builder_build_spec(st: PivotBuilderState, dest_r0: u32, dest_c0: u32) -> Result<engine.PivotTableSpec, str> {
+    if st.source_r0 > st.source_r1 || st.source_c0 > st.source_c1
+        || st.source_r1.to_u64() >= engine.MAX_REF_ROWS || st.source_c1.to_u64() >= engine.MAX_REF_COLS {
+        return .Err("The source is not a valid range")
+    }
+    if st.source_r0 == st.source_r1 { return .Err("The source needs rows below its header") }
+    if dest_r0.to_u64() >= engine.MAX_REF_ROWS || dest_c0.to_u64() >= engine.MAX_REF_COLS { return .Err("The pivot table lies outside the sheet") }
+    if st.value_fields.is_empty() { return .Err("Choose at least one value field") }
+    let groups: Vec<str> = st.row_fields.clone()
+    for name in st.col_fields {
+        if text_index(st.row_fields, name).is_some() { return .Err("\"$name\" cannot be both a row and a column field") }
+        groups.push(name.clone())
+    }
+    for i in 0..groups.len() {
+        if text_index(st.headers, groups[i]).is_none() { return .Err("The source has no column \"${groups[i]}\"") }
+        if text_index(groups, groups[i]) != .Some(i) { return .Err("\"${groups[i]}\" is a field twice") }
+    }
+    for v in st.value_fields { if text_index(st.headers, v.col_name).is_none() { return .Err("The source has no column \"${v.col_name}\"") } }
+    .Ok(engine.PivotTableSpec {
+        id: 0, name: st.name_input.trim().clone(), source_sheet: st.source_sheet,
+        source_r0: st.source_r0, source_c0: st.source_c0, source_r1: st.source_r1, source_c1: st.source_c1, dest_r0, dest_c0,
+        row_fields: st.row_fields.clone(), col_fields: st.col_fields.clone(),
+        value_fields: [engine.PivotValueField { col_name: v.col_name.clone(), agg: v.agg, label: v.label.trim().clone() } for v in st.value_fields],
+        show_row_totals: st.show_row_totals, show_col_totals: st.show_col_totals,
+    })
+}
+
+// ── Chart ───────────────────────────────────────────────────────────────────
+
+pub const CHART_MIN_W: f64 = 220.0
+pub const CHART_MAX_W: f64 = 1200.0
+pub const CHART_MIN_H: f64 = 160.0
+pub const CHART_MAX_H: f64 = 800.0
+
+@derive(Eq)
+pub struct ChartEditorState {
+    pub open: bool = false
+    pub chart_id: u32 = 0
+    pub kind: engine.ChartKind = .Column
+    pub title_input: str = ""
+    pub x_axis_input: str = ""
+    pub y_axis_input: str = ""
+    pub show_legend: bool = true
+    pub show_data_labels: bool = false
+    pub width_px: f64 = 480.0
+    pub height_px: f64 = 280.0
+    pub categories_input: str = ""
+    /// As `chart_series_text` writes them
+    pub series_spec_input: str = ""
+    pub error: Option<str> = .None
+}
+
+pub fn chart_editor_closed() -> ChartEditorState { ChartEditorState {} }
+
+pub fn chart_editor_from_spec(spec: engine.SheetChart) -> ChartEditorState {
+    ChartEditorState {
+        open: true, chart_id: spec.id, kind: spec.kind, title_input: spec.title.clone(),
+        x_axis_input: spec.x_axis_title.clone(), y_axis_input: spec.y_axis_title.clone(),
+        show_legend: spec.show_legend, show_data_labels: spec.show_data_labels, width_px: spec.width_px, height_px: spec.height_px,
+        categories_input: spec.categories_ref.clone(), series_spec_input: chart_series_text(spec.series),
+    }
+}
+
+pub fn chart_kind_cycle(kind: engine.ChartKind) -> engine.ChartKind {
+    match kind {
+        .Column => .StackedColumn
+        .StackedColumn => .Bar
+        .Bar => .StackedBar
+        .StackedBar => .Line
+        .Line => .Area
+        .Area => .Pie
+        .Pie => .Donut
+        .Donut => .Scatter
+        .Scatter => .Column
+    }
+}
+
+pub fn chart_kind_display_name(kind: engine.ChartKind) -> str { chart_kind_label(kind) }
+
+/// The chart with what the editor says. Place, `id`, and a size that was not changed stay those of `base`,
+/// even one that dragging would not allow. The engine checks where the references lead.
+pub fn chart_editor_apply_to_spec(st: ChartEditorState, base: engine.SheetChart) -> Result<engine.SheetChart, str> {
+    let series = chart_series_parse(st.series_spec_input)?
+    if series.is_empty() { return .Err("A chart needs at least one series") }
+    let resized = st.width_px != base.width_px || st.height_px != base.height_px
+    let (width_px, height_px) = if resized { clamp_chart_size(st.width_px, st.height_px) } else { (base.width_px, base.height_px) }
+    .Ok(engine.SheetChart {
+        kind: st.kind, title: st.title_input.trim().clone(), x_axis_title: st.x_axis_input.trim().clone(), y_axis_title: st.y_axis_input.trim().clone(),
+        show_legend: st.show_legend, show_data_labels: st.show_data_labels, width_px, height_px,
+        categories_ref: st.categories_input.trim().clone(), series: move series, ..base.clone()
+    })
+}
+
+pub fn clamp_chart_size(w: f64, h: f64) -> (f64, f64) { (clamp_side(w, CHART_MIN_W, CHART_MAX_W), clamp_side(h, CHART_MIN_H, CHART_MAX_H)) }
+
+/// The smallest also for what is no number.
+priv fn clamp_side(x: f64, low: f64, high: f64) -> f64 { if !(x > low) { low } else if x > high { high } else { x } }
+
+/// Size of a chart whose corner was dragged by `dx` and `dy` on screen.
+pub fn chart_resize_preview(origin_w: f64, origin_h: f64, dx: f32, dy: f32, zoom_pct: u16) -> (f64, f64) {
+    clamp_chart_size(origin_w + unzoom_px(dx, zoom_pct).to_f64(), origin_h + unzoom_px(dy, zoom_pct).to_f64())
+}
+
+/// A chart whose corner is being dragged: where that began on screen, and its size then and now.
+@derive(Copy, Eq)
+pub struct ChartResizeState {
+    pub id: u32
+    pub origin_x: f32
+    pub origin_y: f32
+    pub origin_w: f64
+    pub origin_h: f64
+    pub width_px: f64
+    pub height_px: f64
+}
+
+pub fn chart_resize_start(id: u32, x: f32, y: f32, width_px: f64, height_px: f64) -> ChartResizeState {
+    ChartResizeState { id, origin_x: x, origin_y: y, origin_w: width_px, origin_h: height_px, width_px, height_px }
+}
+
+pub fn chart_resize_move(st: ChartResizeState, x: f32, y: f32, zoom_pct: u16) -> ChartResizeState {
+    let (width_px, height_px) = chart_resize_preview(st.origin_w, st.origin_h, x - st.origin_x, y - st.origin_y, zoom_pct)
+    ChartResizeState { width_px, height_px, ..st }
+}
+
+// Series are written like for the command line: `<range>`, `<name>=<range>` or `<name>=<range>@#RRGGBB`,
+// with `;` or a line break between them. Names that would not read back the same stand in double quotes,
+// with quotes inside doubled.
+
+pub fn chart_series_text(series: Vec<engine.ChartSeries>) -> str {
+    std.text.join([series_entry_text(s) for s in series], "; ")
+}
+
+priv fn series_entry_text(s: engine.ChartSeries) -> str {
+    let name = if s.name.is_empty() { "" } else { "${series_name_text(s.name)}=" }
+    let color = match s.color_rgb {
+        .Some(rgb) => "@${protocol.format_hex_rgb(rgb)}"
+        .None => ""
+    }
+    "$name${s.values_ref}$color"
+}
+
+priv fn series_name_text(name: str) -> str {
+    let plain = name.trim() == name && !name.starts_with("'")
+        && !name.contains(";") && !name.contains("=") && !name.contains("\"") && !name.contains("\n")
+    if plain { name.clone() } else { "\"${name.replace("\"", "\"\"")}\"" }
+}
+
+pub fn chart_series_parse(text: str) -> Result<Vec<engine.ChartSeries>, str> {
+    let out: Vec<engine.ChartSeries> = Vec.new()
+    let start: u64 = 0
+    // The first = of the entry outside quotes
+    let equals: Option<u64> = .None
+    let quote: u8 = 0
+    // A quote within a word, as in Bob's, opens nothing
+    let fresh = true
+    for i in 0..=text.len() {
+        let b: u8 = if i < text.len() { text.byte(i) } else { 59 }
+        if i < text.len() && quote != 0 {
+            // A doubled quote closes and opens again
+            if b == quote {
+                quote = 0
+                fresh = true
+            }
+            continue
+        }
+        if b == 59 || b == 10 { // ; or line break
+            if equals.is_some() || !text[start..i].trim().is_empty() {
+                let name = match equals { .Some(at) => series_name_read(text[start..at]), .None => "" }
+                let from = match equals { .Some(at) => at + 1, .None => start }
+                out.push(series_entry_read(name, text[from..i], out.len() + 1)?)
+            }
+            start = i + 1
+            equals = .None
+            fresh = true
+            continue
+        }
+        if fresh && (b == 34 || b == 39) {
+            quote = b
+            continue
+        }
+        if b == 61 && equals.is_none() { equals = .Some(i) }
+        fresh = b == 61 || (fresh && b == 32)
+    }
+    .Ok(move out)
+}
+
+priv fn series_name_read(text: str) -> str {
+    let name = text.trim()
+    if name.len() < 2 || !name.starts_with("\"") || !name.ends_with("\"") { return name.clone() }
+    let inner = name[1..name.len() - 1].clone()
+    inner.replace("\"\"", "\"")
+}
+
+priv fn series_entry_read(name: str, text: str, number: u64) -> Result<engine.ChartSeries, str> {
+    let body = text.trim().clone()
+    let color_rgb: Option<u32> = .None
+    let mark: Option<u64> = .None
+    for i in 0..body.len() { if body[i..body.len()].starts_with("@#") { mark = .Some(i) } }
+    if mark is .Some(at) {
+        let tail = body[at + 1..body.len()].trim().clone()
+        // An @# can also be in the name of a sheet or column
+        if !tail.contains("!") && !tail.contains("]") {
+            color_rgb = .Some(color_picker_parse_hex(tail) ?? return .Err("\"$tail\" is not a color such as #2563EB"))
+            body = body[0..at].trim().clone()
+        }
+    }
+    if body.is_empty() { return .Err("Series $number has no range") }
+    .Ok(engine.ChartSeries { name: name.clone(), values_ref: move body, color_rgb })
+}
+
+// ── Names ───────────────────────────────────────────────────────────────────
+
+@derive(Eq)
+pub struct NameItem {
+    pub name: str
+    pub formula: str
+    pub scope_sheet: Option<engine.SheetId>
+    /// The sheet that can use the name, or "Workbook"
+    pub scope_label: str
+}
+
+@derive(Eq)
+pub struct NameManagerState {
+    pub open: bool = false
+    pub items: Vec<NameItem>
+    pub selected: Option<u64> = .None
+    pub name_input: str = ""
+    pub formula_input: str = ""
+    pub sheet_scoped: bool = false
+    pub error: Option<str> = .None
+}
+
+pub fn name_manager_closed() -> NameManagerState { NameManagerState { items: [] } }
+
+pub fn name_manager_load_local(wb: engine.Workbook) -> Vec<NameItem> {
+    [NameItem {
+        name: d.name.clone(), formula: d.formula.clone(), scope_sheet: d.scope,
+        scope_label: match d.scope {
+            .Some(sheet) => engine.workbook_find_sheet_name(wb, sheet) ?? ""
+            .None => "Workbook"
+        },
+    } for d in engine.workbook_list_defined_names(wb)]
+}
+
+/// Name and formula as they are to be stored, by the rules of the engine. Whether a table has the name
+/// already only the workbook can tell.
+pub fn name_manager_validate_entry(name: str, formula: str) -> Result<(str, str), str> {
+    let spelled = name.trim().clone()
+    if spelled.is_empty() { return .Err("Give a name") }
+    if is_blank_formula(formula) { return .Err("Give what the name stands for") }
+    let source = with_equals(formula)
+    let (trial, _) = trial_workbook()
+    let _ = engine.workbook_set_defined_name(mut trial, spelled, .None, source)?
+    .Ok((move spelled, move source))
+}
+
+// ── Conditional Format ──────────────────────────────────────────────────────
+
+pub const CF_COMPARE: u8 = 0
+pub const CF_TEXT_CONTAINS: u8 = 1
+pub const CF_BLANK: u8 = 2
+pub const CF_NOT_BLANK: u8 = 3
+pub const CF_FORMULA: u8 = 4
+pub const CF_COLOR_SCALE: u8 = 5
+pub const CF_DATA_BAR: u8 = 6
+
+/// A color scale goes from `text_hex`, or white if that is blank, to `fill_hex`; a data bar has `fill_hex`.
+@derive(Eq)
+pub struct CfEditorState {
+    pub open: bool = false
+    pub range_input: str = ""
+    /// One of `CF_COMPARE` and so on
+    pub kind_idx: u8 = 0
+    /// For `cond_op_at`
+    pub op_idx: u8 = 0
+    /// The value, text or formula
+    pub val1_input: str = "0"
+    pub val2_input: str = ""
+    pub fill_hex: str = "#D6F4E5"
+    pub text_hex: str = ""
+    pub bold: bool = false
+    pub error: Option<str> = .None
+}
+
+pub fn cf_editor_closed() -> CfEditorState { CfEditorState {} }
+
+priv fn cf_color(text: str) -> Result<Option<u32>, str> {
+    if text.trim().is_empty() { return .Ok(.None) }
+    match color_picker_parse_hex(text) {
+        .Some(rgb) => .Ok(.Some(rgb))
+        .None => .Err("\"${text.trim()}\" is not a color such as #D6F4E5")
+    }
+}
+
+/// Priority 0 has the engine put the rule after all others.
+pub fn cf_editor_build_rule(st: CfEditorState) -> Result<engine.CondFormatRule, str> {
+    let (r0, c0, r1, c1) = dialog_range(st.range_input)?
+    let fill = cf_color(st.fill_hex)?
+    let ink = cf_color(st.text_hex)?
+    if st.kind_idx == CF_COLOR_SCALE || st.kind_idx == CF_DATA_BAR {
+        let rgb = fill ?? return .Err("Choose a color")
+        let kind: engine.CondRuleKind = if st.kind_idx == CF_DATA_BAR { .DataBar { rgb } } else { .ColorScale2 { min_rgb: ink ?? 0xFFFFFF, max_rgb: rgb } }
+        return .Ok(engine.CondFormatRule { r0, c0, r1, c1, priority: 0, kind })
+    }
+    let kind: engine.CondRuleKind = match st.kind_idx {
+        CF_COMPARE => {
+            let (op, val1, val2) = dialog_operands(st.op_idx, st.val1_input, st.val2_input)?
+            .CellIs { op, val1, val2 }
+        }
+        CF_TEXT_CONTAINS => {
+            if st.val1_input.trim().is_empty() { return .Err("Give the text to look for") }
+            .ContainsText { text: st.val1_input.trim().clone(), negated: false }
+        }
+        CF_BLANK => .IsBlank { negated: false }
+        CF_NOT_BLANK => .IsBlank { negated: true }
+        CF_FORMULA => {
+            if is_blank_formula(st.val1_input) { return .Err("Give a formula") }
+            .Formula { formula: with_equals(st.val1_input) }
+        }
+        _ => return .Err("Choose a kind of rule")
+    }
+    if fill.is_none() && ink.is_none() && !st.bold { return .Err("Choose a fill, a text color or bold") }
+    let rule = engine.CondFormatRule {
+        r0, c0, r1, c1, priority: 0, kind, fill_rgb: fill, text_rgb: ink, bold: if st.bold { .Some(true) } else { .None },
+    }
+    let (trial, sheet) = trial_workbook()
+    let _ = engine.workbook_add_cond_format(mut trial, sheet, rule)?
+    .Ok(move rule)
+}
+
+/// "B2:B10: value greater than 100"
+pub fn cf_rule_summary(rule: engine.CondFormatRule) -> str {
+    let what = match rule.kind {
+        .CellIs { op, val1, val2 } => "value ${operands_summary(op, val1, val2)}"
+        .ContainsText { text, negated } => if negated { "text does not contain \"$text\"" } else { "text contains \"$text\"" }
+        .IsBlank { negated } => if negated { "not blank" } else { "blank" }
+        .Formula { formula } => "formula $formula"
+        .ColorScale2 { min_rgb, max_rgb } => "color scale ${protocol.format_hex_rgb(min_rgb)} to ${protocol.format_hex_rgb(max_rgb)}"
+        .ColorScale3 { min_rgb, mid_rgb, max_rgb } => {
+            "color scale ${protocol.format_hex_rgb(min_rgb)} to ${protocol.format_hex_rgb(mid_rgb)} to ${protocol.format_hex_rgb(max_rgb)}"
+        }
+        .DataBar { rgb } => "data bar ${protocol.format_hex_rgb(rgb)}"
+    }
+    "${range_ref_label(rule.r0, rule.c0, rule.r1, rule.c1)}: $what"
+}
+
+// ── Validation ──────────────────────────────────────────────────────────────
+
+pub const DV_LIST: u8 = 0
+pub const DV_WHOLE: u8 = 1
+pub const DV_DECIMAL: u8 = 2
+pub const DV_DATE: u8 = 3
+pub const DV_TEXT_LENGTH: u8 = 4
+pub const DV_CUSTOM: u8 = 5
+
+@derive(Eq)
+pub struct DvEditorState {
+    pub open: bool = false
+    pub range_input: str = ""
+    /// One of `DV_LIST` and so on
+    pub kind_idx: u8 = 0
+    /// For `cond_op_at`
+    pub op_idx: u8 = 0
+    /// The value, or the formula of a custom rule
+    pub val1_input: str = ""
+    pub val2_input: str = ""
+    /// Options with commas between them, or `=` and the range that has them
+    pub list_input: str = ""
+    /// Stop, warning or info
+    pub style_idx: u8 = 0
+    pub allow_blank: bool = true
+    pub error: Option<str> = .None
+}
+
+pub fn dv_editor_closed() -> DvEditorState { DvEditorState {} }
+
+priv fn dv_list_kind(text: str) -> Result<engine.ValidationKind, str> {
+    if text.trim().starts_with("=") {
+        if is_blank_formula(text) { return .Err("Give the range that has the options") }
+        return .Ok(.List { items: [], formula_range: .Some(text.trim().clone()) })
+    }
+    let items: Vec<str> = [item.trim().clone() for item in text.split(",") if !item.trim().is_empty()]
+    if items.is_empty() { return .Err("Give the options, with commas between them") }
+    .Ok(.List { items, formula_range: .None })
+}
+
+/// A number or date as typed. `.None` for formulas, and for what the engine will refuse.
+priv fn dv_number(text: str) -> Option<f64> {
+    if engine.criteria_parse_number(text) is .Some(x) { return .Some(x) }
+    match engine.date_parse_text(text) {
+        .Some(serial) => .Some(serial.to_f64())
+        .None => .None
+    }
+}
+
+priv fn dv_compare_kind(st: DvEditorState) -> Result<engine.ValidationKind, str> {
+    let (op, val1, val2) = dialog_operands(st.op_idx, st.val1_input, st.val2_input)?
+    let (low, high) = (dv_number(val1), dv_number(val2 ?? val1))
+    if st.kind_idx == DV_WHOLE || st.kind_idx == DV_TEXT_LENGTH {
+        for bound in [low, high] {
+            let .Some(x) = bound else { continue }
+            if std.f64.floor(x) != x { return .Err("The values must be whole numbers") }
+            if st.kind_idx == DV_TEXT_LENGTH && x < 0.0 { return .Err("A length cannot be negative") }
+        }
+    }
+    if low is .Some(a) && high is .Some(b) { if a > b { return .Err("The first value is larger than the second") } }
+    .Ok(match st.kind_idx {
+        DV_WHOLE => .Whole { op, val1, val2 }
+        DV_DECIMAL => .Decimal { op, val1, val2 }
+        DV_DATE => .Date { op, val1, val2 }
+        _ => .TextLength { op, val1, val2 }
+    })
+}
+
+pub fn dv_editor_build_rule(st: DvEditorState) -> Result<engine.DataValidation, str> {
+    let (r0, c0, r1, c1) = dialog_range(st.range_input)?
+    let kind: engine.ValidationKind = match st.kind_idx {
+        DV_LIST => dv_list_kind(st.list_input)?
+        DV_WHOLE | DV_DECIMAL | DV_DATE | DV_TEXT_LENGTH => dv_compare_kind(st)?
+        DV_CUSTOM => {
+            if is_blank_formula(st.val1_input) { return .Err("Give a formula") }
+            .Custom { formula: with_equals(st.val1_input) }
+        }
+        _ => return .Err("Choose what to allow")
+    }
+    let error_style: str = match st.style_idx {
+        0 => "stop"
+        1 => "warning"
+        2 => "information"
+        _ => return .Err("Choose what happens to other input")
+    }
+    let rule = engine.DataValidation { r0, c0, r1, c1, kind, allow_blank: st.allow_blank, error_style }
+    let (trial, sheet) = trial_workbook()
+    let _ = engine.workbook_set_validation(mut trial, sheet, rule)?
+    .Ok(move rule)
+}
+
+/// "A1:A10: whole number between 1 and 9 (warning)"; nothing in brackets for rules that stop input.
+pub fn dv_rule_summary(rule: engine.DataValidation) -> str {
+    let what = match rule.kind {
+        .Any => "anything"
+        .List { items, formula_range } => {
+            let parts: Vec<str> = items.clone()
+            if formula_range is .Some(source) { parts.push(source.clone()) }
+            "list of ${std.text.join(parts, ", ")}"
+        }
+        .Whole { op, val1, val2 } => "whole number ${operands_summary(op, val1, val2)}"
+        .Decimal { op, val1, val2 } => "number ${operands_summary(op, val1, val2)}"
+        .Date { op, val1, val2 } => "date ${operands_summary(op, val1, val2)}"
+        .TextLength { op, val1, val2 } => "text length ${operands_summary(op, val1, val2)}"
+        .Custom { formula } => "formula $formula"
+    }
+    let style = if rule.error_style == "stop" { "" } else { " (${rule.error_style})" }
+    "${range_ref_label(rule.r0, rule.c0, rule.r1, rule.c1)}: $what$style"
+}
+
+// ── Sorting ─────────────────────────────────────────────────────────────────
+
+@derive(Eq)
+pub struct SortDialogState {
+    pub open: bool = false
+    pub r0: u32 = 0
+    pub c0: u32 = 0
+    pub r1: u32 = 0
+    pub c1: u32 = 0
+    /// With columns of the sheet, each at most once
+    pub levels: Vec<engine.SortKey>
+    pub has_header: bool = true
+    /// One for each column of the range
+    pub col_labels: Vec<str>
+    pub error: Option<str> = .None
+}
+
+pub fn sort_dialog_closed() -> SortDialogState { SortDialogState { levels: [], col_labels: [] } }
+
+/// Starts with the first column, ascending. Columns whose label is missing or blank get their letters.
+pub fn sort_dialog_open(r0: u32, c0: u32, r1: u32, c1: u32, has_header: bool, labels: Vec<str>) -> SortDialogState {
+    SortDialogState { open: true, r0, c0, r1, c1, levels: [engine.SortKey { col: c0 }], has_header, col_labels: column_labels(c0, c1, labels) }
+}
+
+/// The first column from `from` on, and round to the start of the range, that no level sorts by.
+priv fn free_sort_col(st: SortDialogState, from: u32) -> Option<u32> {
+    let count = st.c1 - st.c0 + 1
+    for i in 0..count {
+        let col = st.c0 + (from - st.c0 + i) % count
+        let used = false
+        for key in st.levels { if key.col == col { used = true } }
+        if !used { return .Some(col) }
+    }
+    .None
+}
+
+/// Sort rows that are equal so far by another column, if there is one left.
+pub fn sort_dialog_add_level(st: SortDialogState) -> SortDialogState {
+    let next = st.clone()
+    if free_sort_col(st, st.c0) is .Some(col) { next.levels.push(engine.SortKey { col }) }
+    next
+}
+
+/// The last level stays.
+pub fn sort_dialog_remove_level(st: SortDialogState, index: u64) -> SortDialogState {
+    if st.levels.len() < 2 { return st.clone() }
+    SortDialogState { levels: [st.levels[i] for i in 0..st.levels.len() if i != index], ..st.clone() }
+}
+
+pub fn sort_dialog_toggle_dir(st: SortDialogState, index: u64) -> SortDialogState {
+    let next = st.clone()
+    if index < next.levels.len() { next.levels[index].ascending = !next.levels[index].ascending }
+    next
+}
+
+/// Have a level sort by the next column that no other one does.
+pub fn sort_dialog_cycle_col(st: SortDialogState, index: u64) -> SortDialogState {
+    let next = st.clone()
+    if index < next.levels.len() {
+        if free_sort_col(st, st.levels[index].col) is .Some(col) { next.levels[index].col = col }
+    }
+    next
+}
+
+// ── Removing Duplicates ─────────────────────────────────────────────────────
+
+@derive(Eq)
+pub struct DedupeDialogState {
+    pub open: bool = false
+    pub r0: u32 = 0
+    pub c0: u32 = 0
+    pub r1: u32 = 0
+    pub c1: u32 = 0
+    /// Whether a column of the range counts
+    pub col_selected: Vec<bool>
+    pub col_labels: Vec<str>
+    pub has_header: bool = true
+    pub error: Option<str> = .None
+}
+
+pub fn dedupe_dialog_closed() -> DedupeDialogState { DedupeDialogState { col_selected: [], col_labels: [] } }
+
+/// Starts with all columns.
+pub fn dedupe_dialog_open(r0: u32, c0: u32, r1: u32, c1: u32, has_header: bool, labels: Vec<str>) -> DedupeDialogState {
+    DedupeDialogState {
+        open: true, r0, c0, r1, c1, col_selected: Vec.filled((c1 - c0 + 1).to_u64(), true), col_labels: column_labels(c0, c1, labels), has_header,
+    }
+}
+
+pub fn dedupe_dialog_toggle_col(st: DedupeDialogState, index: u64) -> DedupeDialogState {
+    let next = st.clone()
+    if index < next.col_selected.len() { next.col_selected[index] = !next.col_selected[index] }
+    next.error = .None
+    next
+}
+
+/// Columns of the sheet to compare. Do not give the engine an empty list, which it takes for all
+/// columns: `dedupe_key_cols` refuses it.
+pub fn dedupe_selected_cols(st: DedupeDialogState) -> Vec<u32> {
+    [st.c0 + i.to_u32() for i in 0..st.col_selected.len() if st.col_selected[i]]
+}
+
+pub fn dedupe_key_cols(st: DedupeDialogState) -> Result<Vec<u32>, str> {
+    let cols = dedupe_selected_cols(st)
+    if cols.is_empty() { .Err("Choose at least one column to compare") } else { .Ok(move cols) }
+}
+
+// ── Text to Columns ─────────────────────────────────────────────────────────
+
+pub const SPLIT_COMMA: u8 = 0
+pub const SPLIT_TAB: u8 = 1
+pub const SPLIT_SEMICOLON: u8 = 2
+pub const SPLIT_SPACE: u8 = 3
+pub const SPLIT_PIPE: u8 = 4
+pub const SPLIT_CUSTOM: u8 = 5
+
+@derive(Eq)
+pub struct SplitTextDialogState {
+    pub open: bool = false
+    pub r0: u32 = 0
+    pub r1: u32 = 0
+    pub col: u32 = 0
+    /// One of `SPLIT_COMMA` and so on
+    pub delimiter_preset: u8 = 0
+    pub custom_delimiter: str = ""
+    pub consecutive_as_one: bool = false
+    pub parse_typed: bool = true
+    /// Texts of the first cells
+    pub sample_lines: Vec<str>
+    pub error: Option<str> = .None
+}
+
+pub fn split_dialog_closed() -> SplitTextDialogState { SplitTextDialogState { sample_lines: [] } }
+
+pub fn split_dialog_open(r0: u32, r1: u32, col: u32, sample_lines: Vec<str>) -> SplitTextDialogState {
+    SplitTextDialogState { open: true, r0, r1, col, sample_lines: sample_lines.clone() }
+}
+
+/// The delimiter is "" when a custom one has not been typed yet; the engine refuses that.
+pub fn split_dialog_options(st: SplitTextDialogState) -> engine.TextToColumnsOptions {
+    let delimiter = match st.delimiter_preset {
+        SPLIT_COMMA => ","
+        SPLIT_TAB => "\t"
+        SPLIT_SEMICOLON => ";"
+        SPLIT_SPACE => " "
+        SPLIT_PIPE => "|"
+        _ => st.custom_delimiter.clone()
+    }
+    engine.TextToColumnsOptions { delimiter, consecutive_as_one: st.consecutive_as_one, parse_typed: st.parse_typed }
+}
+
+/// The pieces of each sample line.
+pub fn split_dialog_preview(st: SplitTextDialogState) -> Vec<Vec<str>> {
+    let opts = split_dialog_options(st)
+    [engine.split_text_line(line, opts) for line in st.sample_lines]
+}
+
+// ── Filling a Series ────────────────────────────────────────────────────────
+
+@derive(Eq)
+pub struct FillSeriesDialogState {
+    pub open: bool = false
+    pub r0: u32 = 0
+    pub c0: u32 = 0
+    pub r1: u32 = 0
+    pub c1: u32 = 0
+    pub direction: engine.FillDirection = .Down
+    pub kind: engine.FillSeriesKind = .Auto
+    pub step_input: str = ""
+    pub error: Option<str> = .None
+}
+
+pub fn fill_series_dialog_closed() -> FillSeriesDialogState { FillSeriesDialogState {} }
+
+/// Fills to the right if the range is a single row, else down.
+pub fn fill_series_dialog_open(r0: u32, c0: u32, r1: u32, c1: u32) -> FillSeriesDialogState {
+    FillSeriesDialogState { open: true, r0, c0, r1, c1, direction: if r0 == r1 && c1 > c0 { .Right } else { .Down } }
+}
+
+/// `.None` for a blank field, which leaves the step to the first cells.
+pub fn fill_series_parse_step(step_input: str) -> Result<Option<f64>, str> {
+    if step_input.trim().is_empty() { return .Ok(.None) }
+    match engine.criteria_parse_number(step_input) {
+        .Some(step) => .Ok(.Some(step))
+        .None => .Err("\"${step_input.trim()}\" is not a number")
+    }
+}
+
+// ── Filter ──────────────────────────────────────────────────────────────────
+
+/// Places of the values that contain the text, ignoring case; of all without a text.
+pub fn filter_search_matches(values: Vec<str>, query: str) -> Vec<u64> {
+    let wanted = std.text.lower(query.trim())
+    [i for i in 0..values.len() if std.text.lower(values[i]).contains(wanted)]
+}
+
+/// The condition of a column by the place of its operator in the popup: equals, does not equal, greater
+/// than, at least, less than, at most, contains, starts with, and the largest so many. Equals and does not
+/// equal may have no value, which means blank and not blank.
+pub fn filter_parse_condition(op_idx: u8, val_text: str) -> Result<engine.FilterCriteria, str> {
+    let value = val_text.trim().clone()
+    if op_idx == 8 {
+        let parsed: Option<u64> = try std.num.parse_u64(value)
+        let count = parsed ?? 0
+        if count == 0 || count > engine.MAX_REF_ROWS { return .Err("Give how many of the largest to show, such as 10") }
+        return .Ok(.TopN { count: count.to_u32(), top: true })
+    }
+    let op: engine.FilterOp = match op_idx {
+        0 => .Eq
+        1 => .Ne
+        2 => .Gt
+        3 => .Ge
+        4 => .Lt
+        5 => .Le
+        6 => .Contains
+        7 => .StartsWith
+        _ => return .Err("Choose a condition")
+    }
+    if value.is_empty() && op_idx > 1 { return .Err("Give a value to compare with") }
+    .Ok(.Compare { op, value })
+}
+
+// ── Double-Click on the Fill Handle ─────────────────────────────────────────
+
+/// Last row to fill when the handle of a selection is double-clicked: as far as the column to the left
+/// goes on without a gap, or the one to the right if the left one is empty beside the last selected row.
+/// `.None` if that leads no further than the selection.
+pub fn autofill_double_click_end_row_local(wb: engine.Workbook, sheet: engine.SheetId, r0: u32, r1: u32, c0: u32, c1: u32) -> Option<u32> {
+    let last = std.num.max<u32>(r0, r1)
+    let (left, right) = (std.num.min<u32>(c0, c1), std.num.max<u32>(c0, c1))
+    let col = if left > 0 && is_cell_non_empty_local(wb, sheet, last, left - 1) { left - 1 } else { right + 1 }
+    if !is_cell_non_empty_local(wb, sheet, last, col) { return .None }
+    let rows = engine.workbook_sheet_row_count(wb, sheet)
+    let end = last
+    while end + 1 < rows && is_cell_non_empty_local(wb, sheet, end + 1, col) { end = end + 1 }
+    if end > last { .Some(end) } else { .None }
+}
