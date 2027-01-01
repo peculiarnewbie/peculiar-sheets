@@ -1,0 +1,954 @@
+namespace engine
+
+// Tools that rearrange or fill a range: sorting, removing duplicates, splitting text into columns,
+// and filling in a direction or as a series. Each works out all of its changes first and then makes
+// them as one undo step, so a refusal leaves everything as it was. Cells outside the range are never
+// touched.
+
+// ── Changes as One Step ─────────────────────────────────────────────────────
+
+/// What a tool is going to change on a sheet.
+priv struct DataEdit {
+    writes: Vec<CellWriteOp>
+    /// Own formats of cells by style id
+    styles: Vec<StyledCell>
+    formats: Vec<CellFormatEdit>
+    links: Vec<(u32, u32, Option<CellHyperlink>)>
+    notes: Vec<(u32, u32, Option<CellComment>)>
+    /// All merges of the sheet, if they change
+    merges: Option<Vec<CellMerge>>
+}
+
+priv fn data_edit_new() -> DataEdit {
+    DataEdit { writes: Vec.new(), styles: Vec.new(), formats: Vec.new(), links: Vec.new(), notes: Vec.new(), merges: .None }
+}
+
+/// Make the changes as one undo step. Without any, neither the revision nor the history changes.
+priv fn apply_data_edit(mut wb: Workbook, sheet: SheetId, move edit: DataEdit) -> ChangeSet {
+    let merged = empty_change_set(wb.revision)
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return merged }
+    let DataEdit { writes, styles, formats, links, notes, merges } = move edit
+    let seen_cells = seen_cells_new()
+    let seen_rows: Set<DirtyRow> = Set.new()
+    let nested = wb.history.grouping
+    if !nested { history_begin_group(mut wb.history) }
+
+    let written = workbook_set_cells(mut wb, move writes)
+    merge_change_set(mut merged, written, mut seen_cells, mut seen_rows)
+    if !styles.is_empty() {
+        let change = style_change_new(wb)
+        for c in styles { change_cell_style(mut wb.sheets[sidx], c.row, c.col, c.style, mut change) }
+        let styled = finish_style_change(mut wb, sheet, move change)
+        merge_change_set(mut merged, styled, mut seen_cells, mut seen_rows)
+    }
+    let formatted = workbook_set_cell_formats(mut wb, sheet, move formats)
+    merge_change_set(mut merged, formatted, mut seen_cells, mut seen_rows)
+    for i in 0..links.len() {
+        let linked = workbook_set_hyperlink(mut wb, sheet, links[i].0, links[i].1, links[i].2)
+        merge_change_set(mut merged, linked, mut seen_cells, mut seen_rows)
+    }
+    for i in 0..notes.len() {
+        let noted = workbook_set_comment(mut wb, sheet, notes[i].0, notes[i].1, notes[i].2)
+        merge_change_set(mut merged, noted, mut seen_cells, mut seen_rows)
+    }
+    if move merges is .Some(next) {
+        let old = workbook_get_merges(wb, sheet)
+        if next != old {
+            apply_merges(mut wb, sheet, next)
+            let joined = record_structure(mut wb, HistoryEntry.Merges { sheet, old_merges: move old, new_merges: move next })
+            merge_change_set(mut merged, joined, mut seen_cells, mut seen_rows)
+        }
+    }
+
+    if !nested { history_end_group(mut wb.history) }
+    merged.revision = wb.revision
+    merged
+}
+
+// ── Ranges ──────────────────────────────────────────────────────────────────
+
+/// Index of the sheet, if the corners are in order and inside the grid.
+priv fn checked_data_range(wb: Workbook, sheet: SheetId, r0: u32, c0: u32, r1: u32, c1: u32) -> Result<u64, str> {
+    let .Some(sidx) = wb.sheet_index_by_id.lookup(sheet) else { return .Err("unknown sheet") }
+    if r0 > r1 || c0 > c1 { return .Err("the range must begin with its first row and column") }
+    if !in_grid(r1.to_i64(), c1.to_i64()) { return .Err("the range lies outside the grid") }
+    .Ok(sidx)
+}
+
+/// Last row and column of a range that can have content or formats, or `.None` if it has nothing. It
+/// spares whole columns and rows a walk through the empty grid.
+priv fn used_end(s: Sheet, r0: u32, c0: u32, r1: u32, c1: u32) -> Option<(u32, u32)> {
+    let rows = sheet_row_count(s)
+    let cols = s.col_count
+    if c1 >= cols {
+        for row in r0..std.num.min(r1 + 1, rows) { cols = std.num.max(cols, slot_style_width(s, s.phys_to_slot[row.to_u64()].to_u64())) }
+    }
+    if r0 >= rows || c0 >= cols { return .None }
+    .Some((std.num.min(r1, rows - 1), std.num.min(c1, cols - 1)))
+}
+
+/// Content of a cell to write it elsewhere. Cells filled by an array have none of their own.
+priv fn own_input(wb: Workbook, sidx: u64, row: u32, col: u32) -> CellInput {
+    match sheet_get_raw(wb, sidx, row, col) {
+        RawCell.Empty => CellInput.Empty,
+        RawCell.Int { val } => CellInput.Int { val },
+        RawCell.Float { val } => CellInput.Float { val },
+        RawCell.Bool { val } => CellInput.Bool { val },
+        RawCell.Text { val } => CellInput.Text { val: val.clone() },
+        RawCell.Formula => CellInput.Formula { source: workbook_get_formula_text(wb, wb.sheets[sidx].id, row, col) ?? "" },
+    }
+}
+
+/// Content of a cell as it reads at another place: relative references of a formula keep their distance.
+priv fn carried_input(wb: Workbook, sidx: u64, from: (u32, u32), to: (u32, u32)) -> CellInput {
+    let input = own_input(wb, sidx, from.0, from.1)
+    moved_input(wb, input, (from.0.to_i64(), from.1.to_i64()), (to.0.to_i64(), to.1.to_i64()), false)
+}
+
+/// Plan to write a cell, unless it is empty and stays so.
+priv fn plan_write(wb: Workbook, sidx: u64, row: u32, col: u32, move input: CellInput, mut edit: DataEdit) {
+    if input is CellInput.Empty && sheet_get_raw(wb, sidx, row, col) is RawCell.Empty { return }
+    edit.writes.push(CellWriteOp { sheet: wb.sheets[sidx].id, row, col, input: move input })
+}
+
+/// Plan how a cell is to look, unless it does already.
+priv fn plan_format(wb: Workbook, sidx: u64, row: u32, col: u32, fmt: CellFormat, mut edit: DataEdit) {
+    if workbook_get_cell_format(wb, wb.sheets[sidx].id, row, col) != fmt { edit.formats.push(CellFormatEdit { row, col, fmt }) }
+}
+
+// ── Moving Rows of a Range ──────────────────────────────────────────────────
+
+/// Where the cells of a row come from; `.None` leaves it empty.
+@derive(Copy)
+priv struct CellRowMove {
+    to: u32
+    from: Option<u32>
+}
+
+/// Why the cells of these rows cannot change places.
+priv fn unmovable_reason(wb: Workbook, sidx: u64, area: CellMerge) -> Option<str> {
+    for m in wb.sheets[sidx].merges {
+        if !merges_overlap(m, area) { continue }
+        if m.r0 < area.r0 || m.r1 > area.r1 || m.c0 < area.c0 || m.c1 > area.c1 {
+            return .Some("merged cells lie only partly in the range; unmerge them first")
+        }
+        if m.r0 != m.r1 { return .Some("the range has merged cells of several rows; unmerge them first") }
+    }
+    for a in spills_on_sheet(wb.spills, wb.sheets[sidx].id) {
+        if !area_touches(a, area.r0, area.r1, area.c0, area.c1) { continue }
+        // An array beside its formula follows the row
+        if a.rows != 1 || a.col < area.c0 { return .Some("the range has part of an array, which cannot be moved") }
+    }
+    .None
+}
+
+/// Plan to move the cells of some rows between columns `area.c0` and `area.c1`, with their own formats,
+/// links, notes and merges. `unmovable_reason` has to have nothing against it.
+priv fn plan_row_moves(wb: Workbook, sidx: u64, area: CellMerge, moves: [CellRowMove]) -> DataEdit {
+    let edit = data_edit_new()
+    let s = wb.sheets[sidx]
+    let extras = !s.hyperlinks.is_empty() || !s.comments.is_empty()
+    for m in moves {
+        if m.from == .Some(m.to) { continue }
+        let to_id = s.row_ids[m.to.to_u64()]
+        let from_id: Option<RowId> = match m.from { .Some(row) => .Some(s.row_ids[row.to_u64()]), .None => .None }
+        for col in area.c0..=area.c1 {
+            let input = match m.from { .Some(row) => carried_input(wb, sidx, (row, col), (m.to, col)), .None => CellInput.Empty }
+            plan_write(wb, sidx, m.to, col, move input, mut edit)
+            let style: u32 = match from_id { .Some(id) => sheet_get_cell_style(s, id, col), .None => 0 }
+            if style != sheet_get_cell_style(s, to_id, col) { edit.styles.push(StyledCell { row: m.to, col, style }) }
+            if !extras { continue }
+            let here = CellFmtKey { row_id: to_id, col }
+            let link: Option<CellHyperlink> = .None
+            let note: Option<CellComment> = .None
+            if from_id is .Some(row_id) {
+                link = s.hyperlinks.lookup(CellFmtKey { row_id, col })
+                note = s.comments.lookup(CellFmtKey { row_id, col })
+            }
+            if link != s.hyperlinks.lookup(here) { edit.links.push((m.to, col, move link)) }
+            if note != s.comments.lookup(here) { edit.notes.push((m.to, col, move note)) }
+        }
+    }
+    edit.merges = moved_merges(s.merges, area, moves)
+    edit
+}
+
+/// The merges once those in the area have followed their row, or `.None` if it has none.
+priv fn moved_merges(merges: Vec<CellMerge>, area: CellMerge, moves: [CellRowMove]) -> Option<Vec<CellMerge>> {
+    let inside = false
+    for m in merges { if merges_overlap(m, area) { inside = true } }
+    if !inside { return .None }
+    let targets: Map<u32, u32> = Map.with_capacity(moves.len())
+    let filled: Set<u32> = Set.new()
+    for m in moves {
+        if m.from is .Some(row) { targets.insert(row, m.to) }
+        let _ = filled.insert(m.to)
+    }
+    let out: Vec<CellMerge> = Vec.with_capacity(merges.len())
+    for m in merges {
+        if !merges_overlap(m, area) {
+            out.push(m)
+        } else if targets.lookup(m.r0) is .Some(row) {
+            out.push(CellMerge { r0: row, c0: m.c0, r1: row, c1: m.c1 })
+        } else if !filled.contains(m.r0) {
+            out.push(m)
+        }
+    }
+    sort_merges(mut out)
+    .Some(move out)
+}
+
+// ── Sorting ─────────────────────────────────────────────────────────────────
+
+/// A column to sort by. Blanks come last in both directions. Ascending, numbers go before text, text
+/// before FALSE and TRUE, and errors after all of them.
+@derive(Copy, Eq)
+pub struct SortKey {
+    pub col: u32
+    pub ascending: bool = true
+    /// Tell texts apart that differ only in case; the lower case one is the smaller
+    pub case_sensitive: bool = false
+}
+
+/// Sort the rows of a range by one or more columns, as one undo step. Rows that are equal in all of them
+/// keep their order. Only the cells in the range move, along with their formats, links and notes;
+/// relative references of their formulas keep their distance. As in Excel, hidden rows stay where they
+/// are. The first row is left out if it is a header; `.None` has that found out. `.Err` if merged
+/// cells or arrays would be torn apart.
+pub fn workbook_sort_range(
+    mut wb: Workbook,
+    sheet: SheetId,
+    r0: u32,
+    c0: u32,
+    r1: u32,
+    c1: u32,
+    keys: Vec<SortKey>,
+    has_header: Option<bool>,
+) -> Result<ChangeSet, str> {
+    let sidx = checked_data_range(wb, sheet, r0, c0, r1, c1)?
+    if keys.is_empty() { return .Err("give at least one column to sort by") }
+    for key in keys {
+        if key.col < c0 || key.col > c1 { return .Err("column ${col_index_to_letters(key.col)} to sort by lies outside the range") }
+    }
+    let none = empty_change_set(wb.revision)
+    let .Some((last_row, last_col)) = used_end(wb.sheets[sidx], r0, c0, r1, c1) else { return .Ok(move none) }
+    let first = if has_header ?? range_has_header(wb, sidx, r0, c0, last_row, last_col) { r0 + 1 } else { r0 }
+    if first > last_row { return .Ok(move none) }
+    if unmovable_reason(wb, sidx, CellMerge { r0: first, c0, r1: last_row, c1 }) is .Some(reason) { return .Err(move reason) }
+
+    let rows: Vec<u32> = [row for row in first..=last_row if !workbook_is_row_hidden(wb, sheet, row)]
+    let values: Vec<Vec<SortValue>> = Vec.with_capacity(keys.len())
+    for key in keys { values.push([sort_value(workbook_get_value(wb, sheet, row, key.col)) for row in rows]) }
+    let order: Vec<u64> = [i for i in 0..rows.len()]
+    order.sort_by { a, b =>
+        let c = compare_sort_rows(values, keys, a, b)
+        if c < 0 || (c == 0 && a < b) { Ordering.Less } else if a == b { Ordering.Equal } else { Ordering.Greater }
+    }
+    let moves: Vec<CellRowMove> = [CellRowMove { to: rows[i], from: .Some(rows[order[i]]) } for i in 0..rows.len()]
+    let edit = plan_row_moves(wb, sidx, CellMerge { r0: first, c0, r1: last_row, c1: last_col }, moves.view_of())
+    .Ok(apply_data_edit(mut wb, sheet, move edit))
+}
+
+/// Rows below a possible header that are searched for data.
+priv const HEADER_SAMPLE_ROWS: u32 = 20
+
+/// Whether the first row of a range looks like column titles, by the rules of
+/// `workbook_detect_header_row`: it is frozen, it is the header of a table, or it has nothing but text
+/// above rows with something else.
+priv fn range_has_header(wb: Workbook, sidx: u64, r0: u32, c0: u32, r1: u32, c1: u32) -> bool {
+    if r0 == 0 && wb.sheets[sidx].freeze_rows >= 1 { return true }
+    for i in 0..wb.sheets[sidx].tables.len() {
+        let t = wb.sheets[sidx].tables[i]
+        if t.header_row && t.r0 == r0 && t.c0 <= c1 && t.c1 >= c0 { return true }
+    }
+    let titled = false
+    for col in c0..=c1 {
+        match sheet_get_raw(wb, sidx, r0, col) {
+            RawCell.Empty => {},
+            RawCell.Text { val } => { if !val.trim().is_empty() { titled = true } },
+            _ => return false,
+        }
+    }
+    if !titled { return false }
+    for row in r0 + 1..std.num.min(r1, r0 + HEADER_SAMPLE_ROWS) + 1 {
+        for col in c0..=c1 {
+            match sheet_get_raw(wb, sidx, row, col) {
+                RawCell.Empty | RawCell.Text { .. } => {},
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
+priv const SORT_NUMBER: u8 = 0
+priv const SORT_TEXT: u8 = 1
+priv const SORT_BOOL: u8 = 2
+priv const SORT_ERROR: u8 = 3
+priv const SORT_BLANK: u8 = 4
+
+/// A value prepared for comparing it often.
+priv struct SortValue {
+    rank: u8
+    num: f64 = 0.0
+    /// The number again if it is an integer, which can have more digits than `num` holds
+    whole: Option<i64> = .None
+    text: str = ""
+    folded: str = ""
+}
+
+priv fn sort_value(v: CellValue) -> SortValue {
+    match v {
+        CellValue.Empty => SortValue { rank: SORT_BLANK },
+        CellValue.Int { val } => SortValue { rank: SORT_NUMBER, num: val.to_f64(), whole: .Some(val) },
+        CellValue.Float { val } => SortValue { rank: SORT_NUMBER, num: val },
+        CellValue.Bool { val } => SortValue { rank: SORT_BOOL, num: if val { 1.0 } else { 0.0 } },
+        CellValue.Text { val } => SortValue { rank: SORT_TEXT, text: val.clone(), folded: std.text.lower(val) },
+        // All errors are alike
+        CellValue.Err { .. } => SortValue { rank: SORT_ERROR },
+    }
+}
+
+priv fn compare_sort_rows(values: Vec<Vec<SortValue>>, keys: Vec<SortKey>, a: u64, b: u64) -> i32 {
+    for k in 0..keys.len() {
+        let x = values[k][a]
+        let y = values[k][b]
+        if x.rank == SORT_BLANK || y.rank == SORT_BLANK {
+            if x.rank == y.rank { continue }
+            return if x.rank == SORT_BLANK { 1 } else { -1 }
+        }
+        let c = compare_sort_values(x, y, keys[k].case_sensitive)
+        if c != 0 { return if keys[k].ascending { c } else { -c } }
+    }
+    0
+}
+
+priv fn compare_sort_values(x: SortValue, y: SortValue, case_sensitive: bool) -> i32 {
+    if x.rank != y.rank { return if x.rank < y.rank { -1 } else { 1 } }
+    if x.rank == SORT_TEXT {
+        if x.folded != y.folded { return if x.folded < y.folded { -1 } else { 1 } }
+        // Lower case letters have the higher codes
+        if !case_sensitive || x.text == y.text { return 0 }
+        return if x.text > y.text { -1 } else { 1 }
+    }
+    if x.whole is .Some(m) && y.whole is .Some(n) { return if m < n { -1 } else if m > n { 1 } else { 0 } }
+    if x.num < y.num { -1 } else if x.num > y.num { 1 } else { 0 }
+}
+
+// ── Removing Duplicates ─────────────────────────────────────────────────────
+
+pub struct RemoveDuplicatesResult {
+    pub removed_count: u32
+    /// Rows that are left, without the header and empty rows at the end
+    pub kept_count: u32
+    pub changes: ChangeSet
+}
+
+/// Remove the rows of a range that have the same values in `key_cols` as an earlier one, as one undo step.
+/// Without `key_cols` all columns count. Values are compared as they are, not as they are shown, and
+/// texts ignoring case. The rows that are left move up inside the range like in `workbook_sort_range`;
+/// the cells this frees at its end are cleared. Without duplicates nothing changes.
+pub fn workbook_remove_duplicates(
+    mut wb: Workbook,
+    sheet: SheetId,
+    r0: u32,
+    c0: u32,
+    r1: u32,
+    c1: u32,
+    key_cols: Vec<u32>,
+    has_header: bool,
+) -> Result<RemoveDuplicatesResult, str> {
+    let sidx = checked_data_range(wb, sheet, r0, c0, r1, c1)?
+    for col in key_cols {
+        if col < c0 || col > c1 { return .Err("column ${col_index_to_letters(col)} to compare lies outside the range") }
+    }
+    let none = RemoveDuplicatesResult { removed_count: 0, kept_count: 0, changes: empty_change_set(wb.revision) }
+    let .Some((last_row, last_col)) = used_end(wb.sheets[sidx], r0, c0, r1, c1) else { return .Ok(move none) }
+    let first = if has_header { r0 + 1 } else { r0 }
+    let end = last_row + 1
+    while end > first && row_is_blank(wb, sheet, end - 1, c0, last_col) { end = end - 1 }
+    if first >= end { return .Ok(move none) }
+
+    let cols: Vec<u32> = if key_cols.is_empty() { [c for c in c0..=last_col] } else { key_cols.clone() }
+    let seen: Set<str> = Set.new()
+    let kept: Vec<u32> = Vec.new()
+    for row in first..end { if seen.insert(duplicate_key(wb, sheet, row, cols)) { kept.push(row) } }
+    none.kept_count = kept.len().to_u32()
+    let removed = end - first - none.kept_count
+    if removed == 0 { return .Ok(move none) }
+    if unmovable_reason(wb, sidx, CellMerge { r0: first, c0, r1: end - 1, c1 }) is .Some(reason) { return .Err(move reason) }
+
+    let moves: Vec<CellRowMove> = Vec.with_capacity((end - first).to_u64())
+    for to in first..end {
+        let i = (to - first).to_u64()
+        moves.push(CellRowMove { to, from: if i < kept.len() { .Some(kept[i]) } else { .None } })
+    }
+    let edit = plan_row_moves(wb, sidx, CellMerge { r0: first, c0, r1: end - 1, c1: last_col }, moves.view_of())
+    .Ok(RemoveDuplicatesResult {
+        removed_count: removed,
+        kept_count: none.kept_count,
+        changes: apply_data_edit(mut wb, sheet, move edit),
+    })
+}
+
+priv fn row_is_blank(wb: Workbook, sheet: SheetId, row: u32, c0: u32, c1: u32) -> bool {
+    for col in c0..=c1 {
+        if !(workbook_get_value(wb, sheet, row, col) is CellValue.Empty) || workbook_is_formula(wb, sheet, row, col) { return false }
+    }
+    true
+}
+
+/// Text that two rows share exactly if they count as the same.
+priv fn duplicate_key(wb: Workbook, sheet: SheetId, row: u32, cols: Vec<u32>) -> str {
+    let out = std.bytes.Bytes.new()
+    for col in cols {
+        let v = workbook_get_value(wb, sheet, row, col)
+        let shown = cell_value_to_display(v)
+        out.push_str(match v {
+            CellValue.Empty => "-",
+            CellValue.Int { .. } | CellValue.Float { .. } => "n",
+            CellValue.Bool { .. } => "b",
+            CellValue.Text { .. } => {
+                shown = std.text.lower(shown)
+                "t"
+            },
+            CellValue.Err { .. } => "e",
+        })
+        // With its length no text can look like two
+        out.push_u64(shown.len())
+        out.push_str(":")
+        out.push_str(shown)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ── Text to Columns ─────────────────────────────────────────────────────────
+
+pub struct TextToColumnsOptions {
+    /// One or more characters
+    pub delimiter: str = ","
+    /// Read delimiters that follow each other as one
+    pub consecutive_as_one: bool = false
+    /// ASCII character around texts that can contain delimiters; twice in a row it stands for itself
+    pub text_qualifier: Option<u8> = .Some(34)
+    /// Read the pieces like typed input instead of keeping them as text
+    pub parse_typed: bool = true
+}
+
+pub struct TextToColumnsResult {
+    /// Rows that had a delimiter
+    pub rows_split: u32
+    /// Columns that the longest of the rows takes now
+    pub max_cols_written: u32
+    pub changes: ChangeSet
+}
+
+/// The pieces of a text between its delimiters; always at least one. Without a delimiter the text stays
+/// whole.
+pub fn split_text_line(line: str, opts: TextToColumnsOptions) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let step = opts.delimiter.len()
+    if step == 0 { return [line.clone()] }
+    // Other bytes could be part of a character
+    let quote: Option<u8> = match opts.text_qualifier { .Some(q) => if q < 128 { .Some(q) } else { .None }, .None => .None }
+    let at: u64 = 0
+    while true {
+        let piece = std.bytes.Bytes.new()
+        if at < line.len() && quote == .Some(line.byte(at)) {
+            let mark = line.byte(at)
+            at = at + 1
+            while at < line.len() {
+                let b = line.byte(at)
+                at = at + 1
+                if b == mark {
+                    if at >= line.len() || line.byte(at) != mark { break }
+                    at = at + 1
+                }
+                piece.push_byte(b)
+            }
+        }
+        // What follows a closing quote belongs to the piece as well
+        let found: Option<u64> = try line.find_from(opts.delimiter, at)
+        let end = found ?? line.len()
+        piece.push_str(line[at..end])
+        out.push(std.bytes.Bytes.into_str_lossy(move piece))
+        if found.is_none() { return out }
+        at = end + step
+        while opts.consecutive_as_one && line[at..line.len()].starts_with(opts.delimiter) { at = at + step }
+    }
+    out
+}
+
+/// Split the texts in a column and write the pieces into it and the columns to the right, over what is
+/// there, as one undo step. Numbers and results of formulas are split as they are shown, and stay as they
+/// are without a delimiter; texts without one are still read like typed input. Cells in the General
+/// format get the one that suits their new content.
+pub fn workbook_text_to_columns(
+    mut wb: Workbook,
+    sheet: SheetId,
+    r0: u32,
+    r1: u32,
+    col: u32,
+    opts: TextToColumnsOptions,
+) -> Result<TextToColumnsResult, str> {
+    let sidx = checked_data_range(wb, sheet, r0, col, r1, col)?
+    if opts.delimiter.is_empty() { return .Err("give a delimiter to split by") }
+    let edit = data_edit_new()
+    let rows_split: u32 = 0
+    let widest: u64 = 0
+    for row in r0..std.num.min(r1 + 1, sheet_row_count(wb.sheets[sidx])) {
+        let raw = sheet_get_raw(wb, sidx, row, col)
+        if raw is RawCell.Empty { continue }
+        let line = workbook_format_value(wb, sheet, row, col)
+        if raw is RawCell.Text { val } { line = val.clone() }
+        let pieces = split_text_line(line, opts)
+        if pieces.len() == 1 && (!(raw is RawCell.Text { .. }) || line.starts_with("=")) { continue }
+        if col.to_u64() + pieces.len() > MAX_REF_COLS { return .Err("row ${row + 1} has more pieces than there are columns") }
+        if pieces.len() > 1 { rows_split = rows_split + 1 }
+        widest = std.num.max(widest, pieces.len())
+        for i in 0..pieces.len() { plan_piece(mut wb, sidx, row, col + i.to_u32(), pieces[i], opts.parse_typed, mut edit) }
+    }
+    .Ok(TextToColumnsResult {
+        rows_split,
+        max_cols_written: widest.to_u32(),
+        changes: apply_data_edit(mut wb, sheet, move edit),
+    })
+}
+
+priv fn plan_piece(mut wb: Workbook, sidx: u64, row: u32, col: u32, piece: str, typed: bool, mut edit: DataEdit) {
+    let parsed = ParsedInput { input: if piece.is_empty() { CellInput.Empty } else { CellInput.Text { val: piece.clone() } } }
+    if typed {
+        let next = parse_typed_input(piece)
+        // Text that only looks like a formula stays text
+        let broken = false
+        if next.input is CellInput.Formula { source } { broken = !parse_formula_checked(source, wb.sheet_id_by_lower_name).1 }
+        if !broken { parsed = move next }
+    }
+    let fmt = workbook_get_cell_format(wb, wb.sheets[sidx].id, row, col)
+    if fmt.num_fmt == NumberFormat.General && fmt.custom_num_fmt_id == 0 {
+        if parsed.suggested_custom_fmt is .Some(code) {
+            fmt.custom_num_fmt_id = workbook_intern_num_fmt(mut wb, code)
+        } else if parsed.suggested_fmt is .Some(preset) {
+            fmt.num_fmt = preset
+        }
+        plan_format(wb, sidx, row, col, fmt, mut edit)
+    }
+    let ParsedInput { input, .. } = move parsed
+    plan_write(wb, sidx, row, col, move input, mut edit)
+}
+
+// ── Filling ─────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum FillDirection { Down, Right, Up, Left }
+
+@derive(Copy, Eq)
+pub enum FillSeriesKind {
+    /// Whatever the first cells suggest
+    Auto
+    /// Repeat them
+    Copy
+    /// Add the step each time
+    Linear
+    /// Multiply by the step each time
+    Growth
+    DateDay
+    /// Days without Saturdays and Sundays
+    DateWeekday
+    /// The same day of later months, or the last one of those that are too short
+    DateMonth
+    DateYear
+}
+
+/// A range as lines of cells that begin where the filling does.
+@derive(Copy)
+priv struct FillArea {
+    at: CellMerge
+    dir: FillDirection
+    lines: u32
+    len: u32
+}
+
+priv fn fill_cell(a: FillArea, line: u32, i: u32) -> (u32, u32) {
+    match a.dir {
+        FillDirection.Down => (a.at.r0 + i, a.at.c0 + line),
+        FillDirection.Right => (a.at.r0 + line, a.at.c0 + i),
+        FillDirection.Up => (a.at.r1 - i, a.at.c0 + line),
+        FillDirection.Left => (a.at.r0 + line, a.at.c1 - i),
+    }
+}
+
+/// Lines of the range. Ranges too large to be filled whole, such as entire columns, end with the sheet.
+priv fn fill_area(s: Sheet, r0: u32, c0: u32, r1: u32, c1: u32, dir: FillDirection) -> Option<FillArea> {
+    let at = CellMerge { r0, c0, r1, c1 }
+    if ((r1 - r0).to_u64() + 1) * ((c1 - c0).to_u64() + 1) > MAX_ARRAY_CELLS {
+        let (last_row, last_col) = used_end(s, r0, c0, r1, c1)?
+        // The side that the filling begins at has to stay
+        if dir != FillDirection.Up { at.r1 = last_row } else if last_row < r1 { return .None }
+        if dir != FillDirection.Left { at.c1 = last_col } else if last_col < c1 { return .None }
+    }
+    let rows = at.r1 - at.r0 + 1
+    let cols = at.c1 - at.c0 + 1
+    let across = dir == FillDirection.Right || dir == FillDirection.Left
+    .Some(FillArea { at, dir, lines: if across { rows } else { cols }, len: if across { cols } else { rows } })
+}
+
+/// Copy the first row of a range to all others, as one undo step; the first column for `Right`, the last
+/// row for `Up` and the last column for `Left`. Relative references of formulas keep their distance, and
+/// formats come along. Blank cells clear what they are copied to.
+pub fn workbook_fill_direction(
+    mut wb: Workbook,
+    sheet: SheetId,
+    r0: u32,
+    c0: u32,
+    r1: u32,
+    c1: u32,
+    dir: FillDirection,
+) -> Result<ChangeSet, str> {
+    let sidx = checked_data_range(wb, sheet, r0, c0, r1, c1)?
+    let edit = data_edit_new()
+    if fill_area(wb.sheets[sidx], r0, c0, r1, c1, dir) is .Some(a) {
+        for line in 0..a.lines { repeat_cells(wb, sidx, a, line, 1, mut edit) }
+    }
+    .Ok(apply_data_edit(mut wb, sheet, move edit))
+}
+
+/// Continue the first cells of each column of a range downwards, as one undo step; of each row for
+/// `Right`, and from the far end for `Up` and `Left`, where the steps count backwards.
+///
+/// `Auto` and `Copy` continue the cells before the first blank one; `Auto` leaves lines alone that have
+/// none. Other kinds begin with the first cell, which has to be a number or date, and write over the rest.
+/// Without `step` it is the one between the first two cells, or else 1, and 2 for `Growth`. New cells get
+/// the formats of those they continue.
+pub fn workbook_fill_series(
+    mut wb: Workbook,
+    sheet: SheetId,
+    r0: u32,
+    c0: u32,
+    r1: u32,
+    c1: u32,
+    dir: FillDirection,
+    kind: FillSeriesKind,
+    step: Option<f64>,
+) -> Result<ChangeSet, str> {
+    let sidx = checked_data_range(wb, sheet, r0, c0, r1, c1)?
+    if step is .Some(x) { if !std.f64.is_finite(x) { return .Err("the step must be a number") } }
+    if kind == FillSeriesKind.Growth && step == .Some(0.0) { return .Err("the step of a growth series cannot be 0") }
+    let edit = data_edit_new()
+    if fill_area(wb.sheets[sidx], r0, c0, r1, c1, dir) is .Some(a) {
+        for line in 0..a.lines { fill_line(wb, sidx, a, line, kind, step, mut edit)? }
+    }
+    .Ok(apply_data_edit(mut wb, sheet, move edit))
+}
+
+/// Fill a line by repeating its first `count` cells.
+priv fn repeat_cells(wb: Workbook, sidx: u64, a: FillArea, line: u32, count: u32, mut edit: DataEdit) {
+    for i in count..a.len {
+        let from = fill_cell(a, line, i % count)
+        let to = fill_cell(a, line, i)
+        plan_write(wb, sidx, to.0, to.1, carried_input(wb, sidx, from, to), mut edit)
+        plan_format(wb, sidx, to.0, to.1, workbook_get_cell_format(wb, wb.sheets[sidx].id, from.0, from.1), mut edit)
+    }
+}
+
+/// Plan the cell at `i` of a line that continues the first `count` ones.
+priv fn plan_fill(wb: Workbook, sidx: u64, a: FillArea, line: u32, count: u32, i: u32, move input: CellInput, mut edit: DataEdit) {
+    let from = fill_cell(a, line, i % count)
+    let to = fill_cell(a, line, i)
+    plan_write(wb, sidx, to.0, to.1, move input, mut edit)
+    plan_format(wb, sidx, to.0, to.1, workbook_get_cell_format(wb, wb.sheets[sidx].id, from.0, from.1), mut edit)
+}
+
+priv fn fill_line(wb: Workbook, sidx: u64, a: FillArea, line: u32, kind: FillSeriesKind, step: Option<f64>, mut edit: DataEdit) -> Result<(), str> {
+    let sheet = wb.sheets[sidx].id
+    let count: u32 = 0
+    while count < a.len {
+        let (row, col) = fill_cell(a, line, count)
+        if workbook_get_value(wb, sheet, row, col) is CellValue.Empty && !workbook_is_formula(wb, sheet, row, col) { break }
+        count = count + 1
+    }
+    if count == 0 { return .Ok(()) }
+    let sign = if a.dir == FillDirection.Up || a.dir == FillDirection.Left { -1.0 } else { 1.0 }
+    if kind == FillSeriesKind.Auto {
+        if count == a.len { return .Ok(()) }
+        return fill_auto(wb, sidx, a, line, count, sign, step, mut edit)
+    }
+    if kind == FillSeriesKind.Copy {
+        repeat_cells(wb, sidx, a, line, if count == a.len { 1 } else { count }, mut edit)
+        return .Ok(())
+    }
+
+    let (row, col) = fill_cell(a, line, 0)
+    let .Some(start) = number_in(workbook_get_value(wb, sheet, row, col)) else { return .Ok(()) }
+    let second: Option<f64> = .None
+    if step.is_none() && count > 1 {
+        let next = fill_cell(a, line, 1)
+        second = number_in(workbook_get_value(wb, sheet, next.0, next.1))
+    }
+    if kind == FillSeriesKind.Growth && (start == 0.0 || second == .Some(0.0)) { second = .None }
+    let rule = SeriesRule { kind, start, step: 0.0, shrinks: false }
+    if kind == FillSeriesKind.Growth {
+        rule.shrinks = sign < 0.0
+        rule.step = step ?? 2.0
+        // Dividing by 3 is exact where multiplying by a third is not
+        if second is .Some(x) { rule.step = if rule.shrinks { start / x } else { x / start } }
+    } else {
+        rule.step = match second { .Some(x) => step_between(kind, start, x) ?? sign, .None => sign * (step ?? 1.0) }
+    }
+    let kept: u32 = if second.is_some() { 2 } else { 1 }
+    for i in kept..a.len {
+        let x = series_value(rule, i.to_f64())?
+        plan_fill(wb, sidx, a, line, kept, i, value_input(workbook_normalize_num(x)), mut edit)
+    }
+    .Ok(())
+}
+
+// ── Series of Numbers & Dates ───────────────────────────────────────────────
+
+@derive(Copy)
+priv struct SeriesRule {
+    kind: FillSeriesKind
+    start: f64
+    step: f64
+    /// Divide by the step of a growth series instead of multiplying
+    shrinks: bool
+}
+
+/// Steps from one date or number to another, or `.None` if it is none at all.
+priv fn step_between(kind: FillSeriesKind, a: f64, b: f64) -> Option<f64> {
+    if kind == FillSeriesKind.Linear || kind == FillSeriesKind.DateDay { return .Some(series_number(b, -1.0, a)) }
+    if !is_date_number(a) || !is_date_number(b) { return .None }
+    let first = std.f64.floor(a).to_i64()
+    let second = std.f64.floor(b).to_i64()
+    let steps: i64 = match kind {
+        FillSeriesKind.DateWeekday => if second >= first { weekdays_from(first + 1, second - first) } else { -weekdays_from(second, first - second) },
+        FillSeriesKind.DateMonth => (date_from_serial(second).year - date_from_serial(first).year) * 12 + date_from_serial(second).month - date_from_serial(first).month,
+        _ => date_from_serial(second).year - date_from_serial(first).year,
+    }
+    if steps == 0 { .None } else { .Some(steps.to_f64()) }
+}
+
+priv fn is_date_number(x: f64) -> bool { x >= 0.0 && x < MAX_DATE_SERIAL.to_f64() + 1.0 }
+
+/// The entry `n` steps after the start.
+priv fn series_value(rule: SeriesRule, n: f64) -> Result<f64, str> {
+    if rule.kind == FillSeriesKind.Linear || rule.kind == FillSeriesKind.Growth {
+        let x = if rule.kind == FillSeriesKind.Linear {
+            series_number(rule.start, rule.step, n)
+        } else if rule.shrinks {
+            rule.start / std.f64.pow(rule.step, n)
+        } else {
+            rule.start * std.f64.pow(rule.step, n)
+        }
+        if !std.f64.is_finite(x) { return .Err("the numbers of the series become too large") }
+        return .Ok(x)
+    }
+    let outside = "the series leaves the range of dates"
+    if !is_date_number(rule.start) { return .Err(move outside) }
+    if rule.kind == FillSeriesKind.DateDay {
+        let x = rule.start + n * rule.step
+        return if is_date_number(x) { .Ok(x) } else { .Err(move outside) }
+    }
+    let day = std.f64.floor(rule.start)
+    let steps = n * std.f64.trunc(rule.step)
+    if std.f64.abs(steps) > MAX_DATE_ARG { return .Err(move outside) }
+    let count = steps.to_i64()
+    let next = if rule.kind == FillSeriesKind.DateWeekday {
+        weekday_after(day.to_i64(), count)
+    } else {
+        // Counted from the start, so that the 31st comes back after a short month
+        let d = date_from_serial(day.to_i64())
+        let month = d.month + (if rule.kind == FillSeriesKind.DateYear { count * 12 } else { count })
+        date_serial(d.year, month, std.num.min(d.day, days_in_month(d.year, month)))
+    }
+    let x = next.to_f64() + (rule.start - day)
+    if is_date_number(x) { .Ok(x) } else { .Err(move outside) }
+}
+
+/// The day `count` weekdays after another, or before it if negative.
+priv fn weekday_after(day: i64, count: i64) -> i64 {
+    if count == 0 { return day }
+    let from = day
+    let weekday = days_since_monday(day)
+    let n = if count < 0 { -count } else { count }
+    if weekday > 4 {
+        // From a weekend the first step leads to the Monday after it, or the Friday before
+        from = if count > 0 { day - (weekday - 4) } else { day + (7 - weekday) }
+        weekday = if count > 0 { 4 } else { 0 }
+    }
+    let rest = n % 5
+    let days = n / 5 * 7 + rest
+    if count > 0 { return from + days + (if weekday + rest > 4 { 2 } else { 0 }) }
+    from - days - (if weekday - rest < 0 { 2 } else { 0 })
+}
+
+/// `start + n * step` without the noise of binary fractions: 0.1 and 0.2 are followed by 0.3.
+priv fn series_number(start: f64, step: f64, n: f64) -> f64 {
+    let x = start + n * step
+    let scale = 1.0
+    for _ in 0..13 {
+        if is_near_whole(start * scale) && is_near_whole(step * scale) && is_near_whole(n * scale) {
+            let scaled = x * scale
+            return if std.f64.abs(scaled) < 1000000000000000.0 { std.f64.round(scaled) / scale } else { x }
+        }
+        scale = scale * 10.0
+    }
+    x
+}
+
+priv fn is_near_whole(x: f64) -> bool {
+    std.f64.abs(x - std.f64.round(x)) <= 0.000000001 * std.f64.abs(x)
+}
+
+// ── Guessing a Series ───────────────────────────────────────────────────────
+
+/// Continue the first `count` cells of a line by what they look like.
+priv fn fill_auto(wb: Workbook, sidx: u64, a: FillArea, line: u32, count: u32, sign: f64, step: Option<f64>, mut edit: DataEdit) -> Result<(), str> {
+    let sheet = wb.sheets[sidx].id
+    let numbers: Vec<f64> = Vec.new()
+    let texts: Vec<str> = Vec.new()
+    let dated = true
+    for i in 0..count {
+        let (row, col) = fill_cell(a, line, i)
+        if workbook_is_formula(wb, sheet, row, col) { continue }
+        match workbook_get_value(wb, sheet, row, col) {
+            CellValue.Int { val } => numbers.push(val.to_f64()),
+            CellValue.Float { val } => numbers.push(val),
+            CellValue.Text { val } => texts.push(val.clone()),
+            _ => {},
+        }
+        dated = dated && shows_dates(wb, workbook_get_cell_format(wb, sheet, row, col))
+    }
+
+    let known = count.to_u64()
+    // A single number is more likely to be repeated than counted up
+    if numbers.len() == known && (known > 1 || dated || step.is_some()) {
+        let kind = if dated { FillSeriesKind.DateDay } else { FillSeriesKind.Linear }
+        // A time of day alone goes on by the hour
+        let unit = if dated && numbers[0] > 0.0 && numbers[0] < 1.0 { 1.0 / 24.0 } else { 1.0 }
+        let by = match step {
+            .Some(x) => sign * x,
+            .None => if known > 1 { series_number(numbers[1], -1.0, numbers[0]) } else { sign * unit },
+        }
+        let rule = SeriesRule { kind, start: numbers[known - 1], step: by, shrinks: false }
+        for i in count..a.len {
+            let x = series_value(rule, (i - count + 1).to_f64())?
+            plan_fill(wb, sidx, a, line, count, i, value_input(workbook_normalize_num(x)), mut edit)
+        }
+        return .Ok(())
+    }
+    if texts.len() == known {
+        let by: Option<i64> = match step { .Some(x) => .Some(std.f64.clamp(sign * std.f64.trunc(x), -MAX_DATE_ARG, MAX_DATE_ARG).to_i64()), .None => .None }
+        if move text_series(texts, by, sign.to_i64()) is .Some(series) {
+            for i in count..a.len { plan_fill(wb, sidx, a, line, count, i, CellInput.Text { val: text_series_entry(series, texts, i.to_u64()) }, mut edit) }
+            return .Ok(())
+        }
+    }
+    repeat_cells(wb, sidx, a, line, count, mut edit)
+    .Ok(())
+}
+
+priv fn shows_dates(wb: Workbook, fmt: CellFormat) -> bool {
+    if fmt.custom_num_fmt_id == 0 { return fmt.num_fmt == NumberFormat.DateIso || fmt.num_fmt == NumberFormat.DateShort }
+    match workbook_get_num_fmt_code(wb, fmt.custom_num_fmt_id) {
+        .Some(code) => is_date_code(code),
+        .None => false,
+    }
+}
+
+/// Names of months and weekdays, short and long.
+priv const CALENDAR_LISTS: u64 = 4
+
+priv fn calendar_size(list: u64) -> i64 { if list < 2 { 12 } else { 7 } }
+
+priv fn calendar_name(list: u64, at: i64) -> str {
+    let name = if list < 2 { month_name(at + 1) } else { weekday_name(at) }
+    if list % 2 == 0 { name[0..3].clone() } else { name }
+}
+
+/// Texts that can be continued.
+priv enum TextSeries {
+    Calendar { list: u64, last: i64, step: i64 }
+    /// Texts with the same beginning and a number after it
+    Numbered { last: i64, step: i64 }
+    /// Texts with a number that each go on by themselves
+    Mixed { step: i64 }
+}
+
+/// Difference between neighbors, if it is always the same; `single` if there is but one entry.
+priv fn even_step(xs: Vec<i64>, size: i64, single: i64) -> Option<i64> {
+    if xs.len() == 1 { return .Some(single) }
+    let step = xs[1] - xs[0]
+    for i in 2..xs.len() {
+        let other = xs[i] - xs[i - 1]
+        if other != step && (size == 0 || (other - step) % size != 0) { return .None }
+    }
+    .Some(step)
+}
+
+priv fn text_series(texts: Vec<str>, step: Option<i64>, sign: i64) -> Option<TextSeries> {
+    for list in 0..CALENDAR_LISTS {
+        let places: Vec<i64> = Vec.new()
+        for text in texts {
+            for at in 0..calendar_size(list) { if std.text.eq_ignore_ascii_case(text, calendar_name(list, at)) { places.push(at) } }
+        }
+        if places.len() != texts.len() { continue }
+        let found = even_step(places, calendar_size(list), sign)?
+        return .Some(TextSeries.Calendar { list, last: places[places.len() - 1], step: step ?? found })
+    }
+    let numbers: Vec<i64> = Vec.new()
+    let alike = true
+    for text in texts {
+        let (length, n) = trailing_number(text)?
+        numbers.push(n)
+        alike = alike && text[0..length] == texts[0][0..(trailing_number(texts[0])?).0]
+    }
+    if alike {
+        if even_step(numbers, 0, sign) is .Some(found) {
+            return .Some(TextSeries.Numbered { last: numbers[numbers.len() - 1], step: step ?? found })
+        }
+    }
+    .Some(TextSeries.Mixed { step: step ?? sign })
+}
+
+/// The number a text ends with and where it begins. Written dates and times have none.
+priv fn trailing_number(text: str) -> Option<(u64, i64)> {
+    let at = text.len()
+    while at > 0 && is_digit(text.byte(at - 1)) { at = at - 1 }
+    if at == text.len() || text.len() - at > 15 || parse_date_time(text).is_some() { return .None }
+    let n: Option<i64> = try std.num.parse_i64(text[at..text.len()])
+    .Some((at, n?))
+}
+
+/// The text at place `i` of a line that begins with `texts`.
+priv fn text_series_entry(series: TextSeries, texts: Vec<str>, i: u64) -> str {
+    let count = texts.len()
+    let model = texts[i % count]
+    let ahead = (i - count + 1).to_i64()
+    match series {
+        TextSeries.Calendar { list, last, step } => {
+            let size = calendar_size(list)
+            let at = (last + ahead * (step % size)) % size
+            let name = calendar_name(list, if at < 0 { at + size } else { at })
+            if model == std.text.upper(model) { std.text.upper(name) } else if model == std.text.lower(model) { std.text.lower(name) } else { name }
+        },
+        TextSeries.Numbered { last, step } => numbered_text(model, last + ahead * step),
+        TextSeries.Mixed { step } => match trailing_number(model) {
+            .Some((_, n)) => numbered_text(model, n + (i / count).to_i64() * step),
+            .None => model.clone(),
+        },
+    }
+}
+
+/// A text with another number at its end, as in Excel without a sign. Leading zeros keep its width.
+priv fn numbered_text(model: str, number: i64) -> str {
+    let .Some((length, _)) = trailing_number(model) else { return model.clone() }
+    let digits = std.text.show(if number < 0 { -number } else { number })
+    let out = std.bytes.Bytes.new()
+    out.push_str(model[0..length])
+    if model.byte(length) == 48 {
+        for _ in digits.len()..std.num.max(model.len() - length, digits.len()) { out.push_byte(48) }
+    }
+    out.push_str(digits)
+    std.bytes.Bytes.into_str_lossy(move out)
+}

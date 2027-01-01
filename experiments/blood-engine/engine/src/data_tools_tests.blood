@@ -1,0 +1,610 @@
+namespace engine
+
+// Sorting, removing duplicates, text to columns, filling, and the charts beyond the basic kinds.
+
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+/// Sheets "Data" with the given rows, whose cells are separated by `|`, and "Summary".
+priv fn dt_book(rows: [str]) -> Workbook {
+    let wb = workbook_new()
+    let _ = workbook_create_sheet(mut wb, "Data", rows.len().to_u32() + 2, 6)
+    let _ = workbook_create_sheet(mut wb, "Summary", 3, 6)
+    for r in 0..rows.len() {
+        let c: u32 = 0
+        for part in rows[r].split("|") {
+            if !part.is_empty() { st_type(mut wb, ST_A, r.to_u32(), c, part) }
+            c = c + 1
+        }
+    }
+    wb
+}
+
+priv fn dt_keys(cols: Vec<(u32, bool)>) -> Vec<SortKey> { [SortKey { col: c.0, ascending: c.1 } for c in cols] }
+
+priv fn dt_error(res: Result<ChangeSet, str>) -> str {
+    match res { .Ok(_) => "fine", .Err(reason) => reason.clone() }
+}
+
+/// A column from top to bottom as it shows with its formats.
+priv fn dt_column(wb: Workbook, col: u32, rows: u32) -> str {
+    std.text.join([workbook_format_value(wb, ST_A, r, col) for r in 0..rows], " ")
+}
+
+/// A column after its first cells were filled down. Undoing and redoing it has to restore everything.
+priv fn dt_fill(cells: Vec<str>, rows: u32, kind: FillSeriesKind, step: Option<f64>) -> str {
+    let wb = dt_book([])
+    for i in 0..cells.len() { dt_typed(mut wb, i.to_u32(), 0, cells[i]) }
+    let before = bi_state(wb)
+    let revision = wb.revision
+    if workbook_fill_series(mut wb, ST_A, 0, 0, rows - 1, 0, FillDirection.Down, kind, step) is .Err(reason) { return reason.clone() }
+    if wb.revision == revision { return "unchanged" }
+    let trip = bi_undo_redo(mut wb, before)
+    if trip != "" { return trip }
+    dt_column(wb, 0, rows)
+}
+
+/// The same from the last row upwards; `cells` begin with the last one.
+priv fn dt_fill_up(cells: Vec<str>, rows: u32, kind: FillSeriesKind, step: Option<f64>) -> str {
+    let wb = dt_book([])
+    for i in 0..cells.len() { dt_typed(mut wb, rows - 1 - i.to_u32(), 0, cells[i]) }
+    if workbook_fill_series(mut wb, ST_A, 0, 0, rows - 1, 0, FillDirection.Up, kind, step) is .Err(reason) { return reason.clone() }
+    dt_column(wb, 0, rows)
+}
+
+/// Enter text like a user, with the format it suggests.
+priv fn dt_typed(mut wb: Workbook, row: u32, col: u32, text: str) {
+    let parsed = parse_typed_input(text)
+    let _ = workbook_set_cell(mut wb, ST_A, row, col, cell_input_clone(parsed.input))
+    if parsed.suggested_fmt is .Some(num_fmt) {
+        let _ = workbook_set_cell_formats(mut wb, ST_A, [CellFormatEdit { row, col, fmt: CellFormat { num_fmt } }])
+    }
+}
+
+// ── Sorting ─────────────────────────────────────────────────────────────────
+
+test "sort_by_several_columns" {
+    let wb = dt_book(["b|2|x|1", "a|2|x|2", "b|1|x|3", "a|1|x|4", "b|2|x|5"])
+    let before = bi_state(wb)
+    let revision = wb.revision
+    let depth = wb.history.undo_stack.len()
+    assert dt_error(workbook_sort_range(mut wb, ST_A, 0, 0, 4, 1, dt_keys([(0, true), (1, false)]), .Some(false))) == "fine"
+    // The columns beside the range stay, and equal rows keep their order
+    assert bi_cells(wb, ST_A, 0, 0, 4, 3) == "a 2 x 1 / a 1 x 2 / b 2 x 3 / b 2 x 4 / b 1 x 5"
+    assert wb.history.undo_stack.len() == depth + 1 && wb.revision > revision
+    assert bi_undo_redo(mut wb, before) == ""
+}
+
+test "sort_is_stable_within_equal_rows" {
+    let wb = dt_book(["k|1", "K|2", "a|3", "k|4", "A|5"])
+    let _ = workbook_sort_range(mut wb, ST_A, 0, 0, 4, 1, dt_keys([(0, true)]), .Some(false))
+    assert bi_cells(wb, ST_A, 0, 0, 4, 1) == "a 3 / A 5 / k 1 / K 2 / k 4"
+    let _ = workbook_sort_range(mut wb, ST_A, 0, 0, 4, 1, dt_keys([(0, false)]), .Some(false))
+    assert bi_cells(wb, ST_A, 0, 0, 4, 1) == "k 1 / K 2 / k 4 / a 3 / A 5"
+    let _ = workbook_sort_range(mut wb, ST_A, 0, 0, 4, 1, [SortKey { col: 0, case_sensitive: true }], .Some(false))
+    assert bi_cells(wb, ST_A, 0, 0, 4, 1) == "a 3 / A 5 / k 1 / k 4 / K 2"
+}
+
+test "sort_orders_types_and_keeps_blanks_last" {
+    let wb = dt_book(["=1/0|1", "|2", "TRUE|3", "text|4", "-5|5", "FALSE|6", "2.5|7", "|8"])
+    let _ = workbook_sort_range(mut wb, ST_A, 0, 0, 7, 1, dt_keys([(0, true)]), .Some(false))
+    assert bi_cells(wb, ST_A, 0, 1, 7, 1) == "5 / 7 / 4 / 6 / 3 / 1 / 2 / 8"
+    let _ = workbook_sort_range(mut wb, ST_A, 0, 0, 7, 1, dt_keys([(0, false)]), .Some(false))
+    assert bi_cells(wb, ST_A, 0, 1, 7, 1) == "1 / 3 / 6 / 4 / 7 / 5 / 2 / 8"
+}
+
+test "sort_finds_the_header" {
+    let wb = dt_book(["Name|Units", "b|2", "a|1"])
+    let _ = workbook_sort_range(mut wb, ST_A, 0, 0, 2, 1, dt_keys([(0, true)]), .None)
+    assert bi_cells(wb, ST_A, 0, 0, 2, 1) == "Name Units / a 1 / b 2"
+    // Told that there is none, it is sorted like the rest
+    let _ = workbook_sort_range(mut wb, ST_A, 0, 0, 2, 1, dt_keys([(0, false)]), .Some(false))
+    assert bi_cells(wb, ST_A, 0, 0, 2, 1) == "Name Units / b 2 / a 1"
+    let texts = dt_book(["z|y", "b|c", "a|d"])
+    let _ = workbook_sort_range(mut texts, ST_A, 0, 0, 2, 1, dt_keys([(0, true)]), .None)
+    assert bi_cells(texts, ST_A, 0, 0, 2, 1) == "a d / b c / z y"
+    // Only the columns of the range count
+    let part = dt_book(["1|z", "2|b", "3|a"])
+    let _ = workbook_sort_range(mut part, ST_A, 0, 1, 2, 1, dt_keys([(1, true)]), .None)
+    assert bi_cells(part, ST_A, 0, 0, 2, 1) == "1 a / 2 b / 3 z"
+    // In the middle of a sheet
+    let low = dt_book(["9|9", "Name|Units", "b|2", "a|1"])
+    let _ = workbook_sort_range(mut low, ST_A, 1, 0, 3, 1, dt_keys([(1, true)]), .None)
+    assert bi_cells(low, ST_A, 0, 0, 3, 1) == "9 9 / Name Units / a 1 / b 2"
+}
+
+test "sort_moves_formulas_with_their_rows" {
+    let wb = dt_book(["3|=A1*10|=$$A$$1", "1|=A2*10|=Summary!A2", "2|=A3*10|=SUM(A3:B3)"])
+    for r in 0u32..3 { st_type(mut wb, ST_B, r, 0, "${r + 100}") }
+    st_type(mut wb, ST_A, 0, 4, "=B1")
+    let before = bi_state(wb)
+    assert dt_error(workbook_sort_range(mut wb, ST_A, 0, 0, 2, 2, dt_keys([(0, true)]), .Some(false))) == "fine"
+    assert xt_formula(wb, ST_A, 0, 1) == "=A1*10" && xt_formula(wb, ST_A, 2, 1) == "=A3*10"
+    assert xt_formula(wb, ST_A, 0, 2) == "=Summary!A1" && xt_formula(wb, ST_A, 1, 2) == "=SUM(A2:B2)" && xt_formula(wb, ST_A, 2, 2) == "=$$A$$1"
+    assert bi_cells(wb, ST_A, 0, 0, 2, 2) == "1 10 100 / 2 20 22 / 3 30 1"
+    // A formula outside still reads the same place
+    assert xt_formula(wb, ST_A, 0, 4) == "=B1" && xt_shown(wb, ST_A, 0, 4) == "10"
+    assert bi_undo_redo(mut wb, before) == ""
+}
+
+test "sort_takes_formats_links_and_notes_along" {
+    let wb = dt_book(["3|c", "1|a", "2|b"])
+    let _ = workbook_set_cell_formats(mut wb, ST_A, [
+        CellFormatEdit { row: 0, col: 0, fmt: CellFormat { bold: true } }, CellFormatEdit { row: 1, col: 2, fmt: CellFormat { italic: true } },
+    ])
+    let _ = workbook_set_hyperlink(mut wb, ST_A, 0, 1, md_link("https://example.com", ""))
+    let _ = workbook_set_comment(mut wb, ST_A, 1, 1, md_note("Ann", "first"))
+    let before = bi_state(wb)
+    let _ = workbook_sort_range(mut wb, ST_A, 0, 0, 2, 1, dt_keys([(0, true)]), .Some(false))
+    assert workbook_get_cell_format(wb, ST_A, 2, 0).bold && !workbook_get_cell_format(wb, ST_A, 0, 0).bold
+    assert workbook_get_cell_format(wb, ST_A, 1, 2).italic && !workbook_get_cell_format(wb, ST_A, 0, 2).italic
+    assert workbook_get_hyperlink(wb, ST_A, 2, 1).is_some() && workbook_get_hyperlink(wb, ST_A, 0, 1).is_none()
+    assert workbook_list_comments(wb, ST_A).len() == 1 && workbook_list_comments(wb, ST_A)[0].0 == 0
+    assert bi_undo_redo(mut wb, before) == ""
+}
+
+test "sort_and_merged_cells" {
+    let wb = dt_book(["3|c", "1|a", "2|b"])
+    let _ = workbook_merge_cells(mut wb, ST_A, 0, 2, 0, 3)
+    let before = bi_state(wb)
+    // Whole in the range it follows its row
+    assert dt_error(workbook_sort_range(mut wb, ST_A, 0, 0, 2, 3, dt_keys([(0, true)]), .Some(false))) == "fine"
+    assert st_merges(wb, ST_A) == "C3:D3"
+    assert bi_undo_redo(mut wb, before) == ""
+    let _ = workbook_undo(mut wb)
+    assert dt_error(workbook_sort_range(mut wb, ST_A, 0, 0, 2, 2, dt_keys([(0, true)]), .Some(false))).contains("partly")
+    // Beside the range it does not matter
+    assert dt_error(workbook_sort_range(mut wb, ST_A, 0, 0, 2, 1, dt_keys([(0, true)]), .Some(false))) == "fine"
+    assert st_merges(wb, ST_A) == "C1:D1"
+
+    let tall = dt_book(["3|c", "1|a", "2|b", "0|d"])
+    let _ = workbook_merge_cells(mut tall, ST_A, 2, 1, 3, 1)
+    let held = bi_state(tall)
+    assert dt_error(workbook_sort_range(mut tall, ST_A, 0, 0, 2, 1, dt_keys([(0, true)]), .Some(false))).contains("partly")
+    assert dt_error(workbook_sort_range(mut tall, ST_A, 0, 0, 3, 1, dt_keys([(0, true)]), .Some(false))).contains("several rows")
+    assert fz_diff(held, bi_state(tall)) == ""
+}
+
+test "sort_keeps_arrays_whole" {
+    let wb = dt_book(["3|=SEQUENCE(1,2)", "1|x", "2|y", "9|=SEQUENCE(2)"])
+    assert dt_error(workbook_sort_range(mut wb, ST_A, 0, 0, 2, 1, dt_keys([(0, true)]), .Some(false))) == "fine"
+    assert bi_cells(wb, ST_A, 0, 0, 2, 2) == "1 x  / 2 y  / 3 1 2"
+    assert dt_error(workbook_sort_range(mut wb, ST_A, 0, 0, 4, 1, dt_keys([(0, true)]), .Some(false))).contains("array")
+    assert dt_error(workbook_sort_range(mut wb, ST_A, 0, 2, 2, 2, dt_keys([(2, true)]), .Some(false))).contains("array")
+}
+
+test "sort_leaves_hidden_rows_in_place" {
+    let wb = dt_book(["4", "3", "2", "1"])
+    let _ = workbook_set_rows_hidden(mut wb, ST_A, 1, 1, true)
+    let _ = workbook_sort_range(mut wb, ST_A, 0, 0, 3, 0, dt_keys([(0, true)]), .Some(false))
+    assert bi_cells(wb, ST_A, 0, 0, 3, 0) == "1 / 3 / 2 / 4" && st_rows(wb) == "1"
+}
+
+test "sort_whole_columns_and_refusals" {
+    let wb = dt_book(["2|b", "1|a"])
+    let before = bi_state(wb)
+    assert dt_error(workbook_sort_range(mut wb, ST_A, 0, 0, 1048575, 1, dt_keys([(0, true)]), .None)) == "fine"
+    assert bi_cells(wb, ST_A, 0, 0, 1, 1) == "1 a / 2 b" && workbook_sheet_row_count(wb, ST_A) == 4
+    assert bi_undo_redo(mut wb, before) == ""
+    // Already in order
+    let revision = wb.revision
+    assert dt_error(workbook_sort_range(mut wb, ST_A, 0, 0, 1, 1, dt_keys([(0, true)]), .Some(false))) == "fine" && wb.revision == revision
+    assert dt_error(workbook_sort_range(mut wb, SheetId { raw: 9 }, 0, 0, 1, 1, dt_keys([(0, true)]), .None)) == "unknown sheet"
+    for (r0, c0, r1, c1) in [(1u32, 0u32, 0u32, 1u32), (0, 1, 1, 0), (0, 0, 1, 99999)] {
+        assert workbook_sort_range(mut wb, ST_A, r0, c0, r1, c1, dt_keys([(0, true)]), .None).is_err()
+    }
+    assert workbook_sort_range(mut wb, ST_A, 0, 0, 1, 1, [], .None).is_err()
+    assert workbook_sort_range(mut wb, ST_A, 0, 0, 1, 1, dt_keys([(0, true), (2, true)]), .None).is_err()
+    assert wb.revision == revision
+}
+
+// ── Removing Duplicates ─────────────────────────────────────────────────────
+
+test "duplicates_by_some_columns" {
+    let wb = dt_book(["Name|Units|Note|side", "a|1|x|s1", "b|2|y|s2", "A|1|z|s3", "a|2|w|s4", "b|2|y|s5"])
+    let before = bi_state(wb)
+    let .Ok(r) = workbook_remove_duplicates(mut wb, ST_A, 0, 0, 5, 2, [0, 1], true) else {
+        assert false
+        return
+    }
+    assert (r.removed_count, r.kept_count) == (2, 3) && !r.changes.dirty_cells.is_empty()
+    assert bi_cells(wb, ST_A, 0, 0, 5, 3) == "Name Units Note side / a 1 x s1 / b 2 y s2 / a 2 w s3 /    s4 /    s5"
+    assert bi_undo_redo(mut wb, before) == ""
+    let _ = workbook_undo(mut wb)
+    // All columns count without any given
+    assert workbook_remove_duplicates(mut wb, ST_A, 0, 0, 5, 2, [], true) is .Ok(all) && all.removed_count == 1 && all.kept_count == 4
+    let _ = workbook_undo(mut wb)
+    assert workbook_remove_duplicates(mut wb, ST_A, 0, 0, 5, 2, [0], true) is .Ok(one) && one.removed_count == 3
+}
+
+test "duplicates_compare_values" {
+    let wb = dt_book(["1|a", "=3-2|b", "1.5|c", "|d", "TRUE|e", "true|f", "=1/0|g", "=2/0|h", "|i"])
+    let _ = workbook_set_cell(mut wb, ST_A, 2, 0, CellInput.Text { val: "1" })
+    let _ = workbook_set_cell_formats(mut wb, ST_A, [CellFormatEdit { row: 1, col: 0, fmt: CellFormat { num_fmt: NumberFormat.Currency } }])
+    assert workbook_remove_duplicates(mut wb, ST_A, 0, 0, 8, 1, [0], false) is .Ok(r) && r.removed_count == 4 && r.kept_count == 5
+    assert bi_cells(wb, ST_A, 0, 1, 8, 1) == "a / c / d / e / g /  /  /  / "
+}
+
+test "duplicates_move_formulas_and_formats_up" {
+    let wb = dt_book(["a|1|=B1*2", "a|1|=B2*2", "b|5|=B3*2"])
+    let _ = workbook_set_cell_formats(mut wb, ST_A, [CellFormatEdit { row: 2, col: 0, fmt: CellFormat { bold: true } }])
+    let _ = workbook_merge_cells(mut wb, ST_A, 2, 3, 2, 4)
+    let before = bi_state(wb)
+    assert workbook_remove_duplicates(mut wb, ST_A, 0, 0, 2, 4, [0, 1], false) is .Ok(r) && r.removed_count == 1
+    assert xt_formula(wb, ST_A, 1, 2) == "=B2*2" && xt_shown(wb, ST_A, 1, 2) == "10" && !workbook_is_formula(wb, ST_A, 2, 2)
+    assert workbook_get_cell_format(wb, ST_A, 1, 0).bold && !workbook_get_cell_format(wb, ST_A, 2, 0).bold
+    assert st_merges(wb, ST_A) == "D2:E2"
+    assert bi_undo_redo(mut wb, before) == ""
+}
+
+test "duplicates_none_changes_nothing" {
+    let wb = dt_book(["a", "b", "c"])
+    let before = bi_state(wb)
+    let revision = wb.revision
+    let depth = wb.history.undo_stack.len()
+    // Empty rows at the end are no rows
+    assert workbook_remove_duplicates(mut wb, ST_A, 0, 0, 1048575, 0, [], false) is .Ok(r) && r.removed_count == 0 && r.kept_count == 3
+    assert wb.revision == revision && wb.history.undo_stack.len() == depth && fz_diff(before, bi_state(wb)) == ""
+    assert workbook_remove_duplicates(mut wb, ST_A, 0, 0, 2, 0, [1], false).is_err()
+    assert workbook_remove_duplicates(mut wb, SheetId { raw: 9 }, 0, 0, 2, 0, [], false).is_err()
+}
+
+// ── Text to Columns ─────────────────────────────────────────────────────────
+
+priv fn dt_split(line: str, opts: TextToColumnsOptions) -> str { std.text.join(split_text_line(line, opts), "·") }
+
+test "split_lines" {
+    let comma = TextToColumnsOptions {}
+    assert dt_split("a,b,c", comma) == "a·b·c" && dt_split("", comma) == "" && dt_split(",a,", comma) == "·a·" && dt_split("abc", comma) == "abc"
+    assert dt_split("\"Doe, Jane\",42", comma) == "Doe, Jane·42"
+    assert dt_split("\"say \"\"hi\"\"\",x", comma) == "say \"hi\"·x" && dt_split("\"\",x", comma) == "·x"
+    assert dt_split("a \"b\",c", comma) == "a \"b\"·c" && dt_split("\"a\"b,c", comma) == "ab·c" && dt_split("\"open,x", comma) == "open,x"
+    assert dt_split("é,ü", comma) == "é·ü"
+    assert dt_split("'a,b',c", TextToColumnsOptions { text_qualifier: .Some(39) }) == "a,b·c"
+    assert dt_split("\"a,b\"", TextToColumnsOptions { text_qualifier: .None }) == "\"a·b\""
+    assert dt_split("a\tb", TextToColumnsOptions { delimiter: "\t" }) == "a·b" && dt_split("a|b||c", TextToColumnsOptions { delimiter: "|" }) == "a·b··c"
+    assert dt_split("a  b   c", TextToColumnsOptions { delimiter: " ", consecutive_as_one: true }) == "a·b·c"
+    assert dt_split("a::b", TextToColumnsOptions { delimiter: "::" }) == "a·b" && dt_split("a,b", TextToColumnsOptions { delimiter: "" }) == "a,b"
+}
+
+test "text_to_columns_reads_the_pieces" {
+    let wb = dt_book(["", "|old|old|old|old", "12", "42"])
+    let _ = dt_put_text(mut wb, 0, "\"Doe, Jane\",2026-01-15,$$1,234.50")
+    let _ = dt_put_text(mut wb, 1, "x,12.5%,,=1+2")
+    let _ = dt_put_text(mut wb, 2, "77")
+    let before = bi_state(wb)
+    let .Ok(r) = workbook_text_to_columns(mut wb, ST_A, 0, 3, 0, TextToColumnsOptions {}) else {
+        assert false
+        return
+    }
+    // The comma inside the amount splits it as well
+    assert r.rows_split == 2 && r.max_cols_written == 4
+    assert xt_text(wb, ST_A, 0, 0, "Doe, Jane") && workbook_format_value(wb, ST_A, 0, 1) == "2026-01-15" && workbook_format_value(wb, ST_A, 0, 2) == "$$1.00"
+    assert workbook_format_value(wb, ST_A, 1, 1) == "12.5%" && workbook_get_value(wb, ST_A, 1, 2) is CellValue.Empty
+    assert xt_formula(wb, ST_A, 1, 3) == "=1+2" && xt_shown(wb, ST_A, 1, 4) == "old"
+    // A text without a delimiter is read again, a number left alone
+    assert workbook_get_value(wb, ST_A, 2, 0) is CellValue.Int { val } && val == 77
+    assert bi_undo_redo(mut wb, before) == ""
+}
+
+priv fn dt_put_text(mut wb: Workbook, row: u32, text: str) -> ChangeSet {
+    workbook_set_cell(mut wb, ST_A, row, 0, CellInput.Text { val: text.clone() })
+}
+
+test "text_to_columns_with_other_settings" {
+    let wb = dt_book([])
+    let _ = dt_put_text(mut wb, 0, "1;;$$2,000.00;2026-02-01")
+    let _ = workbook_set_cell_formats(mut wb, ST_A, [CellFormatEdit { row: 0, col: 1, fmt: CellFormat { num_fmt: NumberFormat.Decimal2, bold: true } }])
+    let before = bi_state(wb)
+    let opts = TextToColumnsOptions { delimiter: ";", consecutive_as_one: true }
+    assert workbook_text_to_columns(mut wb, ST_A, 0, 0, 0, opts).is_ok()
+    // A cell with a number format keeps it
+    assert workbook_format_value(wb, ST_A, 0, 1) == "2,000.00" && workbook_get_cell_format(wb, ST_A, 0, 1).bold && workbook_format_value(wb, ST_A, 0, 2) == "2026-02-01"
+    assert bi_undo_redo(mut wb, before) == ""
+    let _ = workbook_undo(mut wb)
+    assert workbook_text_to_columns(mut wb, ST_A, 0, 0, 0, TextToColumnsOptions { delimiter: ";", parse_typed: false }) is .Ok(r) && r.max_cols_written == 4
+    assert xt_text(wb, ST_A, 0, 0, "1") && xt_text(wb, ST_A, 0, 3, "2026-02-01")
+    let revision = wb.revision
+    assert workbook_text_to_columns(mut wb, ST_A, 0, 0, 0, TextToColumnsOptions { delimiter: "" }).is_err()
+    assert workbook_text_to_columns(mut wb, ST_A, 1, 0, 0, TextToColumnsOptions {}).is_err()
+    assert workbook_text_to_columns(mut wb, ST_B, 0, 2, 0, TextToColumnsOptions {}) is .Ok(r) && r.rows_split == 0
+    let _ = workbook_set_cell(mut wb, ST_A, 1, 18277, CellInput.Text { val: "a,b" })
+    assert workbook_text_to_columns(mut wb, ST_A, 1, 1, 18277, TextToColumnsOptions {}).is_err()
+    assert wb.revision == revision + 1
+}
+
+// ── Filling ─────────────────────────────────────────────────────────────────
+
+test "fill_in_every_direction" {
+    for (dir, r, c) in [(FillDirection.Down, 0u32, 0u32), (FillDirection.Up, 2, 0), (FillDirection.Right, 0, 0), (FillDirection.Left, 0, 2)] {
+        let wb = dt_book([])
+        st_type(mut wb, ST_A, r, c, "=$$B$$1+D2")
+        let _ = workbook_set_cell_formats(mut wb, ST_A, [CellFormatEdit { row: r, col: c, fmt: CellFormat { bold: true } }])
+        let before = bi_state(wb)
+        let across = dir == FillDirection.Right || dir == FillDirection.Left
+        assert dt_error(workbook_fill_direction(mut wb, ST_A, 0, 0, if across { 0 } else { 2 }, if across { 2 } else { 0 }, dir)) == "fine"
+        let all = std.text.join([xt_formula(wb, ST_A, if across { 0 } else { i }, if across { i } else { 0 }) for i in 0u32..3], " ")
+        assert all == (match dir {
+            FillDirection.Down => "=$$B$$1+D2 =$$B$$1+D3 =$$B$$1+D4",
+            FillDirection.Up => "=$$B$$1+#REF! =$$B$$1+D1 =$$B$$1+D2",
+            FillDirection.Right => "=$$B$$1+D2 =$$B$$1+E2 =$$B$$1+F2",
+            FillDirection.Left => "=$$B$$1+B2 =$$B$$1+C2 =$$B$$1+D2",
+        })
+        for i in 0u32..3 { assert workbook_get_cell_format(wb, ST_A, if across { 0 } else { i }, if across { i } else { 0 }).bold }
+        assert bi_undo_redo(mut wb, before) == ""
+    }
+}
+
+test "fill_copies_values_and_blanks" {
+    let wb = dt_book(["1||x|keep", "9|9|9|keep", "9|9|9|keep"])
+    let before = bi_state(wb)
+    let _ = workbook_fill_direction(mut wb, ST_A, 0, 0, 2, 2, FillDirection.Down)
+    assert bi_cells(wb, ST_A, 0, 0, 2, 3) == "1  x keep / 1  x keep / 1  x keep"
+    assert bi_undo_redo(mut wb, before) == ""
+    // One row has nothing to fill, and a whole column ends with the sheet
+    let revision = wb.revision
+    assert dt_error(workbook_fill_direction(mut wb, ST_A, 0, 0, 0, 2, FillDirection.Down)) == "fine" && wb.revision == revision
+    assert dt_error(workbook_fill_direction(mut wb, ST_A, 0, 0, 1048576, 0, FillDirection.Down)) == "fine"
+    assert workbook_sheet_row_count(wb, ST_A) == 5 && xt_shown(wb, ST_A, 4, 0) == "1"
+    // A small one can make it longer
+    assert dt_error(workbook_fill_direction(mut wb, ST_A, 4, 0, 7, 0, FillDirection.Down)) == "fine" && xt_shown(wb, ST_A, 7, 0) == "1"
+    assert workbook_fill_direction(mut wb, ST_A, 2, 0, 1, 0, FillDirection.Down).is_err()
+}
+
+test "series_of_numbers" {
+    assert dt_fill(["5"], 4, FillSeriesKind.Linear, .None) == "5 6 7 8" && dt_fill(["5"], 4, FillSeriesKind.Linear, .Some(2.5)) == "5 7.5 10 12.5"
+    assert dt_fill(["1", "3"], 5, FillSeriesKind.Linear, .None) == "1 3 5 7 9" && dt_fill(["0.1", "0.2"], 5, FillSeriesKind.Linear, .None) == "0.1 0.2 0.3 0.4 0.5"
+    assert dt_fill(["3"], 4, FillSeriesKind.Growth, .None) == "3 6 12 24" && dt_fill(["2", "6"], 4, FillSeriesKind.Growth, .None) == "2 6 18 54"
+    assert dt_fill(["16"], 4, FillSeriesKind.Growth, .Some(0.5)) == "16 8 4 2"
+    assert dt_fill_up(["10"], 3, FillSeriesKind.Linear, .Some(3.0)) == "4 7 10" && dt_fill_up(["5", "3"], 4, FillSeriesKind.Linear, .None) == "-1 1 3 5"
+    assert dt_fill_up(["27"], 3, FillSeriesKind.Growth, .Some(3.0)) == "3 9 27" && dt_fill_up(["27", "9"], 4, FillSeriesKind.Growth, .None) == "1 3 9 27"
+    // A given step writes over what is there
+    assert dt_fill(["1", "8", "x"], 3, FillSeriesKind.Linear, .Some(1.0)) == "1 2 3"
+    assert dt_fill(["text", "", "7"], 3, FillSeriesKind.Linear, .Some(1.0)) == "unchanged"
+    assert dt_fill(["1"], 3, FillSeriesKind.Linear, .Some(std.f64.from_bits(0x7FF8000000000000))).contains("step")
+    assert dt_fill(["1"], 3, FillSeriesKind.Growth, .Some(0.0)).contains("step") && dt_fill(["1"], 3, FillSeriesKind.Growth, .Some(1e300)).contains("too large")
+}
+
+test "series_of_dates" {
+    assert dt_fill(["2026-01-30"], 4, FillSeriesKind.DateDay, .None) == "2026-01-30 2026-01-31 2026-02-01 2026-02-02"
+    assert dt_fill(["2026-01-01", "2026-01-08"], 3, FillSeriesKind.DateDay, .None) == "2026-01-01 2026-01-08 2026-01-15"
+    // The 1st of January 2026 is a Thursday
+    assert dt_fill(["2026-01-01"], 5, FillSeriesKind.DateWeekday, .None) == "2026-01-01 2026-01-02 2026-01-05 2026-01-06 2026-01-07"
+    assert dt_fill(["2026-01-03"], 3, FillSeriesKind.DateWeekday, .None) == "2026-01-03 2026-01-05 2026-01-06"
+    assert dt_fill(["2026-01-01"], 4, FillSeriesKind.DateWeekday, .Some(3.0)) == "2026-01-01 2026-01-06 2026-01-09 2026-01-14"
+    assert dt_fill_up(["2026-01-06"], 4, FillSeriesKind.DateWeekday, .None) == "2026-01-01 2026-01-02 2026-01-05 2026-01-06"
+    assert dt_fill_up(["2026-01-04"], 3, FillSeriesKind.DateWeekday, .None) == "2026-01-01 2026-01-02 2026-01-04"
+    assert dt_fill(["2026-01-31"], 4, FillSeriesKind.DateMonth, .None) == "2026-01-31 2026-02-28 2026-03-31 2026-04-30"
+    assert dt_fill(["2026-11-15", "2027-01-15"], 3, FillSeriesKind.DateMonth, .None) == "2026-11-15 2027-01-15 2027-03-15"
+    assert dt_fill_up(["2026-03-31"], 3, FillSeriesKind.DateMonth, .None) == "2026-01-31 2026-02-28 2026-03-31"
+    assert dt_fill(["2024-02-29"], 5, FillSeriesKind.DateYear, .None) == "2024-02-29 2025-02-28 2026-02-28 2027-02-28 2028-02-29"
+    assert dt_fill(["9999-12-31"], 2, FillSeriesKind.DateDay, .None).contains("range of dates")
+    assert dt_fill_up(["1900-01-05"], 2, FillSeriesKind.DateYear, .None).contains("range of dates")
+}
+
+test "weekdays_match_walking_day_by_day" {
+    for start in 46020i64..46034 {
+        for dir in [1i64, -1] {
+            let day = start
+            for n in 1i64..13 {
+                day = day + dir
+                while days_since_monday(day) > 4 { day = day + dir }
+                assert weekday_after(start, n * dir) == day
+            }
+        }
+    }
+}
+
+test "series_by_itself" {
+    let auto = FillSeriesKind.Auto
+    assert dt_fill(["1", "3"], 5, auto, .None) == "1 3 5 7 9" && dt_fill(["7"], 3, auto, .None) == "7 7 7" && dt_fill(["7"], 3, auto, .Some(2.0)) == "7 9 11"
+    assert dt_fill(["Q1"], 4, auto, .None) == "Q1 Q2 Q3 Q4" && dt_fill(["Item 1", "Item 3"], 4, auto, .None) == "Item 1 Item 3 Item 5 Item 7"
+    assert dt_fill(["Week 9"], 3, auto, .None) == "Week 9 Week 10 Week 11" && dt_fill(["No 008"], 4, auto, .None) == "No 008 No 009 No 010 No 011"
+    assert dt_fill(["a1", "b5"], 5, auto, .None) == "a1 b5 a2 b6 a3"
+    assert dt_fill(["Jan"], 4, auto, .None) == "Jan Feb Mar Apr" && dt_fill(["November"], 4, auto, .None) == "November December January February"
+    assert dt_fill(["Mon"], 8, auto, .None) == "Mon Tue Wed Thu Fri Sat Sun Mon" && dt_fill(["SATURDAY"], 3, auto, .None) == "SATURDAY SUNDAY MONDAY"
+    assert dt_fill(["jan", "apr"], 5, auto, .None) == "jan apr jul oct jan" && dt_fill(["May", "June"], 3, auto, .None) == "May June July"
+    assert dt_fill_up(["Mar"], 4, auto, .None) == "Dec Jan Feb Mar" && dt_fill_up(["Q3"], 3, auto, .None) == "Q1 Q2 Q3"
+    assert dt_fill(["2026-01-31"], 3, auto, .None) == "2026-01-31 2026-02-01 2026-02-02" && dt_fill(["2026-01-01", "2026-01-15"], 3, auto, .None) == "2026-01-01 2026-01-15 2026-01-29"
+    assert dt_fill(["x", "y"], 5, auto, .None) == "x y x y x" && dt_fill(["1", "x"], 4, auto, .None) == "1 x 1 x" && dt_fill(["TRUE"], 2, auto, .None) == "TRUE TRUE"
+    assert dt_fill(["1", "2"], 5, FillSeriesKind.Copy, .None) == "1 2 1 2 1"
+    assert dt_fill([""], 3, auto, .None) == "unchanged" && dt_fill(["1", "2", "9"], 3, auto, .None) == "unchanged"
+}
+
+test "series_with_formulas_and_formats" {
+    let wb = dt_book(["1|=A1*2", "2|=A2*2", "|", "|"])
+    let _ = workbook_set_cell_formats(mut wb, ST_A, [CellFormatEdit { row: 1, col: 0, fmt: CellFormat { bold: true } }])
+    let before = bi_state(wb)
+    assert dt_error(workbook_fill_series(mut wb, ST_A, 0, 0, 3, 1, FillDirection.Down, FillSeriesKind.Auto, .None)) == "fine"
+    assert bi_cells(wb, ST_A, 0, 0, 3, 1) == "1 2 / 2 4 / 3 6 / 4 8" && xt_formula(wb, ST_A, 3, 1) == "=A4*2"
+    assert !workbook_get_cell_format(wb, ST_A, 2, 0).bold && workbook_get_cell_format(wb, ST_A, 3, 0).bold
+    assert bi_undo_redo(mut wb, before) == ""
+    let wide = dt_book(["1|3", "Jan", "||4|2"])
+    let _ = workbook_fill_series(mut wide, ST_A, 0, 0, 1, 3, FillDirection.Right, FillSeriesKind.Auto, .None)
+    let _ = workbook_fill_series(mut wide, ST_A, 2, 0, 2, 3, FillDirection.Left, FillSeriesKind.Auto, .None)
+    assert bi_cells(wide, ST_A, 0, 0, 2, 3) == "1 3 5 7 / Jan Feb Mar Apr / 8 6 4 2"
+}
+
+// ── Rules ───────────────────────────────────────────────────────────────────
+
+test "rules_can_be_removed_one_by_one" {
+    let wb = md_book()
+    for r in 0u32..3 {
+        assert workbook_set_validation(mut wb, ST_A, md_check(r, 0, r, 0, ValidationKind.List { items: ["a", "b"], formula_range: .None })).is_ok()
+        assert workbook_add_cond_format(mut wb, ST_A, md_rule(r, 0, r, 0, CondRuleKind.Formula { formula: "=TRUE" })).is_ok()
+    }
+    let before = bi_state(wb)
+    let _ = workbook_remove_validation_at(mut wb, ST_A, 1)
+    assert [v.r0 for v in workbook_get_validations(wb, ST_A)] == [0u32, 2]
+    assert bi_undo_redo(mut wb, before) == ""
+    before = bi_state(wb)
+    let _ = workbook_remove_cond_format_at(mut wb, ST_A, 0)
+    assert [f.r0 for f in workbook_get_cond_formats(wb, ST_A)] == [1u32, 2]
+    assert bi_undo_redo(mut wb, before) == ""
+    let revision = wb.revision
+    let _ = workbook_remove_validation_at(mut wb, ST_A, 2)
+    let _ = workbook_remove_cond_format_at(mut wb, ST_A, 2)
+    let _ = workbook_remove_validation_at(mut wb, SheetId { raw: 9 }, 0)
+    assert wb.revision == revision
+}
+
+// ── Charts ──────────────────────────────────────────────────────────────────
+
+/// A sales book with a chart of each kind that has all there is to set.
+priv fn dt_charts() -> Workbook {
+    let wb = bi_sales()
+    for kind in CHART_KINDS {
+        let round = xlsx_is_round(kind)
+        let chart = SheetChart {
+            x_axis_title: if round { "" } else { "Product & more" }, y_axis_title: if round { "" } else { "Units\nsold" },
+            show_data_labels: true, width_px: 611.0, height_px: 333.0, ..bi_chart(kind)
+        }
+        let _ = workbook_add_chart(mut wb, ST_B, chart)
+    }
+    wb
+}
+
+test "charts_have_titles_labels_and_a_size" {
+    let plain = SheetChart { id: 0, series: [] }
+    assert plain.x_axis_title == "" && plain.y_axis_title == "" && !plain.show_data_labels
+    let wb = dt_charts()
+    for i in 0..CHART_KINDS.len() {
+        assert workbook_eval_chart(wb, ST_B, i.to_u32() + 1) is .Some(c) && c.kind == CHART_KINDS[i] && c.show_data_labels
+            && (c.width_px, c.height_px) == (611.0, 333.0) && (c.x_axis_title == "") == xlsx_is_round(c.kind) && (c.y_axis_title == "") == xlsx_is_round(c.kind)
+    }
+}
+
+test "charts_in_snapshots_and_files" {
+    let wb = dt_charts()
+    let want = workbook_get_charts(wb, ST_B)
+    let saved = workbook_save_snapshot(wb)
+    assert workbook_load_snapshot(saved.view_of()) is .Ok(again) && workbook_get_charts(again, ST_B) == want && workbook_save_snapshot(again) == saved
+
+    let data = xt_save(wb, [])
+    let loaded = xt_load(data.view_of()).wb
+    assert workbook_get_charts(loaded, ST_B) == want
+    assert workbook_xlsx_passthrough_info(loaded).dropped_features.is_empty()
+    let stacked = xt_part(data.view_of(), "xl/charts/chart7.xml")
+    assert stacked.contains("<c:barDir val=\"col\"/><c:grouping val=\"stacked\"/>") && stacked.contains("<c:overlap val=\"100\"/>") && stacked.contains("<c:showVal val=\"1\"/>")
+    assert xt_part(data.view_of(), "xl/charts/chart8.xml").contains("<c:barDir val=\"bar\"/><c:grouping val=\"stacked\"/>")
+    let ring = xt_part(data.view_of(), "xl/charts/chart9.xml")
+    assert ring.contains("<c:doughnutChart>") && !ring.contains("catAx")
+    // 611 and 333 pixels
+    assert xt_part(data.view_of(), "xl/drawings/drawing2.xml").contains("<a:ext cx=\"5819775\" cy=\"3171825\"/>")
+}
+
+/// The charts of a file after changing the text of one chart part.
+priv fn dt_reread(data: [u8], path: str, old: str, new: str) -> LoadedXlsx {
+    let archive = zip.Archive.from_bytes(data) ?? zip.Archive.new()
+    let parts: Vec<(str, str)> = Vec.new()
+    for e in archive.entries() {
+        let text = xt_part(data, e.path)
+        parts.push((e.path.clone(), if e.path == path { text.replace(old, new) } else { move text }))
+    }
+    xt_load(xt_zip(parts.view_of()).view_of())
+}
+
+test "charts_of_other_programs" {
+    let wb = dt_charts()
+    let want = workbook_get_charts(wb, ST_B)
+    let data = xt_save(wb, [])
+    // openpyxl has both axes of a scatter chart on the left
+    let scatter = workbook_get_charts(dt_reread(data.view_of(), "xl/charts/chart6.xml", "<c:axPos val=\"b\"/>", "<c:axPos val=\"l\"/>").wb, ST_B)[5].clone()
+    assert scatter.kind == ChartKind.Scatter && scatter.x_axis_title == want[5].x_axis_title && scatter.y_axis_title == want[5].y_axis_title
+    // Titles of axes that the chart does not use are not its own
+    let other = workbook_get_charts(dt_reread(data.view_of(), "xl/charts/chart3.xml", "<c:valAx><c:axId val=\"222222222\"/>", "<c:valAx><c:axId val=\"3\"/>").wb, ST_B)[2].clone()
+    assert other.x_axis_title == want[2].x_axis_title && other.y_axis_title == ""
+    let full = dt_reread(data.view_of(), "xl/charts/chart7.xml", "\"stacked\"", "\"percentStacked\"").wb
+    assert workbook_get_charts(full, ST_B)[6].kind == ChartKind.StackedColumn && workbook_xlsx_passthrough_info(full).dropped_features == ["3-D and 100% stacked chart styles"]
+}
+
+/// Written by the version 8 code: sheet "Old" with "Pen" and 7, a bar chart and a scatter chart.
+const DT_V8: [u8; 315] = [
+    80, 83, 87, 66, 8, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0,
+    100, 0, 0, 0, 252, 169, 241, 210, 77, 98, 80, 63, 0, 0, 0, 0, 3, 0, 0, 0, 79, 108, 100, 2, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+    2, 2, 0, 0, 0, 4, 3, 0, 0, 0, 80, 101, 110, 1, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+    0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 84, 5, 0, 0, 0, 65, 49, 58, 65, 49, 1, 0, 0, 0, 1, 0, 0, 0, 110, 5, 0,
+    0, 0, 66, 49, 58, 66, 49, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 126, 64, 0, 0, 0, 0, 0, 128, 113,
+    64, 0, 2, 0, 0, 0, 5, 1, 0, 0, 0, 84, 5, 0, 0, 0, 65, 49, 58, 65, 49, 1, 0, 0, 0, 1, 0, 0, 0, 110, 5, 0,
+    0, 0, 66, 49, 58, 66, 49, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 126, 64, 0, 0, 0, 0, 0, 128, 113,
+    64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+test "snapshot_v8_still_loads" {
+    let .Ok(wb) = workbook_load_snapshot(DT_V8) else {
+        assert false
+        return
+    }
+    let charts = workbook_get_charts(wb, ST_A)
+    assert charts.len() == 2 && charts[0].kind == ChartKind.Bar && charts[1].kind == ChartKind.Scatter && xt_shown(wb, ST_A, 0, 1) == "7"
+    assert charts[0].title == "T" && charts[0].x_axis_title == "" && !charts[0].show_data_labels && !charts[1].show_legend && charts[1].width_px == 480.0
+    let saved = workbook_save_snapshot(wb)
+    assert saved[4] == 9 && workbook_load_snapshot(saved.view_of()) is .Ok(again) && workbook_get_charts(again, ST_A) == charts
+    for cut in 0..DT_V8.len() { assert sn_error(DT_V8[0..cut]) == "invalid snapshot: truncated" }
+    // Kinds of later versions are damage in this one: the bar chart comes right after id 1
+    let broken = DT_V8.to_vec()
+    for i in 0..broken.len() - 9 {
+        if broken[i..i + 9] == [1u8, 0, 0, 0, 1, 1, 0, 0, 0] { broken[i + 4] = 6 }
+    }
+    assert sn_error(broken.view_of()) == "invalid snapshot: bad chart kind"
+}
+
+// ── Random Changes ──────────────────────────────────────────────────────────
+
+priv fn dt_random_tool(mut t: std.Tape, mut wb: Workbook) {
+    let sheet = if t.pick(4) == 3 { ST_B } else { ST_A }
+    let r0 = fz_u32(mut t, 5)
+    let c0 = fz_u32(mut t, 4)
+    let r1 = r0 + fz_u32(mut t, 6)
+    let c1 = c0 + fz_u32(mut t, 3)
+    let dir = [FillDirection.Down, FillDirection.Right, FillDirection.Up, FillDirection.Left][t.pick(4)]
+    match t.pick(5) {
+        0 => {
+            let keys: Vec<SortKey> = [SortKey { col: c0 + fz_u32(mut t, 3), ascending: t.pick(2) == 0 }, SortKey { col: c0, ascending: t.pick(2) == 0 }]
+            let header: Option<bool> = match t.pick(3) { 0 => .Some(false), 1 => .Some(true), _ => .None }
+            let _ = workbook_sort_range(mut wb, sheet, r0, c0, r1, c1, keys, header)
+        },
+        1 => { let _ = workbook_remove_duplicates(mut wb, sheet, r0, c0, r1, c1, [c0], t.pick(2) == 1) },
+        2 => { let _ = workbook_text_to_columns(mut wb, sheet, r0, r1, c0, TextToColumnsOptions { delimiter: ["1", "a", " "][t.pick(3)].clone() }) },
+        3 => { let _ = workbook_fill_direction(mut wb, sheet, r0, c0, r1, c1, dir) },
+        _ => {
+            let kinds = [
+                FillSeriesKind.Auto, FillSeriesKind.Copy, FillSeriesKind.Linear, FillSeriesKind.Growth, FillSeriesKind.DateDay,
+                FillSeriesKind.DateWeekday, FillSeriesKind.DateMonth, FillSeriesKind.DateYear,
+            ]
+            let kind = kinds[t.pick(kinds.len())]
+            let _ = workbook_fill_series(mut wb, sheet, r0, c0, r1, c1, dir, kind, if t.pick(2) == 0 { .None } else { .Some(2.0) })
+        },
+    }
+}
+
+test "fuzz_data_tools_are_single_steps" (seed: u64, mut random: std.Tape) {
+    let wb = st_book(7)
+    let states: Vec<Vec<str>> = [bi_state(wb)]
+    let base = wb.history.undo_stack.len()
+    for _ in 0..8 + random.pick(12) {
+        let depth = wb.history.undo_stack.len()
+        let revision = wb.revision
+        if random.pick(2) == 0 { dt_random_tool(mut random, mut wb) } else { bi_random_op(mut random, mut wb) }
+        assert bi_check_book(wb) == ""
+        assert fz_check_rows(mut wb) == ""
+        assert fz_check_caches(wb) == ""
+        if wb.history.undo_stack.len() == depth {
+            assert fz_diff(states[states.len() - 1], bi_state(wb)) == ""
+            continue
+        }
+        assert wb.history.undo_stack.len() == depth + 1 && wb.revision > revision
+        states.push(bi_state(wb))
+    }
+    let at = states.len() - 1
+    while wb.history.undo_stack.len() > base {
+        let _ = workbook_undo(mut wb)
+        at = at - 1
+        assert fz_diff(states[at], bi_state(wb)) == ""
+    }
+    while workbook_redo(mut wb).is_some() {
+        at = at + 1
+        assert fz_diff(states[at], bi_state(wb)) == ""
+    }
+}
